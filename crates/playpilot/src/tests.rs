@@ -555,6 +555,89 @@ mod mail_rules {
     }
 }
 
+fn permitted(tag: &str, cmd: &str) -> bool {
+    let p = Policy {
+        release_permit: Some(tag.into()),
+        ..Policy::default()
+    };
+    decide(&p, &bash(cmd)).is_ok()
+}
+
+#[test]
+fn a_release_permit_allows_creating_and_pushing_only_its_tag() {
+    for cmd in [
+        "git tag -a v2.2.3 abc1234 -m 'Release v2.2.3'",
+        "git tag v2.2.3",
+        "git tag -am 'Release v2.2.3' v2.2.3 abc1234",
+        "arks tag -a v2.2.3 -m release",
+        "git push origin v2.2.3",
+        "git push origin refs/tags/v2.2.3",
+        "git push origin refs/tags/v2.2.3:refs/tags/v2.2.3",
+    ] {
+        assert!(!allowed(cmd), "no permit: {cmd}");
+        assert!(permitted("v2.2.3", cmd), "permit: {cmd}");
+    }
+    for cmd in [
+        "git tag -a v2.2.4 -m other",
+        "git tag -a -m v2.2.3 v9.9.9",
+        "git tag -f v2.2.3",
+        "git tag -af v2.2.3 -m moved",
+        "git tag --force v2.2.3",
+        "git tag -d v2.2.3",
+        "git push origin v2.2.4",
+        "git push origin v2.2.3 v2.2.4",
+        "git push --force origin v2.2.3",
+        "git push origin +v2.2.3",
+        "git push origin :v2.2.3",
+        "git push origin :refs/tags/v2.2.3",
+        "git push origin main:refs/tags/v2.2.3",
+        "git push origin v2.2.3:main",
+        "git push --tags origin",
+        "git push origin main",
+        "gh release create v2.2.3",
+        "gh api -X POST repos/o/r/git/refs -f ref=refs/tags/v2.2.3",
+    ] {
+        assert!(!permitted("v2.2.3", cmd), "must stay refused: {cmd}");
+    }
+}
+
+#[test]
+fn agents_cannot_issue_or_write_a_release_permit() {
+    for cmd in [
+        "playpilot permit release v2.2.3",
+        "playpilot permit revoke",
+        "playpilot permit",
+        "echo '{}' > .git/playpilot/release-permit.json",
+        "python -c \"open('.git/playpilot/release-permit.json','w')\"",
+    ] {
+        assert!(!allowed(cmd), "{cmd}");
+        assert!(!permitted("v2.2.3", cmd), "{cmd}");
+    }
+    assert!(allowed("playpilot permit show"));
+}
+
+#[test]
+fn permits_expire_and_carry_only_plain_tag_names() {
+    use crate::permit::{Permit, active_tag, parse, render, valid_tag};
+    let text = render(&Permit {
+        tag: "v2.2.3".into(),
+        expires: 1000,
+    });
+    assert_eq!(active_tag(&text, 999).as_deref(), Some("v2.2.3"));
+    assert_eq!(active_tag(&text, 1000), None);
+    assert_eq!(active_tag("", 0), None);
+    assert_eq!(active_tag("{\"tag\":\"v1\"}", 0), None);
+    assert_eq!(parse("{\"tag\":\"--force\",\"expires\":9}"), None);
+    for good in ["v2.2.3", "1.0", "v2.0.0-rc.1", "release/2026.12"] {
+        assert!(valid_tag(good), "{good}");
+    }
+    for bad in [
+        "", "-f", "v1..2", "v1 v2", "+v1", "v1:main", "*", "a//b", "/v1", "v1/", ".v1",
+    ] {
+        assert!(!valid_tag(bad), "{bad}");
+    }
+}
+
 #[test]
 fn refuses_bare_tag_names_in_push() {
     for cmd in [

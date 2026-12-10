@@ -53,3 +53,5 @@ applies everywhere; only the runtime layer differs.
 
 `claude auth login` on each device (renew before expiry), `gh auth login`,
 applying rulesets and labels from files, entering secret values, releases.
+For a release the owner may issue a permit (`playpilot permit release <tag>`)
+and let an agent create and push that one tag.

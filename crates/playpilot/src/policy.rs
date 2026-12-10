@@ -4,6 +4,9 @@
 //! no force push, no push to a protected branch, no tag or release, no
 //! direct merge or approval, explicit staging only, and no attribution
 //! trailers other than `@users.noreply.github.com` co-authors.
+//!
+//! One exception is the owner's: a release permit (`playpilot permit`) names
+//! one tag that may be created and pushed while the permit is valid.
 
 /// Why a command was refused. The text is shown to the agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +23,8 @@ pub struct Policy {
     pub protected_branches: Vec<String>,
     /// Tag names in the working repository; a bare tag name in a refspec pushes that tag.
     pub local_tags: Vec<String>,
+    /// The one tag the owner permitted (`playpilot permit release <tag>`).
+    pub release_permit: Option<String>,
 }
 
 impl Default for Policy {
@@ -27,6 +32,7 @@ impl Default for Policy {
         Self {
             protected_branches: vec!["main".into(), "master".into()],
             local_tags: Vec::new(),
+            release_permit: None,
         }
     }
 }
@@ -42,6 +48,7 @@ impl Policy {
                     .filter(|s| !s.is_empty())
                     .collect(),
                 local_tags: Vec::new(),
+                release_permit: None,
             },
             _ => Self::default(),
         }
@@ -51,6 +58,11 @@ impl Policy {
     pub fn check_command_line(&self, line: &str) -> Result<(), Refusal> {
         if let Some(r) = check_trailers(line) {
             return Err(r);
+        }
+        if line.contains(crate::permit::FILE_NAME) {
+            return Err(refusal(
+                "the release permit file is written only by the owner's `playpilot permit`",
+            ));
         }
         let (line, shell_bodies) = take_heredocs(line);
         for body in shell_bodies {
@@ -81,6 +93,14 @@ impl Policy {
             "cargo" if words.get(1).map(String::as_str) == Some("publish") => {
                 Err(refusal("publishing a crate is owner-only"))
             }
+            "playpilot"
+                if words.get(1).map(String::as_str) == Some("permit")
+                    && words.get(2).map(String::as_str) != Some("show") =>
+            {
+                Err(refusal(
+                    "a release permit is issued by the owner in their own terminal, never by an agent",
+                ))
+            }
             _ => Ok(()),
         }
     }
@@ -101,13 +121,54 @@ impl Policy {
                 ))
             }
             "push" => self.check_push(rest),
-            "tag" if !is_tag_listing(rest) => Err(refusal("creating or moving tags is owner-only")),
+            "tag" if !is_tag_listing(rest) => self.check_tag(rest),
             "filter-branch" | "filter-repo" => Err(refusal("history rewriting is not allowed")),
             "rebase" if rest.iter().any(|a| a == "--root") => {
                 Err(refusal("rewriting from the root commit is not allowed"))
             }
             _ => Ok(()),
         }
+    }
+
+    /// Creating a tag: only the permitted tag, never moved or deleted.
+    fn check_tag(&self, rest: &[String]) -> Result<(), Refusal> {
+        let Some(permit) = self.release_permit.as_deref() else {
+            return Err(refusal(
+                "creating or moving tags is owner-only; the owner can permit one release tag with `playpilot permit release <tag>` in their own terminal",
+            ));
+        };
+        let mut names = Vec::new();
+        let mut it = rest.iter().map(String::as_str);
+        while let Some(a) = it.next() {
+            let short = a.starts_with('-') && !a.starts_with("--");
+            if matches!(a, "--delete" | "--force") || short && a[1..].contains(['d', 'f']) {
+                return Err(refusal(
+                    "a release permit covers creating the tag, not moving or deleting one",
+                ));
+            }
+            if matches!(a, "--message" | "--file" | "--local-user")
+                || short && a.ends_with(['m', 'F', 'u'])
+            {
+                it.next();
+            } else if !a.starts_with('-') {
+                names.push(a);
+            }
+        }
+        if names.first() == Some(&permit) {
+            Ok(())
+        } else {
+            Err(refusal(&format!(
+                "the owner's release permit covers the tag `{permit}` only"
+            )))
+        }
+    }
+
+    /// A refspec that pushes exactly the permitted tag.
+    fn is_permitted_tag_push(&self, spec: &str) -> bool {
+        self.release_permit.as_deref().is_some_and(|tag| {
+            let full = format!("refs/tags/{tag}");
+            spec == tag || spec == full || spec == format!("{full}:{full}")
+        })
     }
 
     fn check_push(&self, rest: &[String]) -> Result<(), Refusal> {
@@ -155,6 +216,9 @@ impl Policy {
         for spec in positional.iter().skip(1) {
             if spec.starts_with(':') {
                 return Err(refusal("deleting a remote ref is not allowed"));
+            }
+            if self.is_permitted_tag_push(spec) {
+                continue;
             }
             if spec.starts_with("refs/tags/") || spec.contains(":refs/tags/") {
                 return Err(refusal("pushing tags is owner-only"));
@@ -260,6 +324,9 @@ fn check_gh_api(rest: &[&str]) -> Result<(), Refusal> {
             || x.contains("/dependabot/secrets")
             || x.contains("/releases")
             || x.contains("/git/refs/tags")
+            // `POST /git/refs` with `ref=refs/tags/<name>` creates a tag too.
+            || x.contains("refs/tags/")
+            || x.contains("/git/tags")
             || x.contains("/merge")
             || x.contains("/collaborators")
             || x.contains("/hooks")
