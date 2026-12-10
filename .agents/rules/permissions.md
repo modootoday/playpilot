@@ -7,7 +7,7 @@ A2 owner).
 | Layer | File | Applies in | Job |
 | --- | --- | --- | --- |
 | Owner | GitHub rulesets, required checks, Cloudflare Access | GitHub, Cloudflare | The final gate; agents cannot change it |
-| Guard | `crates/playpilot` (`playpilot guard`) | Wherever a PreToolUse hook runs it | Hard refusals prose cannot guarantee: protected-branch and tag pushes, force push other than an own-branch lease, merges without `--auto`, approvals, releases, secrets, rulesets, sensitive API writes, trailers |
+| Guard | `crates/playpilot` (`playpilot guard`) | Wherever a PreToolUse hook runs it | Hard refusals prose cannot guarantee: protected-branch and tag pushes (except the one tag of an owner's release permit), force push other than an own-branch lease, merges without `--auto`, approvals, releases, secrets, rulesets, sensitive API writes, trailers |
 | Repo baseline | `.claude/settings.json` (committed; rendered for projects) | Every runtime that opens the project as its root | `allow` for A0 routine commands, `ask` for deploys and Worker secrets, `deny` for A2 commands and credential files; the guard hook |
 | User layer (cloud) | `~/.claude/settings.json`, written by the environment setup script | Cloud sessions | `autoMode` context, allow and hard_deny lines; a user-level guard hook, because a session that attaches a second repository moves its project root and stops loading the project's hooks |
 | Node profile | `profiles/node.settings.json`, passed with `--settings` | WSL, Windows, Cloudflare container nodes | `defaultMode: auto`, the same `autoMode` lines as the user layer, bypass mode disabled |

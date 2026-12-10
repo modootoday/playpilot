@@ -43,7 +43,7 @@ When unsure between two levels, take the stricter one.
 | Render and sync project files from the fleet configuration | A0 | `playpilot sync`; the configuration change itself follows its own level |
 | Change `.github/**`, guard or policy code, permission profiles | A1 | Measurement recorded in the pull request |
 | Deploy the Worker to **stage** from `main` | A1 | Only a commit already on `main`; record version id and probes |
-| Deploy to **production**, publish, tag, release | A2 | |
+| Deploy to **production**, publish, tag, release | A2 | The owner may hand over creating and pushing one tag with `playpilot permit release <tag>`; the decision stays A2 |
 | Create, read, print or rotate a secret value | A2 | Agents may register **hashes** the owner or a node produced (G7) |
 | Change rulesets, required checks, repository settings | A2 | Agents may write the declaration file (A1); the owner applies it |
 | Scheduled tasks: create, change prompt, delete | A2 | The owner asks in the session the task posts into |

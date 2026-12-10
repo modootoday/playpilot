@@ -52,6 +52,9 @@ playpilot guard < event.json
 Exit `0` allows the tool call; exit `2` blocks it and the reason on stderr is
 shown to Claude. Input that is not JSON is blocked.
 
+While the owner's release permit is valid (see [permit](#permit)), creating
+the permitted tag and pushing it are allowed. Every other tag rule stays.
+
 When `PLAYPILOT_POLICY_PLUGINS` is set, a command the core policy allowed
 also goes to each listed `policy-check` plugin in order. A plugin's
 `refuse` blocks it; so does a SHA-256 mismatch, a missing file, a trap, an
@@ -225,6 +228,33 @@ under `$XDG_CONFIG_HOME/systemd/user/` (or `~/.config/systemd/user/`) on Linux,
 the Task Scheduler XML under `%USERPROFILE%\fleet\.node\` on Windows. It prints the
 enable commands and never runs them. An identical file is a no-op; a different
 file is refused without `--force`.
+
+## permit
+
+Records the owner's decision to release one tag, so that an agent can create
+and push that tag. Run it in your own terminal, not through an agent: the
+guard refuses an agent that runs `playpilot permit release` or `revoke`, or
+that names the permit file in a command.
+
+```
+playpilot permit release <tag> [--ttl-minutes <n>] [--repo <dir>]
+playpilot permit show [--repo <dir>]
+playpilot permit revoke [--repo <dir>]
+```
+
+`release` permits one tag in one repository for 60 minutes (`--ttl-minutes`,
+1 to 1440). A new permit replaces the previous one. While it is valid the
+guard allows `git tag` creating that tag and `git push <remote> <tag>`. It
+still refuses any other tag, `-f`, `-d`, `--tags`, `gh release` and tag
+writes through `gh api`.
+
+The permit is a file in the repository's git directory
+(`playpilot/release-permit.json`), shared by its worktrees and never
+committed. `revoke` removes it. Exit `0` on success, `1` outside a git
+repository, `64` on a usage error.
+
+The permit is a guard against mistakes, not a security boundary: a process
+that can write to the git directory can write the file.
 
 ## plan
 

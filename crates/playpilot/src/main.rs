@@ -11,6 +11,7 @@ mod install;
 mod mail;
 mod mcp;
 mod migrate;
+mod permit;
 mod plan;
 mod plugin_gate;
 mod policy;
@@ -34,6 +35,7 @@ fn main() -> ExitCode {
         Some("surface-check") => surface_check(std::env::args().skip(2).collect()),
         Some("validate") => validate_dir(std::env::args().nth(2)),
         Some("migrate") => migrate::cli::main(std::env::args().skip(2).collect()),
+        Some("permit") => permit::main(std::env::args().skip(2).collect()),
         Some("render") => render::cli::main(std::env::args().skip(2).collect()),
         Some("status") => status::main(std::env::args().skip(2).collect()),
         Some("sync") => sync::main(std::env::args().skip(2).collect()),
@@ -66,6 +68,7 @@ fn main() -> ExitCode {
                 migrate::cli::USAGE.trim_start_matches("usage: ")
             );
             eprintln!("       {PLAN_USAGE}");
+            eprintln!("       {}", permit::USAGE.trim_start_matches("usage: "));
             eprintln!(
                 "       playpilot render <settings|roles|prompt|node|plugins> ... (playpilot render --help)"
             );
@@ -272,6 +275,7 @@ fn guard() -> ExitCode {
             .as_deref(),
     );
     policy.local_tags = local_tags(&input);
+    policy.release_permit = permit::active(hook_cwd(&input).as_deref());
     let plugins = std::env::var_os(plugin_gate::ENV);
     match decide_with_plugins(&policy, &input, plugins.as_deref()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -282,11 +286,16 @@ fn guard() -> ExitCode {
     }
 }
 
+/// The working directory the hook event names.
+fn hook_cwd(input: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(input)
+        .ok()
+        .and_then(|e| e.get("cwd").and_then(|v| v.as_str()).map(String::from))
+}
+
 /// Tags of the repository at the hook's `cwd`; empty when git is unavailable.
 fn local_tags(input: &str) -> Vec<String> {
-    let cwd = serde_json::from_str::<serde_json::Value>(input)
-        .ok()
-        .and_then(|e| e.get("cwd").and_then(|v| v.as_str()).map(String::from));
+    let cwd = hook_cwd(input);
     let mut git = std::process::Command::new("git");
     git.args(["tag", "--list"]);
     if let Some(dir) = cwd {
