@@ -6,7 +6,8 @@
 //! trailers other than `@users.noreply.github.com` co-authors.
 //!
 //! One exception is the owner's: a release permit (`playpilot permit`) names
-//! one tag that may be created and pushed while the permit is valid.
+//! one tag that may be created and pushed, and whose GitHub release may be
+//! created, edited or given assets with `gh release`, while the permit is valid.
 
 /// Why a command was refused. The text is shown to the agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,7 +90,7 @@ impl Policy {
         match program {
             // arks is a git-compatible client; its push and tag verbs carry the same risks.
             "git" | "arks" => self.check_git(&git_subcommand(&words[1..])),
-            "gh" => check_gh(&words[1..]),
+            "gh" => check_gh(&words[1..], self.release_permit.as_deref()),
             "cargo" if words.get(1).map(String::as_str) == Some("publish") => {
                 Err(refusal("publishing a crate is owner-only"))
             }
@@ -278,7 +279,7 @@ fn is_tag_listing(rest: &[String]) -> bool {
         })
 }
 
-fn check_gh(args: &[String]) -> Result<(), Refusal> {
+fn check_gh(args: &[String], permit: Option<&str>) -> Result<(), Refusal> {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a.as_slice() {
         ["pr", "merge", rest @ ..]
@@ -291,8 +292,8 @@ fn check_gh(args: &[String]) -> Result<(), Refusal> {
         ["pr", "review", rest @ ..] if rest.iter().any(|x| *x == "--approve" || *x == "-a") => {
             Err(refusal("agents never approve pull requests"))
         }
-        ["release", sub, ..] if matches!(*sub, "create" | "delete" | "edit" | "upload") => {
-            Err(refusal("releases are owner-only"))
+        ["release", sub, rest @ ..] if matches!(*sub, "create" | "delete" | "edit" | "upload") => {
+            check_gh_release(sub, rest, permit)
         }
         ["secret", sub, ..] if matches!(*sub, "set" | "delete" | "remove") => Err(refusal(
             "secret values are entered by the owner, never by an agent",
@@ -302,6 +303,37 @@ fn check_gh(args: &[String]) -> Result<(), Refusal> {
         }
         ["api", rest @ ..] => check_gh_api(rest),
         _ => Ok(()),
+    }
+}
+
+/// `gh release create | edit | upload` of the permitted tag, in the current
+/// repository, while the permit is valid. Deleting a release stays refused.
+fn check_gh_release(sub: &str, rest: &[&str], permit: Option<&str>) -> Result<(), Refusal> {
+    let Some(tag) = permit else {
+        return Err(refusal(
+            "releases are owner-only; the owner can permit one release tag with `playpilot permit release <tag>` in their own terminal",
+        ));
+    };
+    if sub == "delete" {
+        return Err(refusal(
+            "a release permit covers creating and editing the release, not deleting one",
+        ));
+    }
+    if rest.iter().any(|x| {
+        matches!(*x, "-R" | "--repo")
+            || x.starts_with("--repo=")
+            || x.starts_with("-R") && x.len() > 2
+    }) {
+        return Err(refusal(
+            "a release permit covers the current repository only; drop `--repo`",
+        ));
+    }
+    if rest.first() == Some(&tag) {
+        Ok(())
+    } else {
+        Err(refusal(&format!(
+            "the owner's release permit covers the release `{tag}` only; name it right after `gh release {sub}`"
+        )))
     }
 }
 

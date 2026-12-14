@@ -3,9 +3,11 @@
 //! Tags and releases are owner decisions. A permit records one such decision
 //! so that an agent can carry it out: the owner runs `playpilot permit release
 //! <tag>` in their own terminal, and until the permit expires the guard lets
-//! an agent create that tag and push it. Nothing else changes: any other
-//! tag, a forced or deleted tag, and `gh release` stay refused, and the guard
-//! refuses an agent that runs `playpilot permit` or writes the permit file.
+//! an agent create that tag, push it, and create, edit or upload to its
+//! GitHub release with `gh release`. Nothing else changes: any other tag or
+//! release, a forced or deleted tag, `gh release delete`, and release writes
+//! through `gh api` stay refused, and the guard refuses an agent that runs
+//! `playpilot permit` or writes the permit file.
 //!
 //! The permit lives in the repository's git directory, so it is never
 //! committed and applies to one repository only.

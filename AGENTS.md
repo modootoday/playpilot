@@ -7,8 +7,9 @@ are in `.agents/rules/`; role definitions ship in the plugin, `plugin/agents/`.
 - Changes reach the default branch only through a pull request from a topic
   branch (`<provider>/<slug>`). Never push to a protected branch, force-push,
   rewrite pushed history, push tags, or create releases. The one exception is
-  a tag the owner permitted with `playpilot permit release <tag>`; an agent
-  never issues a permit.
+  a tag the owner permitted with `playpilot permit release <tag>`: an agent
+  may create and push that tag and create, edit or upload to its GitHub
+  release. An agent never issues a permit.
 - Agents never approve or directly merge pull requests. Enabling GitHub
   auto-merge follows the target project's rules.
 - Stage explicit paths only. No `git add .` / `git add -A`.
