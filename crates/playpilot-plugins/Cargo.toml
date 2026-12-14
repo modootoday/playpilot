@@ -14,4 +14,4 @@ wasmtime = { version = "51.0", default-features = false, features = ["component-
 [dev-dependencies]
 wat = "1.263"
 wit-component = "0.263"
-wit-parser = "0.263"
+wit-parser = "0.264"
