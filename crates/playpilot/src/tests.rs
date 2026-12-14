@@ -594,11 +594,43 @@ fn a_release_permit_allows_creating_and_pushing_only_its_tag() {
         "git push origin v2.2.3:main",
         "git push --tags origin",
         "git push origin main",
-        "gh release create v2.2.3",
+        "gh release create v2.2.4",
+        "gh release delete v2.2.3",
+        "gh release delete v2.2.3 --yes --cleanup-tag",
+        "gh release edit v2.2.4 --draft=false",
+        "gh release edit --draft=false v2.2.3",
+        "gh release create v2.2.3 -R other/repo",
+        "gh release edit v2.2.3 --repo other/repo --draft=false",
+        "gh release edit v2.2.3 --repo=other/repo",
+        "gh release upload v2.2.3 a.zip -Rother/repo",
+        "gh api -X PATCH repos/o/r/releases/1 -f draft=false",
         "gh api -X POST repos/o/r/git/refs -f ref=refs/tags/v2.2.3",
     ] {
         assert!(!permitted("v2.2.3", cmd), "must stay refused: {cmd}");
     }
+}
+
+#[test]
+fn a_release_permit_allows_only_its_own_github_release() {
+    for cmd in [
+        "gh release create v2.2.3 --notes-file notes.md",
+        "gh release create v2.2.3 dist/a.tar.gz dist/b.zip --draft",
+        "gh release edit v2.2.3 --draft=false",
+        "gh release edit v2.2.3 --draft=false --latest",
+        "gh release upload v2.2.3 dist/a.tar.gz --clobber",
+    ] {
+        assert!(permitted("v2.2.3", cmd), "should allow: {cmd}");
+    }
+    for cmd in [
+        "gh release create v2.2.3",
+        "gh release edit v2.2.3 --draft=false",
+        "gh release upload v2.2.3 a.zip",
+        "gh release delete v2.2.3",
+    ] {
+        assert!(!allowed(cmd), "refused without a permit: {cmd}");
+    }
+    assert!(allowed("gh release view v2.2.3"));
+    assert!(allowed("gh release list"));
 }
 
 #[test]

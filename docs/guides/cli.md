@@ -53,7 +53,8 @@ Exit `0` allows the tool call; exit `2` blocks it and the reason on stderr is
 shown to Claude. Input that is not JSON is blocked.
 
 While the owner's release permit is valid (see [permit](#permit)), creating
-the permitted tag and pushing it are allowed. Every other tag rule stays.
+the permitted tag, pushing it, and `gh release create | edit | upload` of
+that tag are allowed. Every other tag and release rule stays.
 
 When `PLAYPILOT_POLICY_PLUGINS` is set, a command the core policy allowed
 also goes to each listed `policy-check` plugin in order. A plugin's
@@ -244,9 +245,10 @@ playpilot permit revoke [--repo <dir>]
 
 `release` permits one tag in one repository for 60 minutes (`--ttl-minutes`,
 1 to 1440). A new permit replaces the previous one. While it is valid the
-guard allows `git tag` creating that tag and `git push <remote> <tag>`. It
-still refuses any other tag, `-f`, `-d`, `--tags`, `gh release` and tag
-writes through `gh api`.
+guard allows `git tag` creating that tag, `git push <remote> <tag>`, and
+`gh release create | edit | upload <tag>` with the tag as the first argument
+and no `--repo`. It still refuses any other tag or release, `-f`, `-d`,
+`--tags`, `gh release delete`, and tag or release writes through `gh api`.
 
 The permit is a file in the repository's git directory
 (`playpilot/release-permit.json`), shared by its worktrees and never
