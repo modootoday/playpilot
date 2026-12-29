@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "PlayPilot archetype SoA Entity-Component-System and f64 transform hierarchy"
+publish = false
 
 [dependencies]
 pp-base = { path = "../pp-base" }
