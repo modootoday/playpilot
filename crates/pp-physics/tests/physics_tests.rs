@@ -555,3 +555,51 @@ proptest! {
         prop_assert!(world.live_handle_counts().is_empty());
     }
 }
+
+#[test]
+fn move_character_blocks_fast_vertical_drop_and_long_horizontal_dash() -> EngineResult<()> {
+    let mut world = BuiltinPhysicsWorld::new();
+
+    // Thin floor slab at y = 0.0 (thickness 0.1m, top surface at y = 0.05).
+    let floor_desc = PhysicsBodyDesc::new(
+        BodyKind::Static,
+        DVec3::new(0.0, 0.0, 0.0),
+        ColliderShapeDesc::cuboid(Vec3::new(10.0, 0.05, 10.0)),
+    );
+    let _floor = world.create_body(&floor_desc)?;
+
+    // Thin vertical wall at x = 2.0 (thickness 0.1m, front face at x = 1.95).
+    let wall_desc = PhysicsBodyDesc::new(
+        BodyKind::Static,
+        DVec3::new(2.0, 2.0, 0.0),
+        ColliderShapeDesc::cuboid(Vec3::new(0.05, 4.0, 10.0)),
+    );
+    let _wall = world.create_body(&wall_desc)?;
+
+    // Fast vertical drop must land on top of the thin floor without tunneling.
+    let drop_char = world.create_character(DVec3::new(0.0, 5.0, 0.0), 0.5, 0.4)?;
+    let drop_res = world.move_character(
+        drop_char,
+        &CharacterMoveDesc::new(Vec3::new(0.0, -20.0, 0.0), 0.5, 0.4, FIXED_STEP_DT),
+    )?;
+    assert_eq!(drop_res.grounded, 1);
+    let foot_y = drop_res.position[1] - 0.9;
+    assert!(
+        foot_y >= 0.05 - 1e-3,
+        "character tunneled through thin floor slab: foot_y={foot_y}"
+    );
+
+    // Large horizontal dash (> 64 * 0.5 * radius = 12.8m) must stop before thin wall.
+    let dash_char = world.create_character(DVec3::new(-5.0, 1.0, 0.0), 0.5, 0.4)?;
+    let dash_res = world.move_character(
+        dash_char,
+        &CharacterMoveDesc::new(Vec3::new(25.0, 0.0, 0.0), 0.5, 0.4, FIXED_STEP_DT),
+    )?;
+    assert_eq!(dash_res.hit_wall, 1);
+    assert!(
+        dash_res.position[0] < 1.95,
+        "character tunneled through thin wall: x={}",
+        dash_res.position[0]
+    );
+    Ok(())
+}

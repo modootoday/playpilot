@@ -869,9 +869,14 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
         let min_walkable_ny = desc.max_slope_deg.to_radians().cos();
 
         let desired = desc.displacement_vec3().as_dvec3();
-        let horiz_len = (desired.x * desired.x + desired.z * desired.z).sqrt();
+        let move_len = desired.length();
         let max_substep_dist = (radius as f64 * 0.5).max(0.05);
-        let move_substeps = ((horiz_len / max_substep_dist).ceil() as usize).clamp(1, 64);
+        let max_character_substeps = 4096_usize;
+        let move_substeps = if move_len.is_finite() {
+            ((move_len / max_substep_dist).ceil() as usize).clamp(1, max_character_substeps)
+        } else {
+            1
+        };
         let step_delta = desired / (move_substeps as f64);
 
         let mut target = start_pos;
@@ -917,6 +922,9 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
                     && top_y >= foot_y - GROUND_SNAP_EPS
                 {
                     target.y = top_y + total_foot_offset;
+                    if active_step_delta.y < 0.0 {
+                        active_step_delta.y = 0.0;
+                    }
                     grounded = true;
                     slope_deg = 0.0;
                     continue;
@@ -940,6 +948,9 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
                 } else {
                     target += push.as_dvec3();
                     if normal.y >= min_walkable_ny {
+                        if active_step_delta.y < 0.0 {
+                            active_step_delta.y = 0.0;
+                        }
                         grounded = true;
                         slope_deg = normal.y.clamp(-1.0, 1.0).acos().to_degrees();
                     }
