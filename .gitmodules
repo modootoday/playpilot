@@ -1,0 +1,15 @@
+[submodule "third_party/gltf-sample-assets"]
+	path = third_party/gltf-sample-assets
+	url = https://github.com/KhronosGroup/glTF-Sample-Assets.git
+	shallow = true
+	update = none
+[submodule "third_party/universal-animation-library"]
+	path = third_party/universal-animation-library
+	url = https://github.com/J-Ponzo/gltf-universal-animation-library.git
+	shallow = true
+	update = none
+[submodule "third_party/cc0-rigged-characters"]
+	path = third_party/cc0-rigged-characters
+	url = https://github.com/Vuena/free-low-poly-characters-cc0.git
+	shallow = true
+	update = none
