@@ -1,0 +1,38 @@
+[package]
+name = "souls-sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Full 14-crate + pp-cook headless AAA Souls vertical slice sandbox for PlayPilot"
+
+[lib]
+name = "souls_sandbox"
+path = "src/lib.rs"
+
+[[bin]]
+name = "souls-sandbox"
+path = "src/main.rs"
+
+[dependencies]
+pp-base = { path = "../../crates/pp-base" }
+pp-jobs = { path = "../../crates/pp-jobs" }
+pp-ecs = { path = "../../crates/pp-ecs" }
+pp-assets = { path = "../../crates/pp-assets" }
+pp-rhi = { path = "../../crates/pp-rhi" }
+pp-physics = { path = "../../crates/pp-physics" }
+pp-nav = { path = "../../crates/pp-nav" }
+pp-anim = { path = "../../crates/pp-anim" }
+pp-audio = { path = "../../crates/pp-audio" }
+pp-script = { path = "../../crates/pp-script" }
+pp-io = { path = "../../crates/pp-io" }
+pp-render = { path = "../../crates/pp-render" }
+pp-world = { path = "../../crates/pp-world" }
+pp-editor = { path = "../../crates/pp-editor" }
+pp-cook = { path = "../../tools/pp-cook" }
+serde_json.workspace = true
+
+[lints]
+workspace = true
