@@ -4,6 +4,8 @@
 
 pub mod camera;
 pub mod combat;
+#[cfg(feature = "native-demo")]
+pub mod game;
 pub mod sim;
 
 pub use camera::{CameraFrameOutput, LockOnTarget, SoulsCameraRig};
