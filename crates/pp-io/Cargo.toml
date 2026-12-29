@@ -8,10 +8,15 @@ homepage.workspace = true
 authors.workspace = true
 description = "PlayPilot input action maps, device glyphs, haptics, and platform HAL seams"
 
+[features]
+default = []
+windowed = ["dep:winit"]
+
 [dependencies]
 pp-base = { path = "../pp-base" }
 serde.workspace = true
 serde_json.workspace = true
+winit = { workspace = true, optional = true }
 
 [lints]
 workspace = true
