@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "PlayPilot work-stealing job scheduler and parallel execution helpers"
+publish = false
 
 [dependencies]
 pp-base = { path = "../pp-base" }

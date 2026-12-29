@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "PlayPilot asset GUIDs, binary pak/heightfield codecs, LRU budgeting, and streaming"
+publish = false
 
 [dependencies]
 pp-base = { path = "../pp-base" }
