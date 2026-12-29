@@ -165,9 +165,16 @@ impl SkinnedMeshData {
         out
     }
 
-    /// Validates index bounds, finite vertex data, and normalized bone weights.
+    /// Validates index bounds, finite vertex data, and normalized bone weights
+    /// against the canonical 14-bone humanoid rig.
     pub fn is_valid(&self) -> bool {
-        if !self.indices.len().is_multiple_of(3) {
+        self.is_valid_for_bone_count(HUMANOID_BONE_COUNT)
+    }
+
+    /// Validates index bounds, finite vertex data, and normalized bone weights
+    /// against an arbitrary skeleton joint count (for imported glTF rigs).
+    pub fn is_valid_for_bone_count(&self, bone_count: usize) -> bool {
+        if bone_count == 0 || !self.indices.len().is_multiple_of(3) {
             return false;
         }
         let vlen = self.vertices.len();
@@ -183,7 +190,7 @@ impl SkinnedMeshData {
                 && v.rough_metal_mat_ao.iter().all(|x| x.is_finite())
                 && v.emissive.iter().all(|x| x.is_finite())
                 && v.weights.iter().all(|x| x.is_finite() && *x >= 0.0);
-            let joints_ok = v.joints.iter().all(|&j| (j as usize) < HUMANOID_BONE_COUNT);
+            let joints_ok = v.joints.iter().all(|&j| (j as usize) < bone_count);
             let wsum: f32 = v.weights.iter().sum();
             finite && joints_ok && (wsum - 1.0).abs() < 1e-3
         })

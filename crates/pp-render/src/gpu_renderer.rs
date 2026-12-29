@@ -1271,7 +1271,17 @@ impl GpuSceneRenderer {
         &mut self,
         mesh: &SkinnedMeshData,
     ) -> EngineResult<GpuSkinnedMeshId> {
-        let gpu = upload_skinned_mesh_buffers(&self.device, mesh)?;
+        self.upload_skinned_mesh_with_bones(mesh, crate::skinning::HUMANOID_BONE_COUNT)
+    }
+
+    /// Uploads a [`SkinnedMeshData`] validated against an arbitrary skeleton bone count
+    /// (for imported glTF rigs with more or fewer than 14 joints).
+    pub fn upload_skinned_mesh_with_bones(
+        &mut self,
+        mesh: &SkinnedMeshData,
+        bone_count: usize,
+    ) -> EngineResult<GpuSkinnedMeshId> {
+        let gpu = upload_skinned_mesh_buffers(&self.device, mesh, bone_count)?;
         let id = GpuSkinnedMeshId(self.skinned_meshes.len());
         self.skinned_meshes.push(gpu);
         Ok(id)
@@ -2354,11 +2364,12 @@ fn upload_mesh_buffers(device: &wgpu::Device, mesh: &MeshData) -> EngineResult<G
 fn upload_skinned_mesh_buffers(
     device: &wgpu::Device,
     mesh: &SkinnedMeshData,
+    bone_count: usize,
 ) -> EngineResult<GpuMesh> {
-    if !mesh.is_valid() {
-        return Err(EngineError::InvalidArgument(
-            "skinned mesh failed validity check before GPU upload".into(),
-        ));
+    if !mesh.is_valid_for_bone_count(bone_count) {
+        return Err(EngineError::InvalidArgument(format!(
+            "skinned mesh failed validity check for {bone_count} bones before GPU upload"
+        )));
     }
     let raw_words = mesh.packed_words();
     let vbytes = if raw_words.is_empty() {

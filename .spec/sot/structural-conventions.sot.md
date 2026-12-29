@@ -44,6 +44,7 @@ Version 0.1.0. Normative structure, modularity, and Rust layout rules for **Play
    - Integration tests under `crates/pp-<ctx>/tests/`.
    - Benchmarks under `crates/pp-<ctx>/benches/`.
    - Crate-owned compact fixtures under `crates/pp-<ctx>/testdata/` (never a root-level dump; large raw DCC/art assets are blocked by `spec.toml` guard `binary-asset-quarantine`).
+   - External third-party `CC0-1.0` model/rigging/animation repositories under `third_party/<name>/` strictly as pinned `gitlink` submodules (mode `160000`, `shallow = true`), indexed by `third_party/cc0-manifest.toml` and fetched via `scripts/init-cc0-assets.{ps1,sh}`.
 
 ### 4. Documentation and public API hygiene
 

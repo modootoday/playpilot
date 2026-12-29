@@ -20,6 +20,7 @@ native-demo = [
     "pp-render/gpu-renderer",
     "pp-io/windowed",
     "pp-editor/egui-overlay",
+    "dep:pp-cook",
     "dep:wgpu",
     "dep:winit",
     "dep:pollster",
@@ -33,6 +34,7 @@ pp-rhi = { path = "../../crates/pp-rhi" }
 pp-render = { path = "../../crates/pp-render" }
 pp-io = { path = "../../crates/pp-io" }
 pp-editor = { path = "../../crates/pp-editor" }
+pp-cook = { path = "../../tools/pp-cook", optional = true }
 wgpu = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }

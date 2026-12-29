@@ -1,0 +1,111 @@
+# PlayPilot CC0-1.0 external test-asset manifest.
+# Every entry MUST correspond to a pinned gitlink (mode 160000) declared in `.gitmodules`.
+# Mixed-license repositories enforce an explicit allowlist via sparse-checkout and CI tests.
+
+schema_version = 1
+
+[[submodules]]
+name = "gltf-sample-assets"
+path = "third_party/gltf-sample-assets"
+url = "https://github.com/KhronosGroup/glTF-Sample-Assets.git"
+commit = "6927e3f720516e33929f0361d564a2c075f4b3d2"
+license_mode = "mixed-allowlist"
+sparse_paths = [
+  "Models/FlightHelmet",
+  "Models/BoomBox",
+  "Models/Lantern",
+  "Models/ToyCar",
+  "Models/SimpleSkin",
+  "LICENSES",
+]
+
+[[submodules]]
+name = "universal-animation-library"
+path = "third_party/universal-animation-library"
+url = "https://github.com/J-Ponzo/gltf-universal-animation-library.git"
+commit = "e24c23cf2a1323488a3faa226ea7ea21f644b73e"
+license_mode = "repo-cc0"
+license_file = "LICENSE"
+
+[[submodules]]
+name = "cc0-rigged-characters"
+path = "third_party/cc0-rigged-characters"
+url = "https://github.com/Vuena/free-low-poly-characters-cc0.git"
+commit = "2c7dcbfcbbc7ebd977e2713c8effc4a635acd363"
+license_mode = "repo-cc0"
+license_file = "LICENSE"
+
+# Explicitly blocked non-CC0 models inside mixed-license upstream repositories.
+[disallowed]
+paths = [
+  "Models/DamagedHelmet",
+  "Models/Sponza",
+  "Models/BrainStem",
+  "Models/Fox",
+  "Models/RiggedFigure",
+  "Models/RiggedSimple",
+  "Models/RecursiveSkeletons",
+]
+
+[[assets]]
+id = "flight-helmet"
+submodule = "gltf-sample-assets"
+path = "Models/FlightHelmet/glTF/FlightHelmet.gltf"
+license = "CC0-1.0"
+license_proof = "Models/FlightHelmet/README.md"
+category = "high-res-pbr"
+expect_skinned = false
+
+[[assets]]
+id = "boom-box"
+submodule = "gltf-sample-assets"
+path = "Models/BoomBox/glTF-Binary/BoomBox.glb"
+license = "CC0-1.0"
+license_proof = "Models/BoomBox/README.md"
+category = "high-res-pbr"
+expect_skinned = false
+
+[[assets]]
+id = "lantern"
+submodule = "gltf-sample-assets"
+path = "Models/Lantern/glTF-Binary/Lantern.glb"
+license = "CC0-1.0"
+license_proof = "Models/Lantern/README.md"
+category = "high-res-pbr"
+expect_skinned = false
+
+[[assets]]
+id = "toy-car"
+submodule = "gltf-sample-assets"
+path = "Models/ToyCar/glTF-Binary/ToyCar.glb"
+license = "CC0-1.0"
+license_proof = "Models/ToyCar/README.md"
+category = "high-res-pbr"
+expect_skinned = false
+
+[[assets]]
+id = "simple-skin"
+submodule = "gltf-sample-assets"
+path = "Models/SimpleSkin/glTF/SimpleSkin.gltf"
+license = "CC0-1.0"
+license_proof = "Models/SimpleSkin/README.md"
+category = "rigging-reference"
+expect_skinned = true
+
+[[assets]]
+id = "universal-animation-library"
+submodule = "universal-animation-library"
+path = "glTF/AnimationLibrary_Godot_Standard.gltf"
+license = "CC0-1.0"
+license_proof = "LICENSE"
+category = "rigging-animation"
+expect_skinned = true
+
+[[assets]]
+id = "blocky-knight"
+submodule = "cc0-rigged-characters"
+path = "GLB/blocky_03_knight.glb"
+license = "CC0-1.0"
+license_proof = "LICENSE"
+category = "rigged-character"
+expect_skinned = true

@@ -92,6 +92,7 @@ paths = [
   "crates/**/*.rs",
 ]
 deny_regex = ['[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]']
+exclude = ["third_party/**"]
 commit_messages = true
 level = "error"
 
@@ -99,6 +100,7 @@ level = "error"
 name = "secrets-and-credentials"
 about = "Block tokens, signing keys, and credentials in repository files and commit messages."
 secrets = true
+exclude = ["third_party/**"]
 commit_messages = true
 level = "error"
 
@@ -131,11 +133,12 @@ level = "error"
 name = "lf-line-endings"
 about = "Text files use LF; .gitattributes enforces it and this guard catches CRLF."
 deny_regex = ['\r\n']
-exclude = ["**/*.bat", "**/*.cmd", "**/*.ps1"]
+exclude = ["**/*.bat", "**/*.cmd", "**/*.ps1", "third_party/**"]
 level = "error"
 
 [[guards]]
 name = "binary-asset-quarantine"
 about = "Large raw art/DCC/media binaries stay out of the engine repository."
 deny_path_regex = ['\.(psd|blend|fbx|ma|mb|mp4|mov|webm|wav|flac)$']
+exclude = ["third_party/**"]
 level = "error"
