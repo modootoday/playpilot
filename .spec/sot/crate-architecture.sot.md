@@ -3,7 +3,7 @@ id: sot:playpilot/crate-architecture
 title: Crate architecture, dependency rings, and C-ABI seams
 status: active
 created: 2026-12-29T12:35:00Z
-updated: 2026-12-29T12:35:00Z
+updated: 2026-12-29T13:04:15Z
 owners: [role:engine-owner]
 tags: [architecture, crates, rings, c-abi, rhi, modularity]
 verify: manual
@@ -29,10 +29,10 @@ A crate in Ring `N` MAY depend only on crates in Rings `<= N - 1` (plus explicit
 
 | Ring | Crate | Status | Responsibility |
 |------|-------|--------|----------------|
-| **0** | `pp-base` | Scaffolded (`0.1.0`) | Math (`f64`/`f32`), generational handles, arenas, ring buffers, profiler seam, crash diagnostics |
-| **1** | `pp-jobs` | Planned | Multi-threaded work-stealing job system, dependency counters, async I/O worker pool |
-| **1** | `pp-ecs` | Planned | Cache-friendly archetype ECS (SoA storage), parallel query scheduler, transform hierarchy, change detection |
-| **1** | `pp-assets` | Planned | GUID registry, zero-copy `.pppak` reader, async streaming loader, LRU VRAM budgeter, file-watch hot reload |
+| **0** | `pp-base` | Implemented (host tests; 0.1.0 pre-release) | Math (`f64`/`f32`), generational handles, arenas, ring buffers, profiler seam, crash diagnostics |
+| **1** | `pp-jobs` | Implemented (host tests; 0.1.0 pre-release) | Multi-threaded work-stealing job system, dependency counters, async I/O worker pool |
+| **1** | `pp-ecs` | Implemented (host tests; 0.1.0 pre-release) | Cache-friendly archetype ECS (SoA storage), parallel query scheduler, transform hierarchy, change detection |
+| **1** | `pp-assets` | Implemented (host tests; 0.1.0 pre-release) | GUID registry, zero-copy `.pppak` reader, async streaming loader, LRU VRAM budgeter, file-watch hot reload |
 | **2** | `pp-rhi` | Planned | Low-level GPU abstraction (device, queues, bindless tables, compute, staging). Default backend: `wgpu` |
 | **2** | `pp-physics` | Planned | Physics & swept-shape query seam. Default backend: `Rapier3D`; swappable to `Jolt` via C-ABI |
 | **2** | `pp-nav` | Planned | Multi-layer 3D NavMesh, A* + funnel, crowd avoidance seam. Swappable to `Recast/Detour` via C-ABI |
