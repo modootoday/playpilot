@@ -1,0 +1,508 @@
+//! Priority streaming queue with ref-counted LRU budgeting and a headless
+//! hot-reload trait seam.
+
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap};
+
+use pp_base::{EngineError, EngineResult};
+
+use crate::budget::LruBudget;
+use crate::guid::AssetId;
+
+/// Hot-reload notification emitted by a [`ReloadSource`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotReloadEvent {
+    /// An asset's backing data changed and should be reloaded.
+    Modified { id: AssetId, logical_path: String },
+    /// An asset's backing data was deleted.
+    Removed { id: AssetId, logical_path: String },
+}
+
+/// Pluggable seam for asset hot-reload backends (e.g. a future `notify` watcher).
+///
+/// Headless and shipping builds can use [`NoopReloadSource`] with zero OS
+/// watcher dependencies.
+pub trait ReloadSource {
+    /// Drains any pending hot-reload events since the last poll.
+    fn poll_events(&mut self) -> EngineResult<Vec<HotReloadEvent>>;
+}
+
+/// Default reload source that never emits events.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopReloadSource;
+
+impl ReloadSource for NoopReloadSource {
+    fn poll_events(&mut self) -> EngineResult<Vec<HotReloadEvent>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Summary returned by [`StreamingLoader::step`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StepReport {
+    pub loaded: Vec<AssetId>,
+    pub evicted: Vec<AssetId>,
+    pub failed: Vec<(AssetId, EngineError)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeapItem {
+    priority: i32,
+    seq: u64,
+    id: AssetId,
+}
+
+impl Ord for HeapItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| Reverse(self.seq).cmp(&Reverse(other.seq)))
+            .then_with(|| other.id.cmp(&self.id))
+    }
+}
+
+impl PartialOrd for HeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingEntry {
+    seq: u64,
+    priority: i32,
+    estimated_bytes: u64,
+    force_reload: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoadedEntry {
+    ref_count: u32,
+    generation: u64,
+    pending_remove: bool,
+}
+
+/// Priority streaming loader integrating request scheduling, ref-counted asset
+/// residency, [`LruBudget`] eviction, and [`ReloadSource`] events.
+#[derive(Debug)]
+pub struct StreamingLoader {
+    budget: LruBudget,
+    queue: BinaryHeap<HeapItem>,
+    pending: HashMap<AssetId, PendingEntry>,
+    loaded: HashMap<AssetId, LoadedEntry>,
+    next_seq: u64,
+}
+
+impl StreamingLoader {
+    /// Creates a streaming loader constrained by `budget_bytes`.
+    pub fn new(budget_bytes: u64) -> Self {
+        Self {
+            budget: LruBudget::new(budget_bytes),
+            queue: BinaryHeap::new(),
+            pending: HashMap::new(),
+            loaded: HashMap::new(),
+            next_seq: 0,
+        }
+    }
+
+    /// Returns a shared reference to the underlying [`LruBudget`].
+    pub fn budget(&self) -> &LruBudget {
+        &self.budget
+    }
+
+    /// Returns a mutable reference to the underlying [`LruBudget`].
+    pub fn budget_mut(&mut self) -> &mut LruBudget {
+        &mut self.budget
+    }
+
+    /// Number of active (non-cancelled) queued requests.
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Number of currently resident assets.
+    pub fn loaded_count(&self) -> usize {
+        self.loaded.len()
+    }
+
+    /// Returns `true` if `id` is currently queued.
+    pub fn is_queued(&self, id: AssetId) -> bool {
+        self.pending.contains_key(&id)
+    }
+
+    /// Returns `true` if `id` is currently loaded.
+    pub fn is_loaded(&self, id: AssetId) -> bool {
+        self.loaded.contains_key(&id)
+    }
+
+    /// Returns the active reference count for `id` (`0` if unloaded or unpinned).
+    pub fn ref_count(&self, id: AssetId) -> u32 {
+        self.loaded.get(&id).map_or(0, |e| e.ref_count)
+    }
+
+    /// Returns the load generation counter for `id`, incremented on each reload.
+    pub fn generation(&self, id: AssetId) -> Option<u64> {
+        self.loaded.get(&id).map(|e| e.generation)
+    }
+
+    /// Enqueues an asset load request. Higher `priority` executes first; equal
+    /// priorities execute in FIFO enqueue order.
+    ///
+    /// If `id` is already loaded, it is touched in the LRU cache and not
+    /// re-queued. If `id` is already queued, its priority and byte estimate are
+    /// updated.
+    pub fn enqueue(&mut self, id: AssetId, priority: i32, estimated_bytes: u64) {
+        if self.loaded.contains_key(&id) {
+            self.budget.touch(id);
+            return;
+        }
+        self.enqueue_internal(id, priority, estimated_bytes, false);
+    }
+
+    fn enqueue_internal(
+        &mut self,
+        id: AssetId,
+        priority: i32,
+        estimated_bytes: u64,
+        force_reload: bool,
+    ) {
+        let (seq, merged_force_reload) = if let Some(existing) = self.pending.get(&id) {
+            let merged_force_reload = existing.force_reload || force_reload;
+            if existing.priority == priority
+                && existing.estimated_bytes == estimated_bytes
+                && existing.force_reload == merged_force_reload
+            {
+                return;
+            }
+            (existing.seq, merged_force_reload)
+        } else {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            (seq, force_reload)
+        };
+
+        self.pending.insert(
+            id,
+            PendingEntry {
+                seq,
+                priority,
+                estimated_bytes,
+                force_reload: merged_force_reload,
+            },
+        );
+        self.queue.push(HeapItem { priority, seq, id });
+    }
+
+    /// Cancels a pending load request. Returns `true` if `id` was queued.
+    pub fn cancel(&mut self, id: AssetId) -> bool {
+        self.pending.remove(&id).is_some()
+    }
+
+    /// Executes up to `max_count` pending load requests using `fetcher`.
+    ///
+    /// `fetcher` returns the actual loaded byte size of the asset on success.
+    /// After processing the batch, unreferenced assets are evicted via the
+    /// [`LruBudget`] until `used_bytes <= budget_bytes` or only pinned assets
+    /// remain.
+    pub fn step<F>(&mut self, max_count: usize, mut fetcher: F) -> StepReport
+    where
+        F: FnMut(AssetId) -> EngineResult<u64>,
+    {
+        let mut report = StepReport::default();
+        let mut processed = 0usize;
+
+        while processed < max_count {
+            let Some(item) = self.queue.pop() else {
+                break;
+            };
+            let Some(&pending) = self.pending.get(&item.id) else {
+                continue; // cancelled lazily
+            };
+            if pending.seq != item.seq || pending.priority != item.priority {
+                continue; // stale entry superseded by priority update
+            }
+            self.pending.remove(&item.id);
+
+            if !pending.force_reload && self.loaded.contains_key(&item.id) {
+                self.budget.touch(item.id);
+                continue;
+            }
+
+            processed += 1;
+            match fetcher(item.id) {
+                Ok(actual_bytes) => {
+                    self.budget.register(item.id, actual_bytes);
+                    let entry = self.loaded.entry(item.id).or_insert(LoadedEntry {
+                        ref_count: 0,
+                        generation: 0,
+                        pending_remove: false,
+                    });
+                    entry.generation = entry.generation.saturating_add(1);
+                    entry.pending_remove = false;
+                    report.loaded.push(item.id);
+                }
+                Err(err) => {
+                    report.failed.push((item.id, err));
+                }
+            }
+        }
+
+        report.evicted = self.evict_to_budget();
+        report
+    }
+
+    /// Acquires a pin on a loaded asset, preventing LRU eviction until released.
+    pub fn acquire(&mut self, id: AssetId) -> EngineResult<u32> {
+        let entry = self
+            .loaded
+            .get_mut(&id)
+            .ok_or_else(|| EngineError::NotFound(format!("asset {id} is not loaded")))?;
+        let next = entry.ref_count.checked_add(1).ok_or_else(|| {
+            EngineError::OutOfCapacity(format!("ref count overflow for asset {id}"))
+        })?;
+        entry.ref_count = next;
+        self.budget.touch(id);
+        Ok(next)
+    }
+
+    /// Releases a pin on a loaded asset.
+    ///
+    /// If the asset was marked removed by a hot-reload event and its reference
+    /// count reaches zero, it is immediately evicted from residency and budget.
+    pub fn release(&mut self, id: AssetId) -> EngineResult<u32> {
+        let (next, should_remove) = {
+            let entry = self
+                .loaded
+                .get_mut(&id)
+                .ok_or_else(|| EngineError::NotFound(format!("asset {id} is not loaded")))?;
+            if entry.ref_count == 0 {
+                return Err(EngineError::InvalidArgument(format!(
+                    "ref count underflow for asset {id}"
+                )));
+            }
+            entry.ref_count -= 1;
+            (
+                entry.ref_count,
+                entry.ref_count == 0 && entry.pending_remove,
+            )
+        };
+
+        if should_remove {
+            self.loaded.remove(&id);
+            self.budget.remove(id);
+        } else {
+            self.budget.touch(id);
+        }
+        Ok(next)
+    }
+
+    /// Evicts unreferenced assets until `used_bytes <= budget_bytes` or only
+    /// pinned assets remain.
+    pub fn evict_to_budget(&mut self) -> Vec<AssetId> {
+        let loaded = &self.loaded;
+        let evicted = self
+            .budget
+            .evict_to_budget_with(|id| loaded.get(&id).is_some_and(|e| e.ref_count == 0));
+        for &id in &evicted {
+            self.loaded.remove(&id);
+        }
+        evicted
+    }
+
+    /// Polls `source` for hot-reload events and updates streaming state.
+    ///
+    /// Modified loaded assets are scheduled for forced reload (preserving active
+    /// reference counts and bumping `generation` once reloaded). Removed assets
+    /// are cancelled if queued, evicted immediately if unreferenced, or marked
+    /// for removal upon final [`Self::release`].
+    pub fn apply_hot_reload(
+        &mut self,
+        source: &mut dyn ReloadSource,
+    ) -> EngineResult<Vec<HotReloadEvent>> {
+        let events = source.poll_events()?;
+        for event in &events {
+            match event {
+                HotReloadEvent::Modified { id, .. } => {
+                    if let Some(entry) = self.loaded.get_mut(id) {
+                        entry.pending_remove = false;
+                        let estimate = self.budget.size_of(*id).unwrap_or(0);
+                        self.enqueue_internal(*id, i32::MAX, estimate, true);
+                    } else if let Some(&pending) = self.pending.get(id) {
+                        self.enqueue_internal(*id, pending.priority, pending.estimated_bytes, true);
+                    }
+                }
+                HotReloadEvent::Removed { id, .. } => {
+                    self.cancel(*id);
+                    if let Some(entry) = self.loaded.get_mut(id) {
+                        if entry.ref_count == 0 {
+                            self.loaded.remove(id);
+                            self.budget.remove(*id);
+                        } else {
+                            entry.pending_remove = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct MockReloadSource {
+        events: VecDeque<Vec<HotReloadEvent>>,
+    }
+
+    impl ReloadSource for MockReloadSource {
+        fn poll_events(&mut self) -> EngineResult<Vec<HotReloadEvent>> {
+            Ok(self.events.pop_front().unwrap_or_default())
+        }
+    }
+
+    #[test]
+    fn step_orders_by_priority_then_fifo_and_respects_cancel() {
+        let mut loader = StreamingLoader::new(1024);
+        let low = AssetId(1);
+        let high_a = AssetId(2);
+        let high_b = AssetId(3);
+        let cancelled = AssetId(4);
+
+        loader.enqueue(low, 1, 100);
+        loader.enqueue(high_a, 10, 100);
+        loader.enqueue(cancelled, 20, 100);
+        loader.enqueue(high_b, 10, 100);
+        assert!(loader.cancel(cancelled));
+        assert!(!loader.cancel(cancelled));
+        assert_eq!(loader.pending_count(), 3);
+
+        let report = loader.step(2, |_| Ok(100));
+        assert_eq!(report.loaded, vec![high_a, high_b]);
+        assert!(report.failed.is_empty());
+        assert_eq!(loader.pending_count(), 1);
+        assert_eq!(loader.loaded_count(), 2);
+
+        let report2 = loader.step(5, |_| Ok(100));
+        assert_eq!(report2.loaded, vec![low]);
+        assert_eq!(loader.pending_count(), 0);
+        assert_eq!(loader.loaded_count(), 3);
+    }
+
+    #[test]
+    fn priority_update_promotes_queued_asset() {
+        let mut loader = StreamingLoader::new(1024);
+        let a = AssetId(1);
+        let b = AssetId(2);
+
+        loader.enqueue(a, 1, 100);
+        loader.enqueue(b, 5, 100);
+        loader.enqueue(a, 100, 100);
+
+        let report = loader.step(1, |_| Ok(100));
+        assert_eq!(report.loaded, vec![a]);
+    }
+
+    #[test]
+    fn acquire_and_release_pin_assets_against_lru_eviction() {
+        let mut loader = StreamingLoader::new(200);
+        let a = AssetId(1);
+        let b = AssetId(2);
+        let c = AssetId(3);
+
+        loader.enqueue(a, 10, 100);
+        loader.enqueue(b, 5, 100);
+        let _ = loader.step(2, |_| Ok(100));
+
+        assert_eq!(loader.acquire(a).expect("acquire a"), 1);
+        assert_eq!(loader.ref_count(a), 1);
+
+        loader.enqueue(c, 1, 100);
+        let report = loader.step(1, |_| Ok(100));
+        // Even though `a` is older, it is pinned, so `b` must be evicted.
+        assert_eq!(report.evicted, vec![b]);
+        assert!(loader.is_loaded(a));
+        assert!(loader.is_loaded(c));
+        assert!(!loader.is_loaded(b));
+
+        assert_eq!(loader.release(a).expect("release a"), 0);
+        assert!(loader.release(a).is_err());
+    }
+
+    #[test]
+    fn hot_reload_reloads_modified_and_defers_removed_while_pinned() {
+        let mut loader = StreamingLoader::new(1024);
+        let tex = AssetId::from_path("tex/hero.png");
+        let audio = AssetId::from_path("audio/boom.wav");
+
+        loader.enqueue(tex, 1, 100);
+        loader.enqueue(audio, 1, 50);
+        let _ = loader.step(2, |id| Ok(if id == tex { 100 } else { 50 }));
+        assert_eq!(loader.generation(tex), Some(1));
+        assert_eq!(loader.acquire(tex).expect("pin tex"), 1);
+        assert_eq!(loader.acquire(audio).expect("pin audio"), 1);
+
+        let mut source = MockReloadSource {
+            events: VecDeque::from([vec![
+                HotReloadEvent::Modified {
+                    id: tex,
+                    logical_path: "tex/hero.png".to_owned(),
+                },
+                HotReloadEvent::Removed {
+                    id: audio,
+                    logical_path: "audio/boom.wav".to_owned(),
+                },
+            ]]),
+        };
+
+        let events = loader.apply_hot_reload(&mut source).expect("poll");
+        assert_eq!(events.len(), 2);
+        assert!(loader.is_queued(tex));
+        assert!(loader.is_loaded(audio)); // still pinned
+
+        let report = loader.step(1, |_| Ok(150));
+        assert_eq!(report.loaded, vec![tex]);
+        assert_eq!(loader.generation(tex), Some(2));
+        assert_eq!(loader.ref_count(tex), 1);
+        assert_eq!(loader.budget().size_of(tex), Some(150));
+
+        // Releasing final ref on removed asset evicts it immediately.
+        assert_eq!(loader.release(audio).expect("release audio"), 0);
+        assert!(!loader.is_loaded(audio));
+        assert_eq!(loader.budget().size_of(audio), None);
+
+        let mut noop = NoopReloadSource;
+        assert!(loader.apply_hot_reload(&mut noop).expect("noop").is_empty());
+    }
+
+    #[test]
+    fn enqueue_update_preserves_pending_force_reload_flag() {
+        let mut loader = StreamingLoader::new(1024);
+        let tex = AssetId::from_path("tex/reloaded.png");
+
+        // Enqueue an asset that is not yet loaded, then mark it Modified via hot reload.
+        loader.enqueue(tex, 1, 64);
+        let mut source = MockReloadSource {
+            events: VecDeque::from([vec![HotReloadEvent::Modified {
+                id: tex,
+                logical_path: "tex/reloaded.png".to_owned(),
+            }]]),
+        };
+        let _ = loader.apply_hot_reload(&mut source).expect("poll");
+        assert!(loader.pending.get(&tex).expect("pending").force_reload);
+
+        // Reprioritizing the pending entry via `enqueue` must preserve `force_reload`.
+        loader.enqueue(tex, 10, 128);
+        let pending = loader.pending.get(&tex).expect("pending after update");
+        assert!(pending.force_reload);
+        assert_eq!(pending.priority, 10);
+        assert_eq!(pending.estimated_bytes, 128);
+
+        let report = loader.step(1, |_| Ok(128));
+        assert_eq!(report.loaded, vec![tex]);
+        assert_eq!(loader.generation(tex), Some(1));
+        assert_eq!(loader.budget().size_of(tex), Some(128));
+    }
+}
