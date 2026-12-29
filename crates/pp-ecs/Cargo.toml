@@ -1,0 +1,18 @@
+[package]
+name = "pp-ecs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "PlayPilot archetype SoA Entity-Component-System and f64 transform hierarchy"
+
+[dependencies]
+pp-base = { path = "../pp-base" }
+glam.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
