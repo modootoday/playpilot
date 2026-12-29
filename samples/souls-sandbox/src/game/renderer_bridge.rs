@@ -1,0 +1,619 @@
+//! Translates live `AshenGameState` and `AshenWorldAssets` into
+//! `pp_render::SceneFrameInput` and `pp_editor::GameHudFrame`.
+
+use core::f32::consts::TAU;
+
+use pp_anim::{HumanoidPose, SpringBoneChain, evaluate_humanoid_pose};
+use pp_base::{Mat4, Quat, Vec3, Vec4};
+use pp_editor::GameHudFrame;
+use pp_render::{
+    DebugLineBatch, ParticleGpu, PointLightGpu, RenderCamera, SceneDrawItem, SceneLightingParams,
+};
+
+use crate::game::combat_live::AshenGameState;
+use crate::game::world_builder::{
+    ARENA_CENTER, ARENA_RADIUS, AshenWorldAssets, BOSS_SCALE, CharacterMeshSet, FOG_GATE_POS,
+    WORLD_TREE_POS,
+};
+
+/// Owned GPU-ready frame snapshot built from [`AshenGameState`].
+pub struct BuiltSceneFrame {
+    pub camera: RenderCamera,
+    pub lighting: SceneLightingParams,
+    pub draw_items: Vec<SceneDrawItem>,
+    pub point_lights: Vec<PointLightGpu>,
+    pub particles: Vec<ParticleGpu>,
+    pub debug_lines: Option<DebugLineBatch>,
+    pub hud: GameHudFrame,
+}
+
+/// Builds both the 3D scene input buffers and the composed dark-fantasy HUD frame.
+pub fn build_scene_frame(
+    state: &AshenGameState,
+    assets: &AshenWorldAssets,
+    aspect: f32,
+) -> BuiltSceneFrame {
+    let time = state.sim_time as f32;
+    let mut draw_items = Vec::with_capacity(assets.static_draws.len() + 96);
+
+    // 1. Terrain mesh (index 0 so sculpting replaces cleanly).
+    draw_items.push(SceneDrawItem::new(assets.terrain_mesh, Mat4::IDENTITY));
+
+    // 2. Static ruins, cathedral, Golden World Tree, braziers, causeway slabs.
+    draw_items.extend_from_slice(&assets.static_draws);
+
+    // 3. Site of Grace shimmering golden flame core.
+    let grace_bob = (time * 3.1).sin() * 0.08;
+    let grace_spin = time * 1.45;
+    let grace_pulse = 0.92 + (time * 4.8).sin() * 0.14;
+    draw_items.push(SceneDrawItem {
+        mesh: assets.grace_flame_mesh,
+        model: Mat4::from_scale_rotation_translation(
+            Vec3::splat(grace_pulse),
+            Quat::from_rotation_y(grace_spin),
+            assets.grace_flame_pos + Vec3::new(0.0, grace_bob, 0.0),
+        ),
+        tint: [1.0, 0.92, 0.65, 1.0],
+        emissive_override: Some([3.6, 2.35, 0.58]),
+        casts_shadow: false,
+    });
+
+    // 4. Shimmering golden Fog Gate wall.
+    if state.fog_gate_active {
+        let fg_pulse = 0.90 + (time * 2.4).sin() * 0.12;
+        draw_items.push(SceneDrawItem {
+            mesh: assets.fog_gate_mesh,
+            model: assets.fog_gate_model,
+            tint: [0.95, 0.82, 0.45, 0.55],
+            emissive_override: Some([1.15 * fg_pulse, 0.78 * fg_pulse, 0.24 * fg_pulse]),
+            casts_shadow: false,
+        });
+    }
+
+    // 5. Dropped crimson Bloodstain shard.
+    if let Some(bs) = &state.bloodstain {
+        let bs_pulse = 0.85 + (time * 4.2).sin() * 0.25;
+        draw_items.push(SceneDrawItem {
+            mesh: assets.bloodstain_mesh,
+            model: Mat4::from_rotation_translation(Quat::from_rotation_y(time * 1.2), bs.position),
+            tint: [1.0, 0.22, 0.18, 1.0],
+            emissive_override: Some([4.6 * bs_pulse, 0.38 * bs_pulse, 0.24 * bs_pulse]),
+            casts_shadow: false,
+        });
+    }
+
+    // 6. Translucent crimson Bloodstain phantom ghost replay.
+    if let Some(ghost_pos) = state.ghost_pos {
+        let ghost_pose = evaluate_humanoid_pose(
+            state.ghost_pose_kind,
+            (time * 1.5).rem_euclid(1.0),
+            3.0,
+            0.0,
+            [0.0, 0.0],
+        );
+        push_character(
+            &mut draw_items,
+            &assets.player_meshes,
+            &ghost_pose,
+            None,
+            &CharDrawParams {
+                world_pos: ghost_pos,
+                yaw: state.ghost_yaw,
+                scale: 1.0,
+                tint: [1.0, 0.22, 0.18, 0.58],
+                emissive: Some([2.4, 0.22, 0.16]),
+                weapon_emissive: None,
+                casts_shadow: false,
+            },
+        );
+    }
+
+    // 7. Player Knight + Verlet crimson-charcoal cape!
+    let player_pose = state.eval_player_pose();
+    let p_tint = if state.player_flash_timer > 0.0 {
+        [1.55, 1.15, 0.95, 1.0]
+    } else {
+        [1.0, 1.0, 1.0, 1.0]
+    };
+    let p_em = if state.player_flash_timer > 0.0 {
+        Some([1.2, 0.35, 0.15])
+    } else {
+        None
+    };
+    push_character(
+        &mut draw_items,
+        &assets.player_meshes,
+        &player_pose,
+        Some(&state.player_cape),
+        &CharDrawParams {
+            world_pos: state.player_pos,
+            yaw: state.player_yaw,
+            scale: 1.0,
+            tint: p_tint,
+            emissive: p_em,
+            weapon_emissive: None,
+            casts_shadow: true,
+        },
+    );
+
+    // 8. Two patrolling Hollow Sentinels.
+    for s in &state.sentinels {
+        let spose = evaluate_humanoid_pose(s.pose_kind, s.pose_t, s.speed, 0.0, [0.0, 0.0]);
+        let s_tint = if s.flash_timer > 0.0 {
+            [1.6, 1.35, 1.0, 1.0]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+        let s_em = if s.flash_timer > 0.0 {
+            Some([1.1, 0.45, 0.12])
+        } else {
+            None
+        };
+        push_character(
+            &mut draw_items,
+            &assets.sentinel_meshes,
+            &spose,
+            if s.alive { Some(&s.cape) } else { None },
+            &CharDrawParams {
+                world_pos: s.position,
+                yaw: s.yaw,
+                scale: 1.02,
+                tint: s_tint,
+                emissive: s_em,
+                weapon_emissive: None,
+                casts_shadow: s.alive,
+            },
+        );
+    }
+
+    // 9. Colossal 3.6m ASHEN WARDEN OF THE PALE GATE boss!
+    let boss_pose = state.eval_boss_pose();
+    let b_tint = if state.boss.flash_timer > 0.0 {
+        [1.65, 1.40, 1.10, 1.0]
+    } else {
+        [1.0, 1.0, 1.0, 1.0]
+    };
+    let b_em = if state.boss.flash_timer > 0.0 {
+        Some([1.4, 0.55, 0.14])
+    } else {
+        None
+    };
+    let blade_em = if state.boss.blade_glow > 0.05 {
+        let g = state.boss.blade_glow;
+        let flicker = 0.90 + (time * 18.0).sin() * 0.14;
+        Some([6.0 * g * flicker, 2.75 * g * flicker, 0.48 * g * flicker])
+    } else {
+        None
+    };
+    push_character(
+        &mut draw_items,
+        &assets.boss_meshes,
+        &boss_pose,
+        if !state.boss.defeated {
+            Some(&state.boss.cape)
+        } else {
+            None
+        },
+        &CharDrawParams {
+            world_pos: state.boss.position,
+            yaw: state.boss.yaw,
+            scale: BOSS_SCALE,
+            tint: b_tint,
+            emissive: b_em,
+            weapon_emissive: blade_em,
+            casts_shadow: !state.boss.defeated,
+        },
+    );
+
+    // 10. Glowing melee slash arc ribbons.
+    for arc in &state.slash_arcs {
+        let t = (arc.age / arc.duration.max(0.01)).clamp(0.0, 1.0);
+        let fade = (1.0 - t) * (1.0 - t * 0.3);
+        let rot = Quat::from_rotation_y(arc.yaw) * Quat::from_rotation_z(arc.tilt);
+        draw_items.push(SceneDrawItem {
+            mesh: assets.slash_arc_mesh,
+            model: Mat4::from_scale_rotation_translation(Vec3::splat(arc.scale), rot, arc.origin),
+            tint: [arc.tint[0], arc.tint[1], arc.tint[2], arc.tint[3] * fade],
+            emissive_override: Some([
+                arc.emissive[0] * fade,
+                arc.emissive[1] * fade,
+                arc.emissive[2] * fade,
+            ]),
+            casts_shadow: false,
+        });
+    }
+
+    // 11. Expanding golden-amber shockwave rings.
+    for sw in &state.shockwaves {
+        let t = (sw.age / sw.duration.max(0.01)).clamp(0.0, 1.0);
+        let fade = (1.0 - t) * (1.0 - t);
+        draw_items.push(SceneDrawItem {
+            mesh: assets.shockwave_ring_mesh,
+            model: Mat4::from_scale_rotation_translation(
+                Vec3::new(sw.radius, 1.0 + t * 2.5, sw.radius),
+                Quat::IDENTITY,
+                sw.center,
+            ),
+            tint: [1.0, 0.78, 0.30, fade],
+            emissive_override: Some([
+                sw.emissive[0] * fade,
+                sw.emissive[1] * fade,
+                sw.emissive[2] * fade,
+            ]),
+            casts_shadow: false,
+        });
+    }
+
+    // 12. Dynamic point lights (max 16) — rich warm accents without bleaching!
+    let mut point_lights = Vec::with_capacity(16);
+    // Site of Grace warm golden beacon.
+    point_lights.push(PointLightGpu {
+        position: assets.grace_flame_pos + Vec3::new(0.0, 0.45, 0.0),
+        radius: 14.0,
+        color: [1.0, 0.72, 0.24],
+        intensity: 8.5 * (0.94 + (time * 3.8).sin() * 0.10),
+    });
+    // Colossal Golden World Tree aura lighting the northern skyline.
+    point_lights.push(PointLightGpu {
+        position: WORLD_TREE_POS + Vec3::new(-4.0, 28.0, 10.0),
+        radius: 95.0,
+        color: [1.0, 0.78, 0.30],
+        intensity: 20.0,
+    });
+    // Fog Gate ethereal golden wash.
+    if state.fog_gate_active {
+        point_lights.push(PointLightGpu {
+            position: FOG_GATE_POS + Vec3::new(0.0, 4.5, 2.0),
+            radius: 18.0,
+            color: [1.0, 0.76, 0.34],
+            intensity: 6.5,
+        });
+    }
+    // Blazing Boss Phase 2 / Windup greatsword flame light!
+    if state.boss.blade_glow > 0.10 && !state.boss.defeated {
+        let g = state.boss.blade_glow;
+        let flicker = 0.88 + (time * 21.0).sin() * 0.12;
+        point_lights.push(PointLightGpu {
+            position: state.boss.position + Vec3::new(0.0, 3.8, 0.0),
+            radius: 22.0,
+            color: [1.0, 0.60, 0.18],
+            intensity: 14.0 * g * flicker,
+        });
+    }
+    // Bloodstain crimson glow.
+    if let Some(bs) = &state.bloodstain {
+        point_lights.push(PointLightGpu {
+            position: bs.position + Vec3::new(0.0, 0.9, 0.0),
+            radius: 9.0,
+            color: [1.0, 0.18, 0.14],
+            intensity: 10.0,
+        });
+    }
+    // Fill remaining light slots with flickering braziers closest to camera target.
+    let mut brazier_order: Vec<(f32, usize)> = assets
+        .braziers
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.position.distance_squared(state.camera_target), i))
+        .collect();
+    brazier_order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, idx) in brazier_order {
+        if point_lights.len() >= 16 {
+            break;
+        }
+        let b = &assets.braziers[idx];
+        let flick =
+            0.88 + (time * 8.5 + b.phase).sin() * 0.12 + (time * 17.0 + b.phase).cos() * 0.06;
+        point_lights.push(PointLightGpu {
+            position: b.position,
+            radius: b.radius,
+            color: [1.0, 0.58, 0.22],
+            intensity: b.intensity * flick,
+        });
+    }
+
+    // 13. Grass wind interactors (Player, Boss, Sentinel 0, Sentinel 1).
+    let mut interactors = [[0.0_f32; 4]; 4];
+    let mut icount = 0_usize;
+    interactors[icount] = [
+        state.player_pos.x,
+        state.player_pos.y + 0.3,
+        state.player_pos.z,
+        1.35,
+    ];
+    icount += 1;
+    if !state.boss.defeated {
+        interactors[icount] = [
+            state.boss.position.x,
+            state.boss.position.y + 0.5,
+            state.boss.position.z,
+            2.8,
+        ];
+        icount += 1;
+    }
+    for s in state.sentinels.iter().filter(|s| s.alive).take(4 - icount) {
+        interactors[icount] = [s.position.x, s.position.y + 0.3, s.position.z, 1.25];
+        icount += 1;
+    }
+
+    let camera = RenderCamera {
+        position: state.camera_pos,
+        target: state.camera_target,
+        up: Vec3::Y,
+        fov_y_rad: state.fov_y_rad,
+        near: 0.2,
+        far: 450.0,
+    };
+
+    let lighting = SceneLightingParams {
+        atmosphere: state.current_atm,
+        color_grading: state.active_grading,
+        bloom_threshold: 0.82,
+        bloom_intensity: state.bloom_intensity,
+        height_fog_falloff: 0.062,
+        time_sec: time,
+        interactors,
+        interactor_count: icount,
+    };
+
+    // 14. Optional F5 wireframe debug lines.
+    let debug_lines = if state.show_debug_wireframes {
+        let mut batch = DebugLineBatch::new();
+        batch.push_capsule_wire(
+            state.player_pos,
+            state.player_pos + Vec3::new(0.0, 1.8, 0.0),
+            0.38,
+            [0.25, 0.95, 0.45, 1.0],
+        );
+        if !state.boss.defeated {
+            batch.push_capsule_wire(
+                state.boss.position,
+                state.boss.position + Vec3::new(0.0, 3.6, 0.0),
+                0.85,
+                [1.0, 0.32, 0.22, 1.0],
+            );
+        }
+        for s in &state.sentinels {
+            if s.alive {
+                batch.push_capsule_wire(
+                    s.position,
+                    s.position + Vec3::new(0.0, 1.8, 0.0),
+                    0.42,
+                    [1.0, 0.72, 0.25, 1.0],
+                );
+            }
+            // Patrol path line.
+            batch.push_line(
+                s.patrol_a + Vec3::new(0.0, 0.15, 0.0),
+                s.patrol_b + Vec3::new(0.0, 0.15, 0.0),
+                [0.45, 0.75, 1.0, 0.85],
+            );
+        }
+        // Arena circle ring.
+        let segs = 32_usize;
+        for i in 0..segs {
+            let a0 = i as f32 / segs as f32 * TAU;
+            let a1 = (i + 1) as f32 / segs as f32 * TAU;
+            batch.push_line(
+                ARENA_CENTER + Vec3::new(a0.sin() * ARENA_RADIUS, 0.18, a0.cos() * ARENA_RADIUS),
+                ARENA_CENTER + Vec3::new(a1.sin() * ARENA_RADIUS, 0.18, a1.cos() * ARENA_RADIUS),
+                [0.85, 0.70, 0.32, 0.85],
+            );
+        }
+        // Recent swept blade arcs.
+        for &(a, b) in &state.debug_sweep_samples {
+            batch.push_line(a, b, [1.0, 0.92, 0.30, 1.0]);
+        }
+        Some(batch)
+    } else {
+        None
+    };
+
+    // 15. Projected 2D Lock-On reticle coordinates normalized `[0..1, 0..1]`.
+    let lock_on_reticle = state.camera_rig.locked_target_id.and_then(|id| {
+        let target_world = if id == 1 && !state.boss.defeated {
+            state.boss.position + Vec3::new(0.0, 2.65, 0.0)
+        } else {
+            state
+                .sentinels
+                .iter()
+                .find(|s| s.alive && s.lock_id == id)
+                .map(|s| s.position + Vec3::new(0.0, 1.25, 0.0))?
+        };
+        project_to_screen_norm(&camera, aspect, target_world)
+    });
+
+    // 16. Build dark-fantasy `GameHudFrame`.
+    let (banner_text, banner_color_rgba, banner_alpha) = match &state.banner {
+        Some(b) => {
+            let alpha = state.forced_banner_alpha.unwrap_or_else(|| {
+                let fade_in = (b.age / 0.35).clamp(0.0, 1.0);
+                let fade_out = ((b.duration - b.age) / 0.55).clamp(0.0, 1.0);
+                fade_in.min(fade_out)
+            });
+            (Some(b.text.clone()), b.color_rgba, alpha)
+        }
+        None => (None, [1.0, 0.84, 0.42, 1.0], 0.0),
+    };
+
+    let show_boss_bar = !state.hide_boss_bar_override && state.boss.engaged && !state.boss.defeated;
+    let controls_lines = vec![
+        "WASD Move   Shift Sprint   Space Roll".into(),
+        "LMB Slash   RMB Heavy   C Parry   V Block".into(),
+        "R Flask   Q Lock-On   E Interact".into(),
+        "F1 Studio   F2 Reload AI   F3 Mood   F5 Debug".into(),
+    ];
+
+    let hud = GameHudFrame {
+        hp: state.player_fighter.hp,
+        hp_delayed: state.player_hp_delayed,
+        max_hp: state.player_fighter.max_hp,
+        fp: state.player_fp,
+        max_fp: state.player_max_fp,
+        stamina: state.player_fighter.stamina,
+        max_stamina: state.player_fighter.max_stamina,
+        consumable_charges: state.flasks,
+        max_consumable_charges: state.max_flasks,
+        currency_label: "RUNES".into(),
+        currency_value: state.runes,
+        equip_tier_label: format!("{:?} Load", state.player_fighter.equip_load),
+        boss_name: if show_boss_bar {
+            Some("ASHEN WARDEN OF THE PALE GATE".into())
+        } else {
+            None
+        },
+        boss_hp: state.boss.fighter.hp,
+        boss_hp_delayed: state.boss.hp_delayed,
+        boss_max_hp: state.boss.fighter.max_hp,
+        boss_stance_ratio: (state.boss.fighter.stance / state.boss.fighter.max_stance.max(1.0))
+            .clamp(0.0, 1.0),
+        boss_phase_label: if state.boss.phase >= 2 {
+            "PHASE II  •  KINDLED".into()
+        } else {
+            "PHASE I".into()
+        },
+        banner_text,
+        banner_color_rgba,
+        banner_alpha,
+        prompt_text: state.prompt_text.clone(),
+        lock_on_reticle,
+        show_controls_hint: state.show_controls_hint,
+        controls_lines,
+        status_badges: state.pending_status_badges.clone(),
+    };
+
+    BuiltSceneFrame {
+        camera,
+        lighting,
+        draw_items,
+        point_lights,
+        particles: state.gpu_particles(),
+        debug_lines,
+        hud,
+    }
+}
+
+struct CharDrawParams {
+    world_pos: Vec3,
+    yaw: f32,
+    scale: f32,
+    tint: [f32; 4],
+    emissive: Option<[f32; 3]>,
+    weapon_emissive: Option<[f32; 3]>,
+    casts_shadow: bool,
+}
+
+fn push_character(
+    out: &mut Vec<SceneDrawItem>,
+    meshes: &CharacterMeshSet,
+    pose: &HumanoidPose,
+    cape: Option<&SpringBoneChain>,
+    params: &CharDrawParams,
+) {
+    let root = Mat4::from_scale_rotation_translation(
+        Vec3::splat(params.scale),
+        Quat::from_rotation_y(params.yaw),
+        params.world_pos + pose.root_offset * params.scale,
+    );
+    let push_part = |list: &mut Vec<SceneDrawItem>, mesh, local, em_ovr| {
+        list.push(SceneDrawItem {
+            mesh,
+            model: root * local,
+            tint: params.tint,
+            emissive_override: em_ovr,
+            casts_shadow: params.casts_shadow,
+        });
+    };
+
+    push_part(out, meshes.pelvis, pose.pelvis, params.emissive);
+    push_part(out, meshes.torso, pose.torso, params.emissive);
+    push_part(out, meshes.head, pose.head, params.emissive);
+    push_part(out, meshes.upper_arm, pose.left_upper_arm, params.emissive);
+    push_part(out, meshes.forearm, pose.left_forearm, params.emissive);
+    push_part(out, meshes.upper_arm, pose.right_upper_arm, params.emissive);
+    push_part(out, meshes.forearm, pose.right_forearm, params.emissive);
+    push_part(out, meshes.thigh, pose.left_thigh, params.emissive);
+    push_part(out, meshes.shin, pose.left_shin, params.emissive);
+    push_part(out, meshes.thigh, pose.right_thigh, params.emissive);
+    push_part(out, meshes.shin, pose.right_shin, params.emissive);
+    push_part(
+        out,
+        meshes.weapon,
+        pose.weapon_socket,
+        params.weapon_emissive.or(params.emissive),
+    );
+    if let Some(shield_mesh) = meshes.shield {
+        push_part(out, shield_mesh, pose.shield_socket, params.emissive);
+    }
+
+    // Verlet cape ribbon segments flowing smoothly down behind the shoulders.
+    if let Some(chain) = cape {
+        let nodes = chain.positions();
+        let back_hint = Quat::from_rotation_y(params.yaw) * Vec3::Z;
+        for (idx, pair) in nodes.windows(2).enumerate() {
+            let a = pair[0];
+            let b = pair[1];
+            let mid = (a + b) * 0.5;
+            let delta = b - a;
+            let len = delta.length().max(0.08);
+            let dir = delta / len;
+            let rot = align_neg_y(dir, back_hint);
+            let flare = 0.88 + idx as f32 * 0.11;
+            let model = Mat4::from_scale_rotation_translation(
+                Vec3::new(
+                    flare * params.scale * 0.85,
+                    (len / 0.30).clamp(0.45, 2.2),
+                    1.0,
+                ),
+                rot,
+                mid,
+            );
+            out.push(SceneDrawItem {
+                mesh: meshes.cape_segment,
+                model,
+                tint: params.tint,
+                emissive_override: params.emissive,
+                casts_shadow: params.casts_shadow,
+            });
+        }
+    }
+}
+
+fn align_neg_y(dir: Vec3, back_hint: Vec3) -> Quat {
+    let down = if dir.length_squared() > 1e-6 && dir.is_finite() {
+        dir.normalize()
+    } else {
+        Vec3::NEG_Y
+    };
+    let up = -down;
+    let mut right = up.cross(back_hint);
+    if right.length_squared() < 1e-6 {
+        right = up.cross(Vec3::X);
+    }
+    let right = right.normalize_or(Vec3::X);
+    let back = right.cross(up).normalize_or(Vec3::Z);
+    let m = Mat4::from_cols(right.extend(0.0), up.extend(0.0), back.extend(0.0), Vec4::W);
+    let q = Quat::from_mat4(&m);
+    if q.is_finite() && q.length_squared() > 1e-6 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+fn project_to_screen_norm(camera: &RenderCamera, aspect: f32, world_pos: Vec3) -> Option<[f32; 2]> {
+    let vp = camera.proj_matrix(aspect) * camera.view_matrix();
+    let clip = vp * world_pos.extend(1.0);
+    if !clip.is_finite() || clip.w <= 0.05 {
+        return None;
+    }
+    let ndc_x = clip.x / clip.w;
+    let ndc_y = clip.y / clip.w;
+    let u = ndc_x * 0.5 + 0.5;
+    let v = 0.5 - ndc_y * 0.5;
+    if (-0.1..=1.1).contains(&u) && (-0.1..=1.1).contains(&v) {
+        Some([u.clamp(0.02, 0.98), v.clamp(0.02, 0.98)])
+    } else {
+        None
+    }
+}
