@@ -4,7 +4,8 @@
 
 ## Parallel Lease
 
-- **Runtime:** agy | human
+- **Provider:** claude | codex | antigravity | human
+- **Runtime:** agy | claude | codex | human
 - **Tier:** Tier A (Integrator wave) | Tier B (Disjoint lane)
 - **Lane:** L-core | L-render | L-sim | L-world | L-script | L-tools | L-gov
 - **Hot files touched:** none

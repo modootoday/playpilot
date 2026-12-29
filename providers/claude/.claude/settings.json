@@ -1,0 +1,42 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cargo fmt *)",
+      "Bash(cargo clippy -p pp-render *)",
+      "Bash(cargo clippy -p pp-anim *)",
+      "Bash(cargo clippy -p pp-editor *)",
+      "Bash(cargo test -p pp-render *)",
+      "Bash(cargo test -p pp-anim *)",
+      "Bash(cargo test -p pp-editor *)",
+      "Bash(python3 scripts/check-provider-scope.py *)",
+      "Bash(python scripts/check-provider-scope.py *)"
+    ],
+    "deny": [
+      "Edit(Cargo.toml)",
+      "Edit(crates/*/Cargo.toml)",
+      "Edit(tools/*/Cargo.toml)",
+      "Edit(samples/*/Cargo.toml)",
+      "Edit(spec.toml)",
+      "Edit(deny.toml)",
+      "Edit(.github/**)",
+      "Edit(.spec/**)",
+      "Edit(scripts/**)",
+      "Edit(crates/pp-base/**)",
+      "Edit(crates/pp-jobs/**)",
+      "Edit(crates/pp-ecs/**)",
+      "Edit(crates/pp-physics/**)",
+      "Edit(crates/pp-audio/**)",
+      "Edit(crates/pp-script/**)",
+      "Edit(crates/pp-io/**)",
+      "Edit(crates/pp-rhi/src/abi.rs)",
+      "Edit(crates/pp-nav/src/abi.rs)",
+      "Edit(tools/pp-cook/**)",
+      "Write(Cargo.toml)",
+      "Write(spec.toml)",
+      "Write(.github/**)",
+      "Write(.spec/**)",
+      "Write(scripts/**)",
+      "Write(tools/pp-cook/**)"
+    ]
+  }
+}
