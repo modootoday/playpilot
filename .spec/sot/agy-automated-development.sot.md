@@ -3,7 +3,7 @@ id: sot:playpilot/agy-automated-development
 title: Automated and parallel agent development governance
 status: active
 created: 2026-12-29T12:35:00Z
-updated: 2026-12-30T01:00:00Z
+updated: 2026-12-30T01:30:00Z
 owners: [role:engine-owner]
 tags: [agy, claude, codex, parallel, branches, pull-requests, autonomy, ci, main-protection]
 verify: manual
@@ -21,7 +21,7 @@ rel:
 
 # Automated and parallel agent development governance
 
-Version 0.3.0. Normative workflow for branch lifecycle, `main` protection, 3-provider crate lanes, Pull Requests, CI gates, and autonomy levels in `modootoday/playpilot`.
+Version 0.3.1. Normative workflow for branch lifecycle, `main` protection, auto-merge & branch cleanup, 3-provider crate lanes, Pull Requests, CI gates, and autonomy levels in `modootoday/playpilot`.
 
 ## Rule
 
@@ -44,7 +44,12 @@ The live repository ruleset **`main-history`** (`id: 30811006`, `enforcement: ac
 2. **Linear history** (`required_linear_history`) with **squash-only merges** via Pull Request (`allowed_merge_methods: ["squash"]`).
 3. **Required status check:** `"ci / run"` (GitHub Actions, `integration_id: 15368`) with **`strict_required_status_checks_policy: true`** (branch MUST be up to date with `main` before merging).
 4. **Zero bypass actors:** No agent or human actor bypasses PR or CI checks.
-5. **Merge separation:** `claude/*` and `codex/*` PRs are never self-merged; only the **Antigravity Integrator (`P-agy`)** squash-merges green `A0` PRs, while `A1`/`A2` remain owner-gated (see [[sot:playpilot/ai-provider-isolation]]).
+5. **Merge separation:** `claude/*` and `codex/*` PRs are never self-merged; only the **Antigravity Integrator (`P-agy`)** enables auto-merge / squash-merges green `A0` PRs, while `A1`/`A2` remain owner-gated (see [[sot:playpilot/ai-provider-isolation]]).
+6. **Auto-merge & mandatory branch cleanup:**
+   - Repository merge settings enforce `allow_auto_merge=true`, `delete_branch_on_merge=true`, `allow_squash_merge=true`, and `allow_merge_commit=false`.
+   - For eligible `A0` PRs under the Integrator Gate, enable auto-merge immediately (`gh pr merge <PR> --auto --squash --delete-branch`) so GitHub squash-merges and deletes the remote branch automatically as soon as `ci / run` passes on an up-to-date base.
+   - Local cleanup is mandatory after every merge: configure `git config fetch.prune true`, run `git fetch --prune origin`, and delete the merged local `<provider>/*` branch (`git branch -D <branch>`).
+   - When multiple AI providers run concurrently on the same machine, each provider MUST use its own isolated `git worktree` directory instead of sharing one checkout.
 
 ### 3. Provider lanes and hot-file locks
 

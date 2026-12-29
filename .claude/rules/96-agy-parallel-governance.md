@@ -9,7 +9,8 @@ Owning SoTs: [[sot:playpilot/agy-automated-development]], [[sot:playpilot/ai-pro
 - Zero-orphan invariant: open a Draft or Ready PR in the same turn as pushing a `<provider>/*` branch.
 - Cap open agent PRs targeting `main` at **3** (one wave per provider lane).
 - Satisfy GitHub ruleset `main-history` (`30811006`): PR + squash-only merge, linear history, rebased onto latest `origin/main` (`strict_required_status_checks_policy: true`), and green required check `ci / run` (native + `wasm32` WebGPU clippy).
-- Respect Integrator merge gate: Claude and Codex never self-merge into `main`; Antigravity (`P-agy`) squash-merges verified `A0` PRs; `A1`/`A2` require owner approval.
+- Respect Integrator merge gate: Claude and Codex never self-merge into `main`; Antigravity (`P-agy`) enables auto-merge (`gh pr merge <PR> --auto --squash --delete-branch`) on verified `A0` PRs; `A1`/`A2` require owner approval.
+- Mandatory branch cleanup: rely on `delete_branch_on_merge=true` on GitHub, keep `git config fetch.prune true`, run `git fetch --prune origin` and delete merged local `<provider>/*` branches immediately after merge, and isolate concurrent providers in separate `git worktree` directories.
 - Include `Summary`, `Parallel Lease` (with `Provider`), `Verification`, and `Class` (`A0`/`A1`/`A2`) in every PR body.
 
 ## Must not
