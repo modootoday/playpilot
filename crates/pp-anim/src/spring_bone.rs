@@ -6,6 +6,7 @@ use pp_base::{EngineError, EngineResult, Quat, Vec3};
 
 const EPS: f32 = 1e-6;
 const MAX_AUTO_SUBSTEPS: u32 = 32;
+const MAX_DT_SEC: f32 = 0.1;
 
 /// Spherical obstacle collider used to push spring-bone nodes out of bodies.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -179,23 +180,40 @@ impl SpringBoneChain {
             return;
         }
 
+        let dt = dt_sec.min(MAX_DT_SEC);
         let rot = safe_normalize_quat(root_rotation);
         let base_substeps = self.config.substeps.max(1);
-        let needed_for_dt = (dt_sec / 0.008).ceil().clamp(1.0, MAX_AUTO_SUBSTEPS as f32) as u32;
+        let needed_for_dt = (dt / 0.008).ceil().clamp(1.0, MAX_AUTO_SUBSTEPS as f32) as u32;
         let substeps = base_substeps.max(needed_for_dt).min(MAX_AUTO_SUBSTEPS);
-        let sub_dt = dt_sec / substeps as f32;
+        let sub_dt = dt / substeps as f32;
         let sub_dt_sq = sub_dt * sub_dt;
 
-        let damping = self.config.damping.clamp(0.0, 1.0);
+        let defaults = SpringBoneConfig::default();
+        let damping = if self.config.damping.is_finite() {
+            self.config.damping.clamp(0.0, 1.0)
+        } else {
+            defaults.damping
+        };
         let drag = 1.0 - damping;
-        let stiffness = self.config.stiffness.max(0.0);
+        let stiffness = if self.config.stiffness.is_finite() {
+            self.config.stiffness.max(0.0)
+        } else {
+            defaults.stiffness
+        };
         let ext_acc = safe_vec(self.config.gravity) + safe_vec(self.config.wind);
-        let max_angle = self
-            .config
-            .max_bend_angle_rad
-            .clamp(0.0, std::f32::consts::PI);
+        let max_angle = if self.config.max_bend_angle_rad.is_finite() {
+            self.config
+                .max_bend_angle_rad
+                .clamp(0.0, std::f32::consts::PI)
+        } else {
+            defaults.max_bend_angle_rad
+        };
         let max_cos = max_angle.cos();
-        let point_radius = self.config.point_radius.max(0.0);
+        let point_radius = if self.config.point_radius.is_finite() {
+            self.config.point_radius.max(0.0)
+        } else {
+            defaults.point_radius
+        };
 
         let rest_world_dirs: Vec<Vec3> = self
             .local_rest_dirs
@@ -220,9 +238,14 @@ impl SpringBoneChain {
                 let spring_acc = (rest_target - curr) * stiffness;
 
                 let raw_next = curr + vel + (spring_acc + ext_acc) * sub_dt_sq;
+                let raw_finite = raw_next.is_finite();
 
                 // Enforce maximum bend angle around the segment rest direction.
-                let mut dir = (raw_next - parent).normalize_or(rest_dir);
+                let mut dir = if raw_finite {
+                    (raw_next - parent).normalize_or(rest_dir)
+                } else {
+                    rest_dir
+                };
                 dir = clamp_direction_cone(dir, rest_dir, max_angle, max_cos);
                 let mut next = parent + dir * seg_len;
 
@@ -233,8 +256,17 @@ impl SpringBoneChain {
 
                 // Shift prev by the rigid constraint correction so clamping and
                 // collisions never inject artificial slingshot velocity.
-                let correction = next - raw_next;
-                self.prev_positions[i] = curr + correction;
+                let corrected_prev = if raw_finite {
+                    let candidate = curr + (next - raw_next);
+                    if candidate.is_finite() {
+                        candidate
+                    } else {
+                        next
+                    }
+                } else {
+                    next
+                };
+                self.prev_positions[i] = corrected_prev;
                 self.positions[i] = next;
             }
         }

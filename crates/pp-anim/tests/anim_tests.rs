@@ -465,3 +465,38 @@ fn spring_bone_inertia_gravity_bend_clamp_and_sphere_collision() {
     assert!((reset_pos[0] - Vec3::new(2.0, 3.0, 4.0)).length() < 1e-5);
     assert!((reset_pos[1] - Vec3::new(2.0, 2.5, 4.0)).length() < 1e-5);
 }
+
+#[test]
+fn spring_bone_clamps_dt_spikes_and_sanitizes_nan_config() {
+    let rest = vec![
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec3::new(0.0, 1.5, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    ];
+    let mut chain = SpringBoneChain::new(rest.clone(), SpringBoneConfig::default()).unwrap();
+
+    // Large and extreme finite dt spikes must stay finite and unpoisoned.
+    chain.update(rest[0], Quat::IDENTITY, 5.0, &[]);
+    assert!(chain.positions().iter().all(|p| p.is_finite()));
+    chain.update(rest[0], Quat::IDENTITY, 1.0e20, &[]);
+    assert!(chain.positions().iter().all(|p| p.is_finite()));
+
+    // Subsequent normal ticks continue smoothly with exact segment lengths.
+    for _ in 0..10 {
+        chain.update(rest[0], Quat::IDENTITY, 1.0 / 60.0, &[]);
+        assert!(chain.positions().iter().all(|p| p.is_finite()));
+        for window in chain.positions().windows(2) {
+            let len = (window[1] - window[0]).length();
+            assert!((len - 0.5).abs() < 1e-3, "segment drift after spike: {len}");
+        }
+    }
+
+    // Mutated NaN/Inf config scalars must not poison node positions.
+    let cfg = chain.config_mut();
+    cfg.damping = f32::NAN;
+    cfg.stiffness = f32::INFINITY;
+    cfg.max_bend_angle_rad = f32::NAN;
+    cfg.point_radius = f32::NAN;
+    chain.update(rest[0], Quat::IDENTITY, 1.0 / 60.0, &[]);
+    assert!(chain.positions().iter().all(|p| p.is_finite()));
+}
