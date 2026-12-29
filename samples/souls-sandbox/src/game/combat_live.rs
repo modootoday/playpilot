@@ -208,6 +208,64 @@ pub struct LiveFrameInput {
     pub lmb_held: bool,
 }
 
+/// Maximum rolling samples retained per live weapon slash ribbon trail.
+pub const WEAPON_TRAIL_CAPACITY: usize = 12;
+
+/// One `(blade_base_world, blade_tip_world)` sample in a rolling weapon slash ribbon.
+#[derive(Debug, Clone, Copy)]
+pub struct WeaponTrailSample {
+    pub base_world: Vec3,
+    pub tip_world: Vec3,
+    pub age: f32,
+}
+
+/// Rolling 12-tick trail of world-space blade segments emitting curved HDR slash ribbons.
+#[derive(Debug, Clone)]
+pub struct WeaponRibbonTrail {
+    pub samples: Vec<WeaponTrailSample>,
+    pub core_color: [f32; 4],
+    pub tail_color: [f32; 4],
+    pub max_age: f32,
+}
+
+impl WeaponRibbonTrail {
+    /// Creates an empty trail with bright leading-edge `core_color` fading to `tail_color`.
+    pub fn new(core_color: [f32; 4], tail_color: [f32; 4], max_age: f32) -> Self {
+        Self {
+            samples: Vec::with_capacity(WEAPON_TRAIL_CAPACITY),
+            core_color,
+            tail_color,
+            max_age: max_age.max(0.05),
+        }
+    }
+
+    /// Removes all stored blade samples.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    /// Appends a fresh `(blade_base_world, blade_tip_world)` sample, capping length at 12.
+    pub fn push(&mut self, base_world: Vec3, tip_world: Vec3) {
+        if self.samples.len() >= WEAPON_TRAIL_CAPACITY {
+            self.samples.remove(0);
+        }
+        self.samples.push(WeaponTrailSample {
+            base_world,
+            tip_world,
+            age: 0.0,
+        });
+    }
+
+    /// Ages stored samples and prunes expired tail segments.
+    pub fn tick(&mut self, dt: f32) {
+        for s in &mut self.samples {
+            s.age += dt;
+        }
+        let max_age = self.max_age;
+        self.samples.retain(|s| s.age < max_age);
+    }
+}
+
 /// Visual slash arc ribbon spawned during melee attacks.
 #[derive(Debug, Clone, Copy)]
 pub struct SlashArcVfx {
@@ -318,6 +376,7 @@ pub struct BossState {
     pub hp_delayed: f32,
     pub hp_delay_timer: f32,
     pub swing_id: u32,
+    pub weapon_trail: WeaponRibbonTrail,
 }
 
 /// Complete live game simulation orchestrating combat, AI, audio, particles, and persistence.
@@ -383,6 +442,7 @@ pub struct AshenGameState {
     pub particles: Vec<SimParticle>,
     pub slash_arcs: Vec<SlashArcVfx>,
     pub shockwaves: Vec<ShockwaveVfx>,
+    pub player_trail: WeaponRibbonTrail,
     pub debug_sweep_samples: Vec<(Vec3, Vec3)>,
 
     pub banner: Option<ActiveBanner>,
@@ -591,6 +651,11 @@ impl AshenGameState {
             fog_density: initial_atm.fog_density,
             bloom_intensity: 0.36,
             exposure: 0.0,
+            enable_ssao: true,
+            enable_god_rays: true,
+            enable_normal_maps: true,
+            ssao_strength: 0.72,
+            god_ray_intensity: 0.42,
             mood_index: 0,
             mood_names: MOOD_LIST.iter().map(|(_, n, _)| (*n).to_owned()).collect(),
             master_volume: 0.65,
@@ -642,6 +707,11 @@ impl AshenGameState {
             hp_delayed: boss_hp_max,
             hp_delay_timer: 0.0,
             swing_id: 0,
+            weapon_trail: WeaponRibbonTrail::new(
+                [5.5, 4.4, 2.2, 0.96],
+                [2.8, 0.55, 0.14, 0.0],
+                0.28,
+            ),
         };
 
         let player_hp_max = 650.0_f32;
@@ -707,6 +777,11 @@ impl AshenGameState {
             particles: Vec::with_capacity(512),
             slash_arcs: Vec::with_capacity(16),
             shockwaves: Vec::with_capacity(8),
+            player_trail: WeaponRibbonTrail::new(
+                [5.2, 4.5, 2.6, 0.95],
+                [2.6, 0.72, 0.18, 0.0],
+                0.24,
+            ),
             debug_sweep_samples: Vec::with_capacity(24),
             banner: None,
             prompt_text: None,
@@ -766,19 +841,19 @@ impl AshenGameState {
 
         // Rich atmospheric twilight lighting — warm low key sun, deep moody shadows, controlled bloom!
         let mut atm = AtmosphereParams::from_mood(EnvironmentMood::Twilight);
-        atm.sun_direction = Vec3::new(-0.62, 0.28, -0.73).normalize();
-        atm.sun_color = Vec3::new(1.0, 0.68, 0.36);
-        atm.sun_intensity = 2.65;
-        atm.fog_density = 0.0040;
-        atm.fog_color = Vec3::new(0.18, 0.16, 0.26);
-        atm.ambient_intensity = 0.28;
+        atm.sun_direction = Vec3::new(-0.48, 0.44, -0.76).normalize();
+        atm.sun_color = Vec3::new(1.0, 0.70, 0.40);
+        atm.sun_intensity = 2.85;
+        atm.fog_density = 0.0038;
+        atm.fog_color = Vec3::new(0.20, 0.18, 0.28);
+        atm.ambient_intensity = 0.44;
         self.current_atm = atm;
         self.active_grading = ColorGradingPreset::ErdtreeGold;
         self.bloom_intensity = 0.22;
 
         // High cinematic vista framing Knight left, glowing Site of Grace center-right, arches & twisted Golden World Tree!
-        self.camera_pos = Vec3::new(-3.2, self.player_pos.y + 3.85, 30.8);
-        self.camera_target = Vec3::new(0.6, 6.2, -32.0);
+        self.camera_pos = Vec3::new(-3.0, self.player_pos.y + 3.45, 32.0);
+        self.camera_target = Vec3::new(0.4, 5.2, -32.0);
         self.fov_y_rad = 56.0_f32.to_radians();
         self.sim_time = 3.2;
 
@@ -889,7 +964,32 @@ impl AshenGameState {
             );
         }
 
-        // Crisp golden telegraph sparks around the boss overhead greatsword.
+        // Crisp golden telegraph sparks & faint sweeping trail around the boss overhead greatsword.
+        self.boss.weapon_trail =
+            WeaponRibbonTrail::new([5.4, 4.1, 1.9, 0.68], [2.4, 0.56, 0.12, 0.0], 0.34);
+        let b_pose = self.eval_boss_pose();
+        let b_root_mat = Mat4::from_scale_rotation_translation(
+            Vec3::splat(BOSS_SCALE),
+            Quat::from_rotation_y(self.boss.yaw),
+            self.boss.position + b_pose.root_offset * BOSS_SCALE,
+        );
+        let weapon_mat = b_root_mat * b_pose.weapon_socket;
+        let blade_base_live = weapon_mat.transform_point3(Vec3::new(0.0, 0.24, 0.0));
+        let blade_tip_live = weapon_mat.transform_point3(Vec3::new(0.0, 2.00, 0.0));
+        let right_dir = Quat::from_rotation_y(self.boss.yaw) * Vec3::X;
+        let fwd_dir = Quat::from_rotation_y(self.boss.yaw) * Vec3::NEG_Z;
+        for i in 0..WEAPON_TRAIL_CAPACITY {
+            let f = i as f32 / (WEAPON_TRAIL_CAPACITY - 1) as f32;
+            let sweep = 1.0 - f;
+            let ang = sweep * 1.45;
+            let radial = right_dir * (ang.sin() * 2.8) - fwd_dir * ((1.0 - ang.cos()) * 1.8)
+                + Vec3::new(0.0, -sweep * 1.65 + (sweep * PI).sin() * 0.45, 0.0);
+            self.boss.weapon_trail.samples.push(WeaponTrailSample {
+                base_world: blade_base_live + radial * 0.42,
+                tip_world: blade_tip_live + radial * 1.15,
+                age: sweep * 0.26,
+            });
+        }
         for i in 0..32 {
             let f = i as f32 / 32.0;
             let a = f * 19.0;
@@ -999,7 +1099,7 @@ impl AshenGameState {
             duration: 0.85,
             emissive: [2.1, 0.88, 0.16],
         });
-        // Layered golden-amber flames licking along the boss's raised greatsword in Phase 2!
+        // Dramatic curved golden-amber weapon slash ribbon sweeping wide across the open arena!
         let b_pose = self.eval_boss_pose();
         let b_root_mat = Mat4::from_scale_rotation_translation(
             Vec3::splat(BOSS_SCALE),
@@ -1007,6 +1107,30 @@ impl AshenGameState {
             self.boss.position + b_pose.root_offset * BOSS_SCALE,
         );
         let weapon_mat = b_root_mat * b_pose.weapon_socket;
+        self.boss.weapon_trail =
+            WeaponRibbonTrail::new([7.2, 5.4, 2.4, 0.98], [3.2, 0.45, 0.12, 0.0], 0.38);
+        let boss_rot = Quat::from_rotation_y(self.boss.yaw);
+        let center_arc = self.boss.position + Vec3::new(0.0, 2.15, 0.0);
+        let blade_tip_live = weapon_mat.transform_point3(Vec3::new(0.0, 2.02, 0.0));
+        let blade_base_live = weapon_mat.transform_point3(Vec3::new(0.0, 0.24, 0.0));
+        for i in 0..WEAPON_TRAIL_CAPACITY {
+            let f = i as f32 / (WEAPON_TRAIL_CAPACITY - 1) as f32;
+            let ang = -2.45 + f * 3.10;
+            let dir_local = Vec3::new(
+                ang.sin() * 1.25,
+                -0.25 + f * 0.72 + (ang * 0.85).cos() * 0.28,
+                -ang.cos() * 0.85,
+            );
+            let dir_w = (boss_rot * dir_local).normalize_or(Vec3::X);
+            let blend_to_tip = f.powf(3.0);
+            let sample_base = (center_arc + dir_w * 2.05).lerp(blade_base_live, blend_to_tip);
+            let sample_tip = (center_arc + dir_w * 5.65).lerp(blade_tip_live, blend_to_tip);
+            self.boss.weapon_trail.samples.push(WeaponTrailSample {
+                base_world: sample_base,
+                tip_world: sample_tip,
+                age: (1.0 - f) * 0.26,
+            });
+        }
         for i in 0..26 {
             let t = i as f32 / 25.0;
             let local = Vec3::new(
@@ -1532,6 +1656,17 @@ impl AshenGameState {
                 self.player_pose_t = (self.player_fighter.action_tick as f32
                     / self.player_fighter.action_duration.max(1) as f32)
                     .clamp(0.0, 1.0);
+                // Record live 12-tick weapon ribbon trail during swings.
+                let p_pose = self.eval_player_pose();
+                let (base_w, tip_w) = compute_weapon_segment_world(
+                    self.player_pos,
+                    self.player_yaw,
+                    1.0,
+                    &p_pose,
+                    0.16,
+                    1.20,
+                );
+                self.player_trail.push(base_w, tip_w);
                 // Slight forward lunge during active frames.
                 if let Some(mv) = self.player_fighter.active_move
                     && mv.is_active_at(self.player_fighter.action_tick)
@@ -1924,6 +2059,22 @@ impl AshenGameState {
             self.boss.move_elapsed_ticks = self.boss.move_elapsed_ticks.saturating_add(1);
             let total = mv.total_ticks().max(1);
             self.boss.pose_t = (self.boss.move_elapsed_ticks as f32 / total as f32).clamp(0.0, 1.0);
+
+            // Capture boss weapon blade trail during late windup and active swing.
+            if self.boss.move_elapsed_ticks + 4 >= mv.startup_ticks
+                && self.boss.move_elapsed_ticks <= mv.startup_ticks + mv.active_ticks + 6
+            {
+                let b_pose = self.eval_boss_pose();
+                let (base_w, tip_w) = compute_weapon_segment_world(
+                    self.boss.position,
+                    self.boss.yaw,
+                    BOSS_SCALE,
+                    &b_pose,
+                    0.18,
+                    2.00,
+                );
+                self.boss.weapon_trail.push(base_w, tip_w);
+            }
 
             // Subtle tracking during early windup only (fair Souls telegraph!).
             if self.boss.move_elapsed_ticks < mv.startup_ticks / 2 {
@@ -2840,6 +2991,8 @@ impl AshenGameState {
             sw.radius = sw.max_radius * (1.0 - (1.0 - t) * (1.0 - t));
         }
         self.shockwaves.retain(|s| s.age < s.duration);
+        self.player_trail.tick(dt);
+        self.boss.weapon_trail.tick(dt);
     }
 
     /// Exports current live particles into GPU billboard descriptors.
@@ -2860,6 +3013,26 @@ impl AshenGameState {
             })
             .collect()
     }
+}
+
+fn compute_weapon_segment_world(
+    world_pos: Vec3,
+    yaw: f32,
+    scale: f32,
+    pose: &HumanoidPose,
+    blade_base_y: f32,
+    blade_tip_y: f32,
+) -> (Vec3, Vec3) {
+    let root = Mat4::from_scale_rotation_translation(
+        Vec3::splat(scale),
+        Quat::from_rotation_y(yaw),
+        world_pos + pose.root_offset * scale,
+    );
+    let weapon_mat = root * pose.weapon_socket;
+    (
+        weapon_mat.transform_point3(Vec3::new(0.0, blade_base_y, 0.0)),
+        weapon_mat.transform_point3(Vec3::new(0.0, blade_tip_y, 0.0)),
+    )
 }
 
 fn make_cape_chain(

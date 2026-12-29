@@ -7,10 +7,11 @@ use pp_anim::{HumanoidPose, SpringBoneChain, evaluate_humanoid_pose};
 use pp_base::{Mat4, Quat, Vec3, Vec4};
 use pp_editor::GameHudFrame;
 use pp_render::{
-    DebugLineBatch, ParticleGpu, PointLightGpu, RenderCamera, SceneDrawItem, SceneLightingParams,
+    DebugLineBatch, HUMANOID_BONE_COUNT, MaterialAtlasId, ParticleGpu, PointLightGpu, RenderCamera,
+    RibbonVertex, SceneDrawItem, SceneLightingParams, SkinnedDrawItem,
 };
 
-use crate::game::combat_live::AshenGameState;
+use crate::game::combat_live::{AshenGameState, WeaponRibbonTrail};
 use crate::game::world_builder::{
     ARENA_CENTER, ARENA_RADIUS, AshenWorldAssets, BOSS_SCALE, CharacterMeshSet, FOG_GATE_POS,
     WORLD_TREE_POS,
@@ -21,6 +22,9 @@ pub struct BuiltSceneFrame {
     pub camera: RenderCamera,
     pub lighting: SceneLightingParams,
     pub draw_items: Vec<SceneDrawItem>,
+    pub skinned_draws: Vec<SkinnedDrawItem>,
+    pub bone_matrices: Vec<Mat4>,
+    pub ribbon_vertices: Vec<RibbonVertex>,
     pub point_lights: Vec<PointLightGpu>,
     pub particles: Vec<ParticleGpu>,
     pub debug_lines: Option<DebugLineBatch>,
@@ -34,10 +38,15 @@ pub fn build_scene_frame(
     aspect: f32,
 ) -> BuiltSceneFrame {
     let time = state.sim_time as f32;
-    let mut draw_items = Vec::with_capacity(assets.static_draws.len() + 96);
+    let mut draw_items = Vec::with_capacity(assets.static_draws.len() + 48);
+    let mut skinned_draws = Vec::with_capacity(5);
+    let mut bone_matrices = Vec::with_capacity(5 * HUMANOID_BONE_COUNT);
 
-    // 1. Terrain mesh (index 0 so sculpting replaces cleanly).
-    draw_items.push(SceneDrawItem::new(assets.terrain_mesh, Mat4::IDENTITY));
+    // 1. Terrain mesh (index 0 so sculpting replaces cleanly) using MossEarth triplanar atlas.
+    draw_items.push(
+        SceneDrawItem::new(assets.terrain_mesh, Mat4::IDENTITY)
+            .with_material(MaterialAtlasId::MossEarth as u32),
+    );
 
     // 2. Static ruins, cathedral, Golden World Tree, braziers, causeway slabs.
     draw_items.extend_from_slice(&assets.static_draws);
@@ -96,6 +105,8 @@ pub fn build_scene_frame(
         );
         push_character(
             &mut draw_items,
+            &mut skinned_draws,
+            &mut bone_matrices,
             &assets.player_meshes,
             &ghost_pose,
             None,
@@ -125,6 +136,8 @@ pub fn build_scene_frame(
     };
     push_character(
         &mut draw_items,
+        &mut skinned_draws,
+        &mut bone_matrices,
         &assets.player_meshes,
         &player_pose,
         Some(&state.player_cape),
@@ -154,6 +167,8 @@ pub fn build_scene_frame(
         };
         push_character(
             &mut draw_items,
+            &mut skinned_draws,
+            &mut bone_matrices,
             &assets.sentinel_meshes,
             &spose,
             if s.alive { Some(&s.cape) } else { None },
@@ -190,6 +205,8 @@ pub fn build_scene_frame(
     };
     push_character(
         &mut draw_items,
+        &mut skinned_draws,
+        &mut bone_matrices,
         &assets.boss_meshes,
         &boss_pose,
         if !state.boss.defeated {
@@ -207,6 +224,11 @@ pub fn build_scene_frame(
             casts_shadow: !state.boss.defeated,
         },
     );
+
+    // 10. Curved HDR weapon slash ribbons (rolling 12-tick blade trails).
+    let mut ribbon_vertices = Vec::with_capacity(256);
+    emit_ribbon_trail(&mut ribbon_vertices, &state.player_trail);
+    emit_ribbon_trail(&mut ribbon_vertices, &state.boss.weapon_trail);
 
     // 10. Glowing melee slash arc ribbons.
     for arc in &state.slash_arcs {
@@ -359,6 +381,11 @@ pub fn build_scene_frame(
         time_sec: time,
         interactors,
         interactor_count: icount,
+        enable_ssao: state.studio.enable_ssao,
+        enable_god_rays: state.studio.enable_god_rays,
+        enable_normal_maps: state.studio.enable_normal_maps,
+        ssao_strength: state.studio.ssao_strength,
+        god_ray_intensity: state.studio.god_ray_intensity,
     };
 
     // 14. Optional F5 wireframe debug lines.
@@ -491,6 +518,9 @@ pub fn build_scene_frame(
         camera,
         lighting,
         draw_items,
+        skinned_draws,
+        bone_matrices,
+        ribbon_vertices,
         point_lights,
         particles: state.gpu_particles(),
         debug_lines,
@@ -508,8 +538,122 @@ struct CharDrawParams {
     casts_shadow: bool,
 }
 
+fn append_pose_bones(
+    out: &mut Vec<Mat4>,
+    pose: &HumanoidPose,
+    bind_inv: &[Mat4; HUMANOID_BONE_COUNT],
+) -> u32 {
+    let offset = out.len() as u32;
+    let locals = [
+        pose.pelvis,
+        pose.torso,
+        pose.head,
+        pose.left_upper_arm,
+        pose.left_forearm,
+        pose.right_upper_arm,
+        pose.right_forearm,
+        pose.left_thigh,
+        pose.left_shin,
+        pose.right_thigh,
+        pose.right_shin,
+        pose.weapon_socket,
+        pose.shield_socket,
+        pose.cape_anchor,
+    ];
+    for (local, inv) in locals.iter().zip(bind_inv.iter()) {
+        out.push(*local * *inv);
+    }
+    offset
+}
+
+fn emit_ribbon_trail(out: &mut Vec<RibbonVertex>, trail: &WeaponRibbonTrail) {
+    let n = trail.samples.len();
+    if n < 2 {
+        return;
+    }
+    let sub_steps = 2_usize;
+    let total_segs = (n - 1) * sub_steps;
+    let mut ring = Vec::with_capacity(total_segs + 1);
+    for seg in 0..n - 1 {
+        let s0 = trail.samples[seg];
+        let s1 = trail.samples[seg + 1];
+        for k in 0..sub_steps {
+            let t = k as f32 / sub_steps as f32;
+            ring.push((
+                s0.base_world.lerp(s1.base_world, t),
+                s0.tip_world.lerp(s1.tip_world, t),
+                s0.age + (s1.age - s0.age) * t,
+            ));
+        }
+    }
+    let last = trail.samples[n - 1];
+    ring.push((last.base_world, last.tip_world, last.age));
+
+    let seg_count = ring.len().saturating_sub(1);
+    let max_age = trail.max_age.max(0.01);
+    for i in 0..seg_count {
+        let (b0, t0, a0) = ring[i];
+        let (b1, t1, a1) = ring[i + 1];
+        let u0 = i as f32 / seg_count as f32;
+        let u1 = (i + 1) as f32 / seg_count as f32;
+        let life0 = (1.0 - a0 / max_age).clamp(0.0, 1.0);
+        let life1 = (1.0 - a1 / max_age).clamp(0.0, 1.0);
+        let fade0 = u0.powf(0.85) * life0.sqrt();
+        let fade1 = u1.powf(0.85) * life1.sqrt();
+
+        let mix_col = |fade: f32, edge_boost: f32| -> [f32; 4] {
+            let c = trail.core_color;
+            let t = trail.tail_color;
+            [
+                t[0] + (c[0] - t[0]) * fade,
+                t[1] + (c[1] - t[1]) * fade,
+                t[2] + (c[2] - t[2]) * fade,
+                (t[3] + (c[3] - t[3]) * fade) * edge_boost,
+            ]
+        };
+
+        let c0_base = mix_col(fade0, 0.35);
+        let c0_tip = mix_col(fade0, 1.0);
+        let c1_base = mix_col(fade1, 0.35);
+        let c1_tip = mix_col(fade1, 1.0);
+
+        out.push(RibbonVertex {
+            pos: b0.to_array(),
+            uv: [u0, 0.0],
+            color: c0_base,
+        });
+        out.push(RibbonVertex {
+            pos: t0.to_array(),
+            uv: [u0, 1.0],
+            color: c0_tip,
+        });
+        out.push(RibbonVertex {
+            pos: t1.to_array(),
+            uv: [u1, 1.0],
+            color: c1_tip,
+        });
+        out.push(RibbonVertex {
+            pos: b0.to_array(),
+            uv: [u0, 0.0],
+            color: c0_base,
+        });
+        out.push(RibbonVertex {
+            pos: t1.to_array(),
+            uv: [u1, 1.0],
+            color: c1_tip,
+        });
+        out.push(RibbonVertex {
+            pos: b1.to_array(),
+            uv: [u1, 0.0],
+            color: c1_base,
+        });
+    }
+}
+
 fn push_character(
     out: &mut Vec<SceneDrawItem>,
+    skinned_out: &mut Vec<SkinnedDrawItem>,
+    bones_out: &mut Vec<Mat4>,
     meshes: &CharacterMeshSet,
     pose: &HumanoidPose,
     cape: Option<&SpringBoneChain>,
@@ -520,36 +664,35 @@ fn push_character(
         Quat::from_rotation_y(params.yaw),
         params.world_pos + pose.root_offset * params.scale,
     );
-    let push_part = |list: &mut Vec<SceneDrawItem>, mesh, local, em_ovr| {
-        list.push(SceneDrawItem {
-            mesh,
-            model: root * local,
-            tint: params.tint,
-            emissive_override: em_ovr,
-            casts_shadow: params.casts_shadow,
-            material_id: 0,
-        });
-    };
 
-    push_part(out, meshes.pelvis, pose.pelvis, params.emissive);
-    push_part(out, meshes.torso, pose.torso, params.emissive);
-    push_part(out, meshes.head, pose.head, params.emissive);
-    push_part(out, meshes.upper_arm, pose.left_upper_arm, params.emissive);
-    push_part(out, meshes.forearm, pose.left_forearm, params.emissive);
-    push_part(out, meshes.upper_arm, pose.right_upper_arm, params.emissive);
-    push_part(out, meshes.forearm, pose.right_forearm, params.emissive);
-    push_part(out, meshes.thigh, pose.left_thigh, params.emissive);
-    push_part(out, meshes.shin, pose.left_shin, params.emissive);
-    push_part(out, meshes.thigh, pose.right_thigh, params.emissive);
-    push_part(out, meshes.shin, pose.right_shin, params.emissive);
-    push_part(
-        out,
-        meshes.weapon,
-        pose.weapon_socket,
-        params.weapon_emissive.or(params.emissive),
-    );
+    let bone_offset = append_pose_bones(bones_out, pose, &meshes.bind_pose_inv);
+    skinned_out.push(SkinnedDrawItem {
+        mesh: meshes.skinned_mesh,
+        model: root,
+        bone_offset,
+        bone_count: HUMANOID_BONE_COUNT as u32,
+        material_id: 0,
+        color_tint: params.tint,
+        emissive_boost: params.emissive.unwrap_or([0.0; 3]),
+    });
+
+    out.push(SceneDrawItem {
+        mesh: meshes.weapon,
+        model: root * pose.weapon_socket,
+        tint: params.tint,
+        emissive_override: params.weapon_emissive.or(params.emissive),
+        casts_shadow: params.casts_shadow,
+        material_id: meshes.weapon_material_id,
+    });
     if let Some(shield_mesh) = meshes.shield {
-        push_part(out, shield_mesh, pose.shield_socket, params.emissive);
+        out.push(SceneDrawItem {
+            mesh: shield_mesh,
+            model: root * pose.shield_socket,
+            tint: params.tint,
+            emissive_override: params.emissive,
+            casts_shadow: params.casts_shadow,
+            material_id: meshes.shield_material_id,
+        });
     }
 
     // Grounded Verlet cape ribbon anchored directly onto the torso shoulder/back collar.
@@ -596,7 +739,7 @@ fn push_character(
                 tint: params.tint,
                 emissive_override: params.emissive,
                 casts_shadow: params.casts_shadow,
-                material_id: 0,
+                material_id: meshes.cape_material_id,
             });
         }
     }

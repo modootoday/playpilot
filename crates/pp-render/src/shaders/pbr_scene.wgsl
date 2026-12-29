@@ -21,6 +21,12 @@ struct FrameUniforms {
     counts_exposure: vec4<f32>,
     interactors: array<vec4<f32>, 4>,
     point_lights: array<PointLightData, 16>,
+    view: mat4x4<f32>,
+    proj: mat4x4<f32>,
+    inv_proj: mat4x4<f32>,
+    feature_params: vec4<f32>,
+    render_params: vec4<f32>,
+    sun_screen: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -40,6 +46,10 @@ var orm_array: texture_2d_array<f32>;
 var material_sampler: sampler;
 @group(1) @binding(4)
 var<storage, read> bone_matrices: array<mat4x4<f32>>;
+@group(1) @binding(5)
+var ssao_tex: texture_2d<f32>;
+@group(1) @binding(6)
+var ssao_sampler: sampler;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -283,6 +293,56 @@ fn fbm3(p: vec3<f32>) -> f32 {
     return noise3(p) * 0.65 + noise3(p * 2.13 + vec3<f32>(17.3, 9.2, 4.7)) * 0.35;
 }
 
+struct TriplanarSample {
+    albedo: vec3<f32>,
+    orm: vec3<f32>,
+    normal_ws: vec3<f32>,
+};
+
+fn sample_triplanar_layer(
+    world_pos: vec3<f32>,
+    base_n: vec3<f32>,
+    tri_w: vec3<f32>,
+    scale: f32,
+    layer: i32,
+    normal_strength: f32,
+) -> TriplanarSample {
+    let uv_x = world_pos.zy * scale;
+    let uv_y = world_pos.xz * scale;
+    let uv_z = world_pos.xy * scale;
+
+    let ax = textureSample(albedo_array, material_sampler, uv_x, layer).rgb;
+    let ay = textureSample(albedo_array, material_sampler, uv_y, layer).rgb;
+    let az = textureSample(albedo_array, material_sampler, uv_z, layer).rgb;
+    let albedo = ax * tri_w.x + ay * tri_w.y + az * tri_w.z;
+
+    let ox = textureSample(orm_array, material_sampler, uv_x, layer).rgb;
+    let oy = textureSample(orm_array, material_sampler, uv_y, layer).rgb;
+    let oz = textureSample(orm_array, material_sampler, uv_z, layer).rgb;
+    let orm = ox * tri_w.x + oy * tri_w.y + oz * tri_w.z;
+
+    // Whiteout-style world-space triplanar normal combination.
+    var tx = textureSample(normal_array, material_sampler, uv_x, layer).rgb * 2.0 - vec3<f32>(1.0);
+    var ty = textureSample(normal_array, material_sampler, uv_y, layer).rgb * 2.0 - vec3<f32>(1.0);
+    var tz = textureSample(normal_array, material_sampler, uv_z, layer).rgb * 2.0 - vec3<f32>(1.0);
+    tx = vec3<f32>(tx.xy * normal_strength, max(tx.z, 0.25));
+    ty = vec3<f32>(ty.xy * normal_strength, max(ty.z, 0.25));
+    tz = vec3<f32>(tz.xy * normal_strength, max(tz.z, 0.25));
+
+    let nx = vec3<f32>(0.0, tx.y, tx.x) + base_n * vec3<f32>(tx.z, 1.0, 1.0);
+    let ny = vec3<f32>(ty.x, 0.0, ty.y) + base_n * vec3<f32>(1.0, ty.z, 1.0);
+    let nz = vec3<f32>(tz.x, tz.y, 0.0) + base_n * vec3<f32>(1.0, 1.0, tz.z);
+    let n_sum = nx * tri_w.x + ny * tri_w.y + nz * tri_w.z;
+    let n_len = length(n_sum);
+    let normal_ws = select(base_n, n_sum / n_len, n_len > 1e-4);
+
+    var out: TriplanarSample;
+    out.albedo = albedo;
+    out.orm = orm;
+    out.normal_ws = normal_ws;
+    return out;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let base_n = normalize(in.world_normal);
@@ -290,6 +350,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let cam_dist = length(to_cam);
     let v = to_cam / max(cam_dist, 1e-5);
     let l_sun = normalize(frame.sun_dir_intensity.xyz);
+
+    let enable_ssao = frame.feature_params.x > 0.5;
+    let enable_normal_maps = frame.feature_params.z > 0.5;
+    let ssao_strength = frame.feature_params.w;
 
     var albedo = max(in.color.rgb, vec3<f32>(0.0));
     var rough = in.rough_metal_ao.x;
@@ -301,6 +365,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let em_mag = dot(in.emissive, in.emissive);
     let mat_layer = i32(clamp(round(in.uv_mat_kind.z), 0.0, 5.0));
     let is_skinned = in.uv_mat_kind.w > 0.5;
+    let slope = 1.0 - abs(base_n.y);
     // Keep default stone atlas off smooth glossy showcase props unless explicitly assigned.
     let static_stone_gate = select(
         (1.0 - smoothstep(0.45, 0.78, metal)) * smoothstep(0.40, 0.62, rough),
@@ -308,46 +373,72 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         is_skinned || mat_layer != 0,
     );
     let tex_mask = (1.0 - smoothstep(0.05, 0.40, em_mag)) * static_stone_gate;
-    var atlas_uv = in.uv_mat_kind.xy * 1.6;
-    if (!is_skinned) {
-        let an = abs(base_n);
-        if (an.y >= an.x && an.y >= an.z) {
+    let use_triplanar = !is_skinned && (mat_layer == 1 || slope > 0.25);
+
+    if (use_triplanar && tex_mask > 0.01) {
+        var tri_w = pow(abs(base_n), vec3<f32>(4.0));
+        tri_w = tri_w / max(tri_w.x + tri_w.y + tri_w.z, 1e-5);
+        let tri_scale = select(0.24, 0.19, mat_layer == 1 || mat_layer == 2);
+        let norm_str = select(0.0, 0.52, enable_normal_maps);
+
+        let primary = sample_triplanar_layer(in.world_pos, base_n, tri_w, tri_scale, mat_layer, norm_str);
+        var tri_albedo = primary.albedo;
+        var tri_orm = primary.orm;
+        var tri_n = primary.normal_ws;
+
+        // Blend MossEarth (1) on flat tops with SlateCliff (2) on steep rock slopes.
+        if (mat_layer == 1) {
+            let cliff_blend = smoothstep(0.18, 0.42, slope);
+            if (cliff_blend > 0.01) {
+                let cliff = sample_triplanar_layer(in.world_pos, base_n, tri_w, 0.17, 2, select(0.0, 0.88, enable_normal_maps));
+                tri_albedo = mix(tri_albedo, cliff.albedo, cliff_blend);
+                tri_orm = mix(tri_orm, cliff.orm, cliff_blend);
+                tri_n = normalize(mix(tri_n, cliff.normal_ws, cliff_blend));
+            }
+        }
+
+        let blend_amt = select(0.46, 0.62, mat_layer == 1 || mat_layer == 2) * tex_mask * (1.0 - smoothstep(65.0, 165.0, cam_dist));
+        let detail_mul = mix(vec3<f32>(1.0), tri_albedo * 1.55, blend_amt);
+        albedo = albedo * clamp(detail_mul, vec3<f32>(0.38), vec3<f32>(1.72));
+        rough = clamp(mix(rough, tri_orm.g, blend_amt * 0.72), 0.06, 0.98);
+        ao = ao * mix(1.0, tri_orm.r, 0.55 * blend_amt);
+        if (enable_normal_maps) {
+            n = normalize(mix(base_n, tri_n, blend_amt * 0.92));
+        }
+    } else if (tex_mask > 0.01) {
+        var atlas_uv = in.uv_mat_kind.xy * 1.6;
+        if (!is_skinned) {
             atlas_uv = in.world_pos.xz * 0.24;
-        } else if (an.x >= an.z) {
-            atlas_uv = in.world_pos.zy * 0.24;
-        } else {
-            atlas_uv = in.world_pos.xy * 0.24;
         }
-    }
-    let tex_albedo = textureSample(albedo_array, material_sampler, atlas_uv, mat_layer).rgb;
-    let tex_normal_enc = textureSample(normal_array, material_sampler, atlas_uv, mat_layer).rgb;
-    let tex_orm = textureSample(orm_array, material_sampler, atlas_uv, mat_layer).rgb;
+        let tex_albedo = textureSample(albedo_array, material_sampler, atlas_uv, mat_layer).rgb;
+        let tex_normal_enc = textureSample(normal_array, material_sampler, atlas_uv, mat_layer).rgb;
+        let tex_orm = textureSample(orm_array, material_sampler, atlas_uv, mat_layer).rgb;
 
-    if (tex_mask > 0.01) {
-        let blend_amt = select(0.32, 0.42, is_skinned) * tex_mask * (1.0 - smoothstep(55.0, 145.0, cam_dist));
-        let detail_mul = mix(vec3<f32>(1.0), tex_albedo * 1.45, blend_amt);
+        let blend_amt = select(0.36, 0.48, is_skinned) * tex_mask * (1.0 - smoothstep(55.0, 145.0, cam_dist));
+        let detail_mul = mix(vec3<f32>(1.0), tex_albedo * 1.48, blend_amt);
         albedo = albedo * clamp(detail_mul, vec3<f32>(0.42), vec3<f32>(1.65));
-        rough = clamp(mix(rough, tex_orm.g, blend_amt * 0.65), 0.06, 0.98);
+        rough = clamp(mix(rough, tex_orm.g, blend_amt * 0.68), 0.06, 0.98);
         if (is_skinned) {
-            metal = clamp(mix(metal, tex_orm.b, 0.28 * tex_mask), 0.0, 1.0);
+            metal = clamp(mix(metal, tex_orm.b, 0.26 * tex_mask), 0.0, 1.0);
         }
-        ao = ao * mix(1.0, tex_orm.r, 0.45 * blend_amt);
+        ao = ao * mix(1.0, tex_orm.r, 0.48 * blend_amt);
 
-        // Tangent-space normal perturbation for skinned meshes (and gentle axial perturbation for world meshes).
-        let ts_n = tex_normal_enc * 2.0 - vec3<f32>(1.0);
-        if (is_skinned) {
-            let t_ortho = in.world_tangent.xyz - base_n * dot(in.world_tangent.xyz, base_n);
-            let t_len = length(t_ortho);
-            let t_vec = select(vec3<f32>(1.0, 0.0, 0.0), t_ortho / t_len, t_len > 1e-4);
-            let b_vec = cross(base_n, t_vec) * in.world_tangent.w;
-            let mapped = normalize(t_vec * (ts_n.x * 0.45) + b_vec * (ts_n.y * 0.45) + base_n * max(ts_n.z, 0.25));
-            n = normalize(mix(base_n, mapped, blend_amt * 0.85));
-        } else {
-            let ref_t = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(base_n.x) > 0.85);
-            let t_vec = normalize(ref_t - base_n * dot(ref_t, base_n));
-            let b_vec = cross(base_n, t_vec);
-            let mapped = normalize(t_vec * (ts_n.x * 0.28) + b_vec * (ts_n.y * 0.28) + base_n * max(ts_n.z, 0.35));
-            n = normalize(mix(base_n, mapped, blend_amt * 0.65));
+        if (enable_normal_maps) {
+            let ts_n = tex_normal_enc * 2.0 - vec3<f32>(1.0);
+            if (is_skinned) {
+                let t_ortho = in.world_tangent.xyz - base_n * dot(in.world_tangent.xyz, base_n);
+                let t_len = length(t_ortho);
+                let t_vec = select(vec3<f32>(1.0, 0.0, 0.0), t_ortho / t_len, t_len > 1e-4);
+                let b_vec = cross(base_n, t_vec) * in.world_tangent.w;
+                let mapped = normalize(t_vec * (ts_n.x * 0.72) + b_vec * (ts_n.y * 0.72) + base_n * max(ts_n.z, 0.22));
+                n = normalize(mix(base_n, mapped, blend_amt * 0.92));
+            } else {
+                let ref_t = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(base_n.x) > 0.85);
+                let t_vec = normalize(ref_t - base_n * dot(ref_t, base_n));
+                let b_vec = cross(base_n, t_vec);
+                let mapped = normalize(t_vec * (ts_n.x * 0.42) + b_vec * (ts_n.y * 0.42) + base_n * max(ts_n.z, 0.28));
+                n = normalize(mix(base_n, mapped, blend_amt * 0.78));
+            }
         }
     }
 
@@ -362,7 +453,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let combined = n_macro * 0.62 + n_micro * 0.38;
 
         // Subtle weathered variation + mossy undertone.
-        let al_mod = 1.0 + (combined - 0.5) * 0.26 * detail_mask;
+        let al_mod = 1.0 + (combined - 0.5) * 0.24 * detail_mask;
         let crevice = smoothstep(0.34, 0.14, n_micro) * 0.14 * detail_mask;
         let moss_hint = smoothstep(0.54, 0.78, n_macro) * smoothstep(0.35, 0.88, base_n.y) * 0.10 * detail_mask;
         albedo = albedo * (al_mod - crevice);
@@ -371,27 +462,29 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // Weathered roughness grit.
         rough = clamp(rough + (n_micro - 0.5) * 0.16 * detail_mask, 0.08, 0.98);
 
-        // Finite-difference world-space normal perturbation for tactile stone/earth relief.
-        let eps = 0.075;
-        let dx = fbm3(p_micro + vec3<f32>(eps, 0.0, 0.0)) - n_micro;
-        let dy = fbm3(p_micro + vec3<f32>(0.0, eps, 0.0)) - n_micro;
-        let dz = fbm3(p_micro + vec3<f32>(0.0, 0.0, eps)) - n_micro;
-        let grad = vec3<f32>(dx, dy, dz) / eps;
-        let tangent_grad = grad - base_n * dot(grad, base_n);
-        let bump_str = 0.11 * detail_mask * smoothstep(0.30, 0.85, rough);
-        let n_raw = n - tangent_grad * bump_str;
-        let n_len = length(n_raw);
-        n = select(n, n_raw / n_len, n_len > 1e-4);
+        // Finite-difference world-space normal perturbation gated by enable_normal_maps.
+        if (enable_normal_maps) {
+            let eps = 0.075;
+            let dx = fbm3(p_micro + vec3<f32>(eps, 0.0, 0.0)) - n_micro;
+            let dy = fbm3(p_micro + vec3<f32>(0.0, eps, 0.0)) - n_micro;
+            let dz = fbm3(p_micro + vec3<f32>(0.0, 0.0, eps)) - n_micro;
+            let grad = vec3<f32>(dx, dy, dz) / eps;
+            let tangent_grad = grad - base_n * dot(grad, base_n);
+            let bump_str = 0.10 * detail_mask * smoothstep(0.30, 0.85, rough);
+            let n_raw = n - tangent_grad * bump_str;
+            let n_len = length(n_raw);
+            n = select(n, n_raw / n_len, n_len > 1e-4);
+        }
     }
 
     let f0 = mix(vec3<f32>(0.04), albedo, metal);
 
-    // Directional sun + 2-cascade PCF soft shadow.
+    // Direct sun + 2-cascade PCF soft shadow (NOT darkened by SSAO!).
     let shadow = eval_shadow(in.world_pos, base_n, l_sun, cam_dist);
     let sun_rad = frame.sun_color_ambient.xyz * frame.sun_dir_intensity.w;
     var lo = eval_brdf(n, v, l_sun, albedo, rough, metal, f0) * sun_rad * shadow;
 
-    // Dynamic point lights (up to 16).
+    // Dynamic point lights (up to 16, NOT darkened by SSAO!).
     let pl_count = i32(clamp(frame.counts_exposure.x, 0.0, 16.0));
     for (var i = 0; i < pl_count; i = i + 1) {
         let lp = frame.point_lights[i].pos_radius.xyz;
@@ -408,6 +501,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
+    // Half-res bilaterally-blurred SSAO applied ONLY to hemisphere/indirect ambient light.
+    let screen_uv = clamp(in.clip_pos.xy / max(frame.render_params.xy, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(1.0));
+    let ssao_sample = textureSampleLevel(ssao_tex, ssao_sampler, screen_uv, 0.0).r;
+    let ssao_factor = select(
+        1.0,
+        clamp(mix(1.0, ssao_sample, ssao_strength), 0.15, 1.0),
+        enable_ssao,
+    );
+    let ambient_ao = ao * ssao_factor;
+
     // Hemisphere ambient (cool zenith / warm ground bounce) + metallic IBL approximation.
     let hemi = n.y * 0.5 + 0.5;
     let ground_lift = max(frame.ground_fog_end.xyz, vec3<f32>(0.08, 0.075, 0.10));
@@ -415,13 +518,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sky_amb = mix(ground_lift, sky_lift, hemi);
     let ambient_str = max(frame.sun_color_ambient.w, 0.28);
     let kd_amb = (1.0 - metal * 0.78);
-    var ambient = albedo * sky_amb * ambient_str * ao * kd_amb * 1.55;
+    var ambient = albedo * sky_amb * ambient_str * ambient_ao * kd_amb * 1.55;
 
     // Subtle cool sky bounce fill so fluted stone columns retain sculptural detail without harsh stripes.
     let fill_dir = normalize(vec3<f32>(0.35, 0.45, 0.82));
     let fill_ndl = max(dot(n, fill_dir), 0.0);
     let fill_col = mix(frame.zenith_fog_density.xyz * 2.2, frame.horizon_fog_start.xyz * 1.0, 0.40);
-    ambient = ambient + eval_brdf(n, v, fill_dir, albedo, rough, metal, f0) * fill_col * ambient_str * 1.15 * fill_ndl;
+    ambient = ambient + eval_brdf(n, v, fill_dir, albedo, rough, metal, f0) * fill_col * ambient_str * 1.15 * fill_ndl * mix(0.35, 1.0, ssao_factor);
 
     // Specular environment reflection approximation — strongly gated by smoothness to avoid floor glare.
     let r_vec = reflect(-v, n);
@@ -430,7 +533,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let env_col = mix(ground_lift, mix(frame.horizon_fog_start.xyz, frame.zenith_fog_density.xyz * 2.1, r_hemi), smoothstep(-0.2, 0.6, r_vec.y));
     let env_sun = pow(max(dot(r_vec, l_sun), 0.0), mix(36.0, 5.0, rough)) * sun_rad * 0.34 * smoothness * smoothness;
     let f_env = fresnel_schlick(max(dot(n, v), 0.0), f0);
-    ambient = ambient + (env_col * (0.62 + ambient_str * 1.0) + env_sun) * f_env * (smoothness * 0.78 + 0.06) * ao;
+    ambient = ambient + (env_col * (0.62 + ambient_str * 1.0) + env_sun) * f_env * (smoothness * 0.78 + 0.06) * ao * mix(0.45, 1.0, ssao_factor);
 
     // Soft grazing rim light for silhouette separation.
     let ndv_rim = clamp(dot(base_n, v), 0.08, 1.0);

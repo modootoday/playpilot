@@ -6,10 +6,11 @@
 use pp_base::{Mat4, Quat, Vec3};
 use pp_render::{
     AtmosphereParams, ColorGradingPreset, EnvironmentMood, FoliageInstanceGpu, GpuSceneRenderer,
-    HUMANOID_BONE_COUNT, HumanoidMeshConfig, ParticleGpu, PointLightGpu, RenderCamera,
-    SceneDrawItem, SceneFrameInput, SceneLightingParams, SkinnedDrawItem, build_box_mesh,
-    build_grass_blade_mesh, build_skinned_humanoid_mesh, build_spectral_tree_mesh,
-    build_terrain_mesh, canonical_bind_positions,
+    HUMANOID_BONE_COUNT, HumanoidMeshConfig, MaterialAtlasId, ParticleGpu, PointLightGpu,
+    RenderCamera, RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams,
+    SkinnedDrawItem, build_box_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
+    build_skinned_humanoid_mesh, build_spectral_tree_mesh, build_terrain_mesh,
+    canonical_bind_positions,
 };
 
 #[test]
@@ -102,6 +103,7 @@ fn headless_gpu_renderer_produces_lit_non_uniform_rgba8_frame() {
         bone_matrices: &[],
         point_lights: &lights,
         particles: &particles,
+        ribbon_vertices: &[],
         foliage_mesh: Some(grass_id),
         debug_lines: None,
     };
@@ -207,6 +209,7 @@ fn headless_gpu_renderer_renders_skinned_humanoid_with_bone_rotations_and_512_at
             bone_matrices: &rest_bones,
             point_lights: &lights,
             particles: &[],
+            ribbon_vertices: &[],
             foliage_mesh: None,
             debug_lines: None,
         })
@@ -244,6 +247,7 @@ fn headless_gpu_renderer_renders_skinned_humanoid_with_bone_rotations_and_512_at
             bone_matrices: &posed_bones,
             point_lights: &lights,
             particles: &[],
+            ribbon_vertices: &[],
             foliage_mesh: None,
             debug_lines: None,
         })
@@ -275,5 +279,243 @@ fn headless_gpu_renderer_renders_skinned_humanoid_with_bone_rotations_and_512_at
     assert!(
         diff_pixels > 100,
         "expected bone rotation to visibly deform skinned knight, only {diff_pixels} pixels changed"
+    );
+}
+
+fn count_diff_pixels(a: &[u8], b: &[u8], threshold: u32) -> usize {
+    a.as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+        .filter(|(p0, p1)| {
+            let d = p0[0].abs_diff(p1[0]) as u32
+                + p0[1].abs_diff(p1[1]) as u32
+                + p0[2].abs_diff(p1[2]) as u32;
+            d > threshold
+        })
+        .count()
+}
+
+fn build_test_slash_ribbon() -> Vec<RibbonVertex> {
+    let segs = 10_usize;
+    let mut out = Vec::with_capacity(segs * 6);
+    let sample = |i: usize| -> ([f32; 3], [f32; 3], f32) {
+        let t = i as f32 / segs as f32;
+        let ang = -1.1 + t * 2.2;
+        let r_in = 1.4;
+        let r_out = 3.2;
+        let base = [
+            ang.sin() * r_in,
+            1.35 + (t - 0.5) * 0.4,
+            ang.cos() * r_in - 2.2,
+        ];
+        let tip = [
+            ang.sin() * r_out,
+            1.65 + (t - 0.5) * 0.7,
+            ang.cos() * r_out - 2.2,
+        ];
+        (base, tip, t)
+    };
+    for i in 0..segs {
+        let (b0, t0, u0) = sample(i);
+        let (b1, t1, u1) = sample(i + 1);
+        let c0 = [
+            2.8 * (0.35 + u0 * 0.65),
+            1.75 * (0.35 + u0 * 0.65),
+            0.55,
+            0.15 + u0 * 0.8,
+        ];
+        let c1 = [
+            2.8 * (0.35 + u1 * 0.65),
+            1.75 * (0.35 + u1 * 0.65),
+            0.55,
+            0.15 + u1 * 0.8,
+        ];
+        out.push(RibbonVertex {
+            pos: b0,
+            uv: [u0, 0.0],
+            color: c0,
+        });
+        out.push(RibbonVertex {
+            pos: t0,
+            uv: [u0, 1.0],
+            color: c0,
+        });
+        out.push(RibbonVertex {
+            pos: t1,
+            uv: [u1, 1.0],
+            color: c1,
+        });
+        out.push(RibbonVertex {
+            pos: b0,
+            uv: [u0, 0.0],
+            color: c0,
+        });
+        out.push(RibbonVertex {
+            pos: t1,
+            uv: [u1, 1.0],
+            color: c1,
+        });
+        out.push(RibbonVertex {
+            pos: b1,
+            uv: [u1, 0.0],
+            color: c1,
+        });
+    }
+    out
+}
+
+#[test]
+fn headless_gpu_renderer_m12_ssao_godrays_normalmaps_and_ribbon() {
+    let w = 320_u32;
+    let h = 180_u32;
+    let mut renderer = GpuSceneRenderer::new_headless(w, h).expect("init headless renderer");
+
+    // Terrain with steep cliff slope to exercise MossEarth -> SlateCliff triplanar blending.
+    let grid = 16_u32;
+    let mut heights = Vec::with_capacity((grid * grid) as usize);
+    let mut weights = Vec::with_capacity((grid * grid) as usize);
+    for z in 0..grid {
+        for x in 0..grid {
+            let fx = x as f32 - 7.5;
+            let fz = z as f32 - 7.5;
+            let slope = if fz < -2.0 { (-fz - 2.0) * 1.4 } else { 0.0 };
+            heights.push(slope + (fx * 0.35).sin() * 0.25);
+            weights.push([0.7, 0.2, 0.1, 0.0]);
+        }
+    }
+    let terrain = build_terrain_mesh(grid, grid, 1.6, &heights, &weights).expect("terrain mesh");
+    let pillar = build_gothic_pillar_mesh(0.55, 5.2, false);
+    let crate_mesh = build_box_mesh(
+        Vec3::splat(1.2),
+        [0.5, 0.46, 0.42, 1.0],
+        0.72,
+        0.05,
+        [0.0; 3],
+    );
+
+    let terrain_id = renderer.upload_mesh(&terrain).expect("upload terrain");
+    let pillar_id = renderer.upload_mesh(&pillar).expect("upload pillar");
+    let crate_id = renderer.upload_mesh(&crate_mesh).expect("upload crate");
+
+    let draws = [
+        SceneDrawItem::new(terrain_id, Mat4::IDENTITY)
+            .with_material(MaterialAtlasId::MossEarth as u32),
+        SceneDrawItem::new(
+            pillar_id,
+            Mat4::from_translation(Vec3::new(-1.8, 0.0, -3.6)),
+        )
+        .with_material(MaterialAtlasId::WeatheredStone as u32),
+        SceneDrawItem::new(pillar_id, Mat4::from_translation(Vec3::new(1.8, 0.0, -3.6)))
+            .with_material(MaterialAtlasId::WeatheredStone as u32),
+        // Intentionally out-of-range material_id to verify CPU clamping <= 5.
+        SceneDrawItem::new(crate_id, Mat4::from_translation(Vec3::new(0.0, 0.6, -2.2)))
+            .with_material(99),
+    ];
+
+    let mut atm = AtmosphereParams::from_mood(EnvironmentMood::Twilight);
+    atm.sun_direction = Vec3::new(0.06, 0.24, -0.96).normalize();
+    atm.sun_intensity = 3.2;
+
+    let camera = RenderCamera {
+        position: Vec3::new(0.0, 2.2, 5.6),
+        target: Vec3::new(0.0, 1.8, -4.0),
+        ..RenderCamera::default()
+    };
+    let ribbon = build_test_slash_ribbon();
+
+    let base_lighting = SceneLightingParams {
+        atmosphere: atm,
+        color_grading: ColorGradingPreset::ErdtreeGold,
+        enable_ssao: true,
+        enable_god_rays: true,
+        enable_normal_maps: true,
+        ssao_strength: 0.9,
+        god_ray_intensity: 0.85,
+        ..SceneLightingParams::default()
+    };
+
+    let full = renderer
+        .render_frame_to_rgba8(&SceneFrameInput {
+            camera,
+            lighting: base_lighting,
+            draw_items: &draws,
+            ribbon_vertices: &ribbon,
+            ..SceneFrameInput::default()
+        })
+        .expect("render full M12 frame");
+
+    let no_ssao = renderer
+        .render_frame_to_rgba8(&SceneFrameInput {
+            camera,
+            lighting: SceneLightingParams {
+                enable_ssao: false,
+                ..base_lighting
+            },
+            draw_items: &draws,
+            ribbon_vertices: &ribbon,
+            ..SceneFrameInput::default()
+        })
+        .expect("render without SSAO");
+
+    let no_godrays = renderer
+        .render_frame_to_rgba8(&SceneFrameInput {
+            camera,
+            lighting: SceneLightingParams {
+                enable_god_rays: false,
+                ..base_lighting
+            },
+            draw_items: &draws,
+            ribbon_vertices: &ribbon,
+            ..SceneFrameInput::default()
+        })
+        .expect("render without god-rays");
+
+    let no_normals = renderer
+        .render_frame_to_rgba8(&SceneFrameInput {
+            camera,
+            lighting: SceneLightingParams {
+                enable_normal_maps: false,
+                ..base_lighting
+            },
+            draw_items: &draws,
+            ribbon_vertices: &ribbon,
+            ..SceneFrameInput::default()
+        })
+        .expect("render without normal maps");
+
+    let no_ribbon = renderer
+        .render_frame_to_rgba8(&SceneFrameInput {
+            camera,
+            lighting: base_lighting,
+            draw_items: &draws,
+            ribbon_vertices: &[],
+            ..SceneFrameInput::default()
+        })
+        .expect("render without ribbon");
+
+    let ssao_diff = count_diff_pixels(&full, &no_ssao, 3);
+    let godray_diff = count_diff_pixels(&full, &no_godrays, 3);
+    let normal_diff = count_diff_pixels(&full, &no_normals, 3);
+    let ribbon_diff = count_diff_pixels(&full, &no_ribbon, 8);
+    eprintln!(
+        "M12 diff pixels: ssao={ssao_diff} godrays={godray_diff} normal_maps={normal_diff} ribbon={ribbon_diff}"
+    );
+
+    assert!(
+        ssao_diff > 100,
+        "SSAO toggle produced too little visible difference: {ssao_diff}"
+    );
+    assert!(
+        godray_diff > 200,
+        "god-rays toggle produced too little visible difference: {godray_diff}"
+    );
+    assert!(
+        normal_diff > 50,
+        "normal maps toggle produced too little visible difference: {normal_diff}"
+    );
+    assert!(
+        ribbon_diff > 150,
+        "weapon slash ribbon produced too little visible difference: {ribbon_diff}"
     );
 }
