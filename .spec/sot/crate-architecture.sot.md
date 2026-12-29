@@ -72,7 +72,20 @@ Default `cargo test --workspace` MUST remain strictly headless with zero window,
 | `pp-editor` | `egui-overlay` | Live `egui` + `egui-winit` + `egui-wgpu` generic HUD and studio overlay |
 | `samples/*` | `native-demo` | Interactive windowed demo + `--render-screenshot` offscreen GPU capture |
 
-### 4. Membership changes
+### 4. Opt-in WebGPU and WASM feature flags (`wasm32-unknown-unknown`)
+
+The workspace supports compiling PlayPilot to pure `wasm32-unknown-unknown` with WebGPU, SIMD128, and zero C++ dependencies via opt-in features while keeping Ring `0 -> 4` acyclic and native defaults untouched:
+
+| Crate | Feature | Enables |
+|-------|---------|---------|
+| `pp-script` | `luau` (default) | Native vendored Luau VM (`mlua`); disabling yields pure-Rust `wasm_vm` runtime with identical public API |
+| `pp-rhi` | `webgpu` | WebGPU backend compilation (`wgpu/webgpu`, `fragile-send-sync-non-atomic-wasm`, no `pollster` blocking) |
+| `pp-render` | `webgpu` | Async `GpuSceneRenderer::new_for_window_async` targeting browser WebGPU `<canvas>` surfaces |
+| `pp-audio` | `web-audio` | Lookahead stereo Web Audio API buffer scheduler driven by `ProceduralSynth` (no COOP/COEP required) |
+| `pp-editor` | `egui-overlay-web` | Browser-safe `egui-wgpu` overlay (`web-time::Instant`, `fragile-send-sync-non-atomic-wasm`) |
+| `samples/souls-sandbox` | `headless-cook` (default) / `web-demo` | Default enables `pp-cook` + `pp-script/luau`; `web-demo` builds browser *Ashen Gate* (`cdylib`) |
+
+### 5. Membership changes
 
 Adding, removing, or renaming a workspace crate MUST update this SoT first (Spec-first commit order) before editing root `Cargo.toml`.
 

@@ -185,9 +185,9 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
   - Live world features Site of Grace, gothic ruins, `13,829` wind/interactor grass blades, Golden World Tree, patrolling sentinels, Fog Gate, multi-phase delayed-attack boss driven by hot-reloadable Luau (`F2`), bloodstain replay, and dark-fantasy HUD + `F1` Studio Overlay.
   - Offscreen RTX 2070 SUPER screenshots (`overview`, `boss`, `phase2`) rendered at `1280x720` via Vulkan (`wgpu 30.0.1`).
 
-### M9 — Art-Direction Polish, GPU Benchmark Receipt & Docs Closeout [DONE — pending final PR #11 merge]
+### M9 — Art-Direction Polish, GPU Benchmark Receipt & Docs Closeout [DONE]
 
-- **Evidence:** Branch `agy/feat/m9-ashen-gate-polish-and-evidence`; full receipt recorded in [`.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md`](../evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md).
+- **Evidence:** PR #11 (`44c1e1c`); full receipt recorded in [`.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md`](../evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md).
 - **Verified metrics (Windows MSVC `rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan`):**
   - Default `cargo test --workspace`: `201 passed, 0 failed, 0 ignored` (54 suites); opt-in hardware tests (`wgpu-backend` +1, `gpu-renderer` +1, `windowed` +5) -> **`208` unique tests passing**.
   - `cargo doc --workspace --no-deps`, `cargo clippy --workspace --all-targets -- -D warnings`, and `--all-features -- -D warnings`: all exit `0`.
@@ -196,9 +196,20 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
   - Recursive SPDX license audit (`cargo metadata --format-version 1 --locked --all-features` vs `deny.toml`): `391` packages (`17` ws + `374` ext), `0` disallowed, `0` missing, `0` non-`crates.io`, `0` external wildcards (`cargo-deny` advisory DB check pending local install/CI).
 - **Pending items:** Human owner interactive live-window playtest confirmation, Linux/macOS CI matrix, native C/C++ plug-in DLL swap proof, and Level A2 release actions (`v0.1.0` tag, `crates.io` publish, `Public` visibility flip).
 
+### M10 — Optimized WebGPU + WASM Target (`wasm32-unknown-unknown`) & Browser Demo [IN PROGRESS]
+
+- **Scope:** `[profile.wasm-release]` + SIMD128, `pp-jobs` inline WASM fallback, `pp-assets` in-memory WASM guard, `pp-script` pure-Rust `wasm_vm` fallback (`--no-default-features`), `pp-audio` `web-audio` Web Audio API scheduler, `pp-rhi`/`pp-render` `webgpu` + async `<canvas>` startup, `pp-editor` `egui-overlay-web` (`web-time`), `samples/souls-sandbox` `web-demo` (`cdylib`, `localStorage` saves, 6,500-blade web preset, `web/index.html`, `web/build-wasm.ps1`).
+- **Exit Gates:**
+  - Zero `unsafe` (`#![forbid(unsafe_code)]`), zero `#[allow(...)]`, zero runtime `.unwrap()`/`.expect()`/`todo!()`.
+  - Native regression suite passes (`201+` default tests, bit-identical `souls-sandbox --headless-sim-smoke` `digest=0x8d7bc50f71b5858c`, `pp-script --no-default-features` unit tests).
+  - `cargo clippy -p souls-sandbox --target wasm32-unknown-unknown --no-default-features --features web-demo -- -D warnings` exits `0`.
+  - Optimized SIMD128 `wasm-release` `.wasm` + JS bundle built cleanly with raw/gzip size receipt and zero tracked `.wasm` artifacts.
+  - Browser smoke test confirms clean page load, zero uncaught JS/WASM panics, and honest WebGPU capability reporting.
+  - Recursive SPDX license audit passes `deny.toml` (`0` disallowed/missing/non-`crates.io`/wildcards).
+
 ## Milestone Dependency Flow
 
-- `M0` (Governance Lock) -> `M1` (Rings 0-1 Spine) -> `M2` (Ring 2 Seams) -> `M3` (Ring 3 Render & World) -> `M4` (Cooker & Editor) -> `M5` (Validation Sandboxes) -> `M6` (Hardening & A2 Release Gate) -> `M7` (Live GPU/Audio/Pose) -> `M8` (Playable Ashen Gate Demo) -> `M9` (Polish, Bench & Closeout).
+- `M0` (Governance Lock) -> `M1` (Rings 0-1 Spine) -> `M2` (Ring 2 Seams) -> `M3` (Ring 3 Render & World) -> `M4` (Cooker & Editor) -> `M5` (Validation Sandboxes) -> `M6` (Hardening & A2 Release Gate) -> `M7` (Live GPU/Audio/Pose) -> `M8` (Playable Ashen Gate Demo) -> `M9` (Polish, Bench & Closeout) -> `M10` (WebGPU + WASM Target).
 - Tier B parallel lanes may overlap strictly across disjoint Ownership Lanes inside a milestone (for example `L-render`, `L-sim`, and `L-script` during `M2`) while keeping open PRs <= 3 and serializing Hot Files through the Integrator.
 
 ## Verification
