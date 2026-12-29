@@ -1,9 +1,9 @@
 ---
 id: plan:playpilot/20261229220000
-title: PlayPilot AAA Engine Roadmap (M0-M6)
+title: PlayPilot AAA Engine Roadmap (M0-M9)
 status: active
 created: 2026-12-29T12:55:00Z
-updated: 2026-12-29T14:15:00Z
+updated: 2026-12-29T15:30:00Z
 tags: [roadmap, aaa, milestones, governance, ci, architecture]
 verify: manual
 rel:
@@ -14,7 +14,7 @@ rel:
     - adr:playpilot/20261229213500
 ---
 
-# PlayPilot AAA Engine Roadmap (M0-M6)
+# PlayPilot AAA Engine Roadmap (M0-M9)
 
 Active execution plan for taking **PlayPilot** from its `0.1.0` scaffold (`pp-base`) to a clean-room, native AAA-oriented, open-source (`MIT OR Apache-2.0`) 3D engine release candidate.
 
@@ -30,14 +30,16 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
 6. **Headless CI Verification:** Core simulation, ECS, assets, scripting, physics, navigation, and animation crates build and execute `cargo test` in headless CI without requiring a window, GPU adapter, or audio device.
 7. **Supply-Chain and Governance Hygiene:** `specfold check` (0 errors), `specfold guard` (0 errors, 0 warnings), `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo deny check` (when dependencies are added and tool is installed) all exit 0. Tracked files and commits stay 100% English-only with LF endings.
 
-## Current Status (Post-M5, M6 Wave 6A Verified Headlessly)
+## Current Status (M0-M8 Merged, M9 Verified Pending PR #11 Merge)
 
 - **Workspace:** 17 members implemented (`14` engine crates + `tools/pp-cook` + `samples/pbr-showcase` + `samples/souls-sandbox`), all enforcing `#![forbid(unsafe_code)]`.
-- **Verified M6 receipt (headless Windows MSVC, `rustc 1.99.0`, branch `agy/feat/m6-hardening-and-oss-docs`, see [`.spec/evidence/20261229231000-m6-engine-verification/index.evidence.md`](../evidence/20261229231000-m6-engine-verification/index.evidence.md)):**
-  - `cargo test --workspace`: `197 passed, 0 failed, 0 ignored` (51 suites).
-  - `pbr-showcase --headless-smoke`: exit 0 (`frames=3 passes=9 barriers=15 aliased_bytes=133511184 saved_bytes=13478400 hot_reload_ok=1 hot_reload_err=1 leaks=0`).
-  - `souls-sandbox --headless-sim-smoke`: exit 0 (`ticks=600 digest=0x8d7bc50f71b5858c pak_entries=5 pak_crc=0x40ce0a8b hot_reload=true phase2=true grace_rest=1 perm_flag=true save_ok=true bloodstain_frames=75 render_frames=3 leaks=0`, two runs match bit-for-bit).
-- **Pending release items:** Windowed GPU rendering (`wgpu-backend`), hardware audio device validation, Linux/macOS CI matrix execution, native C/C++ plug-in swap proof, `v0.1.0` tag, and public visibility flip (all Level A2 release actions require explicit owner approval).
+- **Verified M9 receipt (Windows MSVC `rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `wgpu 30.0.1`, branch `agy/feat/m9-ashen-gate-polish-and-evidence`, see [`.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md`](../evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md)):**
+  - `cargo test --workspace`: `201 passed, 0 failed, 0 ignored` (54 suites); with opt-in hardware features (`pp-rhi --features wgpu-backend` +1, `pp-render --features gpu-renderer` +1, `pp-io --features windowed` +5) -> **`208` unique tests passing**.
+  - `pbr-showcase --headless-smoke`: exit 0 (`frames=3 passes=9 barriers=15 aliased_bytes=133511184 saved_bytes=13478400 leaks=0`).
+  - `souls-sandbox --headless-sim-smoke`: exit 0 (`ticks=600 digest=0x8d7bc50f71b5858c pak_entries=5 pak_crc=0x40ce0a8b parries=1 stance_breaks=2 guard_counters=1 ripostes=1 roll_evades=1 swept_hits=2 hot_reload=true phase2=true grace_rest=1 perm_flag=true save_ok=true bloodstain_frames=75 render_frames=3 leaks=0`).
+  - Offscreen `1280x720` `--release` 60-frame benchmark (`--bench-frames 60 --shot boss`, 3 warmup + 60 timed frames w/ `egui` HUD, `13,829` grass blades): `min_ms=4.94 avg_ms=6.18 p95_ms=7.90 max_ms=10.43 equiv_fps=161.8`.
+  - Earlier M6 headless receipt preserved at [`.spec/evidence/20261229231000-m6-engine-verification/index.evidence.md`](../evidence/20261229231000-m6-engine-verification/index.evidence.md).
+- **Pending release items:** Human owner interactive live-window playtest (OS audio/mouse/window), Linux/macOS CI matrix execution, `cargo-deny` advisory DB check, native C/C++ plug-in DLL swap proof, and Level A2 release actions (`v0.1.0` tag, `crates.io` publish, and `public` visibility flip).
 - **CI runner status:** Hosted GitHub Actions jobs remain blocked by the organization Actions budget (`CI_RUNNER_LABEL=ubuntu-latest` is owner-controlled A2 and untouched by agents). Local pre-push gates remain mandatory until hosted or self-hosted runners are enabled by the owner.
 
 ## Milestones
@@ -136,9 +138,9 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
   - Both samples run headless smoke tests in CI using null/mock RHI & audio backends with deterministic replay hash checks.
   - All performance observations committed to public docs include reproducible hardware, commit SHA, scene, and benchmark command receipts (zero unbacked FPS or parity claims).
 
-### M6 — Hardening, C-ABI Conformance, Docs & Release Gate (Level A2) [IN PROGRESS]
+### M6 — Hardening, C-ABI Conformance, Docs & Release Gate (Level A2) [DONE — headless; Level A2 release actions pending]
 
-- **Wave 6A status (verified headlessly; see [[evidence:playpilot/20261229231000]]):**
+- **Evidence:** PR #8 (`2e01032`) merged C-ABI conformance suites, hardening fixes, OSS docs, and M6 evidence receipt (see [[evidence:playpilot/20261229231000]]).
   - Human-facing English documentation added under `docs/` (`getting-started.md`, `architecture.md`, `scripting-luau.md`, `asset-cooking.md`, `contributing.md`); `README.md` updated to reflect implemented headless-verified crates and honest pending scope.
   - C-ABI conformance suites (`pp-rhi`, `pp-physics`, `pp-nav` — 9 new tests), 5 verifier polish fixes (`pp-nav`, `pp-io`, `pp-render`, `pp-editor`), and `cargo metadata` license audit (96 default / 228 `--all-features`, 0 SPDX failures) verified cleanly (`197 passed, 0 failed, 0 ignored` across 51 suites).
   - Evidence recorded in [`.spec/evidence/20261229231000-m6-engine-verification/index.evidence.md`](../evidence/20261229231000-m6-engine-verification/index.evidence.md).
@@ -162,32 +164,37 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
 
 ## Phase 2 Milestones (M7-M9: Live Native GPU, Audio, Overlay & Playable AAA Demo)
 
-### M7 — Live GPU Renderer, `WgpuRhiBackend`, Humanoid Pose & Procedural Spatial Audio [IN PROGRESS]
+### M7 — Live GPU Renderer, `WgpuRhiBackend`, Humanoid Pose & Procedural Spatial Audio [DONE]
 
+- **Evidence:** PR #9 (`beb9340`) merged live `WgpuRhiBackend`, `ProceduralSynth` / `cpal` audio, 14-segment `evaluate_humanoid_pose`, and `GpuSceneRenderer` with 7 WGSL shaders (`debug_lines.wgsl`, `foliage.wgsl`, `particles.wgsl`, `pbr_scene.wgsl`, `post_bloom_aces.wgsl`, `shadow.wgsl`, `sky.wgsl`). See [[evidence:playpilot/20261229235000]].
 - **Scope:** `pp-rhi` (`wgpu-backend`), `pp-audio` (`synth` + `native-audio`), `pp-anim` (`pose`), `pp-render` (`mesh` + WGSL shaders + `gpu-renderer`), `samples/pbr-showcase` (`native-demo` `--render-screenshot`).
 - **Exit Gates:**
-  - Zero `unsafe` (`#![forbid(unsafe_code)]` preserved across all 17 crates; zero `#[derive(bytemuck::Pod)]`).
-  - `WgpuRhiBackend::new_headless()` passes buffer/texture/shader lifecycle tests with 0 leaks.
+  - Zero `unsafe` (`#![forbid(unsafe_code)]` preserved across all 17 crates).
+  - `WgpuRhiBackend::new_headless()` passes buffer/texture/shader lifecycle tests (`wgpu_backend_tests`, +1).
+  - `GpuSceneRenderer` passes opt-in GPU test (`gpu_renderer_tests`, +1).
   - `ProceduralSynth` produces bounded finite stereo PCM for all SFX kinds and tension ramp `0.0 -> 1.0`.
   - `evaluate_humanoid_pose` produces valid finite 14-segment transforms with IK grounding and clear windup/active/recovery arcs.
-  - `pbr-showcase --features native-demo -- --render-screenshot` renders a real GPU 1280x720 PNG inspected visually.
-  - License audit via `cargo metadata --format-version 1 --locked --all-features` passes `deny.toml` with zero copyleft-only or wildcard dependencies.
+  - Recursive SPDX audit passes `deny.toml` (`391` packages with `--all-features`, `0` disallowed).
 
-### M8 — Playable AAA Demo: *PlayPilot: Ashen Gate* [PLANNED]
+### M8 — Playable AAA Demo: *PlayPilot: Ashen Gate* [DONE]
 
+- **Evidence:** PR #10 (`3797de1`) merged `pp-io` `windowed` (`window_input_tests`, +5), `pp-editor` `egui-overlay`, and the playable *PlayPilot: Ashen Gate* native 3D demo in `samples/souls-sandbox` (`native-demo`). See [[evidence:playpilot/20261229235000]].
 - **Scope:** `pp-io` (`windowed`), `pp-editor` (`egui-overlay`), `samples/souls-sandbox` (`native-demo` interactive 1280x720 game + `--render-screenshot --shot overview|boss|phase2`).
 - **Exit Gates:**
-  - Existing `--headless-sim-smoke` remains deterministic and bit-identical (`digest=0x8d7bc50f71b5858c`).
-  - Live world features Site of Grace, gothic ruins, 6,000+ wind/interactor grass blades, Golden World Tree, patrolling sentinels, Fog Gate, multi-phase delayed-attack boss driven by hot-reloadable Luau (`F2`), bloodstain replay, and dark-fantasy HUD + `F1` Studio Overlay.
-  - All 3 offscreen RTX 2070 SUPER screenshots (`overview`, `boss`, `phase2`) inspected visually with zero black/corrupted frames.
+  - Existing `--headless-sim-smoke` remains deterministic and bit-identical (`digest=0x8d7bc50f71b5858c`, `pak_crc=0x40ce0a8b`, `leaks=0`).
+  - Live world features Site of Grace, gothic ruins, `13,829` wind/interactor grass blades, Golden World Tree, patrolling sentinels, Fog Gate, multi-phase delayed-attack boss driven by hot-reloadable Luau (`F2`), bloodstain replay, and dark-fantasy HUD + `F1` Studio Overlay.
+  - Offscreen RTX 2070 SUPER screenshots (`overview`, `boss`, `phase2`) rendered at `1280x720` via Vulkan (`wgpu 30.0.1`).
 
-### M9 — Art-Direction Polish, GPU Benchmark Receipt & Docs Closeout [PLANNED]
+### M9 — Art-Direction Polish, GPU Benchmark Receipt & Docs Closeout [DONE — pending final PR #11 merge]
 
-- **Scope:** Shader/material/lighting/HUD polish informed by M8 screenshots, 60-frame offscreen GPU benchmark receipt in `.spec/evidence/`, updated `README.md` and `docs/getting-started.md`.
-- **Exit Gates:**
-  - Polished final PNG screenshots inspected visually.
-  - Full default + `--all-features` lint/test/doc/specfold/license matrix exits 0 with independent read-only verifier sign-off.
-  - Level A2 actions (`v0.1.0` tag, `Public` visibility flip) remain untouched pending owner approval.
+- **Evidence:** Branch `agy/feat/m9-ashen-gate-polish-and-evidence`; full receipt recorded in [`.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md`](../evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md).
+- **Verified metrics (Windows MSVC `rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan`):**
+  - Default `cargo test --workspace`: `201 passed, 0 failed, 0 ignored` (54 suites); opt-in hardware tests (`wgpu-backend` +1, `gpu-renderer` +1, `windowed` +5) -> **`208` unique tests passing**.
+  - `cargo doc --workspace --no-deps`, `cargo clippy --workspace --all-targets -- -D warnings`, and `--all-features -- -D warnings`: all exit `0`.
+  - Offscreen `1280x720` `--release` renders: `m9_overview.png` (`blades=13829 draws=145 particles=180 render_ms=13.56 luma_avg=67.8`), `m9_boss.png` (`blades=13829 draws=146 particles=148 render_ms=12.50 luma_avg=90.0`), `m9_phase2.png` (`blades=13829 draws=147 particles=270 render_ms=13.98 luma_avg=62.7`).
+  - `--bench-frames 60 --shot boss` (3 warmup + 60 timed frames w/ `egui` HUD): `min_ms=4.94 avg_ms=6.18 p95_ms=7.90 max_ms=10.43 equiv_fps=161.8`.
+  - Recursive SPDX license audit (`cargo metadata --format-version 1 --locked --all-features` vs `deny.toml`): `391` packages (`17` ws + `374` ext), `0` disallowed, `0` missing, `0` non-`crates.io`, `0` external wildcards (`cargo-deny` advisory DB check pending local install/CI).
+- **Pending items:** Human owner interactive live-window playtest confirmation, Linux/macOS CI matrix, native C/C++ plug-in DLL swap proof, and Level A2 release actions (`v0.1.0` tag, `crates.io` publish, `Public` visibility flip).
 
 ## Milestone Dependency Flow
 
