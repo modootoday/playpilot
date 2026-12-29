@@ -8,7 +8,7 @@ use std::process::ExitCode;
 #[cfg(feature = "headless-cook")]
 use pp_base::{EngineError, EngineResult};
 #[cfg(feature = "headless-cook")]
-use souls_sandbox::run_headless_sandbox;
+use souls_sandbox_core::run_headless_sandbox;
 
 #[cfg(feature = "headless-cook")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +87,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
                 i += 1;
                 let shot_name = items.get(i).ok_or_else(|| {
                     EngineError::InvalidArgument(
-                        "--shot requires a preset name (overview, boss, phase2)".into(),
+                        "--shot requires a preset name (overview, boss, phase2, editor)".into(),
                     )
                 })?;
                 match &mut mode {
@@ -104,7 +104,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
             }
             other => {
                 return Err(EngineError::InvalidArgument(format!(
-                    "unsupported argument '{other}' (expected --headless-sim-smoke, --play, --render-screenshot <path> [--shot overview|boss|phase2], or --bench-frames <N> [--shot overview|boss|phase2])"
+                    "unsupported argument '{other}' (expected --headless-sim-smoke, --play, --render-screenshot <path> [--shot overview|boss|phase2|editor], or --bench-frames <N> [--shot overview|boss|phase2|editor])"
                 )));
             }
         }
@@ -126,7 +126,7 @@ fn main() -> ExitCode {
     #[cfg(feature = "native-demo")]
     match mode {
         RunMode::PlayLive => {
-            return match souls_sandbox::game::run_live_demo() {
+            return match souls_sandbox_core::game::run_live_demo() {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("souls-sandbox error: {err}");
@@ -135,14 +135,14 @@ fn main() -> ExitCode {
             };
         }
         RunMode::RenderScreenshot { path, shot } => {
-            let parsed_shot = match souls_sandbox::game::DemoShot::parse(&shot) {
+            let parsed_shot = match souls_sandbox_core::game::DemoShot::parse(&shot) {
                 Ok(s) => s,
                 Err(err) => {
                     eprintln!("souls-sandbox error: {err}");
                     return ExitCode::FAILURE;
                 }
             };
-            return match souls_sandbox::game::render_demo_screenshot(&path, parsed_shot) {
+            return match souls_sandbox_core::game::render_demo_screenshot(&path, parsed_shot) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("souls-sandbox error: {err}");
@@ -151,14 +151,14 @@ fn main() -> ExitCode {
             };
         }
         RunMode::BenchFrames { frames, shot } => {
-            let parsed_shot = match souls_sandbox::game::DemoShot::parse(&shot) {
+            let parsed_shot = match souls_sandbox_core::game::DemoShot::parse(&shot) {
                 Ok(s) => s,
                 Err(err) => {
                     eprintln!("souls-sandbox error: {err}");
                     return ExitCode::FAILURE;
                 }
             };
-            return match souls_sandbox::game::run_bench_frames(frames, parsed_shot) {
+            return match souls_sandbox_core::game::run_bench_frames(frames, parsed_shot) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("souls-sandbox error: {err}");

@@ -17,8 +17,9 @@ use pp_editor::{
     HotReloadKind, HotReloadMonitor, ProfilerHistory, RenderGraphInspector, RenderGraphPassView,
     StudioPanelActions, StudioPanelState,
 };
+use pp_nav::AgentHandle;
 use pp_physics::{
-    BodyHandle, BodyKind, BuiltinPhysicsWorld, ColliderShapeDesc, FIXED_STEP_DT, PhysicsBackend,
+    BodyHandle, BodyKind, CharacterHandle, CharacterMoveDesc, ColliderShapeDesc, FIXED_STEP_DT,
     PhysicsBodyDesc, SweptWeaponQuery,
 };
 use pp_render::{
@@ -140,12 +141,12 @@ impl DemoAudio {
 }
 
 use crate::camera::{LockOnTarget, SoulsCameraRig};
-use crate::combat::{
-    AttackMoveDef, CombatAction, CombatHitOutcome, EquipLoadTier, FighterState, resolve_weapon_arc,
-};
+use crate::combat::{AttackMoveDef, CombatAction, CombatHitOutcome, EquipLoadTier, FighterState};
+use crate::game::systems::{DemoPhysics, SceneEditorState, WeaponKind, WorldNav};
 use crate::game::world_builder::{
-    ARENA_CENTER, ARENA_RADIUS, BOSS_SCALE, FOG_GATE_POS, GRACE_POS, PillarObstacle, SPAWN_POS,
-    causeway_center_x, yaw_facing,
+    ARENA_CENTER, ARENA_RADIUS, BOSS_SCALE, CAPTAIN_SCALE, CAPTAIN_SPAWN_POS, EditablePropTemplate,
+    FLOOR_MESSAGE_POS, FOG_GATE_POS, GOLDEN_CHEST_POS, GRACE_POS, PillarObstacle, SPAWN_POS,
+    StaticBoxCollider, causeway_center_x, yaw_facing,
 };
 
 pub const GRACE_ID: &str = "grace_ashen_gate";
@@ -154,6 +155,7 @@ pub const BOSS_FLAG_ID: &str = "boss_ash_titan_defeated";
 const BOSS_SCRIPT_ID: &str = "scripts/boss_ai.luau";
 const BOSS_LOCK_ID: u64 = 1;
 const SENTINEL_LOCK_BASE: u64 = 100;
+const CAPTAIN_LOCK_ID: u64 = 200;
 
 /// Available atmosphere moods cycled by `F3` or Studio panel.
 pub const MOOD_LIST: [(EnvironmentMood, &str, ColorGradingPreset); 5] = [
@@ -193,6 +195,10 @@ pub struct LiveFrameInput {
     pub roll_pressed: bool,
     pub light_attack_pressed: bool,
     pub heavy_attack_pressed: bool,
+    pub skill_pressed: bool,
+    pub swap_weapon_slot: Option<WeaponKind>,
+    pub undo_pressed: bool,
+    pub redo_pressed: bool,
     pub block_held: bool,
     pub parry_pressed: bool,
     pub heal_pressed: bool,
@@ -206,6 +212,64 @@ pub struct LiveFrameInput {
     pub mouse_dx: f32,
     pub mouse_dy: f32,
     pub lmb_held: bool,
+}
+
+/// Maximum rolling samples retained per live weapon slash ribbon trail.
+pub const WEAPON_TRAIL_CAPACITY: usize = 12;
+
+/// One `(blade_base_world, blade_tip_world)` sample in a rolling weapon slash ribbon.
+#[derive(Debug, Clone, Copy)]
+pub struct WeaponTrailSample {
+    pub base_world: Vec3,
+    pub tip_world: Vec3,
+    pub age: f32,
+}
+
+/// Rolling 12-tick trail of world-space blade segments emitting curved HDR slash ribbons.
+#[derive(Debug, Clone)]
+pub struct WeaponRibbonTrail {
+    pub samples: Vec<WeaponTrailSample>,
+    pub core_color: [f32; 4],
+    pub tail_color: [f32; 4],
+    pub max_age: f32,
+}
+
+impl WeaponRibbonTrail {
+    /// Creates an empty trail with bright leading-edge `core_color` fading to `tail_color`.
+    pub fn new(core_color: [f32; 4], tail_color: [f32; 4], max_age: f32) -> Self {
+        Self {
+            samples: Vec::with_capacity(WEAPON_TRAIL_CAPACITY),
+            core_color,
+            tail_color,
+            max_age: max_age.max(0.05),
+        }
+    }
+
+    /// Removes all stored blade samples.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    /// Appends a fresh `(blade_base_world, blade_tip_world)` sample, capping length at 12.
+    pub fn push(&mut self, base_world: Vec3, tip_world: Vec3) {
+        if self.samples.len() >= WEAPON_TRAIL_CAPACITY {
+            self.samples.remove(0);
+        }
+        self.samples.push(WeaponTrailSample {
+            base_world,
+            tip_world,
+            age: 0.0,
+        });
+    }
+
+    /// Ages stored samples and prunes expired tail segments.
+    pub fn tick(&mut self, dt: f32) {
+        for s in &mut self.samples {
+            s.age += dt;
+        }
+        let max_age = self.max_age;
+        self.samples.retain(|s| s.age < max_age);
+    }
 }
 
 /// Visual slash arc ribbon spawned during melee attacks.
@@ -265,9 +329,13 @@ pub struct ActiveBanner {
     pub duration: f32,
 }
 
-/// Runtime state for one patrolling Hollow Sentinel knight.
+/// Runtime state for one patrolling Hollow Sentinel knight or the Pale Bridge Captain.
 pub struct SentinelState {
     pub lock_id: u64,
+    pub display_name: &'static str,
+    pub is_captain: bool,
+    pub scale: f32,
+    pub runes_reward: u64,
     pub position: Vec3,
     pub spawn_pos: Vec3,
     pub patrol_a: Vec3,
@@ -277,6 +345,9 @@ pub struct SentinelState {
     pub speed: f32,
     pub fighter: FighterState,
     pub body: BodyHandle,
+    pub nav_agent: Option<AgentHandle>,
+    pub nav_repath_timer: f32,
+    pub active_path: Vec<Vec3>,
     pub cape: SpringBoneChain,
     pub pose_kind: CombatAnimPoseKind,
     pub pose_t: f32,
@@ -318,13 +389,19 @@ pub struct BossState {
     pub hp_delayed: f32,
     pub hp_delay_timer: f32,
     pub swing_id: u32,
+    pub weapon_trail: WeaponRibbonTrail,
 }
 
 /// Complete live game simulation orchestrating combat, AI, audio, particles, and persistence.
 pub struct AshenGameState {
     pub terrain: HeightmapTerrain,
     pub obstacles: Vec<PillarObstacle>,
-    pub physics: BuiltinPhysicsWorld,
+    pub parapet_colliders: Vec<StaticBoxCollider>,
+    pub physics: DemoPhysics,
+    pub nav: WorldNav,
+    pub player_character: Option<CharacterHandle>,
+    pub fog_gate_collider: Option<BodyHandle>,
+    pub editor: SceneEditorState,
     pub world_state: WorldStateManager,
     pub save_manager: SaveManager<ActiveSaveStorage>,
     pub luau: LuauRuntime,
@@ -367,6 +444,11 @@ pub struct AshenGameState {
     pub flasks: u32,
     pub max_flasks: u32,
     pub runes: u64,
+    pub equipped_weapon: WeaponKind,
+    pub chest_opened: bool,
+    pub chest_lid_open_t: f32,
+    pub message_read: bool,
+    pub riposte_zoom_timer: f32,
     pub fog_gate_active: bool,
     pub fog_gate_traversed: bool,
 
@@ -383,6 +465,7 @@ pub struct AshenGameState {
     pub particles: Vec<SimParticle>,
     pub slash_arcs: Vec<SlashArcVfx>,
     pub shockwaves: Vec<ShockwaveVfx>,
+    pub player_trail: WeaponRibbonTrail,
     pub debug_sweep_samples: Vec<(Vec3, Vec3)>,
 
     pub banner: Option<ActiveBanner>,
@@ -424,7 +507,36 @@ impl AshenGameState {
         with_audio: bool,
         grass_count: usize,
     ) -> EngineResult<Self> {
-        let mut physics = BuiltinPhysicsWorld::new();
+        Self::new_with_colliders(terrain, obstacles, Vec::new(), with_audio, grass_count)
+    }
+
+    /// Initializes the live game state including bridge parapet colliders registered in `DemoPhysics`.
+    pub fn new_with_colliders(
+        terrain: HeightmapTerrain,
+        obstacles: Vec<PillarObstacle>,
+        parapet_colliders: Vec<StaticBoxCollider>,
+        with_audio: bool,
+        grass_count: usize,
+    ) -> EngineResult<Self> {
+        let mut physics = DemoPhysics::new_for_platform();
+        let _ = physics.add_heightfield(&terrain);
+        for obs in &obstacles {
+            let py = terrain.height_at(obs.x, obs.z);
+            let _ = physics.add_static_cylinder(Vec3::new(obs.x, py, obs.z), obs.radius, 12.0);
+        }
+        for pc in &parapet_colliders {
+            let _ = physics.add_static_box(pc.center, pc.half_extents, pc.yaw);
+        }
+        let fg_y = terrain.height_at(FOG_GATE_POS.x, FOG_GATE_POS.z);
+        let fog_gate_collider = physics
+            .add_static_box(
+                Vec3::new(FOG_GATE_POS.x, fg_y + 5.5, FOG_GATE_POS.z),
+                Vec3::new(4.7, 5.5, 0.35),
+                0.0,
+            )
+            .ok();
+
+        let mut nav = WorldNav::bake_three_zones(&terrain, &obstacles)?;
         let rng = SeededRng::new(0xA54E_6A7E_2026);
 
         let spawn_y = terrain.height_at(SPAWN_POS.x, SPAWN_POS.z);
@@ -434,6 +546,13 @@ impl AshenGameState {
             player_pos.as_dvec3() + DVec3::new(0.0, 0.9, 0.0),
             ColliderShapeDesc::capsule(0.55, 0.36),
         ))?;
+        let player_character = physics
+            .create_character(
+                player_pos.as_dvec3() + DVec3::new(0.0, 0.9, 0.0),
+                0.52,
+                0.38,
+            )
+            .ok();
 
         let boss_spawn = Vec3::new(
             ARENA_CENTER.x,
@@ -446,7 +565,7 @@ impl AshenGameState {
             ColliderShapeDesc::capsule(1.15, 0.78),
         ))?;
 
-        // Two patrolling Hollow Sentinels guarding the causeway.
+        // Two patrolling Hollow Sentinels + Mini-Boss Pale Bridge Captain guarding Zone 2 Golden Seed Chest!
         let s0_z = 14.5_f32;
         let s0_x = causeway_center_x(s0_z);
         let s0_pos = Vec3::new(s0_x, terrain.height_at(s0_x, s0_z), s0_z);
@@ -455,19 +574,37 @@ impl AshenGameState {
             s0_pos.as_dvec3() + DVec3::new(0.0, 0.9, 0.0),
             ColliderShapeDesc::capsule(0.55, 0.42),
         ))?;
+        let s0_agent = nav.add_enemy_agent(s0_pos, 0.46, 1.85, 2.75).ok();
 
-        let s1_z = 5.8_f32;
-        let s1_x = causeway_center_x(s1_z) + 1.2;
+        let s1_z = 7.4_f32;
+        let s1_x = causeway_center_x(s1_z) + 1.0;
         let s1_pos = Vec3::new(s1_x, terrain.height_at(s1_x, s1_z), s1_z);
         let s1_body = physics.create_body(&PhysicsBodyDesc::new(
             BodyKind::Kinematic,
             s1_pos.as_dvec3() + DVec3::new(0.0, 0.9, 0.0),
             ColliderShapeDesc::capsule(0.55, 0.42),
         ))?;
+        let s1_agent = nav.add_enemy_agent(s1_pos, 0.46, 1.85, 2.75).ok();
+
+        let cap_pos = Vec3::new(
+            CAPTAIN_SPAWN_POS.x,
+            terrain.height_at(CAPTAIN_SPAWN_POS.x, CAPTAIN_SPAWN_POS.z),
+            CAPTAIN_SPAWN_POS.z,
+        );
+        let cap_body = physics.create_body(&PhysicsBodyDesc::new(
+            BodyKind::Kinematic,
+            cap_pos.as_dvec3() + DVec3::new(0.0, 1.25, 0.0),
+            ColliderShapeDesc::capsule(0.75, 0.56),
+        ))?;
+        let cap_agent = nav.add_enemy_agent(cap_pos, 0.58, 2.45, 3.05).ok();
 
         let sentinels = vec![
             SentinelState {
                 lock_id: SENTINEL_LOCK_BASE,
+                display_name: "Hollow Sentinel",
+                is_captain: false,
+                scale: 1.02,
+                runes_reward: 450,
                 position: s0_pos,
                 spawn_pos: s0_pos,
                 patrol_a: Vec3::new(s0_x - 2.6, s0_pos.y, s0_z + 1.4),
@@ -477,6 +614,9 @@ impl AshenGameState {
                 speed: 0.0,
                 fighter: FighterState::new(340.0, 90.0, 35.0, 75.0, EquipLoadTier::Heavy),
                 body: s0_body,
+                nav_agent: s0_agent,
+                nav_repath_timer: 0.0,
+                active_path: Vec::new(),
                 cape: make_cape_chain(s0_pos, 4, 0.24)?,
                 pose_kind: CombatAnimPoseKind::Idle,
                 pose_t: 0.0,
@@ -488,6 +628,10 @@ impl AshenGameState {
             },
             SentinelState {
                 lock_id: SENTINEL_LOCK_BASE + 1,
+                display_name: "Hollow Sentinel",
+                is_captain: false,
+                scale: 1.02,
+                runes_reward: 450,
                 position: s1_pos,
                 spawn_pos: s1_pos,
                 patrol_a: Vec3::new(causeway_center_x(s1_z) - 2.8, s1_pos.y, s1_z),
@@ -497,12 +641,42 @@ impl AshenGameState {
                 speed: 0.0,
                 fighter: FighterState::new(380.0, 95.0, 40.0, 80.0, EquipLoadTier::Heavy),
                 body: s1_body,
+                nav_agent: s1_agent,
+                nav_repath_timer: 0.0,
+                active_path: Vec::new(),
                 cape: make_cape_chain(s1_pos, 4, 0.24)?,
                 pose_kind: CombatAnimPoseKind::Idle,
                 pose_t: 0.0,
                 alive: true,
                 death_timer: 0.0,
                 attack_cooldown: 1.4,
+                hit_applied_this_swing: false,
+                flash_timer: 0.0,
+            },
+            SentinelState {
+                lock_id: CAPTAIN_LOCK_ID,
+                display_name: "PALE BRIDGE CAPTAIN",
+                is_captain: true,
+                scale: CAPTAIN_SCALE,
+                runes_reward: 2_000,
+                position: cap_pos,
+                spawn_pos: cap_pos,
+                patrol_a: Vec3::new(cap_pos.x - 1.8, cap_pos.y, cap_pos.z + 1.0),
+                patrol_b: Vec3::new(cap_pos.x + 2.0, cap_pos.y, cap_pos.z - 0.6),
+                patrol_to_b: true,
+                yaw: 0.0,
+                speed: 0.0,
+                fighter: FighterState::new(920.0, 140.0, 62.0, 100.0, EquipLoadTier::Heavy),
+                body: cap_body,
+                nav_agent: cap_agent,
+                nav_repath_timer: 0.0,
+                active_path: Vec::new(),
+                cape: make_cape_chain(cap_pos, 5, 0.28)?,
+                pose_kind: CombatAnimPoseKind::Idle,
+                pose_t: 0.0,
+                alive: true,
+                death_timer: 0.0,
+                attack_cooldown: 1.0,
                 hit_applied_this_swing: false,
                 flash_timer: 0.0,
             },
@@ -591,6 +765,11 @@ impl AshenGameState {
             fog_density: initial_atm.fog_density,
             bloom_intensity: 0.36,
             exposure: 0.0,
+            enable_ssao: true,
+            enable_god_rays: true,
+            enable_normal_maps: true,
+            ssao_strength: 0.72,
+            god_ray_intensity: 0.42,
             mood_index: 0,
             mood_names: MOOD_LIST.iter().map(|(_, n, _)| (*n).to_owned()).collect(),
             master_volume: 0.65,
@@ -603,9 +782,14 @@ impl AshenGameState {
         graph_inspector.update(
             0,
             vec![
-                RenderGraphPassView::new("CSM Shadow Pass (2048x2)", 1, 33_554_432, 33_554_432),
-                RenderGraphPassView::new("HDR Forward PBR + Sky", 2, 14_745_600, 14_745_600),
+                RenderGraphPassView::new("Depth Prepass", 1, 3_686_400, 3_686_400),
+                RenderGraphPassView::new("CSM Shadows (2048x2)", 1, 33_554_432, 33_554_432),
+                RenderGraphPassView::new("Half-Res SSAO + Blur", 2, 1_843_200, 921_600),
+                RenderGraphPassView::new("Sky + Clouds", 1, 7_372_800, 7_372_800),
+                RenderGraphPassView::new("HDR Forward PBR", 2, 14_745_600, 14_745_600),
                 RenderGraphPassView::new("Wind Foliage + Particles", 1, 4_194_304, 2_097_152),
+                RenderGraphPassView::new("Volumetric God-Rays", 1, 1_843_200, 921_600),
+                RenderGraphPassView::new("Weapon Slash Ribbons", 1, 524_288, 524_288),
                 RenderGraphPassView::new("Bloom + ACES Tonemap", 1, 7_372_800, 3_686_400),
                 RenderGraphPassView::new("egui Studio & HUD", 1, 1_048_576, 1_048_576),
             ],
@@ -642,13 +826,23 @@ impl AshenGameState {
             hp_delayed: boss_hp_max,
             hp_delay_timer: 0.0,
             swing_id: 0,
+            weapon_trail: WeaponRibbonTrail::new(
+                [5.5, 4.4, 2.2, 0.96],
+                [2.8, 0.55, 0.14, 0.0],
+                0.28,
+            ),
         };
 
         let player_hp_max = 650.0_f32;
         let mut state = Self {
             terrain,
             obstacles,
+            parapet_colliders,
             physics,
+            nav,
+            player_character,
+            fog_gate_collider,
+            editor: SceneEditorState::new(),
             world_state,
             save_manager: SaveManager::new(ActiveSaveStorage::default()),
             luau,
@@ -694,6 +888,11 @@ impl AshenGameState {
             flasks: 3,
             max_flasks: 3,
             runes: 1_250,
+            equipped_weapon: WeaponKind::LongswordShield,
+            chest_opened: false,
+            chest_lid_open_t: 0.0,
+            message_read: false,
+            riposte_zoom_timer: 0.0,
             fog_gate_active: true,
             fog_gate_traversed: false,
             sentinels,
@@ -707,6 +906,11 @@ impl AshenGameState {
             particles: Vec::with_capacity(512),
             slash_arcs: Vec::with_capacity(16),
             shockwaves: Vec::with_capacity(8),
+            player_trail: WeaponRibbonTrail::new(
+                [5.2, 4.5, 2.6, 0.95],
+                [2.6, 0.72, 0.18, 0.0],
+                0.24,
+            ),
             debug_sweep_samples: Vec::with_capacity(24),
             banner: None,
             prompt_text: None,
@@ -766,19 +970,19 @@ impl AshenGameState {
 
         // Rich atmospheric twilight lighting — warm low key sun, deep moody shadows, controlled bloom!
         let mut atm = AtmosphereParams::from_mood(EnvironmentMood::Twilight);
-        atm.sun_direction = Vec3::new(-0.62, 0.28, -0.73).normalize();
-        atm.sun_color = Vec3::new(1.0, 0.68, 0.36);
-        atm.sun_intensity = 2.65;
-        atm.fog_density = 0.0040;
-        atm.fog_color = Vec3::new(0.18, 0.16, 0.26);
-        atm.ambient_intensity = 0.28;
+        atm.sun_direction = Vec3::new(-0.48, 0.44, -0.76).normalize();
+        atm.sun_color = Vec3::new(1.0, 0.70, 0.40);
+        atm.sun_intensity = 2.85;
+        atm.fog_density = 0.0038;
+        atm.fog_color = Vec3::new(0.20, 0.18, 0.28);
+        atm.ambient_intensity = 0.44;
         self.current_atm = atm;
         self.active_grading = ColorGradingPreset::ErdtreeGold;
         self.bloom_intensity = 0.22;
 
         // High cinematic vista framing Knight left, glowing Site of Grace center-right, arches & twisted Golden World Tree!
-        self.camera_pos = Vec3::new(-3.2, self.player_pos.y + 3.85, 30.8);
-        self.camera_target = Vec3::new(0.6, 6.2, -32.0);
+        self.camera_pos = Vec3::new(-3.0, self.player_pos.y + 3.45, 32.0);
+        self.camera_target = Vec3::new(0.4, 5.2, -32.0);
         self.fov_y_rad = 56.0_f32.to_radians();
         self.sim_time = 3.2;
 
@@ -889,7 +1093,32 @@ impl AshenGameState {
             );
         }
 
-        // Crisp golden telegraph sparks around the boss overhead greatsword.
+        // Crisp golden telegraph sparks & faint sweeping trail around the boss overhead greatsword.
+        self.boss.weapon_trail =
+            WeaponRibbonTrail::new([5.4, 4.1, 1.9, 0.68], [2.4, 0.56, 0.12, 0.0], 0.34);
+        let b_pose = self.eval_boss_pose();
+        let b_root_mat = Mat4::from_scale_rotation_translation(
+            Vec3::splat(BOSS_SCALE),
+            Quat::from_rotation_y(self.boss.yaw),
+            self.boss.position + b_pose.root_offset * BOSS_SCALE,
+        );
+        let weapon_mat = b_root_mat * b_pose.weapon_socket;
+        let blade_base_live = weapon_mat.transform_point3(Vec3::new(0.0, 0.24, 0.0));
+        let blade_tip_live = weapon_mat.transform_point3(Vec3::new(0.0, 2.00, 0.0));
+        let right_dir = Quat::from_rotation_y(self.boss.yaw) * Vec3::X;
+        let fwd_dir = Quat::from_rotation_y(self.boss.yaw) * Vec3::NEG_Z;
+        for i in 0..WEAPON_TRAIL_CAPACITY {
+            let f = i as f32 / (WEAPON_TRAIL_CAPACITY - 1) as f32;
+            let sweep = 1.0 - f;
+            let ang = sweep * 1.45;
+            let radial = right_dir * (ang.sin() * 2.8) - fwd_dir * ((1.0 - ang.cos()) * 1.8)
+                + Vec3::new(0.0, -sweep * 1.65 + (sweep * PI).sin() * 0.45, 0.0);
+            self.boss.weapon_trail.samples.push(WeaponTrailSample {
+                base_world: blade_base_live + radial * 0.42,
+                tip_world: blade_tip_live + radial * 1.15,
+                age: sweep * 0.26,
+            });
+        }
         for i in 0..32 {
             let f = i as f32 / 32.0;
             let a = f * 19.0;
@@ -999,7 +1228,7 @@ impl AshenGameState {
             duration: 0.85,
             emissive: [2.1, 0.88, 0.16],
         });
-        // Layered golden-amber flames licking along the boss's raised greatsword in Phase 2!
+        // Dramatic curved golden-amber weapon slash ribbon sweeping wide across the open arena!
         let b_pose = self.eval_boss_pose();
         let b_root_mat = Mat4::from_scale_rotation_translation(
             Vec3::splat(BOSS_SCALE),
@@ -1007,6 +1236,30 @@ impl AshenGameState {
             self.boss.position + b_pose.root_offset * BOSS_SCALE,
         );
         let weapon_mat = b_root_mat * b_pose.weapon_socket;
+        self.boss.weapon_trail =
+            WeaponRibbonTrail::new([7.2, 5.4, 2.4, 0.98], [3.2, 0.45, 0.12, 0.0], 0.38);
+        let boss_rot = Quat::from_rotation_y(self.boss.yaw);
+        let center_arc = self.boss.position + Vec3::new(0.0, 2.15, 0.0);
+        let blade_tip_live = weapon_mat.transform_point3(Vec3::new(0.0, 2.02, 0.0));
+        let blade_base_live = weapon_mat.transform_point3(Vec3::new(0.0, 0.24, 0.0));
+        for i in 0..WEAPON_TRAIL_CAPACITY {
+            let f = i as f32 / (WEAPON_TRAIL_CAPACITY - 1) as f32;
+            let ang = -2.45 + f * 3.10;
+            let dir_local = Vec3::new(
+                ang.sin() * 1.25,
+                -0.25 + f * 0.72 + (ang * 0.85).cos() * 0.28,
+                -ang.cos() * 0.85,
+            );
+            let dir_w = (boss_rot * dir_local).normalize_or(Vec3::X);
+            let blend_to_tip = f.powf(3.0);
+            let sample_base = (center_arc + dir_w * 2.05).lerp(blade_base_live, blend_to_tip);
+            let sample_tip = (center_arc + dir_w * 5.65).lerp(blade_tip_live, blend_to_tip);
+            self.boss.weapon_trail.samples.push(WeaponTrailSample {
+                base_world: sample_base,
+                tip_world: sample_tip,
+                age: (1.0 - f) * 0.26,
+            });
+        }
         for i in 0..26 {
             let t = i as f32 / 25.0;
             let local = Vec3::new(
@@ -1061,6 +1314,149 @@ impl AshenGameState {
         self.sync_physics_bodies();
     }
 
+    /// Registers editable world props into `SceneEditorState` with real `pp_ecs::EntityId`s.
+    pub fn populate_editor_props(
+        &mut self,
+        templates: &[EditablePropTemplate],
+    ) -> EngineResult<()> {
+        self.editor = SceneEditorState::new();
+        for tpl in templates {
+            let _ = self.editor.register_prop(tpl)?;
+        }
+        self.editor.json_status = format!("Blueprint ready ({} entities)", self.editor.props.len());
+        self.editor.sync_to_studio(&mut self.studio);
+        Ok(())
+    }
+
+    /// Equips one of the 3 swappable weapons (`[1]` / `[2]` / `[3]`), updating
+    /// `EquipLoadTier`, ribbon trail palette, and status banner.
+    pub fn swap_weapon(&mut self, next: WeaponKind) {
+        if self.equipped_weapon == next {
+            return;
+        }
+        self.equipped_weapon = next;
+        self.player_fighter.equip_load = next.equip_load_tier();
+        let (core, tail) = next.ribbon_colors();
+        self.player_trail = WeaponRibbonTrail::new(core, tail, 0.28);
+        self.audio
+            .trigger_sfx(ProceduralSfxKind::ShieldBlock, 0.42, 0.0);
+        self.banner = Some(ActiveBanner {
+            text: next.display_name().to_uppercase(),
+            color_rgba: [0.95, 0.84, 0.50, 1.0],
+            age: 0.0,
+            duration: 1.35,
+        });
+    }
+
+    /// Picks the nearest editable scene prop under normalized viewport UV `[0..1, 0..1]`.
+    pub fn pick_editor_entity(&mut self, screen_uv: [f32; 2], aspect: f32) -> bool {
+        let cam = pp_render::RenderCamera {
+            position: self.camera_pos,
+            target: self.camera_target,
+            up: Vec3::Y,
+            fov_y_rad: self.fov_y_rad,
+            near: 0.2,
+            far: 450.0,
+        };
+        let vp = cam.proj_matrix(aspect) * cam.view_matrix();
+        let inv_vp = vp.inverse();
+        let hit = self.editor.pick_at_screen_uv(screen_uv, inv_vp).is_some();
+        self.editor.sync_to_studio(&mut self.studio);
+        hit
+    }
+
+    /// Enables or removes the real physics collider blocking the Fog Gate doorway.
+    pub fn set_fog_gate_sealed(&mut self, sealed: bool) {
+        self.fog_gate_active = sealed;
+        if sealed {
+            if self.fog_gate_collider.is_none() {
+                let fg_y = self.terrain.height_at(FOG_GATE_POS.x, FOG_GATE_POS.z);
+                self.fog_gate_collider = self
+                    .physics
+                    .add_static_box(
+                        Vec3::new(FOG_GATE_POS.x, fg_y + 5.5, FOG_GATE_POS.z),
+                        Vec3::new(4.7, 5.5, 0.35),
+                        0.0,
+                    )
+                    .ok();
+            }
+        } else if let Some(handle) = self.fog_gate_collider.take() {
+            let _ = self.physics.destroy_body(handle);
+        }
+    }
+
+    /// Configures the `F1` 3D Scene Editor showcase screenshot (`--shot editor`).
+    pub fn setup_editor_shot(&mut self) {
+        self.setup_boss_shot();
+        self.show_controls_hint = false;
+        self.hide_boss_bar_override = true;
+        self.show_debug_wireframes = true;
+        self.studio.show_debug_wireframes = true;
+        self.studio.visible = true;
+        self.studio.picking_enabled = true;
+        self.camera_rig.clear_lock_on();
+        self.prompt_text = None;
+
+        // Seed realistic profiler samples so Studio telemetry looks alive.
+        self.studio.frame_ms = 5.68;
+        for i in 0..48_u64 {
+            let wave = (i as f32 * 0.45).sin() * 0.45;
+            self.profiler.push(FrameStats {
+                frame_index: i + 1,
+                sim_dt_ms: 0.82 + wave * 0.12,
+                render_dt_ms: 4.86 + wave,
+                draw_calls: 122,
+                triangles: 94_000,
+                entity_count: self.editor.props.len() as u32 + 5,
+            });
+        }
+
+        // Frame clearly so the highlighted tall pillar sits open in the viewport left of the docked panel!
+        self.camera_pos = Vec3::new(-9.6, 5.2, -3.5);
+        self.camera_target = Vec3::new(4.5, 3.6, -24.0);
+        self.fov_y_rad = 58.0_f32.to_radians();
+
+        // Populate realistic active NavMesh enemy path preview line for amber F5 wireframe!
+        let player_preview = self.player_pos;
+        for s in &mut self.sentinels {
+            if s.alive {
+                s.active_path = self.nav.find_path(s.position, player_preview);
+                if s.active_path.len() < 2 {
+                    s.active_path = vec![s.position, s.patrol_b];
+                }
+            }
+        }
+
+        // Select tall CathedralPillar_05 (+10.8, -42.7) standing clearly visible in the open viewport!
+        let pick_idx = self
+            .editor
+            .props
+            .iter()
+            .position(|p| p.label == "CathedralPillar_05")
+            .or_else(|| {
+                self.editor
+                    .props
+                    .iter()
+                    .position(|p| p.label.starts_with("CathedralPillar_"))
+            })
+            .or_else(|| (!self.editor.props.is_empty()).then_some(0));
+        if let Some(idx) = pick_idx {
+            self.editor.selected_index = Some(idx);
+            let before = self.editor.props[idx].to_world_transform();
+            let mut after = before;
+            after.scale = Vec3::splat(1.0);
+            self.editor
+                .undo_stack
+                .push(pp_editor::TransformCommand::new(
+                    self.editor.props[idx].entity_id,
+                    before,
+                    after,
+                ));
+        }
+        self.editor.json_status = format!("Blueprint ready ({} entities)", self.editor.props.len());
+        self.editor.sync_to_studio(&mut self.studio);
+    }
+
     /// Evaluates the player humanoid pose for rendering.
     pub fn eval_player_pose(&self) -> HumanoidPose {
         evaluate_humanoid_pose(
@@ -1112,6 +1508,30 @@ impl AshenGameState {
         if let Some(idx) = actions.mood_changed {
             self.set_mood(idx);
         }
+        if actions.undo_transform {
+            self.editor.undo();
+            self.editor.sync_to_studio(&mut self.studio);
+        }
+        if actions.redo_transform {
+            self.editor.redo();
+            self.editor.sync_to_studio(&mut self.studio);
+        }
+        if actions.commit_selected_transform {
+            self.editor.commit_selected_transform(
+                self.studio.selected_position,
+                self.studio.selected_yaw_deg,
+                self.studio.selected_scale,
+            );
+            self.editor.sync_to_studio(&mut self.studio);
+        }
+        if actions.export_scene_json {
+            self.editor.export_blueprint_json();
+            self.editor.sync_to_studio(&mut self.studio);
+        }
+        if actions.import_scene_json {
+            self.editor.import_blueprint_json();
+            self.editor.sync_to_studio(&mut self.studio);
+        }
         self.show_debug_wireframes = self.studio.show_debug_wireframes;
         self.bloom_intensity = self.studio.bloom_intensity;
         self.exposure = self.studio.exposure;
@@ -1155,6 +1575,26 @@ impl AshenGameState {
         }
         if input.load_pressed {
             self.load_game();
+        }
+        if let Some(weapon) = input.swap_weapon_slot {
+            self.swap_weapon(weapon);
+        }
+        if input.undo_pressed {
+            self.editor.undo();
+            self.editor.sync_to_studio(&mut self.studio);
+        }
+        if input.redo_pressed {
+            self.editor.redo();
+            self.editor.sync_to_studio(&mut self.studio);
+        }
+        if self.riposte_zoom_timer > 0.0 {
+            self.riposte_zoom_timer = (self.riposte_zoom_timer - dt).max(0.0);
+            let pulse = (self.riposte_zoom_timer / 0.55).clamp(0.0, 1.0);
+            let target_fov = (52.0 - 9.5 * (pulse * PI).sin().max(0.0)).to_radians();
+            self.fov_y_rad = target_fov;
+        }
+        if self.chest_opened && self.chest_lid_open_t < 1.0 {
+            self.chest_lid_open_t = (self.chest_lid_open_t + dt * 2.2).min(1.0);
         }
 
         // Camera orbit when unlocked and cursor grabbed (or mouse moved).
@@ -1216,7 +1656,7 @@ impl AshenGameState {
         if let Ok(cam_out) = self.camera_rig.update(
             self.player_pos.as_dvec3(),
             &lock_candidates,
-            &self.physics,
+            self.physics.as_backend(),
             dt,
         ) {
             let shake_offset = if self.shake_intensity > 0.001 {
@@ -1322,9 +1762,10 @@ impl AshenGameState {
             });
         }
 
-        // Tick Hollow Sentinels & Boss AI.
+        // Tick Hollow Sentinels (+ Pale Bridge Captain) with NavMesh3D + NavCrowd & Boss AI.
         self.tick_sentinels(dt);
         self.tick_boss(dt);
+        self.nav.update(dt);
 
         // Tick Bloodstain recorder & optional phantom ghost replay.
         let action_label = format!("{:?}", self.player_pose_kind);
@@ -1385,6 +1826,8 @@ impl AshenGameState {
         self.update_context_prompt();
         self.update_status_badges();
         let _ = self.physics.step(dt);
+        // Passive FP regeneration when calm.
+        self.player_fp = (self.player_fp + 2.2 * dt).min(self.player_max_fp);
     }
 
     fn tick_player(&mut self, input: &LiveFrameInput, consume_edge: bool, dt: f32) {
@@ -1442,11 +1885,105 @@ impl AshenGameState {
                 self.player_pose_t = 0.0;
                 self.audio
                     .trigger_sfx(ProceduralSfxKind::ShieldBlock, 0.45, -0.2);
+            } else if input.skill_pressed && self.player_fighter.action == CombatAction::Idle {
+                let fp_cost = self.equipped_weapon.skill_fp_cost();
+                let skill_mv = self.equipped_weapon.skill_move();
+                if self.player_fp >= fp_cost
+                    && self
+                        .player_fighter
+                        .start_attack(skill_mv, CombatAction::HeavyAttack)
+                {
+                    self.player_fp = (self.player_fp - fp_cost).max(0.0);
+                    self.player_hit_applied_this_swing = false;
+                    self.player_sweep.reset_swing();
+                    self.player_pose_kind = match self.equipped_weapon {
+                        WeaponKind::LongswordShield => CombatAnimPoseKind::HeavyCleave,
+                        WeaponKind::ColossalGreatsword => CombatAnimPoseKind::DelayedWindup,
+                        WeaponKind::TwinDaggers => CombatAnimPoseKind::Riposte,
+                    };
+                    self.player_pose_t = 0.0;
+                    let fwd = Quat::from_rotation_y(self.player_yaw) * Vec3::NEG_Z;
+                    match self.equipped_weapon {
+                        WeaponKind::LongswordShield => {
+                            self.audio
+                                .trigger_sfx(ProceduralSfxKind::HeavySwing, 0.78, 0.0);
+                            self.spawn_slash_arc(
+                                self.player_pos,
+                                self.player_yaw,
+                                1.95,
+                                0.12,
+                                [6.8, 4.8, 1.4],
+                            );
+                            self.shockwaves.push(ShockwaveVfx {
+                                center: self.player_pos + fwd * 1.4,
+                                radius: 0.6,
+                                max_radius: 5.5,
+                                age: 0.0,
+                                duration: 0.52,
+                                emissive: [5.4, 3.8, 0.9],
+                            });
+                            self.spawn_burst(
+                                self.player_pos + fwd * 1.2 + Vec3::new(0.0, 1.2, 0.0),
+                                28,
+                                [6.2, 4.4, 1.2, 0.95],
+                                5.5,
+                                0.10,
+                            );
+                        }
+                        WeaponKind::ColossalGreatsword => {
+                            self.audio
+                                .trigger_sfx(ProceduralSfxKind::StaggerBoom, 0.92, 0.0);
+                            self.shake_intensity = 0.30;
+                            self.shake_dir = Vec3::Y;
+                            self.shockwaves.push(ShockwaveVfx {
+                                center: self.player_pos + fwd * 1.5,
+                                radius: 0.8,
+                                max_radius: 7.5,
+                                age: 0.0,
+                                duration: 0.65,
+                                emissive: [6.8, 2.4, 0.4],
+                            });
+                            self.spawn_burst(
+                                self.player_pos + fwd * 1.5 + Vec3::new(0.0, 0.5, 0.0),
+                                42,
+                                [6.8, 2.6, 0.48, 0.96],
+                                7.2,
+                                0.13,
+                            );
+                        }
+                        WeaponKind::TwinDaggers => {
+                            self.player_pos += fwd * 2.1;
+                            self.audio
+                                .trigger_sfx(ProceduralSfxKind::LightSlash, 0.85, 0.0);
+                            self.spawn_slash_arc(
+                                self.player_pos,
+                                self.player_yaw,
+                                1.45,
+                                -0.35,
+                                [6.0, 2.0, 3.2],
+                            );
+                            self.spawn_burst(
+                                self.player_pos + Vec3::new(0.0, 1.15, 0.0),
+                                32,
+                                [6.2, 2.2, 2.8, 0.92],
+                                6.2,
+                                0.09,
+                            );
+                        }
+                    }
+                    self.banner = Some(ActiveBanner {
+                        text: self.equipped_weapon.skill_name().to_uppercase(),
+                        color_rgba: [1.0, 0.86, 0.48, 1.0],
+                        age: 0.0,
+                        duration: 1.1,
+                    });
+                }
             } else if input.heavy_attack_pressed && self.player_fighter.action == CombatAction::Idle
             {
+                let mv = self.equipped_weapon.heavy_move();
                 if self
                     .player_fighter
-                    .start_attack(AttackMoveDef::HEAVY_CLEAVE, CombatAction::HeavyAttack)
+                    .start_attack(mv, CombatAction::HeavyAttack)
                 {
                     self.player_hit_applied_this_swing = false;
                     self.player_sweep.reset_swing();
@@ -1457,12 +1994,20 @@ impl AshenGameState {
                     self.spawn_slash_arc(
                         self.player_pos,
                         self.player_yaw,
-                        1.35,
+                        if self.equipped_weapon == WeaponKind::ColossalGreatsword {
+                            1.75
+                        } else {
+                            1.35
+                        },
                         0.55,
                         [4.8, 2.8, 0.75],
                     );
                 }
             } else if input.light_attack_pressed {
+                // Critical Riposte directly on [LMB] near stance-broken boss or Pale Bridge Captain!
+                if self.try_critical_riposte() {
+                    return;
+                }
                 if self.player_fighter.try_guard_counter() {
                     self.player_hit_applied_this_swing = false;
                     self.player_sweep.reset_swing();
@@ -1480,7 +2025,7 @@ impl AshenGameState {
                 } else if self.player_fighter.action == CombatAction::Idle
                     && self
                         .player_fighter
-                        .start_attack(AttackMoveDef::LIGHT_SLASH, CombatAction::LightAttack)
+                        .start_attack(self.equipped_weapon.light_move(), CombatAction::LightAttack)
                 {
                     self.player_hit_applied_this_swing = false;
                     self.player_sweep.reset_swing();
@@ -1491,7 +2036,13 @@ impl AshenGameState {
                     self.spawn_slash_arc(
                         self.player_pos,
                         self.player_yaw,
-                        1.05,
+                        if self.equipped_weapon == WeaponKind::ColossalGreatsword {
+                            1.50
+                        } else if self.equipped_weapon == WeaponKind::TwinDaggers {
+                            0.85
+                        } else {
+                            1.05
+                        },
                         0.30,
                         [4.2, 3.1, 1.4],
                     );
@@ -1532,6 +2083,18 @@ impl AshenGameState {
                 self.player_pose_t = (self.player_fighter.action_tick as f32
                     / self.player_fighter.action_duration.max(1) as f32)
                     .clamp(0.0, 1.0);
+                // Record live 12-tick weapon ribbon trail during swings using active weapon dimensions!
+                let p_pose = self.eval_player_pose();
+                let (b0, b1) = self.equipped_weapon.blade_segment();
+                let (base_w, tip_w) = compute_weapon_segment_world(
+                    self.player_pos,
+                    self.player_yaw,
+                    1.0,
+                    &p_pose,
+                    b0,
+                    b1,
+                );
+                self.player_trail.push(base_w, tip_w);
                 // Slight forward lunge during active frames.
                 if let Some(mv) = self.player_fighter.active_move
                     && mv.is_active_at(self.player_fighter.action_tick)
@@ -1663,10 +2226,9 @@ impl AshenGameState {
             self.debug_sweep_samples.remove(0);
         }
 
-        // Sweep blade arc via pp_physics::SweptWeaponQuery!
-        let _hits = resolve_weapon_arc(
+        // Sweep blade arc via DemoPhysics (Rapier3D on native, Builtin fallback on web)!
+        let _hits = self.physics.sweep_weapon(
             &mut self.player_sweep,
-            &self.physics,
             base.as_dvec3(),
             prev_tip.as_dvec3(),
             base.as_dvec3(),
@@ -1689,14 +2251,15 @@ impl AshenGameState {
             }
         }
 
-        // Check Hollow Sentinel hits.
-        let mut killed_idx = None;
+        // Check Hollow Sentinel & Pale Bridge Captain hits.
+        let mut killed_info: Option<(usize, u64, bool)> = None;
         let mut sentinel_hit: Option<(Vec3, bool)> = None;
         for (idx, s) in self.sentinels.iter_mut().enumerate() {
             if !s.alive {
                 continue;
             }
-            if self.player_pos.distance(s.position) <= 2.65 {
+            let reach = if s.is_captain { 3.15 } else { 2.65 };
+            if self.player_pos.distance(s.position) <= reach {
                 let outcome =
                     s.fighter
                         .resolve_incoming_hit(&mut self.player_fighter, mv, &mut self.rng);
@@ -1709,12 +2272,15 @@ impl AshenGameState {
                         ..
                     }
                 );
-                sentinel_hit = Some((s.position + Vec3::new(0.0, 1.25, 0.0), stance_broken));
+                sentinel_hit = Some((
+                    s.position + Vec3::new(0.0, 1.25 * s.scale, 0.0),
+                    stance_broken,
+                ));
                 if s.fighter.hp <= 0.0 {
                     s.alive = false;
                     s.pose_kind = CombatAnimPoseKind::Dead;
                     s.pose_t = 0.0;
-                    killed_idx = Some(idx);
+                    killed_info = Some((idx, s.runes_reward, s.is_captain));
                 }
                 break;
             }
@@ -1731,14 +2297,23 @@ impl AshenGameState {
             self.shake_dir = fwd;
             self.spawn_burst(hit_pos, 16, [4.5, 2.2, 0.55, 0.90], 4.2, 0.08);
         }
-        if let Some(_idx) = killed_idx {
-            self.runes = self.runes.saturating_add(450);
+        if let Some((idx, reward, is_captain)) = killed_info {
+            self.runes = self.runes.saturating_add(reward);
+            let lock_id = self.sentinels[idx].lock_id;
             if self
                 .camera_rig
                 .locked_target_id
-                .is_some_and(|id| id == SENTINEL_LOCK_BASE + _idx as u64)
+                .is_some_and(|id| id == lock_id)
             {
                 self.camera_rig.clear_lock_on();
+            }
+            if is_captain {
+                self.banner = Some(ActiveBanner {
+                    text: "CAPTAIN FELLED".into(),
+                    color_rgba: [1.0, 0.84, 0.44, 1.0],
+                    age: 0.0,
+                    duration: 3.0,
+                });
             }
         }
     }
@@ -1771,7 +2346,7 @@ impl AshenGameState {
             self.boss.defeated = true;
             self.boss.pose_kind = CombatAnimPoseKind::Dead;
             self.boss.pose_t = 0.0;
-            self.fog_gate_active = false;
+            self.set_fog_gate_sealed(false);
             self.world_state.clear_boss(BOSS_FLAG_ID);
             self.runes = self.runes.saturating_add(18_000);
             self.camera_rig.clear_lock_on();
@@ -1805,12 +2380,16 @@ impl AshenGameState {
             if !s.alive {
                 s.death_timer += dt;
                 s.pose_t = (s.pose_t + dt * 0.8).min(1.0);
+                s.active_path.clear();
                 continue;
             }
             s.fighter.tick(dt);
             s.attack_cooldown = (s.attack_cooldown - dt).max(0.0);
+            s.nav_repath_timer = (s.nav_repath_timer - dt).max(0.0);
 
             let dist = s.position.distance(self.player_pos);
+            let melee_range = if s.is_captain { 2.95 } else { 2.25 };
+            let aggro_range = if s.is_captain { 13.5 } else { 11.5 };
             if s.fighter.action == CombatAction::StanceBroken {
                 s.speed = 0.0;
                 s.pose_kind = CombatAnimPoseKind::Staggered;
@@ -1823,7 +2402,7 @@ impl AshenGameState {
                     .clamp(0.0, 1.0);
                 if mv.is_active_at(s.fighter.action_tick)
                     && !s.hit_applied_this_swing
-                    && dist <= 2.65
+                    && dist <= melee_range + 0.5
                 {
                     s.hit_applied_this_swing = true;
                     incoming_hit = Some((mv, s.position));
@@ -1831,23 +2410,54 @@ impl AshenGameState {
                 continue;
             }
 
-            if dist < 11.5 && self.player_pos.z > FOG_GATE_POS.z - 1.0 {
-                // Chase player along causeway.
+            if dist < aggro_range && self.player_pos.z > FOG_GATE_POS.z - 1.0 {
+                // Chase player using NavMesh3D::find_path + NavCrowd steering (direct fallback off-mesh).
                 s.yaw = yaw_facing(s.position, self.player_pos);
-                if dist > 2.25 {
-                    let dir = (self.player_pos - s.position).normalize_or(Vec3::Z);
-                    s.position += Vec3::new(dir.x, 0.0, dir.z) * (2.6 * dt);
+                if dist > melee_range {
+                    if s.nav_repath_timer <= 0.0 {
+                        s.nav_repath_timer = 0.25;
+                        if let Some(agent_h) = s.nav_agent
+                            && self.nav.set_goal(agent_h, self.player_pos)
+                        {
+                            s.active_path = self.nav.remaining_path(agent_h);
+                        } else {
+                            s.active_path = self.nav.find_path(s.position, self.player_pos);
+                        }
+                    }
+                    let chase_spd = if s.is_captain { 3.0 } else { 2.6 };
+                    let steer_target = s.active_path.first().copied().unwrap_or(self.player_pos);
+                    let to_wp = Vec3::new(
+                        steer_target.x - s.position.x,
+                        0.0,
+                        steer_target.z - s.position.z,
+                    );
+                    if to_wp.length() < 0.65 && s.active_path.len() > 1 {
+                        s.active_path.remove(0);
+                    }
+                    let dir = if to_wp.length_squared() > 1e-4 {
+                        to_wp.normalize()
+                    } else {
+                        (self.player_pos - s.position).normalize_or(Vec3::Z)
+                    };
+                    s.position += Vec3::new(dir.x, 0.0, dir.z) * (chase_spd * dt);
                     s.position.y = self.terrain.height_at(s.position.x, s.position.z);
-                    s.speed = 2.6;
+                    s.speed = chase_spd;
                     s.pose_kind = CombatAnimPoseKind::Walk;
                     s.pose_t = (s.pose_t + dt * 1.2).rem_euclid(1.0);
                 } else if s.attack_cooldown <= 0.0 {
-                    if s.fighter
-                        .start_attack(AttackMoveDef::LIGHT_SLASH, CombatAction::LightAttack)
-                    {
-                        s.attack_cooldown = 1.95;
+                    let mv = if s.is_captain {
+                        AttackMoveDef::HEAVY_CLEAVE
+                    } else {
+                        AttackMoveDef::LIGHT_SLASH
+                    };
+                    if s.fighter.start_attack(mv, CombatAction::LightAttack) {
+                        s.attack_cooldown = if s.is_captain { 1.75 } else { 1.95 };
                         s.hit_applied_this_swing = false;
-                        s.pose_kind = CombatAnimPoseKind::LightSlash;
+                        s.pose_kind = if s.is_captain {
+                            CombatAnimPoseKind::HeavyCleave
+                        } else {
+                            CombatAnimPoseKind::LightSlash
+                        };
                         s.pose_t = 0.0;
                     }
                 } else {
@@ -1856,18 +2466,35 @@ impl AshenGameState {
                     s.pose_t = (s.pose_t + dt * 0.4).rem_euclid(1.0);
                 }
             } else {
-                // Calm causeway patrol.
+                // Calm causeway patrol via NavMesh3D pathfinding.
                 let target = if s.patrol_to_b {
                     s.patrol_b
                 } else {
                     s.patrol_a
                 };
+                if s.nav_repath_timer <= 0.0 {
+                    s.nav_repath_timer = 0.65;
+                    if let Some(agent_h) = s.nav_agent
+                        && self.nav.set_goal(agent_h, target)
+                    {
+                        s.active_path = self.nav.remaining_path(agent_h);
+                    } else {
+                        s.active_path = self.nav.find_path(s.position, target);
+                    }
+                }
                 let to = target - s.position;
                 let flat = Vec3::new(to.x, 0.0, to.z);
-                if flat.length() < 0.4 {
+                if flat.length() < 0.5 {
                     s.patrol_to_b = !s.patrol_to_b;
+                    s.nav_repath_timer = 0.0;
                 } else {
-                    let dir = flat.normalize();
+                    let wp = s.active_path.first().copied().unwrap_or(target);
+                    let to_wp = Vec3::new(wp.x - s.position.x, 0.0, wp.z - s.position.z);
+                    let dir = if to_wp.length_squared() > 1e-4 {
+                        to_wp.normalize()
+                    } else {
+                        flat.normalize()
+                    };
                     s.position += dir * (1.25 * dt);
                     s.position.y = self.terrain.height_at(s.position.x, s.position.z);
                     s.yaw = yaw_facing(Vec3::ZERO, dir);
@@ -1924,6 +2551,22 @@ impl AshenGameState {
             self.boss.move_elapsed_ticks = self.boss.move_elapsed_ticks.saturating_add(1);
             let total = mv.total_ticks().max(1);
             self.boss.pose_t = (self.boss.move_elapsed_ticks as f32 / total as f32).clamp(0.0, 1.0);
+
+            // Capture boss weapon blade trail during late windup and active swing.
+            if self.boss.move_elapsed_ticks + 4 >= mv.startup_ticks
+                && self.boss.move_elapsed_ticks <= mv.startup_ticks + mv.active_ticks + 6
+            {
+                let b_pose = self.eval_boss_pose();
+                let (base_w, tip_w) = compute_weapon_segment_world(
+                    self.boss.position,
+                    self.boss.yaw,
+                    BOSS_SCALE,
+                    &b_pose,
+                    0.18,
+                    2.00,
+                );
+                self.boss.weapon_trail.push(base_w, tip_w);
+            }
 
             // Subtle tracking during early windup only (fair Souls telegraph!).
             if self.boss.move_elapsed_ticks < mv.startup_ticks / 2 {
@@ -2267,21 +2910,155 @@ impl AshenGameState {
         }
     }
 
-    fn try_interact(&mut self) -> bool {
-        // 1. Riposte stance-broken boss!
+    /// Attempts a 3x-damage Critical Riposte (`[LMB]` or `[E]`) near a stance-broken
+    /// Ashen Warden or Pale Bridge Captain.
+    fn try_critical_riposte(&mut self) -> bool {
+        let base_crit = self.equipped_weapon.light_move().base_damage * 3.0;
+        // 1. Stance-broken Ashen Warden boss.
         if !self.boss.defeated
             && self.boss.fighter.is_stance_broken()
-            && self.player_pos.distance(self.boss.position) <= 4.0
-            && let Some(outcome) = self
-                .player_fighter
-                .perform_riposte(&mut self.boss.fighter, &mut self.rng)
+            && self.player_pos.distance(self.boss.position) <= 4.4
         {
+            self.player_fighter.action = CombatAction::Riposte;
+            self.player_fighter.action_tick = 0;
+            self.player_fighter.action_duration = 28;
             self.player_pose_kind = CombatAnimPoseKind::Riposte;
             self.player_pose_t = 0.0;
-            self.on_enemy_hit_boss(outcome);
+            self.player_yaw = yaw_facing(self.player_pos, self.boss.position);
+            self.boss.fighter.hp = (self.boss.fighter.hp - base_crit).max(0.0);
+            self.boss.fighter.stance = self.boss.fighter.max_stance;
+            self.boss.fighter.action = CombatAction::Idle;
+            self.hitstop_ticks = 6;
+            self.riposte_zoom_timer = 0.55;
+            self.shake_intensity = 0.36;
+            self.shake_dir = (self.boss.position - self.player_pos).normalize_or(Vec3::NEG_Z);
+            self.spawn_burst(
+                self.boss.position + Vec3::new(0.0, 2.1, 0.0),
+                48,
+                [6.8, 5.2, 1.4, 1.0],
+                7.6,
+                0.12,
+            );
+            self.audio
+                .trigger_sfx(ProceduralSfxKind::ParryChime, 1.0, 0.0);
+            self.audio
+                .trigger_sfx(ProceduralSfxKind::StaggerBoom, 0.95, 0.0);
+            self.banner = Some(ActiveBanner {
+                text: "CRITICAL RIPOSTE".into(),
+                color_rgba: [1.0, 0.88, 0.42, 1.0],
+                age: 0.0,
+                duration: 1.8,
+            });
+            self.on_enemy_hit_boss(CombatHitOutcome::Riposte { damage: base_crit });
             return true;
         }
-        // 2. Site of Grace rest.
+        // 2. Stance-broken Pale Bridge Captain mini-boss.
+        let mut cap_riposte: Option<(usize, Vec3, bool, u64)> = None;
+        for (idx, s) in self.sentinels.iter_mut().enumerate() {
+            if s.alive
+                && s.is_captain
+                && s.fighter.is_stance_broken()
+                && self.player_pos.distance(s.position) <= 3.6
+            {
+                s.fighter.hp = (s.fighter.hp - base_crit).max(0.0);
+                s.fighter.stance = s.fighter.max_stance;
+                s.fighter.action = CombatAction::Idle;
+                s.flash_timer = 0.24;
+                let died = s.fighter.hp <= 0.0;
+                if died {
+                    s.alive = false;
+                    s.pose_kind = CombatAnimPoseKind::Dead;
+                    s.pose_t = 0.0;
+                }
+                cap_riposte = Some((idx, s.position, died, s.runes_reward));
+                break;
+            }
+        }
+        if let Some((_idx, pos, died, reward)) = cap_riposte {
+            self.player_fighter.action = CombatAction::Riposte;
+            self.player_fighter.action_tick = 0;
+            self.player_fighter.action_duration = 28;
+            self.player_pose_kind = CombatAnimPoseKind::Riposte;
+            self.player_pose_t = 0.0;
+            self.player_yaw = yaw_facing(self.player_pos, pos);
+            self.hitstop_ticks = 6;
+            self.riposte_zoom_timer = 0.55;
+            self.shake_intensity = 0.32;
+            self.shake_dir = (pos - self.player_pos).normalize_or(Vec3::NEG_Z);
+            self.spawn_burst(
+                pos + Vec3::new(0.0, 1.6, 0.0),
+                44,
+                [6.8, 5.2, 1.4, 1.0],
+                7.2,
+                0.11,
+            );
+            self.audio
+                .trigger_sfx(ProceduralSfxKind::ParryChime, 1.0, 0.0);
+            self.audio
+                .trigger_sfx(ProceduralSfxKind::StaggerBoom, 0.90, 0.0);
+            self.banner = Some(ActiveBanner {
+                text: if died {
+                    "CAPTAIN FELLED".into()
+                } else {
+                    "CRITICAL RIPOSTE".into()
+                },
+                color_rgba: [1.0, 0.88, 0.42, 1.0],
+                age: 0.0,
+                duration: 2.0,
+            });
+            if died {
+                self.runes = self.runes.saturating_add(reward);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn try_interact(&mut self) -> bool {
+        // 1. Riposte stance-broken boss or Pale Bridge Captain!
+        if self.try_critical_riposte() {
+            return true;
+        }
+        // 2. Zone 1 Floor Message Rune!
+        if self.player_pos.distance(FLOOR_MESSAGE_POS) <= 2.6 {
+            self.message_read = true;
+            self.audio
+                .trigger_sfx(ProceduralSfxKind::BeaconHum, 0.50, 0.0);
+            self.banner = Some(ActiveBanner {
+                text: "Try parry, then critical strike — Ahead, Golden Seed".into(),
+                color_rgba: [1.0, 0.90, 0.62, 1.0],
+                age: 0.0,
+                duration: 3.8,
+            });
+            return true;
+        }
+        // 3. Zone 2 Golden Seed Chest!
+        if !self.chest_opened && self.player_pos.distance(GOLDEN_CHEST_POS) <= 3.0 {
+            self.chest_opened = true;
+            self.max_flasks = 5;
+            self.flasks = 5;
+            self.runes = self.runes.saturating_add(3_500);
+            self.audio
+                .trigger_sfx(ProceduralSfxKind::HealChime, 0.95, 0.0);
+            self.banner = Some(ActiveBanner {
+                text: "GOLDEN SEED ACQUIRED".into(),
+                color_rgba: [1.0, 0.88, 0.36, 1.0],
+                age: 0.0,
+                duration: 3.6,
+            });
+            let cy = self
+                .terrain
+                .height_at(GOLDEN_CHEST_POS.x, GOLDEN_CHEST_POS.z);
+            self.spawn_burst(
+                Vec3::new(GOLDEN_CHEST_POS.x, cy + 0.95, GOLDEN_CHEST_POS.z),
+                48,
+                [6.5, 4.8, 1.2, 0.98],
+                5.4,
+                0.11,
+            );
+            return true;
+        }
+        // 4. Site of Grace rest.
         if self.player_pos.distance(GRACE_POS) <= 3.2 {
             let _ = self.world_state.rest_at_grace(GRACE_ID);
             self.player_fighter.restore_at_grace();
@@ -2408,6 +3185,8 @@ impl AshenGameState {
             "player_pos": self.player_pos.to_array(),
             "player_hp": self.player_fighter.hp,
             "flasks": self.flasks,
+            "max_flasks": self.max_flasks,
+            "chest_opened": self.chest_opened,
             "runes": self.runes,
             "boss_hp": self.boss.fighter.hp,
             "boss_phase": self.boss.phase,
@@ -2455,6 +3234,13 @@ impl AshenGameState {
         if let Some(fl) = payload.get("flasks").and_then(|v| v.as_u64()) {
             self.flasks = fl as u32;
         }
+        if let Some(mfl) = payload.get("max_flasks").and_then(|v| v.as_u64()) {
+            self.max_flasks = (mfl as u32).max(3);
+        }
+        if let Some(opened) = payload.get("chest_opened").and_then(|v| v.as_bool()) {
+            self.chest_opened = opened;
+            self.chest_lid_open_t = if opened { 1.0 } else { 0.0 };
+        }
         if let Some(rn) = payload.get("runes").and_then(|v| v.as_u64()) {
             self.runes = rn;
         }
@@ -2486,13 +3272,13 @@ impl AshenGameState {
         self.boss.blade_glow = 0.0;
         self.boss.fighter.restore_at_grace();
         self.boss.hp_delayed = self.boss.fighter.max_hp;
-        self.fog_gate_active = true;
+        self.set_fog_gate_sealed(true);
         self.fog_gate_traversed = false;
         self.phase2_sky_blend = 0.0;
         self.respawn_at_grace();
     }
 
-    fn resolve_movement_bounds(&self, mut pos: Vec3, radius: f32, is_player: bool) -> Vec3 {
+    fn resolve_movement_bounds(&mut self, mut pos: Vec3, radius: f32, is_player: bool) -> Vec3 {
         // Clamp to playable valley bounds.
         pos.x = pos.x.clamp(-36.0, 36.0);
         pos.z = pos
@@ -2508,7 +3294,23 @@ impl AshenGameState {
                 pos.z = ARENA_CENTER.z + clamped.z;
             }
         }
-        // Push out of gothic pillars.
+        // Push out of static pillars using DemoPhysics character controller + circle guard.
+        if is_player && let Some(ch) = self.player_character {
+            let delta = pos - self.player_pos;
+            if delta.length_squared() > 1e-8 && delta.is_finite() {
+                let desc = CharacterMoveDesc {
+                    displacement: [delta.x, 0.0, delta.z],
+                    half_height: 0.52,
+                    radius: 0.38,
+                    max_slope_deg: 50.0,
+                    step_height: 0.45,
+                    dt: FIXED_STEP_DT,
+                };
+                if let Ok(res) = self.physics.move_character(ch, &desc) {
+                    let _ = res;
+                }
+            }
+        }
         for obs in &self.obstacles {
             let dx = pos.x - obs.x;
             let dz = pos.z - obs.z;
@@ -2519,6 +3321,15 @@ impl AshenGameState {
                 pos.x = obs.x + dx / dist * min_d;
                 pos.z = obs.z + dz / dist * min_d;
             }
+        }
+        // Respect sealed Fog Gate box when not yet traversed.
+        if is_player
+            && self.fog_gate_active
+            && !self.fog_gate_traversed
+            && pos.z < FOG_GATE_POS.z + 0.9
+            && pos.x.abs() < 4.8
+        {
+            pos.z = FOG_GATE_POS.z + 0.9;
         }
         pos.y = self.terrain.height_at(pos.x, pos.z);
         pos
@@ -2602,11 +3413,22 @@ impl AshenGameState {
     }
 
     fn update_context_prompt(&mut self) {
-        if !self.boss.defeated
+        let captain_riposte_ready = self.sentinels.iter().any(|s| {
+            s.alive
+                && s.is_captain
+                && s.fighter.is_stance_broken()
+                && self.player_pos.distance(s.position) <= 3.6
+        });
+        if (!self.boss.defeated
             && self.boss.fighter.is_stance_broken()
-            && self.player_pos.distance(self.boss.position) <= 4.0
+            && self.player_pos.distance(self.boss.position) <= 4.4)
+            || captain_riposte_ready
         {
-            self.prompt_text = Some("[E] Critical Riposte".into());
+            self.prompt_text = Some("[LMB] Critical Riposte".into());
+        } else if self.player_pos.distance(FLOOR_MESSAGE_POS) <= 2.6 {
+            self.prompt_text = Some("[E] Read Message".into());
+        } else if !self.chest_opened && self.player_pos.distance(GOLDEN_CHEST_POS) <= 3.0 {
+            self.prompt_text = Some("[E] Open Golden Seed Chest".into());
         } else if self.player_pos.distance(GRACE_POS) <= 3.2 {
             self.prompt_text = Some("[E] Rest at Site of Grace".into());
         } else if self.fog_gate_active
@@ -2627,6 +3449,10 @@ impl AshenGameState {
 
     fn update_status_badges(&mut self) {
         self.pending_status_badges.clear();
+        self.pending_status_badges
+            .push(self.equipped_weapon.short_label().to_owned());
+        self.pending_status_badges
+            .push(format!("PHYS: {}", self.physics.backend_label()));
         if self.player_fighter.is_invulnerable() {
             self.pending_status_badges.push("I-FRAMES".into());
         }
@@ -2840,6 +3666,8 @@ impl AshenGameState {
             sw.radius = sw.max_radius * (1.0 - (1.0 - t) * (1.0 - t));
         }
         self.shockwaves.retain(|s| s.age < s.duration);
+        self.player_trail.tick(dt);
+        self.boss.weapon_trail.tick(dt);
     }
 
     /// Exports current live particles into GPU billboard descriptors.
@@ -2860,6 +3688,26 @@ impl AshenGameState {
             })
             .collect()
     }
+}
+
+fn compute_weapon_segment_world(
+    world_pos: Vec3,
+    yaw: f32,
+    scale: f32,
+    pose: &HumanoidPose,
+    blade_base_y: f32,
+    blade_tip_y: f32,
+) -> (Vec3, Vec3) {
+    let root = Mat4::from_scale_rotation_translation(
+        Vec3::splat(scale),
+        Quat::from_rotation_y(yaw),
+        world_pos + pose.root_offset * scale,
+    );
+    let weapon_mat = root * pose.weapon_socket;
+    (
+        weapon_mat.transform_point3(Vec3::new(0.0, blade_base_y, 0.0)),
+        weapon_mat.transform_point3(Vec3::new(0.0, blade_tip_y, 0.0)),
+    )
 }
 
 fn make_cape_chain(

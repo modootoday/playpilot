@@ -10,7 +10,7 @@ $SampleDir = Split-Path -Parent $WebDir
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $SampleDir)
 $ManifestPath = Join-Path $RepoRoot "Cargo.toml"
 $PkgDir = Join-Path $WebDir "pkg"
-$TargetWasm = Join-Path $RepoRoot "target\wasm32-unknown-unknown\wasm-release\souls_sandbox.wasm"
+$TargetWasm = Join-Path $RepoRoot "target\wasm32-unknown-unknown\wasm-release\souls_sandbox_core.wasm"
 
 $env:RUSTFLAGS = "-C target-feature=+simd128"
 Write-Host "Building souls-sandbox (wasm32-unknown-unknown, profile=wasm-release, SIMD128)..."

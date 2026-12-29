@@ -48,6 +48,8 @@ const STATUS_OK: Color32 = Color32::from_rgb(112, 192, 128);
 const STATUS_ERR: Color32 = Color32::from_rgb(218, 86, 78);
 
 const SCULPT_MODES: &[&str] = &["Raise", "Lower", "Smooth", "Flatten"];
+const STUDIO_PANEL_WIDTH: f32 = 318.0;
+const STUDIO_PANEL_OUTER_WIDTH: f32 = 342.0;
 
 /// Generic per-frame gameplay HUD payload consumed by [`EguiOverlayRenderer`].
 #[derive(Debug, Clone, Default)]
@@ -107,7 +109,7 @@ pub struct GameHudFrame {
 }
 
 /// Mutable state backing the docked PlayPilot Studio inspector panel (`F1`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StudioPanelState {
     /// Whether the docked studio panel is visible.
     pub visible: bool,
@@ -121,10 +123,36 @@ pub struct StudioPanelState {
     pub bloom_intensity: f32,
     /// Camera exposure scalar.
     pub exposure: f32,
+    /// Enables screen-space ambient occlusion.
+    pub enable_ssao: bool,
+    /// Enables screen-space volumetric god-rays.
+    pub enable_god_rays: bool,
+    /// Enables PBR tangent-space and triplanar normal mapping.
+    pub enable_normal_maps: bool,
+    /// SSAO darkening strength multiplier.
+    pub ssao_strength: f32,
+    /// Volumetric god-ray intensity multiplier.
+    pub god_ray_intensity: f32,
     /// Currently selected lighting mood index.
     pub mood_index: usize,
     /// Display names for selectable lighting moods.
     pub mood_names: Vec<String>,
+    /// Whether interactive 3D viewport entity picking is enabled.
+    pub picking_enabled: bool,
+    /// Display label for the currently selected entity, if any.
+    pub selected_entity_label: Option<String>,
+    /// Editable position `[x, y, z]` of the currently selected entity.
+    pub selected_position: [f32; 3],
+    /// Editable yaw angle in degrees (`-180..=180`) of the selected entity.
+    pub selected_yaw_deg: f32,
+    /// Editable uniform scale factor (`0.2..=4.0`) of the selected entity.
+    pub selected_scale: f32,
+    /// Number of undoable transform commands currently available.
+    pub undo_count: usize,
+    /// Number of redoable transform commands currently available.
+    pub redo_count: usize,
+    /// Muted status message reporting the latest scene JSON export/import result.
+    pub scene_json_status: String,
     /// Toggle for wireframe/collision debug overlays (`F5`).
     pub show_debug_wireframes: bool,
     /// Toggle for interactive terrain sculpting mode.
@@ -147,6 +175,44 @@ pub struct StudioPanelState {
     pub draw_count: usize,
 }
 
+impl Default for StudioPanelState {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            sun_elevation_deg: 0.0,
+            sun_azimuth_deg: 0.0,
+            fog_density: 0.0,
+            bloom_intensity: 0.0,
+            exposure: 0.0,
+            enable_ssao: true,
+            enable_god_rays: true,
+            enable_normal_maps: true,
+            ssao_strength: 0.72,
+            god_ray_intensity: 0.42,
+            mood_index: 0,
+            mood_names: Vec::new(),
+            picking_enabled: false,
+            selected_entity_label: None,
+            selected_position: [0.0; 3],
+            selected_yaw_deg: 0.0,
+            selected_scale: 1.0,
+            undo_count: 0,
+            redo_count: 0,
+            scene_json_status: String::new(),
+            show_debug_wireframes: false,
+            sculpt_enabled: false,
+            sculpt_mode_index: 0,
+            master_volume: 0.0,
+            audio_muted: false,
+            script_status: String::new(),
+            render_adapter: String::new(),
+            frame_ms: 0.0,
+            grass_count: 0,
+            draw_count: 0,
+        }
+    }
+}
+
 /// One-shot actions emitted by the PlayPilot Studio panel during rendering.
 #[derive(Debug, Clone, Default)]
 pub struct StudioPanelActions {
@@ -160,6 +226,16 @@ pub struct StudioPanelActions {
     pub reset_encounter: bool,
     /// Requests toggling phase 2 on the active boss encounter for testing.
     pub toggle_boss_phase2: bool,
+    /// Requests undoing the most recent transform command.
+    pub undo_transform: bool,
+    /// Requests redoing the most recently undone transform command.
+    pub redo_transform: bool,
+    /// Requests committing edited transform fields on the selected entity.
+    pub commit_selected_transform: bool,
+    /// Requests exporting the current scene blueprint as JSON.
+    pub export_scene_json: bool,
+    /// Requests importing a scene blueprint from JSON.
+    pub import_scene_json: bool,
     /// Set to `Some(new_index)` when the user selects a different mood preset.
     pub mood_changed: Option<usize>,
 }
@@ -388,7 +464,7 @@ impl EguiOverlayRenderer {
                 ctx.layer_painter(LayerId::new(Order::Background, egui::Id::unique("hud")));
 
             draw_player_hud(&painter, viewport, hud);
-            draw_currency_plate(&painter, viewport, hud);
+            draw_currency_plate(&painter, viewport, hud, studio.visible);
             draw_lock_on_reticle(&painter, viewport, hud);
             draw_boss_bar(&painter, viewport, hud);
             draw_interaction_prompt(&painter, viewport, hud);
@@ -803,7 +879,12 @@ fn format_with_commas(value: u64) -> String {
     out
 }
 
-fn draw_currency_plate(painter: &Painter, viewport: Rect, hud: &GameHudFrame) {
+fn draw_currency_plate(
+    painter: &Painter,
+    viewport: Rect,
+    hud: &GameHudFrame,
+    studio_visible: bool,
+) {
     let value_str = format_with_commas(hud.currency_value);
     let label = if hud.currency_label.is_empty() {
         "CREDITS"
@@ -813,8 +894,16 @@ fn draw_currency_plate(painter: &Painter, viewport: Rect, hud: &GameHudFrame) {
 
     let plate_w = (value_str.len() as f32 * 9.5 + 88.0).clamp(132.0, 220.0);
     let plate_h = 34.0;
+    let right_offset = if studio_visible {
+        STUDIO_PANEL_OUTER_WIDTH + 16.0
+    } else {
+        24.0
+    };
     let rect = Rect::from_min_size(
-        Pos2::new(viewport.right() - plate_w - 24.0, viewport.top() + 22.0),
+        Pos2::new(
+            (viewport.right() - plate_w - right_offset).max(viewport.left() + 12.0),
+            viewport.top() + 22.0,
+        ),
         Vec2::new(plate_w, plate_h),
     );
 
@@ -1181,7 +1270,11 @@ fn draw_controls_hint(painter: &Painter, viewport: Rect, hud: &GameHudFrame, stu
     let line_h = 15.5;
     let box_w = max_w + pad_x * 2.0;
     let box_h = hud.controls_lines.len() as f32 * line_h + pad_y * 2.0;
-    let right_margin = if studio_visible { 342.0 } else { 20.0 };
+    let right_margin = if studio_visible {
+        STUDIO_PANEL_OUTER_WIDTH
+    } else {
+        20.0
+    };
     let rect = Rect::from_min_size(
         Pos2::new(
             (viewport.right() - box_w - right_margin).max(viewport.left() + 12.0),
@@ -1242,7 +1335,8 @@ fn draw_studio_panel(
 
     egui::Panel::right("playpilot_studio_panel")
         .resizable(true)
-        .default_size(318.0)
+        .default_size(STUDIO_PANEL_WIDTH)
+        .size_range(260.0..=380.0)
         .frame(panel_frame)
         .show(ui, |ui| {
             // Header
@@ -1265,6 +1359,8 @@ fn draw_studio_panel(
                     draw_telemetry_section(ui, studio, profiler);
                     draw_gold_rule(ui);
                     draw_render_graph_section(ui, graph_inspector);
+                    draw_gold_rule(ui);
+                    draw_scene_inspector_section(ui, studio, actions);
                     draw_gold_rule(ui);
                     draw_lighting_section(ui, studio, actions);
                     draw_gold_rule(ui);
@@ -1444,18 +1540,183 @@ fn draw_render_graph_section(ui: &mut egui::Ui, inspector: &RenderGraphInspector
 
     if !inspector.passes().is_empty() {
         ui.add_space(2.0);
-        for pass in inspector.passes().iter().take(6) {
-            let kb = pass.aliased_bytes as f64 / 1024.0;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            for pass in inspector.passes() {
+                let kb = pass.aliased_bytes as f64 / 1024.0;
+                ui.label(
+                    RichText::new(format!(
+                        "  • {}  ({}b, {:.0} KB)",
+                        pass.name, pass.barrier_count, kb
+                    ))
+                    .size(10.0)
+                    .color(IVORY_MUTED),
+                );
+            }
+        });
+    }
+}
+
+fn studio_labeled_slider(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: core::ops::RangeInclusive<f32>,
+    suffix: Option<&str>,
+    enabled: bool,
+) -> bool {
+    let mut changed = false;
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(82.0, 18.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(RichText::new(label).size(10.5).color(IVORY_SOFT));
+                },
+            );
+            // Subtract room for the trailing numeric box and item spacing so resizable Panel::right never grows.
+            let remaining = ui.available_width();
+            ui.spacing_mut().slider_width = (remaining - 66.0).clamp(64.0, 220.0);
+            let mut slider = egui::Slider::new(value, range).trailing_fill(true);
+            if let Some(sfx) = suffix {
+                slider = slider.suffix(sfx);
+            }
+            changed = ui.add(slider).changed();
+        });
+    });
+    changed
+}
+
+fn draw_scene_inspector_section(
+    ui: &mut egui::Ui,
+    studio: &mut StudioPanelState,
+    actions: &mut StudioPanelActions,
+) {
+    egui::CollapsingHeader::new(
+        RichText::new("SCENE INSPECTOR")
+            .size(11.0)
+            .strong()
+            .color(GOLD_BRIGHT),
+    )
+    .id_salt("studio_scene_inspector")
+    .default_open(true)
+    .show(ui, |ui| {
+        ui.checkbox(&mut studio.picking_enabled, "Enable 3D Picking");
+        ui.add_space(3.0);
+
+        if let Some(label) = studio.selected_entity_label.as_deref() {
+            Frame::new()
+                .fill(OBSIDIAN_CARD)
+                .stroke(Stroke::new(0.9, GOLD_MID))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(label).size(11.5).strong().color(GOLD_BRIGHT));
+                });
+            ui.add_space(4.0);
+
+            let mut transform_changed = false;
+            ui.columns(3, |cols| {
+                cols[0].horizontal(|ui| {
+                    ui.label(RichText::new("X").size(10.5).color(HP_CRIMSON_GLOW));
+                    transform_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut studio.selected_position[0])
+                                .speed(0.1)
+                                .fixed_decimals(2),
+                        )
+                        .changed();
+                });
+                cols[1].horizontal(|ui| {
+                    ui.label(RichText::new("Y").size(10.5).color(STAMINA_EMERALD_GLOW));
+                    transform_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut studio.selected_position[1])
+                                .speed(0.1)
+                                .fixed_decimals(2),
+                        )
+                        .changed();
+                });
+                cols[2].horizontal(|ui| {
+                    ui.label(RichText::new("Z").size(10.5).color(FP_CERULEAN_GLOW));
+                    transform_changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut studio.selected_position[2])
+                                .speed(0.1)
+                                .fixed_decimals(2),
+                        )
+                        .changed();
+                });
+            });
+
+            transform_changed |= studio_labeled_slider(
+                ui,
+                "Yaw",
+                &mut studio.selected_yaw_deg,
+                -180.0..=180.0,
+                Some("°"),
+                true,
+            );
+            transform_changed |= studio_labeled_slider(
+                ui,
+                "Scale",
+                &mut studio.selected_scale,
+                0.2..=4.0,
+                None,
+                true,
+            );
+
+            if transform_changed {
+                actions.commit_selected_transform = true;
+            }
+        } else {
             ui.label(
-                RichText::new(format!(
-                    "  • {}  ({}b, {:.0} KB)",
-                    pass.name, pass.barrier_count, kb
-                ))
-                .size(10.5)
-                .color(IVORY_MUTED),
+                RichText::new("No entity selected")
+                    .size(10.5)
+                    .color(IVORY_MUTED),
             );
         }
-    }
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    studio.undo_count > 0,
+                    egui::Button::new(format!("Undo ({})", studio.undo_count)),
+                )
+                .clicked()
+            {
+                actions.undo_transform = true;
+            }
+            if ui
+                .add_enabled(
+                    studio.redo_count > 0,
+                    egui::Button::new(format!("Redo ({})", studio.redo_count)),
+                )
+                .clicked()
+            {
+                actions.redo_transform = true;
+            }
+        });
+
+        ui.horizontal(|ui| {
+            if ui.button("Export JSON").clicked() {
+                actions.export_scene_json = true;
+            }
+            if ui.button("Import JSON").clicked() {
+                actions.import_scene_json = true;
+            }
+        });
+
+        if !studio.scene_json_status.is_empty() {
+            ui.label(
+                RichText::new(&studio.scene_json_status)
+                    .size(10.5)
+                    .color(IVORY_MUTED),
+            );
+        }
+    });
 }
 
 fn draw_lighting_section(
@@ -1491,19 +1752,59 @@ fn draw_lighting_section(
         });
     }
 
-    ui.add(
-        egui::Slider::new(&mut studio.sun_elevation_deg, 2.0..=88.0)
-            .text("Sun Elev")
-            .suffix("°"),
+    studio_labeled_slider(
+        ui,
+        "Sun Elev",
+        &mut studio.sun_elevation_deg,
+        2.0..=88.0,
+        Some("°"),
+        true,
     );
-    ui.add(
-        egui::Slider::new(&mut studio.sun_azimuth_deg, -180.0..=180.0)
-            .text("Sun Azim")
-            .suffix("°"),
+    studio_labeled_slider(
+        ui,
+        "Sun Azim",
+        &mut studio.sun_azimuth_deg,
+        -180.0..=180.0,
+        Some("°"),
+        true,
     );
-    ui.add(egui::Slider::new(&mut studio.fog_density, 0.0..=0.05).text("Fog"));
-    ui.add(egui::Slider::new(&mut studio.bloom_intensity, 0.0..=2.0).text("Bloom"));
-    ui.add(egui::Slider::new(&mut studio.exposure, 0.2..=3.0).text("Exposure"));
+    studio_labeled_slider(ui, "Fog", &mut studio.fog_density, 0.0..=0.05, None, true);
+    studio_labeled_slider(
+        ui,
+        "Bloom",
+        &mut studio.bloom_intensity,
+        0.0..=2.0,
+        None,
+        true,
+    );
+    studio_labeled_slider(ui, "Exposure", &mut studio.exposure, 0.2..=3.0, None, true);
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("RENDERING EFFECTS")
+            .size(10.0)
+            .strong()
+            .color(GOLD_BRIGHT),
+    );
+    ui.checkbox(&mut studio.enable_ssao, "SSAO");
+    studio_labeled_slider(
+        ui,
+        "SSAO Strength",
+        &mut studio.ssao_strength,
+        0.0..=1.5,
+        None,
+        studio.enable_ssao,
+    );
+    ui.checkbox(&mut studio.enable_god_rays, "Volumetric God-Rays");
+    studio_labeled_slider(
+        ui,
+        "God-Ray Int.",
+        &mut studio.god_ray_intensity,
+        0.0..=1.5,
+        None,
+        studio.enable_god_rays,
+    );
+    ui.checkbox(&mut studio.enable_normal_maps, "PBR Normal Maps");
 }
 
 fn draw_debug_and_sculpt_section(ui: &mut egui::Ui, studio: &mut StudioPanelState) {
@@ -1537,10 +1838,15 @@ fn draw_debug_and_sculpt_section(ui: &mut egui::Ui, studio: &mut StudioPanelStat
 
 fn draw_audio_section(ui: &mut egui::Ui, studio: &mut StudioPanelState) {
     section_heading(ui, "Audio");
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut studio.audio_muted, "Mute");
-        ui.add(egui::Slider::new(&mut studio.master_volume, 0.0..=1.0).text("Volume"));
-    });
+    ui.checkbox(&mut studio.audio_muted, "Mute");
+    studio_labeled_slider(
+        ui,
+        "Volume",
+        &mut studio.master_volume,
+        0.0..=1.0,
+        None,
+        !studio.audio_muted,
+    );
 }
 
 fn draw_script_section(

@@ -523,12 +523,14 @@ fn run_render_screenshot(output_path: &str) -> EngineResult<()> {
             time_sec: 2.4,
             interactors: [[0.0; 4]; 4],
             interactor_count: 0,
+            ..SceneLightingParams::default()
         },
         draw_items: &draws,
         skinned_draws: &[],
         bone_matrices: &[],
         point_lights: &lights,
         particles: &particles,
+        ribbon_vertices: &[],
         foliage_mesh: Some(grass_id),
         debug_lines: None,
     };

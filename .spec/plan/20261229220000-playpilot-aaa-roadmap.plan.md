@@ -1,9 +1,9 @@
 ---
 id: plan:playpilot/20261229220000
-title: PlayPilot AAA Engine Roadmap (M0-M10)
+title: PlayPilot AAA Engine Roadmap (M0-M14)
 status: active
 created: 2026-12-29T12:55:00Z
-updated: 2026-12-29T16:00:00Z
+updated: 2026-12-29T17:48:00Z
 tags: [roadmap, aaa, milestones, governance, ci, architecture]
 verify: manual
 rel:
@@ -14,7 +14,7 @@ rel:
     - adr:playpilot/20261229213500
 ---
 
-# PlayPilot AAA Engine Roadmap (M0-M10)
+# PlayPilot AAA Engine Roadmap (M0-M14)
 
 Active execution plan for taking **PlayPilot** from its `0.1.0` scaffold (`pp-base`) to a clean-room, native AAA-oriented, open-source (`MIT OR Apache-2.0`) 3D engine release candidate.
 
@@ -30,16 +30,17 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
 6. **Headless CI Verification:** Core simulation, ECS, assets, scripting, physics, navigation, and animation crates build and execute `cargo test` in headless CI without requiring a window, GPU adapter, or audio device.
 7. **Supply-Chain and Governance Hygiene:** `specfold check` (0 errors), `specfold guard` (0 errors, 0 warnings), `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo deny check` (when dependencies are added and tool is installed) all exit 0. Tracked files and commits stay 100% English-only with LF endings.
 
-## Current Status (M0-M9 Merged, M10 Verified Pending PR #12 Merge)
+## Current Status (M0-M10 Merged, M11-M14 Complete Pending `ci / run` on PR #15 / PR #16)
 
-- **Workspace:** 17 members implemented (`14` engine crates + `tools/pp-cook` + `samples/pbr-showcase` + `samples/souls-sandbox`), all enforcing `#![forbid(unsafe_code)]`.
-- **Verified M10 receipt (Windows MSVC `rustc 1.99.0`, `wasm32-unknown-unknown` SIMD128, Chromium WebView WebGPU, branch `agy/feat/m10-webgpu-wasm-target`, see [`.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md`](../evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md)):**
-  - `cargo test --workspace` + `pp-script --no-default-features`: `205 passed, 0 failed, 0 ignored` (59 suites); with opt-in native hardware features (`pp-rhi --features wgpu-backend` +1, `pp-render --features gpu-renderer` +1, `pp-io --features windowed` +5) -> **`212` unique tests passing**.
-  - Optimized `[profile.wasm-release]` SIMD128 bundle (`wasm-bindgen 0.2.130`, zero `.wasm` committed to git): `souls_sandbox_bg.wasm` `6,041,384 bytes` (`5.76 MiB`) raw / `1,847,910 bytes` (`1.76 MiB`) gzip-9; `souls_sandbox.js` `103,799 bytes`.
-  - Live Chromium WebView at `http://127.0.0.1:8088/`: `1280x800` live 3D *PlayPilot: Ashen Gate*, `0` console errors, `0` failed network requests (`GET /`, `/pkg/souls_sandbox.js`, `/pkg/souls_sandbox_bg.wasm` all HTTP `200`).
-  - `cargo clippy -p souls-sandbox --target wasm32-unknown-unknown --lib --no-default-features --features web-demo -- -D warnings` and `cargo clippy --workspace --all-targets -- -D warnings`: both exit `0`.
+- **Workspace:** 17 members implemented (`14` engine crates + `tools/pp-cook` + `samples/pbr-showcase` + `samples/souls-sandbox`), all enforcing `#![forbid(unsafe_code)]` with **0 Windows MSVC warnings** (`[lib] name = "souls_sandbox_core"`).
+- **Phase 3 M14 receipt (Windows MSVC `rustc 1.99.0`, RTX 2070 SUPER / `Vulkan` + `wasm32-unknown-unknown` SIMD128 + Chromium WebView WebGPU, stacked PR #15 / PR #16, see [`.spec/evidence/20261230020000-m14-phase3-aaa-verification/index.evidence.md`](../evidence/20261230020000-m14-phase3-aaa-verification/index.evidence.md)):**
+  - RTX 2070 SUPER `1280x720` `--release` 60-frame benchmark (`--bench-frames 60 --shot boss`): `min_ms=4.96 avg_ms=5.53 p95_ms=6.31 max_ms=6.53 equiv_fps=180.9` (`blades=13829 draws=122 particles=148`).
+  - Optimized `[profile.wasm-release]` SIMD128 bundle (`wasm-bindgen 0.2.130`, zero `.wasm` committed to git): `souls_sandbox_bg.wasm` `6,339,087 bytes` (`6.05 MiB`) raw / `1,940,206 bytes` (`1.85 MiB`) gzip-9; `souls_sandbox.js` `106,286 bytes` raw / `17,332 bytes` gzip-9.
+  - Live Chromium WebView at `http://127.0.0.1:8088/?v=m14fix3`: `1280x800` live 3D *PlayPilot: Ashen Gate* after `textureSampleGrad` Tint uniformity fix + bounded `egui::Panel::right` slider width (`F1` `PLAYPILOT STUDIO` cleanly docked with zero overlap), `0` console errors, `0` failed HTTP requests.
+  - `cargo test --workspace` + `pp-script --no-default-features`: **`228 passed, 0 failed, 0 ignored`** (`224` default + `4` `wasm_vm`); with opt-in hardware/window suites (`wgpu-backend` +1, `gpu-renderer` +3, `windowed` +5) -> **`237` unique tests passing**.
   - `pbr-showcase --headless-smoke`: exit `0` (`leaks=0`); `souls-sandbox --headless-sim-smoke`: exit `0` (`digest=0x8d7bc50f71b5858c`, `leaks=0`).
-  - Recursive SPDX license audit (`--all-features` vs `deny.toml`): `392` packages (`17` ws + `375` ext), `0` disallowed, `0` missing, `0` non-`crates.io`, `0` external wildcards (only new dep: `console_error_panic_hook 0.1.7`).
+  - Recursive SPDX license audit (`--all-features` vs `deny.toml`): `398` packages (`17` ws + `381` ext), `0` disallowed, `0` missing, `0` non-`crates.io`, `0` external wildcards.
+- **Earlier M10 receipt (see [`.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md`](../evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md)):** `205` default + `wasm_vm` (`212` unique) tests, `6,041,384 B` raw / `1,847,910 B` gzip-9 WASM.
 - **Verified M9 receipt (Windows MSVC `rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `wgpu 30.0.1`, PR #11 `44c1e1c`, see [`.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md`](../evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md)):**
   - Offscreen `1280x720` `--release` 60-frame benchmark (`--bench-frames 60 --shot boss`, 3 warmup + 60 timed frames w/ `egui` HUD, `13,829` grass blades): `min_ms=4.94 avg_ms=6.18 p95_ms=7.90 max_ms=10.43 equiv_fps=161.8`.
   - Earlier M6 headless receipt preserved at [`.spec/evidence/20261229231000-m6-engine-verification/index.evidence.md`](../evidence/20261229231000-m6-engine-verification/index.evidence.md).
@@ -215,25 +216,29 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
 
 ## Phase 3 Milestones (M11-M14: AAA Pipeline, Fidelity, Deep Gameplay, 3D Editor & WASM Sync)
 
-### M11 — Real Asset Pipeline (`PPMH`/`PPTX`, glTF 2.0 Cooker, 512x512 PBR Atlas & GPU Skinning) [IN PROGRESS]
+### M11 — Real Asset Pipeline (`PPMH`/`PPTX`, glTF 2.0 Cooker, 512x512 PBR Atlas & GPU Skinning) [DONE — PR #15 awaiting `ci / run`]
 
+- **Evidence:** PR #15 (`8965a93`); summary in [[evidence:playpilot/20261230020000]].
 - **Scope:** `pp-assets` (`mesh_codec`, `tex_codec`, `generate_rgba8_mipmaps`), `tools/pp-cook` (`gltf 1.4.1` `.glb`/`.gltf` & `.png` cooking), `pp-render` (6-layer `512x512` tileable PBR texture arrays, `SkinnedMeshData`, `build_skinned_humanoid_mesh`, `vs_skinned` + bone storage buffer).
-- **Exit Gates:** Round-trip & corruption tests (`proptest`) on `PPMH`/`PPTX`; deterministic `.glb` + `.png` -> `.pppak` cook test; GPU-skinned + textured render test & `pbr-showcase` screenshot; zero SPDX violations.
+- **Exit Gates:** Round-trip & corruption tests on `PPMH`/`PPTX` (`pp-assets` 36/36); deterministic `.glb` + `.png` -> `.pppak` cook test (`pp-cook` 9/9); GPU-skinned + textured render test & `pbr-showcase` screenshot; zero SPDX violations (`398` pkgs).
 
-### M12 — Next-Gen Rendering Fidelity (Triplanar Normal Maps, SSAO, Volumetric God-Rays & Slash Ribbons) [PLANNED]
+### M12 — Next-Gen Rendering Fidelity (Triplanar Normal Maps, SSAO, Volumetric God-Rays & Slash Ribbons) [DONE — PR #16 awaiting `ci / run`]
 
+- **Evidence:** PR #16 (`c86375d`); summary in [[evidence:playpilot/20261230020000]].
 - **Scope:** `pp-render` (world-space triplanar rock strata, depth prepass -> half-res SSAO + bilateral blur, animated twilight clouds + crepuscular god-rays, curved HDR weapon slash ribbons), `pp-editor` (generic toggle/sliders), `samples/souls-sandbox` (GPU-skinned knights/boss, textured world, live slash ribbons).
-- **Exit Gates:** Visual inspection of `m12_{overview,boss,phase2}.png`; RTX 2070 SUPER `1280x720` `--release` 60-frame avg `< 16.6 ms/frame` (`60+ FPS`).
+- **Exit Gates:** Visual inspection of `m12_{overview,boss,phase2}.png`; RTX 2070 SUPER `1280x720` `--release` 60-frame avg `5.63 ms/frame` (`177.7 equiv FPS`).
 
-### M13 — Deep Gameplay, Real `Rapier3D` + `NavMesh3D`, 3-Zone Open World & `F1` 3D Scene Editor [PLANNED]
+### M13 — Deep Gameplay, Real `Rapier3D` + `NavMesh3D`, 3-Zone Open World & `F1` 3D Scene Editor [DONE — PR #16 awaiting `ci / run`]
 
+- **Evidence:** PR #16 (`13b5d76`); summary in [[evidence:playpilot/20261230020000]].
 - **Scope:** `pp-editor` (`screen_to_world_ray`, `ray_aabb_intersect`, inspector transform/undo/redo/blueprint UI), `samples/souls-sandbox` (`RapierPhysicsBackend`, `NavMesh3D`/`NavCrowd` routing, 3-zone world w/ *Pale Bridge Captain* & Golden Seed chest, 3 swappable weapons `[1]/[2]/[3]`, FP skills `[F]`, critical riposte, live `F1` 3D picking & `Ctrl+Z`/`Y` undo/redo, `--shot editor`).
-- **Exit Gates:** Visual inspection of `m13_{overview,boss,phase2,editor}.png`; bit-identical `--headless-sim-smoke`; `60+ FPS` target on RTX 2070 SUPER.
+- **Exit Gates:** Visual inspection of `m13_{overview,boss,phase2,editor}.png`; bit-identical `--headless-sim-smoke`; RTX 2070 SUPER 60-frame avg `5.68 ms/frame` (`176.1 equiv FPS`).
 
-### M14 — C-ABI Plug-In Proof, Zero-Warning MSVC, Full WebGPU/WASM Sync & Evidence Closeout [PLANNED]
+### M14 — C-ABI Plug-In Proof, Zero-Warning MSVC, Full WebGPU/WASM Sync & Evidence Closeout [DONE — PR #16 awaiting `ci / run`]
 
-- **Scope:** Rename lib `souls_sandbox_core` (zero MSVC PDB collision warnings), end-to-end `extern "C"` vtable plug-in tests (`pp-physics`, `pp-nav`), full M11-M13 sync to `wasm32-unknown-unknown` WebGPU + Chromium smoke, final evidence bundle & docs update.
-- **Exit Gates:** 0 Cargo/compiler warnings on Windows MSVC; green native + `wasm32` + SPDX + Specfold gates; live Chromium WebGPU render verified.
+- **Evidence:** [`.spec/evidence/20261230020000-m14-phase3-aaa-verification/index.evidence.md`](../evidence/20261230020000-m14-phase3-aaa-verification/index.evidence.md).
+- **Scope:** Rename lib `souls_sandbox_core` (zero MSVC PDB collision warnings), pure-safe `extern "C"` vtable plug-in conformance tests (`pp-physics`, `pp-nav`), visual/UI/WGSL polish (including `textureSampleGrad` Tint uniformity fix and bounded `egui::Panel::right` slider width), full M11-M13 sync to `wasm32-unknown-unknown` WebGPU + live Chromium check, evidence bundle & docs update.
+- **Exit Gates:** 0 Cargo/compiler warnings on Windows MSVC; RTX 2070 SUPER 60-frame avg `5.53 ms/frame` (`180.9 equiv FPS`); live Chromium WebGPU render (`0` console errors, `0` failed requests, `F1` Studio docked with zero overlap).
 
 ## Milestone Dependency Flow
 

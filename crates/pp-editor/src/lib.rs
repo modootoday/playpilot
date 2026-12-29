@@ -15,7 +15,10 @@ pub mod scene;
 
 #[cfg(feature = "egui-overlay")]
 pub use egui_overlay::{EguiOverlayRenderer, GameHudFrame, StudioPanelActions, StudioPanelState};
-pub use gizmo::{DEFAULT_HISTORY_CAPACITY, GizmoMode, GizmoSnap, TransformCommand, UndoRedoStack};
+pub use gizmo::{
+    DEFAULT_HISTORY_CAPACITY, GizmoMode, GizmoSnap, TransformCommand, UndoRedoStack,
+    ray_aabb_intersect, screen_to_world_ray,
+};
 pub use panels::{
     DEFAULT_HOT_RELOAD_CAPACITY, DEFAULT_PROFILER_CAPACITY, EditorDockLayout, HotReloadKind,
     HotReloadMonitor, HotReloadStatusEntry, ProfilerHistory, RenderGraphInspector,
