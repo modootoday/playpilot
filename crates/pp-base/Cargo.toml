@@ -1,0 +1,11 @@
+[package]
+name = "pp-base"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "PlayPilot foundational math, handles, arena allocators, and diagnostics"
+
+[lints]
+workspace = true

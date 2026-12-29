@@ -1,0 +1,23 @@
+# Rust build artifacts
+/target
+.cargo-target/
+Cargo.lock
+
+# Cooked & cached binary packages
+*.pppak
+*.ppcache
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
+nul
+
+# Local logs & crash dumps
+logs/
+dumps/
+*.dmp
