@@ -612,6 +612,86 @@ impl WgpuRhiBackend {
         }
         Ok(())
     }
+
+    fn record_commands(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        commands: &[RhiCommand],
+    ) -> EngineResult<()> {
+        let mut idx = 0usize;
+        while idx < commands.len() {
+            let cmd = commands
+                .get(idx)
+                .ok_or_else(|| EngineError::Internal("command cursor out of bounds".into()))?;
+            match cmd {
+                RhiCommand::BeginRenderPass(pass_desc) => {
+                    let start = idx + 1;
+                    let mut end = start;
+                    while let Some(inner) = commands.get(end) {
+                        if matches!(inner, RhiCommand::EndPass) {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    let body = commands.get(start..end).ok_or_else(|| {
+                        EngineError::Internal("render pass slice out of bounds".into())
+                    })?;
+                    self.record_render_pass(encoder, pass_desc, body)?;
+                    idx = end + 1;
+                }
+                RhiCommand::BeginComputePass => {
+                    let start = idx + 1;
+                    let mut end = start;
+                    while let Some(inner) = commands.get(end) {
+                        if matches!(inner, RhiCommand::EndPass) {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    let body = commands.get(start..end).ok_or_else(|| {
+                        EngineError::Internal("compute pass slice out of bounds".into())
+                    })?;
+                    self.record_compute_pass(encoder, body)?;
+                    idx = end + 1;
+                }
+                RhiCommand::CopyBufferToBuffer {
+                    src,
+                    src_offset,
+                    dst,
+                    dst_offset,
+                    size_bytes,
+                } => {
+                    if *size_bytes > 0 {
+                        let src_rec = self.buffers.get(*src).ok_or_else(|| {
+                            EngineError::NotFound("copy source buffer handle is invalid".into())
+                        })?;
+                        let dst_rec = self.buffers.get(*dst).ok_or_else(|| {
+                            EngineError::NotFound(
+                                "copy destination buffer handle is invalid".into(),
+                            )
+                        })?;
+                        encoder.copy_buffer_to_buffer(
+                            &src_rec.buffer,
+                            *src_offset,
+                            &dst_rec.buffer,
+                            *dst_offset,
+                            *size_bytes,
+                        );
+                    }
+                    idx += 1;
+                }
+                RhiCommand::Barrier(_) => {
+                    idx += 1;
+                }
+                _ => {
+                    return Err(EngineError::Internal(
+                        "unexpected top-level command after validation".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl RhiDevice for WgpuRhiBackend {
@@ -706,7 +786,20 @@ impl RhiDevice for WgpuRhiBackend {
         if data.is_empty() {
             return Ok(());
         }
+        let align = wgpu::COPY_BUFFER_ALIGNMENT;
+        if !offset_bytes.is_multiple_of(align) || !(data.len() as u64).is_multiple_of(align) {
+            return Err(EngineError::InvalidArgument(format!(
+                "write_buffer offset ({offset_bytes}) and length ({}) must be multiples of {align}",
+                data.len()
+            )));
+        }
+        let guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         self.queue.write_buffer(&record.buffer, offset_bytes, data);
+        if let Some(err) = pollster::block_on(guard.pop()) {
+            return Err(EngineError::InvalidArgument(format!(
+                "wgpu write_buffer validation failed: {err}"
+            )));
+        }
         Ok(())
     }
 
@@ -1100,77 +1193,10 @@ impl RhiDevice for WgpuRhiBackend {
                 label: Some("pp-rhi-commands"),
             });
 
-        let mut idx = 0usize;
-        while idx < commands.len() {
-            let cmd = commands
-                .get(idx)
-                .ok_or_else(|| EngineError::Internal("command cursor out of bounds".into()))?;
-            match cmd {
-                RhiCommand::BeginRenderPass(pass_desc) => {
-                    let start = idx + 1;
-                    let mut end = start;
-                    while let Some(inner) = commands.get(end) {
-                        if matches!(inner, RhiCommand::EndPass) {
-                            break;
-                        }
-                        end += 1;
-                    }
-                    let body = commands.get(start..end).ok_or_else(|| {
-                        EngineError::Internal("render pass slice out of bounds".into())
-                    })?;
-                    self.record_render_pass(&mut encoder, pass_desc, body)?;
-                    idx = end + 1;
-                }
-                RhiCommand::BeginComputePass => {
-                    let start = idx + 1;
-                    let mut end = start;
-                    while let Some(inner) = commands.get(end) {
-                        if matches!(inner, RhiCommand::EndPass) {
-                            break;
-                        }
-                        end += 1;
-                    }
-                    let body = commands.get(start..end).ok_or_else(|| {
-                        EngineError::Internal("compute pass slice out of bounds".into())
-                    })?;
-                    self.record_compute_pass(&mut encoder, body)?;
-                    idx = end + 1;
-                }
-                RhiCommand::CopyBufferToBuffer {
-                    src,
-                    src_offset,
-                    dst,
-                    dst_offset,
-                    size_bytes,
-                } => {
-                    if *size_bytes > 0 {
-                        let src_rec = self.buffers.get(*src).ok_or_else(|| {
-                            EngineError::NotFound("copy source buffer handle is invalid".into())
-                        })?;
-                        let dst_rec = self.buffers.get(*dst).ok_or_else(|| {
-                            EngineError::NotFound(
-                                "copy destination buffer handle is invalid".into(),
-                            )
-                        })?;
-                        encoder.copy_buffer_to_buffer(
-                            &src_rec.buffer,
-                            *src_offset,
-                            &dst_rec.buffer,
-                            *dst_offset,
-                            *size_bytes,
-                        );
-                    }
-                    idx += 1;
-                }
-                RhiCommand::Barrier(_) => {
-                    idx += 1;
-                }
-                _ => {
-                    return Err(EngineError::Internal(
-                        "unexpected top-level command after validation".into(),
-                    ));
-                }
-            }
+        let record_result = self.record_commands(&mut encoder, commands);
+        if let Err(err) = record_result {
+            let _ = pollster::block_on(guard.pop());
+            return Err(err);
         }
 
         let command_buffer = encoder.finish();

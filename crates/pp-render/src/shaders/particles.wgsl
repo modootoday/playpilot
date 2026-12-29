@@ -50,8 +50,8 @@ fn vs_main(in: VsIn) -> VsOut {
     );
     let corner = quad[in.vid];
     let to_cam = normalize(frame.camera_pos_time.xyz - in.pos_size.xyz);
-    let world_up = vec3<f32>(0.0, 1.0, 0.0);
-    let right = normalize(cross(world_up, to_cam));
+    let ref_up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(to_cam.y) > 0.99);
+    let right = normalize(cross(ref_up, to_cam));
     let up = cross(to_cam, right);
 
     let rot = in.params.z;

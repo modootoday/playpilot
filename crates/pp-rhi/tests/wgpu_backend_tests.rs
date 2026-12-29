@@ -66,8 +66,10 @@ fn wgpu_backend_resource_lifecycle_and_memory_accounting() -> EngineResult<()> {
     rhi.submit_commands(&[])?;
     rhi.submit_commands(&[RhiCommand::Barrier(RhiBarrierKind::FullPipeline)])?;
 
-    // Out-of-bounds write returns Err without mutating live counts.
+    // Out-of-bounds and unaligned writes return Err without mutating live counts.
     assert!(rhi.write_buffer(buffer, 240, &[1u8; 32]).is_err());
+    assert!(rhi.write_buffer(buffer, 1, &[1u8; 4]).is_err());
+    assert!(rhi.write_buffer(buffer, 0, &[1u8; 3]).is_err());
 
     // Destroy all resources and verify zero tracked memory and counts.
     rhi.destroy_shader_module(shader)?;

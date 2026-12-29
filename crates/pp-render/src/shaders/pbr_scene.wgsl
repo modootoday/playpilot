@@ -137,7 +137,8 @@ fn eval_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, cam_dist: f32) 
 }
 
 fn eval_brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, albedo: vec3<f32>, rough: f32, metal: f32, f0: vec3<f32>) -> vec3<f32> {
-    let h = normalize(v + l);
+    let h_raw = v + l;
+    let h = select(n, normalize(h_raw), dot(h_raw, h_raw) > 1e-8);
     let ndl = max(dot(n, l), 0.0);
     let ndv = max(dot(n, v), 1e-4);
     let ndh = max(dot(n, h), 0.0);

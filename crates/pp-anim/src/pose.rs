@@ -39,7 +39,7 @@ pub enum CombatAnimPoseKind {
     /// Brief defensive crouch lifting a vessel toward the helm.
     Heal,
     /// Reverent kneeling rest pose with one knee grounded.
-    RestAtGrace,
+    KneelRest,
     /// Collapsed flat on the ground after defeat.
     Dead,
 }
@@ -61,7 +61,7 @@ impl CombatAnimPoseKind {
         Self::DelayedWindup,
         Self::Phase2Roar,
         Self::Heal,
-        Self::RestAtGrace,
+        Self::KneelRest,
         Self::Dead,
     ];
 }
@@ -545,7 +545,7 @@ pub fn evaluate_humanoid_pose(
             r_farm = Vec3::new(lerp(0.75, 1.85, lift), 0.30 * lift, 0.0);
             weapon_local_rot = quat_euler(-0.9, 0.0, 0.3);
         }
-        CombatAnimPoseKind::RestAtGrace => {
+        CombatAnimPoseKind::KneelRest => {
             // Reverent kneeling pose with right knee grounded and left foot planted forward.
             let breath = phase.sin() * 0.012;
             pelvis_pos = Vec3::new(0.0, 0.49 + breath, 0.0);

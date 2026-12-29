@@ -578,9 +578,9 @@ fn humanoid_pose_weapon_arcs_and_dodge_roll_rotation() {
     assert!((r_mid.root_pitch - (-std::f32::consts::PI)).abs() < 0.05);
     assert!((r_end.root_pitch - (-std::f32::consts::TAU)).abs() < 0.05);
 
-    // RestAtGrace kneels lower than Idle; Dead lies near the ground.
+    // KneelRest kneels lower than Idle; Dead lies near the ground.
     let idle = evaluate_humanoid_pose(CombatAnimPoseKind::Idle, 0.0, 0.0, 0.0, [0.0; 2]);
-    let rest = evaluate_humanoid_pose(CombatAnimPoseKind::RestAtGrace, 0.0, 0.0, 0.0, [0.0; 2]);
+    let rest = evaluate_humanoid_pose(CombatAnimPoseKind::KneelRest, 0.0, 0.0, 0.0, [0.0; 2]);
     let dead = evaluate_humanoid_pose(CombatAnimPoseKind::Dead, 1.0, 0.0, 0.0, [0.0; 2]);
     assert!(rest.pelvis.w_axis.y < idle.pelvis.w_axis.y - 0.30);
     assert!(dead.pelvis.w_axis.y < rest.pelvis.w_axis.y - 0.25);

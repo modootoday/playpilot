@@ -2076,16 +2076,16 @@ fn compute_shadow_vp(center: Vec3, sun_dir: Vec3, half_extent: f32) -> Mat4 {
     };
     let light_pos = center + sun_dir * (half_extent * 2.5);
     let view = look_at_rh(light_pos, center, up);
-    // Texel-snap light space center to avoid shadow edge swimming.
+    // Texel-snap the light-space world origin to avoid shadow edge swimming.
     let texel = (half_extent * 2.0) / SHADOW_MAP_SIZE as f32;
-    let c_ls = view.transform_point3(center);
-    let snap_x = (c_ls.x / texel).floor() * texel - c_ls.x;
-    let snap_y = (c_ls.y / texel).floor() * texel - c_ls.y;
+    let origin_ls = view.transform_point3(Vec3::ZERO);
+    let snap_x = (origin_ls.x / texel).floor() * texel - origin_ls.x;
+    let snap_y = (origin_ls.y / texel).floor() * texel - origin_ls.y;
     let proj = orthographic_rh_zo(
-        -half_extent - snap_x,
-        half_extent - snap_x,
-        -half_extent - snap_y,
-        half_extent - snap_y,
+        -half_extent + snap_x,
+        half_extent + snap_x,
+        -half_extent + snap_y,
+        half_extent + snap_y,
         0.5,
         half_extent * 6.0,
     );
