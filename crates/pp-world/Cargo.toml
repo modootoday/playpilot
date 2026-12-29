@@ -1,0 +1,20 @@
+[package]
+name = "pp-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "PlayPilot open-world streaming, floating origin, terrain, foliage, world state, saves, and async traces"
+
+[dependencies]
+pp-base = { path = "../pp-base" }
+pp-assets = { path = "../pp-assets" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
