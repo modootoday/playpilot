@@ -22,6 +22,8 @@ pp-base = { path = "../../crates/pp-base" }
 pp-assets = { path = "../../crates/pp-assets" }
 serde.workspace = true
 serde_json.workspace = true
+gltf.workspace = true
+png.workspace = true
 
 [lints]
 workspace = true
