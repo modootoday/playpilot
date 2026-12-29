@@ -1,0 +1,23 @@
+[package]
+name = "pp-physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Swappable deterministic 3D physics seam, C-ABI descriptors, and optional Rapier3D adapter for PlayPilot"
+
+[features]
+default = []
+rapier-backend = ["dep:rapier3d"]
+
+[dependencies]
+pp-base = { path = "../pp-base" }
+rapier3d = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

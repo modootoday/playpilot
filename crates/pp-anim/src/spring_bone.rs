@@ -1,0 +1,379 @@
+//! Substepped Verlet spring-bone simulation for secondary motion (hair, capes,
+//! tails, props) with stiffness, damping, gravity, wind, bend-angle clamping,
+//! and sphere collider push-out.
+
+use pp_base::{EngineError, EngineResult, Quat, Vec3};
+
+const EPS: f32 = 1e-6;
+const MAX_AUTO_SUBSTEPS: u32 = 32;
+const MAX_DT_SEC: f32 = 0.1;
+
+/// Spherical obstacle collider used to push spring-bone nodes out of bodies.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpringSphereCollider {
+    /// Center of the sphere in world space.
+    pub center: Vec3,
+    /// Sphere radius in meters.
+    pub radius: f32,
+}
+
+impl SpringSphereCollider {
+    /// Creates a validated sphere collider.
+    pub fn new(center: Vec3, radius: f32) -> EngineResult<Self> {
+        if !center.is_finite() {
+            return Err(EngineError::InvalidArgument(
+                "sphere collider center must be finite".to_owned(),
+            ));
+        }
+        if !radius.is_finite() || radius < 0.0 {
+            return Err(EngineError::InvalidArgument(format!(
+                "sphere collider radius must be finite and non-negative, got {radius}"
+            )));
+        }
+        Ok(Self { center, radius })
+    }
+
+    /// Pushes `point` out of this sphere if its distance from `center` is less
+    /// than `self.radius + point_radius`.
+    pub fn resolve(&self, point: Vec3, point_radius: f32) -> Vec3 {
+        if !point.is_finite() {
+            return self.center + Vec3::X * (self.radius + point_radius.max(0.0));
+        }
+        let min_dist = self.radius + point_radius.max(0.0);
+        let delta = point - self.center;
+        let dist_sq = delta.length_squared();
+        if dist_sq >= min_dist * min_dist {
+            return point;
+        }
+        let dir = if dist_sq > EPS * EPS {
+            delta / dist_sq.sqrt()
+        } else {
+            Vec3::Y
+        };
+        self.center + dir * min_dist
+    }
+}
+
+/// Physical parameters governing a [`SpringBoneChain`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpringBoneConfig {
+    /// Restoring stiffness pulling each node back toward its rest direction.
+    pub stiffness: f32,
+    /// Velocity damping factor in `[0.0, 1.0]`.
+    pub damping: f32,
+    /// Constant gravitational acceleration in world space.
+    pub gravity: Vec3,
+    /// External wind acceleration in world space.
+    pub wind: Vec3,
+    /// Maximum bend angle in radians away from each segment's rest direction.
+    pub max_bend_angle_rad: f32,
+    /// Collision radius of each simulated node.
+    pub point_radius: f32,
+    /// Minimum number of Verlet substeps per `update` call.
+    pub substeps: u32,
+}
+
+impl Default for SpringBoneConfig {
+    fn default() -> Self {
+        Self {
+            stiffness: 60.0,
+            damping: 0.12,
+            gravity: Vec3::new(0.0, -9.81, 0.0),
+            wind: Vec3::ZERO,
+            max_bend_angle_rad: std::f32::consts::FRAC_PI_2,
+            point_radius: 0.02,
+            substeps: 4,
+        }
+    }
+}
+
+/// Substepped Verlet spring-bone chain with anchored root and rest-pose memory.
+#[derive(Debug, Clone)]
+pub struct SpringBoneChain {
+    positions: Vec<Vec3>,
+    prev_positions: Vec<Vec3>,
+    lengths: Vec<f32>,
+    local_rest_offsets: Vec<Vec3>,
+    local_rest_dirs: Vec<Vec3>,
+    config: SpringBoneConfig,
+}
+
+impl SpringBoneChain {
+    /// Builds a spring-bone chain from world/local rest-pose node positions.
+    /// Requires at least two finite nodes with strictly positive segment lengths.
+    pub fn new(rest_positions: Vec<Vec3>, config: SpringBoneConfig) -> EngineResult<Self> {
+        if rest_positions.len() < 2 {
+            return Err(EngineError::InvalidArgument(
+                "spring bone chain requires at least 2 positions".to_owned(),
+            ));
+        }
+        if rest_positions.iter().any(|p| !p.is_finite()) {
+            return Err(EngineError::InvalidArgument(
+                "spring bone rest positions must be finite".to_owned(),
+            ));
+        }
+        let origin = rest_positions[0];
+        let mut lengths = Vec::with_capacity(rest_positions.len() - 1);
+        let mut local_rest_dirs = Vec::with_capacity(rest_positions.len() - 1);
+        for window in rest_positions.windows(2) {
+            let delta = window[1] - window[0];
+            let len = delta.length();
+            if len <= EPS {
+                return Err(EngineError::InvalidArgument(
+                    "spring bone segment length must be positive".to_owned(),
+                ));
+            }
+            lengths.push(len);
+            local_rest_dirs.push(delta / len);
+        }
+        let local_rest_offsets = rest_positions.iter().map(|p| *p - origin).collect();
+
+        Ok(Self {
+            prev_positions: rest_positions.clone(),
+            positions: rest_positions,
+            lengths,
+            local_rest_offsets,
+            local_rest_dirs,
+            config,
+        })
+    }
+
+    /// Returns the current simulated world-space node positions.
+    pub fn positions(&self) -> &[Vec3] {
+        &self.positions
+    }
+
+    /// Returns a reference to the chain's physics configuration.
+    pub fn config(&self) -> &SpringBoneConfig {
+        &self.config
+    }
+
+    /// Returns a mutable reference to the chain's physics configuration.
+    pub fn config_mut(&mut self) -> &mut SpringBoneConfig {
+        &mut self.config
+    }
+
+    /// Immediately resets all nodes to the transformed rest pose and zeroes velocity.
+    pub fn reset(&mut self, root_position: Vec3, root_rotation: Quat) {
+        let rot = safe_normalize_quat(root_rotation);
+        let root = if root_position.is_finite() {
+            root_position
+        } else {
+            self.positions[0]
+        };
+        for (idx, offset) in self.local_rest_offsets.iter().enumerate() {
+            let pos = root + rot * *offset;
+            self.positions[idx] = pos;
+            self.prev_positions[idx] = pos;
+        }
+    }
+
+    /// Advances the chain simulation by `dt_sec` using substepped Verlet integration.
+    pub fn update(
+        &mut self,
+        root_position: Vec3,
+        root_rotation: Quat,
+        dt_sec: f32,
+        colliders: &[SpringSphereCollider],
+    ) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 || !root_position.is_finite() {
+            return;
+        }
+
+        let dt = dt_sec.min(MAX_DT_SEC);
+        let rot = safe_normalize_quat(root_rotation);
+        let base_substeps = self.config.substeps.max(1);
+        let needed_for_dt = (dt / 0.008).ceil().clamp(1.0, MAX_AUTO_SUBSTEPS as f32) as u32;
+        let substeps = base_substeps.max(needed_for_dt).min(MAX_AUTO_SUBSTEPS);
+        let sub_dt = dt / substeps as f32;
+        let sub_dt_sq = sub_dt * sub_dt;
+
+        let defaults = SpringBoneConfig::default();
+        let damping = if self.config.damping.is_finite() {
+            self.config.damping.clamp(0.0, 1.0)
+        } else {
+            defaults.damping
+        };
+        let drag = 1.0 - damping;
+        let stiffness = if self.config.stiffness.is_finite() {
+            self.config.stiffness.max(0.0)
+        } else {
+            defaults.stiffness
+        };
+        let ext_acc = safe_vec(self.config.gravity) + safe_vec(self.config.wind);
+        let max_angle = if self.config.max_bend_angle_rad.is_finite() {
+            self.config
+                .max_bend_angle_rad
+                .clamp(0.0, std::f32::consts::PI)
+        } else {
+            defaults.max_bend_angle_rad
+        };
+        let max_cos = max_angle.cos();
+        let point_radius = if self.config.point_radius.is_finite() {
+            self.config.point_radius.max(0.0)
+        } else {
+            defaults.point_radius
+        };
+
+        let rest_world_dirs: Vec<Vec3> = self
+            .local_rest_dirs
+            .iter()
+            .map(|d| (rot * *d).normalize_or(Vec3::NEG_Y))
+            .collect();
+
+        for _ in 0..substeps {
+            // Pin root node to current animated root position.
+            self.positions[0] = root_position;
+            self.prev_positions[0] = root_position;
+
+            for i in 1..self.positions.len() {
+                let parent = self.positions[i - 1];
+                let curr = self.positions[i];
+                let prev = self.prev_positions[i];
+                let seg_len = self.lengths[i - 1];
+                let rest_dir = rest_world_dirs[i - 1];
+
+                let vel = (curr - prev) * drag;
+                let rest_target = parent + rest_dir * seg_len;
+                let spring_acc = (rest_target - curr) * stiffness;
+
+                let raw_next = curr + vel + (spring_acc + ext_acc) * sub_dt_sq;
+                let raw_finite = raw_next.is_finite();
+
+                // Enforce maximum bend angle around the segment rest direction.
+                let mut dir = if raw_finite {
+                    (raw_next - parent).normalize_or(rest_dir)
+                } else {
+                    rest_dir
+                };
+                dir = clamp_direction_cone(dir, rest_dir, max_angle, max_cos);
+                let mut next = parent + dir * seg_len;
+
+                // Push node outside all sphere colliders (collision wins over exact length).
+                for collider in colliders {
+                    next = collider.resolve(next, point_radius);
+                }
+
+                // Shift prev by the rigid constraint correction so clamping and
+                // collisions never inject artificial slingshot velocity.
+                let corrected_prev = if raw_finite {
+                    let candidate = curr + (next - raw_next);
+                    if candidate.is_finite() {
+                        candidate
+                    } else {
+                        next
+                    }
+                } else {
+                    next
+                };
+                self.prev_positions[i] = corrected_prev;
+                self.positions[i] = next;
+            }
+        }
+    }
+}
+
+/// Collection of spring-bone chains sharing a common set of sphere colliders.
+#[derive(Debug, Clone, Default)]
+pub struct SpringBoneManager {
+    chains: Vec<SpringBoneChain>,
+    colliders: Vec<SpringSphereCollider>,
+}
+
+impl SpringBoneManager {
+    /// Creates an empty spring-bone manager.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a spring-bone chain and returns its index.
+    pub fn add_chain(&mut self, chain: SpringBoneChain) -> usize {
+        let index = self.chains.len();
+        self.chains.push(chain);
+        index
+    }
+
+    /// Returns a reference to a registered chain.
+    pub fn get(&self, index: usize) -> Option<&SpringBoneChain> {
+        self.chains.get(index)
+    }
+
+    /// Returns a mutable reference to a registered chain.
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut SpringBoneChain> {
+        self.chains.get_mut(index)
+    }
+
+    /// Returns the number of registered chains.
+    pub fn len(&self) -> usize {
+        self.chains.len()
+    }
+
+    /// Returns `true` if no chains are registered.
+    pub fn is_empty(&self) -> bool {
+        self.chains.is_empty()
+    }
+
+    /// Adds a shared sphere collider.
+    pub fn add_collider(&mut self, collider: SpringSphereCollider) {
+        self.colliders.push(collider);
+    }
+
+    /// Removes all shared sphere colliders.
+    pub fn clear_colliders(&mut self) {
+        self.colliders.clear();
+    }
+
+    /// Returns the shared sphere colliders.
+    pub fn colliders(&self) -> &[SpringSphereCollider] {
+        &self.colliders
+    }
+
+    /// Advances every registered chain against the shared collider set.
+    pub fn update_all(&mut self, root_position: Vec3, root_rotation: Quat, dt_sec: f32) {
+        for chain in &mut self.chains {
+            chain.update(root_position, root_rotation, dt_sec, &self.colliders);
+        }
+    }
+
+    /// Resets every registered chain to its rest pose.
+    pub fn reset_all(&mut self, root_position: Vec3, root_rotation: Quat) {
+        for chain in &mut self.chains {
+            chain.reset(root_position, root_rotation);
+        }
+    }
+}
+
+fn clamp_direction_cone(dir: Vec3, rest_dir: Vec3, max_angle: f32, max_cos: f32) -> Vec3 {
+    let dot = dir.dot(rest_dir).clamp(-1.0, 1.0);
+    if dot >= max_cos {
+        return dir;
+    }
+    if max_angle <= EPS {
+        return rest_dir;
+    }
+    let tangent = dir - rest_dir * dot;
+    let t_dir = if tangent.length_squared() > EPS * EPS {
+        tangent.normalize()
+    } else {
+        let basis = if rest_dir.y.abs() < 0.9 {
+            Vec3::Y
+        } else {
+            Vec3::X
+        };
+        rest_dir.cross(basis).normalize()
+    };
+    rest_dir * max_cos + t_dir * max_angle.sin()
+}
+
+fn safe_normalize_quat(q: Quat) -> Quat {
+    let len_sq = q.length_squared();
+    if len_sq > EPS * EPS && len_sq.is_finite() {
+        q / len_sq.sqrt()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+fn safe_vec(v: Vec3) -> Vec3 {
+    if v.is_finite() { v } else { Vec3::ZERO }
+}
