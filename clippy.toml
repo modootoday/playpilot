@@ -1,0 +1,2 @@
+# Align Clippy MSRV with our Rust toolchain baseline.
+msrv = "1.89"

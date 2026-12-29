@@ -1,0 +1,21 @@
+# Enforce consistent LF line endings across platforms (Windows/Linux/macOS).
+* text=auto eol=lf
+
+# Windows scripts keep CRLF only if authored explicitly
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary assets and cooked packages
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.ktx2 binary
+*.glb binary
+*.pppak binary
+*.fbhf binary
+*.wasm binary
+*.gz binary
+*.zip binary
+*.tar binary
