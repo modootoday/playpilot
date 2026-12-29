@@ -2,6 +2,7 @@
 
 use pp_base::{EngineError, EngineResult, WorldTransform};
 
+use crate::archetype::TypedColumn;
 use crate::entity::EntityId;
 use crate::world::World;
 
@@ -63,12 +64,35 @@ pub fn propagate_transforms(world: &mut World) -> EngineResult<usize> {
     let mut locals: Vec<WorldTransform> = Vec::new();
     let mut parents: Vec<Option<EntityId>> = Vec::new();
     let mut has_global: Vec<bool> = Vec::new();
+    let mut locations: Vec<(usize, usize)> = Vec::new();
 
-    for (entity, local) in world.query::<LocalTransform>() {
-        entities.push(entity);
-        locals.push(local.0);
-        parents.push(world.get::<Parent>(entity).map(|p| p.0));
-        has_global.push(world.has::<GlobalTransform>(entity));
+    for arch in world.archetypes() {
+        let Some(local_col) = arch.column::<LocalTransform>() else {
+            continue;
+        };
+        let arch_entities = arch.entities();
+        let arch_len = arch_entities.len();
+        if arch_len == 0 {
+            continue;
+        }
+        let arch_id = arch.id();
+        let arch_locals = local_col.values();
+        let arch_parents = arch.column::<Parent>().map(TypedColumn::values);
+        let arch_has_global = arch.has_column::<GlobalTransform>();
+
+        entities.reserve(arch_len);
+        locals.reserve(arch_len);
+        parents.reserve(arch_len);
+        has_global.reserve(arch_len);
+        locations.reserve(arch_len);
+
+        for row in 0..arch_len {
+            entities.push(arch_entities[row]);
+            locals.push(arch_locals[row].0);
+            parents.push(arch_parents.map(|ps| ps[row].0));
+            has_global.push(arch_has_global);
+            locations.push((arch_id, row));
+        }
     }
 
     let count = entities.len();
@@ -156,16 +180,28 @@ pub fn propagate_transforms(world: &mut World) -> EngineResult<usize> {
         }
     }
 
-    for node in 0..count {
-        let entity = entities[node];
-        let computed = GlobalTransform(globals[node]);
-        if has_global[node] {
-            if let Some(dst) = world.get_mut::<GlobalTransform>(entity) {
-                *dst = computed;
+    let tick = world.current_tick();
+    let mut missing_global: Vec<(EntityId, WorldTransform)> = Vec::new();
+    {
+        let archetypes = world.archetypes_mut();
+        for node in 0..count {
+            let computed = GlobalTransform(globals[node]);
+            if has_global[node] {
+                let (arch_id, row) = locations[node];
+                if let Some(dst) = archetypes
+                    .get_mut(arch_id)
+                    .and_then(|arch| arch.column_mut::<GlobalTransform>())
+                    .and_then(|col| col.get_mut(row, tick))
+                {
+                    *dst = computed;
+                }
+            } else {
+                missing_global.push((entities[node], computed.0));
             }
-        } else {
-            let _ = world.insert(entity, computed)?;
         }
+    }
+    for (entity, transform) in missing_global {
+        let _ = world.insert(entity, GlobalTransform(transform))?;
     }
 
     Ok(count)

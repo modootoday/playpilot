@@ -9,8 +9,8 @@ pub mod hierarchy;
 pub mod world;
 
 pub use archetype::{
-    Archetype, ArchetypeId, Component, ComponentColumn, ComponentSet, QueryPairMutParts, Tick,
-    TypedColumn,
+    Archetype, ArchetypeId, Component, ComponentColumn, ComponentSet, QueryPairMutParts,
+    QueryTripleMutParts, Tick, TypedColumn,
 };
 pub use entity::{EntityId, EntityMarker, EntityMeta};
 pub use hierarchy::{GlobalTransform, LocalTransform, Parent, propagate_transforms};
