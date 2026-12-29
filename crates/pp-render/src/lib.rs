@@ -28,7 +28,8 @@ pub use csm::{CsmConfig, CsmSplit, OrthoExtents, compute_csm_splits};
 #[cfg(any(feature = "gpu-renderer", feature = "webgpu"))]
 pub use gpu_renderer::{
     FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, ParticleGpu, PointLightGpu,
-    RenderCamera, SceneDrawItem, SceneFrameInput, SceneLightingParams, SkinnedDrawItem,
+    RenderCamera, RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams,
+    SkinnedDrawItem,
 };
 pub use graph::{
     AliasingAssignment, AliasingStats, CompiledBarrier, CompiledGraph, CompiledPass,

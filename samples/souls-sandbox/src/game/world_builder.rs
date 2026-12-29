@@ -5,10 +5,11 @@ use core::f32::consts::{PI, TAU};
 
 use pp_base::{EngineResult, Mat4, Quat, Vec3};
 use pp_render::{
-    FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, MeshData, SceneDrawItem, build_box_mesh,
+    FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, HUMANOID_BONE_COUNT,
+    HumanoidMeshConfig, MaterialAtlasId, MeshData, SceneDrawItem, build_box_mesh,
     build_cylinder_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
-    build_heater_shield_mesh, build_ruin_arch_mesh, build_spectral_tree_mesh, build_sphere_mesh,
-    build_tapered_blade_mesh, build_terrain_mesh,
+    build_heater_shield_mesh, build_ruin_arch_mesh, build_skinned_humanoid_mesh,
+    build_spectral_tree_mesh, build_sphere_mesh, build_tapered_blade_mesh, build_terrain_mesh,
 };
 use pp_world::{FoliageSystem, HeightmapTerrain, ScatterConfig};
 
@@ -177,19 +178,17 @@ pub fn rebuild_terrain_mesh(terrain: &HeightmapTerrain) -> EngineResult<MeshData
     )
 }
 
-/// Articulated mesh handle bundle for one humanoid character archetype.
+/// GPU-skinned armored humanoid mesh handle bundle plus attached equipment.
 #[derive(Debug, Clone, Copy)]
 pub struct CharacterMeshSet {
-    pub pelvis: GpuMeshId,
-    pub torso: GpuMeshId,
-    pub head: GpuMeshId,
-    pub upper_arm: GpuMeshId,
-    pub forearm: GpuMeshId,
-    pub thigh: GpuMeshId,
-    pub shin: GpuMeshId,
+    pub skinned_mesh: GpuSkinnedMeshId,
+    pub bind_pose_inv: [Mat4; HUMANOID_BONE_COUNT],
     pub weapon: GpuMeshId,
     pub shield: Option<GpuMeshId>,
     pub cape_segment: GpuMeshId,
+    pub weapon_material_id: u32,
+    pub shield_material_id: u32,
+    pub cape_material_id: u32,
 }
 
 /// Static prop transform placement record.
@@ -292,28 +291,41 @@ pub fn build_and_upload_world_with_grass(
 
     let h_at = |x: f32, z: f32| terrain.height_at(x, z);
 
+    let mat_stone = MaterialAtlasId::WeatheredStone as u32;
+    let mat_flagstone_bronze = MaterialAtlasId::FlagstoneBronze as u32;
+    let mat_steel = MaterialAtlasId::HammeredSteel as u32;
+
     // Cathedral stone medallion floor at (0, -24).
-    static_draws.push(SceneDrawItem::new(
-        arena_floor,
-        Mat4::from_translation(Vec3::new(ARENA_CENTER.x, 0.03, ARENA_CENTER.z)),
-    ));
+    static_draws.push(
+        SceneDrawItem::new(
+            arena_floor,
+            Mat4::from_translation(Vec3::new(ARENA_CENTER.x, 0.03, ARENA_CENTER.z)),
+        )
+        .with_material(mat_flagstone_bronze),
+    );
 
     // Colossal Golden World Tree towering on the northern cliff!
     let tree_y = h_at(WORLD_TREE_POS.x, WORLD_TREE_POS.z) - 2.2;
-    static_draws.push(SceneDrawItem::new(
-        world_tree,
-        Mat4::from_rotation_translation(
-            Quat::from_rotation_y(0.45),
-            Vec3::new(WORLD_TREE_POS.x, tree_y, WORLD_TREE_POS.z),
-        ),
-    ));
+    static_draws.push(
+        SceneDrawItem::new(
+            world_tree,
+            Mat4::from_rotation_translation(
+                Quat::from_rotation_y(0.45),
+                Vec3::new(WORLD_TREE_POS.x, tree_y, WORLD_TREE_POS.z),
+            ),
+        )
+        .with_material(mat_stone),
+    );
 
     // Site of Grace pedestal near spawn.
     let grace_y = h_at(GRACE_POS.x, GRACE_POS.z);
-    static_draws.push(SceneDrawItem::new(
-        grace_pedestal,
-        Mat4::from_translation(Vec3::new(GRACE_POS.x, grace_y, GRACE_POS.z)),
-    ));
+    static_draws.push(
+        SceneDrawItem::new(
+            grace_pedestal,
+            Mat4::from_translation(Vec3::new(GRACE_POS.x, grace_y, GRACE_POS.z)),
+        )
+        .with_material(mat_flagstone_bronze),
+    );
     let grace_flame_pos = Vec3::new(GRACE_POS.x, grace_y + 0.92, GRACE_POS.z);
 
     // Winding stone causeway paving slabs from spawn overlook to Fog Gate.
@@ -328,14 +340,17 @@ pub fn build_and_upload_world_with_grass(
         let yaw = (x_next - x).atan2(z_next - z) + PI;
         let rot = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch);
         let jitter_scale = 0.92 + ((i * 7) % 5) as f32 * 0.05;
-        static_draws.push(SceneDrawItem::new(
-            slab,
-            Mat4::from_scale_rotation_translation(
-                Vec3::new(jitter_scale, 1.0, 0.95),
-                rot,
-                Vec3::new(x, y - 0.02, z),
-            ),
-        ));
+        static_draws.push(
+            SceneDrawItem::new(
+                slab,
+                Mat4::from_scale_rotation_translation(
+                    Vec3::new(jitter_scale, 1.0, 0.95),
+                    rot,
+                    Vec3::new(x, y - 0.02, z),
+                ),
+            )
+            .with_material(mat_stone),
+        );
     }
 
     // Shattered gothic archways framing the causeway vista straight toward the World Tree!
@@ -351,10 +366,13 @@ pub fn build_and_upload_world_with_grass(
         let rx = ax + half_s * ayaw.cos();
         let rz = az - half_s * ayaw.sin();
         let ay = h_at(lx, lz).min(h_at(rx, rz)).min(h_at(ax, az)) - 1.1;
-        static_draws.push(SceneDrawItem::new(
-            mesh_id,
-            Mat4::from_rotation_translation(Quat::from_rotation_y(ayaw), Vec3::new(ax, ay, az)),
-        ));
+        static_draws.push(
+            SceneDrawItem::new(
+                mesh_id,
+                Mat4::from_rotation_translation(Quat::from_rotation_y(ayaw), Vec3::new(ax, ay, az)),
+            )
+            .with_material(mat_stone),
+        );
         obstacles.push(PillarObstacle {
             x: lx,
             z: lz,
@@ -369,10 +387,13 @@ pub fn build_and_upload_world_with_grass(
 
     // Grand Pale Gate entrance portal archway at (0, -3.0).
     let portal_y = h_at(FOG_GATE_POS.x, FOG_GATE_POS.z) - 0.25;
-    static_draws.push(SceneDrawItem::new(
-        arch_grand,
-        Mat4::from_translation(Vec3::new(FOG_GATE_POS.x, portal_y, FOG_GATE_POS.z)),
-    ));
+    static_draws.push(
+        SceneDrawItem::new(
+            arch_grand,
+            Mat4::from_translation(Vec3::new(FOG_GATE_POS.x, portal_y, FOG_GATE_POS.z)),
+        )
+        .with_material(mat_stone),
+    );
     obstacles.push(PillarObstacle {
         x: -5.75,
         z: FOG_GATE_POS.z,
@@ -399,13 +420,16 @@ pub fn build_and_upload_world_with_grass(
     ];
     for (px, pz, broken) in approach_pillars {
         let py = h_at(px, pz) - 1.95;
-        static_draws.push(SceneDrawItem::new(
-            if broken { pillar_broken } else { pillar_tall },
-            Mat4::from_rotation_translation(
-                Quat::from_rotation_y(px * 0.3 + pz * 0.1),
-                Vec3::new(px, py, pz),
-            ),
-        ));
+        static_draws.push(
+            SceneDrawItem::new(
+                if broken { pillar_broken } else { pillar_tall },
+                Mat4::from_rotation_translation(
+                    Quat::from_rotation_y(px * 0.3 + pz * 0.1),
+                    Vec3::new(px, py, pz),
+                ),
+            )
+            .with_material(mat_stone),
+        );
     }
 
     // Ancient monolith ruins & rocky crags framing the highland horizon.
@@ -419,14 +443,17 @@ pub fn build_and_upload_world_with_grass(
     ];
     for (mx, mz, scale, yaw) in monolith_spots {
         let my = h_at(mx, mz) - 0.4;
-        static_draws.push(SceneDrawItem::new(
-            monolith,
-            Mat4::from_scale_rotation_translation(
-                Vec3::splat(scale),
-                Quat::from_rotation_y(yaw),
-                Vec3::new(mx, my, mz),
-            ),
-        ));
+        static_draws.push(
+            SceneDrawItem::new(
+                monolith,
+                Mat4::from_scale_rotation_translation(
+                    Vec3::splat(scale),
+                    Quat::from_rotation_y(yaw),
+                    Vec3::new(mx, my, mz),
+                ),
+            )
+            .with_material(mat_stone),
+        );
     }
     let rock_spots = [
         (-11.5_f32, 27.5_f32, 1.4_f32, 0.2_f32),
@@ -440,14 +467,17 @@ pub fn build_and_upload_world_with_grass(
     ];
     for (rx, rz, scale, yaw) in rock_spots {
         let ry = h_at(rx, rz) - 0.35 * scale;
-        static_draws.push(SceneDrawItem::new(
-            cliff_rock,
-            Mat4::from_scale_rotation_translation(
-                Vec3::splat(scale),
-                Quat::from_rotation_y(yaw),
-                Vec3::new(rx, ry, rz),
-            ),
-        ));
+        static_draws.push(
+            SceneDrawItem::new(
+                cliff_rock,
+                Mat4::from_scale_rotation_translation(
+                    Vec3::splat(scale),
+                    Quat::from_rotation_y(yaw),
+                    Vec3::new(rx, ry, rz),
+                ),
+            )
+            .with_material(MaterialAtlasId::SlateCliff as u32),
+        );
     }
 
     // Circular Pale Gate Cathedral perimeter columns & towering north apse arch (seated flush!).
@@ -462,14 +492,20 @@ pub fn build_and_upload_world_with_grass(
         }
         let broken = i % 3 == 1 || i == 6;
         let cy = h_at(cx, cz) - 0.85;
-        static_draws.push(SceneDrawItem::new(
-            if broken {
-                pillar_cath_broken
-            } else {
-                pillar_cathedral
-            },
-            Mat4::from_rotation_translation(Quat::from_rotation_y(-angle), Vec3::new(cx, cy, cz)),
-        ));
+        static_draws.push(
+            SceneDrawItem::new(
+                if broken {
+                    pillar_cath_broken
+                } else {
+                    pillar_cathedral
+                },
+                Mat4::from_rotation_translation(
+                    Quat::from_rotation_y(-angle),
+                    Vec3::new(cx, cy, cz),
+                ),
+            )
+            .with_material(mat_stone),
+        );
         obstacles.push(PillarObstacle {
             x: cx,
             z: cz,
@@ -478,27 +514,36 @@ pub fn build_and_upload_world_with_grass(
     }
     // Colossal broken gothic cathedral apse arch directly north of the arena!
     let north_y = h_at(0.0, ARENA_CENTER.z - ring_r + 0.6) - 0.85;
-    static_draws.push(SceneDrawItem::new(
-        arch_cathedral,
-        Mat4::from_translation(Vec3::new(0.0, north_y, ARENA_CENTER.z - ring_r + 0.6)),
-    ));
+    static_draws.push(
+        SceneDrawItem::new(
+            arch_cathedral,
+            Mat4::from_translation(Vec3::new(0.0, north_y, ARENA_CENTER.z - ring_r + 0.6)),
+        )
+        .with_material(mat_stone),
+    );
     // Flanking rib arches east and west of the arena.
     let east_y = h_at(ring_r - 0.8, ARENA_CENTER.z) - 0.85;
-    static_draws.push(SceneDrawItem::new(
-        arch_cathedral,
-        Mat4::from_rotation_translation(
-            Quat::from_rotation_y(PI * 0.5),
-            Vec3::new(ring_r - 0.8, east_y, ARENA_CENTER.z),
-        ),
-    ));
+    static_draws.push(
+        SceneDrawItem::new(
+            arch_cathedral,
+            Mat4::from_rotation_translation(
+                Quat::from_rotation_y(PI * 0.5),
+                Vec3::new(ring_r - 0.8, east_y, ARENA_CENTER.z),
+            ),
+        )
+        .with_material(mat_stone),
+    );
     let west_y = h_at(-ring_r + 0.8, ARENA_CENTER.z) - 0.85;
-    static_draws.push(SceneDrawItem::new(
-        arch_cathedral,
-        Mat4::from_rotation_translation(
-            Quat::from_rotation_y(PI * 0.5),
-            Vec3::new(-ring_r + 0.8, west_y, ARENA_CENTER.z),
-        ),
-    ));
+    static_draws.push(
+        SceneDrawItem::new(
+            arch_cathedral,
+            Mat4::from_rotation_translation(
+                Quat::from_rotation_y(PI * 0.5),
+                Vec3::new(-ring_r + 0.8, west_y, ARENA_CENTER.z),
+            ),
+        )
+        .with_material(mat_stone),
+    );
 
     // Fire braziers lining the spawn overlook, causeway, and 4 inside the boss arena!
     let brazier_spots = [
@@ -518,10 +563,10 @@ pub fn build_and_upload_world_with_grass(
     ];
     for (idx, (bx, bz, radius, intensity)) in brazier_spots.into_iter().enumerate() {
         let by = h_at(bx, bz);
-        static_draws.push(SceneDrawItem::new(
-            brazier_stand,
-            Mat4::from_translation(Vec3::new(bx, by, bz)),
-        ));
+        static_draws.push(
+            SceneDrawItem::new(brazier_stand, Mat4::from_translation(Vec3::new(bx, by, bz)))
+                .with_material(mat_steel),
+        );
         static_draws.push(SceneDrawItem::new(
             brazier_ember,
             Mat4::from_translation(Vec3::new(bx, by + 1.48, bz)),
@@ -618,593 +663,140 @@ pub fn build_and_upload_world_with_grass(
 }
 
 fn upload_player_knight_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<CharacterMeshSet> {
-    let steel = [0.64, 0.67, 0.72, 1.0];
-    let dark_steel = [0.28, 0.30, 0.34, 1.0];
-    let gold = [0.88, 0.68, 0.28, 1.0];
-    let crimson = [0.46, 0.09, 0.09, 1.0];
-    let leather = [0.16, 0.10, 0.07, 1.0];
+    let steel = [0.28, 0.30, 0.35, 1.0];
+    let gold = [0.76, 0.54, 0.18, 1.0];
+    let crimson = [0.22, 0.035, 0.042, 1.0];
 
-    let mut pelvis = build_box_mesh(
-        Vec3::new(0.16, 0.09, 0.12),
-        dark_steel,
-        0.45,
-        0.80,
-        [0.0; 3],
-    );
-    let waist_trim = build_box_mesh(Vec3::new(0.175, 0.028, 0.135), gold, 0.28, 0.92, [0.0; 3]);
-    pelvis.append_transformed(
-        &waist_trim,
-        Mat4::from_translation(Vec3::new(0.0, 0.05, 0.0)),
-        None,
-        None,
-    );
-    let tasset = build_box_mesh(Vec3::new(0.15, 0.13, 0.03), crimson, 0.72, 0.08, [0.0; 3]);
-    pelvis.append_transformed(
-        &tasset,
-        Mat4::from_translation(Vec3::new(0.0, -0.09, -0.11)),
-        None,
-        None,
-    );
+    let skinned_data = build_skinned_humanoid_mesh(HumanoidMeshConfig {
+        scale: 1.0,
+        primary_color: steel,
+        trim_color: gold,
+        cloth_color: crimson,
+        visor_emissive: [0.65, 0.48, 0.18],
+        horned_crown: false,
+        heavy_armor: false,
+    });
+    let skinned_mesh = renderer.upload_skinned_mesh(&skinned_data)?;
 
-    let mut torso = build_box_mesh(Vec3::new(0.205, 0.23, 0.145), steel, 0.30, 0.92, [0.0; 3]);
-    let cuirass_ridge = build_box_mesh(Vec3::new(0.11, 0.20, 0.032), steel, 0.26, 0.94, [0.0; 3]);
-    torso.append_transformed(
-        &cuirass_ridge,
-        Mat4::from_translation(Vec3::new(0.0, 0.02, -0.145)),
-        None,
-        None,
-    );
-    let back_plate = build_box_mesh(
-        Vec3::new(0.170, 0.20, 0.018),
-        dark_steel,
-        0.34,
-        0.88,
-        [0.0; 3],
-    );
-    torso.append_transformed(
-        &back_plate,
-        Mat4::from_translation(Vec3::new(0.0, 0.02, 0.128)),
-        None,
-        None,
-    );
-    let chest_trim = build_box_mesh(Vec3::new(0.215, 0.036, 0.155), gold, 0.24, 0.95, [0.0; 3]);
-    torso.append_transformed(
-        &chest_trim,
-        Mat4::from_translation(Vec3::new(0.0, 0.18, 0.0)),
-        None,
-        None,
-    );
-    let collar = build_cylinder_mesh(0.125, 0.15, 0.09, 10, dark_steel, [0.36, 0.88], [0.0; 3]);
-    torso.append_transformed(
-        &collar,
-        Mat4::from_translation(Vec3::new(0.0, 0.26, 0.0)),
-        None,
-        None,
-    );
-    // Grounded layered pauldrons tucked snugly onto the shoulders.
-    let pauldron = build_sphere_mesh(0.135, 8, 12, steel, 0.26, 0.94, [0.0; 3]);
-    let pauldron_rim = build_cylinder_mesh(0.14, 0.12, 0.04, 10, gold, [0.22, 0.96], [0.0; 3]);
-    for side in [-1.0_f32, 1.0_f32] {
-        torso.append_transformed(
-            &pauldron,
-            Mat4::from_scale_rotation_translation(
-                Vec3::new(1.18, 0.84, 1.06),
-                Quat::from_rotation_z(-side * 0.22),
-                Vec3::new(side * 0.21, 0.20, 0.0),
-            ),
-            None,
-            None,
-        );
-        torso.append_transformed(
-            &pauldron_rim,
-            Mat4::from_rotation_translation(
-                Quat::from_rotation_z(-side * 0.35),
-                Vec3::new(side * 0.23, 0.14, 0.0),
-            ),
-            None,
-            None,
-        );
-    }
-    // Center torso box so proximal origin sits at waist.
-    let mut torso_shifted = MeshData::new();
-    torso_shifted.append_transformed(
-        &torso,
-        Mat4::from_translation(Vec3::new(0.0, 0.22, 0.0)),
-        None,
-        None,
-    );
-
-    // Visored knight greathelm with golden crest.
-    let mut head = build_cylinder_mesh(0.115, 0.105, 0.24, 12, steel, [0.24, 0.95], [0.0; 3]);
-    let dome = build_sphere_mesh(0.108, 7, 12, steel, 0.24, 0.95, [0.0; 3]);
-    head.append_transformed(
-        &dome,
-        Mat4::from_translation(Vec3::new(0.0, 0.10, 0.0)),
-        None,
-        None,
-    );
-    let visor = build_box_mesh(
-        Vec3::new(0.092, 0.020, 0.045),
-        [0.04, 0.04, 0.05, 1.0],
-        0.55,
-        0.2,
-        [0.0; 3],
-    );
-    head.append_transformed(
-        &visor,
-        Mat4::from_translation(Vec3::new(0.0, 0.03, -0.105)),
-        None,
-        None,
-    );
-    let crest = build_box_mesh(Vec3::new(0.018, 0.085, 0.15), gold, 0.24, 0.95, [0.0; 3]);
-    head.append_transformed(
-        &crest,
-        Mat4::from_translation(Vec3::new(0.0, 0.20, 0.01)),
-        None,
-        None,
-    );
-    let mut head_shifted = MeshData::new();
-    head_shifted.append_transformed(
-        &head,
-        Mat4::from_translation(Vec3::new(0.0, 0.12, 0.0)),
-        None,
-        None,
-    );
-
-    let upper_arm = build_limb_segment(0.084, 0.072, 0.30, dark_steel, [0.38, 0.85]);
-    let mut forearm = build_limb_segment(0.072, 0.058, 0.28, steel, [0.28, 0.92]);
-    let gauntlet = build_box_mesh(
-        Vec3::new(0.056, 0.055, 0.062),
-        dark_steel,
-        0.34,
-        0.90,
-        [0.0; 3],
-    );
-    forearm.append_transformed(
-        &gauntlet,
-        Mat4::from_translation(Vec3::new(0.0, -0.26, 0.0)),
-        None,
-        None,
-    );
-    let thigh = build_limb_segment(0.108, 0.088, 0.45, leather, [0.64, 0.22]);
-    let mut shin = build_limb_segment(0.090, 0.070, 0.45, steel, [0.28, 0.92]);
-    let knee_guard = build_sphere_mesh(0.082, 6, 9, gold, 0.26, 0.94, [0.0; 3]);
-    shin.append_transformed(
-        &knee_guard,
-        Mat4::from_scale_rotation_translation(
-            Vec3::new(0.95, 1.0, 0.72),
-            Quat::IDENTITY,
-            Vec3::new(0.0, -0.02, -0.058),
-        ),
-        None,
-        None,
-    );
-    let boot = build_box_mesh(
-        Vec3::new(0.070, 0.048, 0.13),
-        dark_steel,
-        0.40,
-        0.86,
-        [0.0; 3],
-    );
-    shin.append_transformed(
-        &boot,
-        Mat4::from_translation(Vec3::new(0.0, -0.43, -0.05)),
-        None,
-        None,
-    );
-
-    let weapon = build_tapered_blade_mesh(1.12, 0.095, 0.032, [0.80, 0.83, 0.88, 1.0], [0.0; 3]);
-    let shield = build_heater_shield_mesh(0.58, 0.80, 0.075, [0.38, 0.08, 0.09, 1.0], gold);
+    let weapon = build_tapered_blade_mesh(1.12, 0.095, 0.032, [0.52, 0.55, 0.62, 1.0], [0.0; 3]);
+    let shield = build_heater_shield_mesh(0.58, 0.80, 0.075, [0.24, 0.042, 0.048, 1.0], gold);
     let cape_segment = build_box_mesh(
         Vec3::new(0.24, 0.165, 0.015),
-        [0.32, 0.055, 0.062, 1.0],
+        [0.24, 0.038, 0.044, 1.0],
         0.92,
         0.02,
         [0.0; 3],
     );
 
     Ok(CharacterMeshSet {
-        pelvis: renderer.upload_mesh(&pelvis)?,
-        torso: renderer.upload_mesh(&torso_shifted)?,
-        head: renderer.upload_mesh(&head_shifted)?,
-        upper_arm: renderer.upload_mesh(&upper_arm)?,
-        forearm: renderer.upload_mesh(&forearm)?,
-        thigh: renderer.upload_mesh(&thigh)?,
-        shin: renderer.upload_mesh(&shin)?,
+        skinned_mesh,
+        bind_pose_inv: skinned_data.bind_pose_inv,
         weapon: renderer.upload_mesh(&weapon)?,
         shield: Some(renderer.upload_mesh(&shield)?),
         cape_segment: renderer.upload_mesh(&cape_segment)?,
+        weapon_material_id: MaterialAtlasId::HammeredSteel as u32,
+        shield_material_id: MaterialAtlasId::FlagstoneBronze as u32,
+        cape_material_id: MaterialAtlasId::WovenCloth as u32,
     })
 }
 
 fn upload_sentinel_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<CharacterMeshSet> {
-    let bronze = [0.46, 0.34, 0.22, 1.0];
-    let rust = [0.22, 0.17, 0.14, 1.0];
-    let tabard = [0.34, 0.28, 0.18, 1.0];
+    let bronze = [0.16, 0.10, 0.055, 1.0];
+    let iron_trim = [0.09, 0.07, 0.052, 1.0];
+    let tabard = [0.18, 0.14, 0.08, 1.0];
 
-    let mut pelvis = build_box_mesh(Vec3::new(0.15, 0.085, 0.11), rust, 0.62, 0.72, [0.0; 3]);
-    let skirt = build_box_mesh(Vec3::new(0.14, 0.18, 0.03), tabard, 0.88, 0.04, [0.0; 3]);
-    pelvis.append_transformed(
-        &skirt,
-        Mat4::from_translation(Vec3::new(0.0, -0.14, -0.10)),
-        None,
-        None,
-    );
-
-    let mut torso = build_box_mesh(Vec3::new(0.175, 0.21, 0.13), bronze, 0.54, 0.78, [0.0; 3]);
-    let pauldron = build_sphere_mesh(0.115, 6, 9, rust, 0.58, 0.76, [0.0; 3]);
-    torso.append_transformed(
-        &pauldron,
-        Mat4::from_scale_rotation_translation(
-            Vec3::new(1.15, 0.78, 0.95),
-            Quat::IDENTITY,
-            Vec3::new(-0.22, 0.40, 0.0),
-        ),
-        None,
-        None,
-    );
-    torso.append_transformed(
-        &pauldron,
-        Mat4::from_scale_rotation_translation(
-            Vec3::new(1.15, 0.78, 0.95),
-            Quat::IDENTITY,
-            Vec3::new(0.22, 0.40, 0.0),
-        ),
-        None,
-        None,
-    );
-    let mut torso_shifted = MeshData::new();
-    torso_shifted.append_transformed(
-        &torso,
-        Mat4::from_translation(Vec3::new(0.0, 0.22, 0.0)),
-        None,
-        None,
-    );
-
-    let mut head = build_cylinder_mesh(0.105, 0.088, 0.24, 10, bronze, [0.50, 0.80], [0.0; 3]);
-    let eyes = build_box_mesh(
-        Vec3::new(0.068, 0.018, 0.02),
-        [1.0, 0.65, 0.22, 1.0],
-        0.3,
-        0.0,
-        [2.4, 1.1, 0.2],
-    );
-    head.append_transformed(
-        &eyes,
-        Mat4::from_translation(Vec3::new(0.0, 0.03, -0.098)),
-        None,
-        None,
-    );
-    let mut head_shifted = MeshData::new();
-    head_shifted.append_transformed(
-        &head,
-        Mat4::from_translation(Vec3::new(0.0, 0.12, 0.0)),
-        None,
-        None,
-    );
-
-    let upper_arm = build_limb_segment(0.074, 0.064, 0.30, rust, [0.64, 0.72]);
-    let forearm = build_limb_segment(0.064, 0.054, 0.28, bronze, [0.52, 0.78]);
-    let thigh = build_limb_segment(0.094, 0.078, 0.45, rust, [0.72, 0.42]);
-    let shin = build_limb_segment(0.078, 0.062, 0.45, bronze, [0.56, 0.76]);
+    let skinned_data = build_skinned_humanoid_mesh(HumanoidMeshConfig {
+        scale: 1.0,
+        primary_color: bronze,
+        trim_color: iron_trim,
+        cloth_color: tabard,
+        visor_emissive: [2.4, 1.15, 0.22],
+        horned_crown: false,
+        heavy_armor: false,
+    });
+    let skinned_mesh = renderer.upload_skinned_mesh(&skinned_data)?;
 
     // Halberd polearm.
-    let mut weapon = build_cylinder_mesh(
+    let shaft = build_cylinder_mesh(
         0.024,
         0.020,
         2.05,
         8,
-        [0.20, 0.14, 0.09, 1.0],
+        [0.12, 0.08, 0.045, 1.0],
         [0.82, 0.10],
         [0.0; 3],
     );
-    let spear = build_tapered_blade_mesh(0.68, 0.085, 0.026, [0.62, 0.60, 0.58, 1.0], [0.0; 3]);
-    let mut polearm = MeshData::new();
-    polearm.append_transformed(
-        &weapon,
+    let spear = build_tapered_blade_mesh(0.68, 0.085, 0.026, [0.36, 0.35, 0.34, 1.0], [0.0; 3]);
+    let mut weapon = MeshData::new();
+    weapon.append_transformed(
+        &shaft,
         Mat4::from_translation(Vec3::new(0.0, 0.75, 0.0)),
         None,
         None,
     );
-    polearm.append_transformed(
+    weapon.append_transformed(
         &spear,
         Mat4::from_translation(Vec3::new(0.0, 1.65, 0.0)),
         None,
         None,
     );
-    weapon = polearm;
 
     let cape_segment = build_box_mesh(Vec3::new(0.20, 0.14, 0.015), tabard, 0.90, 0.02, [0.0; 3]);
 
     Ok(CharacterMeshSet {
-        pelvis: renderer.upload_mesh(&pelvis)?,
-        torso: renderer.upload_mesh(&torso_shifted)?,
-        head: renderer.upload_mesh(&head_shifted)?,
-        upper_arm: renderer.upload_mesh(&upper_arm)?,
-        forearm: renderer.upload_mesh(&forearm)?,
-        thigh: renderer.upload_mesh(&thigh)?,
-        shin: renderer.upload_mesh(&shin)?,
+        skinned_mesh,
+        bind_pose_inv: skinned_data.bind_pose_inv,
         weapon: renderer.upload_mesh(&weapon)?,
         shield: None,
         cape_segment: renderer.upload_mesh(&cape_segment)?,
+        weapon_material_id: MaterialAtlasId::HammeredSteel as u32,
+        shield_material_id: MaterialAtlasId::FlagstoneBronze as u32,
+        cape_material_id: MaterialAtlasId::WovenCloth as u32,
     })
 }
 
 fn upload_boss_warden_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<CharacterMeshSet> {
-    let obsidian = [0.24, 0.25, 0.29, 1.0];
-    let gunmetal = [0.36, 0.37, 0.42, 1.0];
-    let gold = [0.95, 0.74, 0.30, 1.0];
-    let ember_glow = [3.6, 1.5, 0.28];
+    let obsidian = [0.032, 0.034, 0.045, 1.0];
+    let gold = [0.85, 0.60, 0.18, 1.0];
+    let crimson_ash = [0.16, 0.028, 0.032, 1.0];
 
-    let mut pelvis = build_box_mesh(Vec3::new(0.18, 0.10, 0.14), obsidian, 0.32, 0.92, [0.0; 3]);
-    let belt = build_box_mesh(Vec3::new(0.195, 0.032, 0.155), gold, 0.24, 0.96, [0.0; 3]);
-    pelvis.append_transformed(
-        &belt,
-        Mat4::from_translation(Vec3::new(0.0, 0.06, 0.0)),
-        None,
-        None,
-    );
-    let greave_tasset =
-        build_box_mesh(Vec3::new(0.19, 0.22, 0.035), obsidian, 0.36, 0.88, [0.0; 3]);
-    pelvis.append_transformed(
-        &greave_tasset,
-        Mat4::from_translation(Vec3::new(0.0, -0.14, -0.13)),
-        None,
-        None,
-    );
-    let gold_sigil = build_box_mesh(
-        Vec3::new(0.05, 0.16, 0.042),
-        gold,
-        0.22,
-        0.96,
-        [0.35, 0.20, 0.04],
-    );
-    pelvis.append_transformed(
-        &gold_sigil,
-        Mat4::from_translation(Vec3::new(0.0, -0.13, -0.13)),
-        None,
-        None,
-    );
-
-    let mut torso = build_box_mesh(Vec3::new(0.255, 0.27, 0.18), obsidian, 0.30, 0.92, [0.0; 3]);
-    let chest_plate = build_box_mesh(Vec3::new(0.16, 0.22, 0.045), gunmetal, 0.26, 0.94, [0.0; 3]);
-    torso.append_transformed(
-        &chest_plate,
-        Mat4::from_translation(Vec3::new(0.0, 0.02, -0.17)),
-        None,
-        None,
-    );
-    let gorget = build_cylinder_mesh(0.15, 0.185, 0.10, 12, gunmetal, [0.28, 0.92], [0.0; 3]);
-    torso.append_transformed(
-        &gorget,
-        Mat4::from_translation(Vec3::new(0.0, 0.28, 0.0)),
-        None,
-        None,
-    );
-    // Ornate golden rib filigree across the breastplate.
-    for i in 0..3 {
-        let ry = -0.06 + i as f32 * 0.10;
-        let rib = build_box_mesh(
-            Vec3::new(0.235 - i as f32 * 0.015, 0.020, 0.195),
-            gold,
-            0.22,
-            0.96,
-            [0.20, 0.10, 0.02],
-        );
-        torso.append_transformed(
-            &rib,
-            Mat4::from_translation(Vec3::new(0.0, ry, 0.0)),
-            None,
-            None,
-        );
-    }
-    // Imposing layered flared pauldrons anchored tightly into the cuirass.
-    let pauldron_big = build_sphere_mesh(0.19, 8, 12, obsidian, 0.26, 0.95, [0.0; 3]);
-    let pauldron_trim = build_sphere_mesh(0.155, 7, 10, gold, 0.22, 0.96, [0.0; 3]);
-    for side in [-1.0_f32, 1.0_f32] {
-        torso.append_transformed(
-            &pauldron_big,
-            Mat4::from_scale_rotation_translation(
-                Vec3::new(1.30, 0.80, 1.16),
-                Quat::from_rotation_z(-side * 0.24),
-                Vec3::new(side * 0.27, 0.21, 0.0),
-            ),
-            None,
-            None,
-        );
-        torso.append_transformed(
-            &pauldron_trim,
-            Mat4::from_scale_rotation_translation(
-                Vec3::new(1.22, 0.56, 1.06),
-                Quat::from_rotation_z(-side * 0.34),
-                Vec3::new(side * 0.31, 0.24, 0.0),
-            ),
-            None,
-            None,
-        );
-    }
-    let mut torso_shifted = MeshData::new();
-    torso_shifted.append_transformed(
-        &torso,
-        Mat4::from_translation(Vec3::new(0.0, 0.22, 0.0)),
-        None,
-        None,
-    );
-
-    // Tall horned iron crown helm with recessed dark visor & twin glowing amber/crimson slit eyes!
-    let mut head = build_cylinder_mesh(0.132, 0.108, 0.30, 12, obsidian, [0.24, 0.95], [0.0; 3]);
-    let crown_band = build_cylinder_mesh(0.125, 0.128, 0.052, 12, gold, [0.20, 0.96], [0.0; 3]);
-    head.append_transformed(
-        &crown_band,
-        Mat4::from_translation(Vec3::new(0.0, 0.125, 0.0)),
-        None,
-        None,
-    );
-    let visor_slot = build_box_mesh(
-        Vec3::new(0.102, 0.032, 0.032),
-        [0.03, 0.02, 0.025, 1.0],
-        0.72,
-        0.15,
-        [0.0; 3],
-    );
-    head.append_transformed(
-        &visor_slot,
-        Mat4::from_translation(Vec3::new(0.0, 0.038, -0.108)),
-        None,
-        None,
-    );
-    for side in [-1.0_f32, 1.0_f32] {
-        let eye_slit = build_box_mesh(
-            Vec3::new(0.032, 0.011, 0.018),
-            [1.0, 0.42, 0.16, 1.0],
-            0.15,
-            0.0,
-            [5.2, 1.35, 0.25],
-        );
-        head.append_transformed(
-            &eye_slit,
-            Mat4::from_translation(Vec3::new(side * 0.044, 0.040, -0.124)),
-            None,
-            None,
-        );
-    }
-    let _ = ember_glow;
-    // Swept jagged iron horns/spires forming an unmistakable silhouette!
-    for side in [-1.0_f32, 1.0_f32] {
-        let horn = build_cylinder_mesh(0.036, 0.004, 0.34, 7, gunmetal, [0.26, 0.92], [0.0; 3]);
-        head.append_transformed(
-            &horn,
-            Mat4::from_rotation_translation(
-                Quat::from_rotation_z(-side * 0.42) * Quat::from_rotation_x(-0.22),
-                Vec3::new(side * 0.135, 0.23, 0.01),
-            ),
-            None,
-            None,
-        );
-    }
-    let center_spike = build_cylinder_mesh(
-        0.028,
-        0.004,
-        0.38,
-        6,
-        gold,
-        [0.22, 0.95],
-        [0.25, 0.14, 0.02],
-    );
-    head.append_transformed(
-        &center_spike,
-        Mat4::from_translation(Vec3::new(0.0, 0.28, -0.02)),
-        None,
-        None,
-    );
-    let mut head_shifted = MeshData::new();
-    head_shifted.append_transformed(
-        &head,
-        Mat4::from_translation(Vec3::new(0.0, 0.14, 0.0)),
-        None,
-        None,
-    );
-
-    let upper_arm = build_limb_segment(0.106, 0.088, 0.30, gunmetal, [0.34, 0.90]);
-    let mut forearm = build_limb_segment(0.090, 0.070, 0.28, obsidian, [0.26, 0.94]);
-    let boss_gauntlet = build_box_mesh(Vec3::new(0.068, 0.066, 0.074), gold, 0.24, 0.95, [0.0; 3]);
-    forearm.append_transformed(
-        &boss_gauntlet,
-        Mat4::from_translation(Vec3::new(0.0, -0.26, 0.0)),
-        None,
-        None,
-    );
-    let thigh = build_limb_segment(0.132, 0.106, 0.45, gunmetal, [0.36, 0.88]);
-    let mut shin = build_limb_segment(0.108, 0.084, 0.45, obsidian, [0.26, 0.94]);
-    let boss_knee = build_sphere_mesh(0.10, 7, 10, gold, 0.22, 0.96, [0.0; 3]);
-    shin.append_transformed(
-        &boss_knee,
-        Mat4::from_scale_rotation_translation(
-            Vec3::new(0.95, 1.0, 0.76),
-            Quat::IDENTITY,
-            Vec3::new(0.0, -0.02, -0.068),
-        ),
-        None,
-        None,
-    );
-    let boot = build_box_mesh(
-        Vec3::new(0.092, 0.060, 0.155),
-        obsidian,
-        0.28,
-        0.94,
-        [0.0; 3],
-    );
-    shin.append_transformed(
-        &boot,
-        Mat4::from_translation(Vec3::new(0.0, -0.43, -0.055)),
-        None,
-        None,
-    );
+    let skinned_data = build_skinned_humanoid_mesh(HumanoidMeshConfig {
+        scale: 1.0,
+        primary_color: obsidian,
+        trim_color: gold,
+        cloth_color: crimson_ash,
+        visor_emissive: [5.8, 1.45, 0.25],
+        horned_crown: true,
+        heavy_armor: true,
+    });
+    let skinned_mesh = renderer.upload_skinned_mesh(&skinned_data)?;
 
     // Colossal blackened greatsword (glows golden-amber via emissive override in windup / Phase 2!).
     let weapon = build_tapered_blade_mesh(
         1.92,
         0.165,
         0.052,
-        [0.32, 0.30, 0.33, 1.0],
+        [0.14, 0.13, 0.15, 1.0],
         [0.14, 0.06, 0.01],
     );
     let cape_segment = build_box_mesh(
         Vec3::new(0.28, 0.175, 0.016),
-        [0.24, 0.052, 0.058, 1.0],
+        crimson_ash,
         0.92,
         0.03,
         [0.0; 3],
     );
 
     Ok(CharacterMeshSet {
-        pelvis: renderer.upload_mesh(&pelvis)?,
-        torso: renderer.upload_mesh(&torso_shifted)?,
-        head: renderer.upload_mesh(&head_shifted)?,
-        upper_arm: renderer.upload_mesh(&upper_arm)?,
-        forearm: renderer.upload_mesh(&forearm)?,
-        thigh: renderer.upload_mesh(&thigh)?,
-        shin: renderer.upload_mesh(&shin)?,
+        skinned_mesh,
+        bind_pose_inv: skinned_data.bind_pose_inv,
         weapon: renderer.upload_mesh(&weapon)?,
         shield: None,
         cape_segment: renderer.upload_mesh(&cape_segment)?,
+        weapon_material_id: MaterialAtlasId::HammeredSteel as u32,
+        shield_material_id: MaterialAtlasId::FlagstoneBronze as u32,
+        cape_material_id: MaterialAtlasId::WovenCloth as u32,
     })
-}
-
-fn build_limb_segment(
-    radius_top: f32,
-    radius_bottom: f32,
-    length: f32,
-    color: [f32; 4],
-    rough_metal: [f32; 2],
-) -> MeshData {
-    let seg = build_cylinder_mesh(
-        radius_bottom,
-        radius_top,
-        length,
-        10,
-        color,
-        rough_metal,
-        [0.0; 3],
-    );
-    let joint = build_sphere_mesh(
-        radius_top * 0.96,
-        6,
-        8,
-        color,
-        rough_metal[0],
-        rough_metal[1],
-        [0.0; 3],
-    );
-    let mut out = MeshData::new();
-    out.append_transformed(
-        &seg,
-        Mat4::from_translation(Vec3::new(0.0, -length * 0.5, 0.0)),
-        None,
-        None,
-    );
-    out.append_transformed(&joint, Mat4::IDENTITY, None, None);
-    out
 }
 
 fn push_flat_ring(
@@ -1283,7 +875,7 @@ fn build_arena_medallion_mesh(radius: f32) -> MeshData {
         &mut m,
         radius * 0.62,
         radius * 0.86,
-        0.030,
+        0.038,
         40,
         [0.155, 0.150, 0.155, 1.0],
         [0.92, 0.02],
@@ -1292,7 +884,7 @@ fn build_arena_medallion_mesh(radius: f32) -> MeshData {
         &mut m,
         radius * 0.28,
         radius * 0.56,
-        0.030,
+        0.038,
         36,
         [0.215, 0.205, 0.195, 1.0],
         [0.88, 0.03],
@@ -1302,7 +894,7 @@ fn build_arena_medallion_mesh(radius: f32) -> MeshData {
         &mut m,
         radius * 0.585,
         radius * 0.618,
-        0.035,
+        0.048,
         48,
         [0.48, 0.36, 0.18, 1.0],
         [0.54, 0.68],
@@ -1311,7 +903,7 @@ fn build_arena_medallion_mesh(radius: f32) -> MeshData {
         &mut m,
         radius * 0.248,
         radius * 0.278,
-        0.035,
+        0.048,
         40,
         [0.52, 0.39, 0.20, 1.0],
         [0.52, 0.72],
@@ -1320,7 +912,7 @@ fn build_arena_medallion_mesh(radius: f32) -> MeshData {
         &mut m,
         radius * 0.865,
         radius * 0.892,
-        0.034,
+        0.046,
         48,
         [0.36, 0.28, 0.16, 1.0],
         [0.62, 0.52],
@@ -1340,7 +932,7 @@ fn build_arena_medallion_mesh(radius: f32) -> MeshData {
             &spoke,
             Mat4::from_rotation_translation(
                 Quat::from_rotation_y(-a),
-                Vec3::new(a.sin() * mid_r, 0.036, a.cos() * mid_r),
+                Vec3::new(a.sin() * mid_r, 0.050, a.cos() * mid_r),
             ),
             None,
             None,

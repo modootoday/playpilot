@@ -107,7 +107,7 @@ pub struct GameHudFrame {
 }
 
 /// Mutable state backing the docked PlayPilot Studio inspector panel (`F1`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StudioPanelState {
     /// Whether the docked studio panel is visible.
     pub visible: bool,
@@ -121,6 +121,16 @@ pub struct StudioPanelState {
     pub bloom_intensity: f32,
     /// Camera exposure scalar.
     pub exposure: f32,
+    /// Enables screen-space ambient occlusion.
+    pub enable_ssao: bool,
+    /// Enables screen-space volumetric god-rays.
+    pub enable_god_rays: bool,
+    /// Enables PBR tangent-space and triplanar normal mapping.
+    pub enable_normal_maps: bool,
+    /// SSAO darkening strength multiplier.
+    pub ssao_strength: f32,
+    /// Volumetric god-ray intensity multiplier.
+    pub god_ray_intensity: f32,
     /// Currently selected lighting mood index.
     pub mood_index: usize,
     /// Display names for selectable lighting moods.
@@ -145,6 +155,36 @@ pub struct StudioPanelState {
     pub grass_count: usize,
     /// Active draw call count.
     pub draw_count: usize,
+}
+
+impl Default for StudioPanelState {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            sun_elevation_deg: 0.0,
+            sun_azimuth_deg: 0.0,
+            fog_density: 0.0,
+            bloom_intensity: 0.0,
+            exposure: 0.0,
+            enable_ssao: true,
+            enable_god_rays: true,
+            enable_normal_maps: true,
+            ssao_strength: 0.72,
+            god_ray_intensity: 0.42,
+            mood_index: 0,
+            mood_names: Vec::new(),
+            show_debug_wireframes: false,
+            sculpt_enabled: false,
+            sculpt_mode_index: 0,
+            master_volume: 0.0,
+            audio_muted: false,
+            script_status: String::new(),
+            render_adapter: String::new(),
+            frame_ms: 0.0,
+            grass_count: 0,
+            draw_count: 0,
+        }
+    }
 }
 
 /// One-shot actions emitted by the PlayPilot Studio panel during rendering.
@@ -1504,6 +1544,25 @@ fn draw_lighting_section(
     ui.add(egui::Slider::new(&mut studio.fog_density, 0.0..=0.05).text("Fog"));
     ui.add(egui::Slider::new(&mut studio.bloom_intensity, 0.0..=2.0).text("Bloom"));
     ui.add(egui::Slider::new(&mut studio.exposure, 0.2..=3.0).text("Exposure"));
+
+    ui.add_space(4.0);
+    ui.label(
+        RichText::new("RENDERING EFFECTS")
+            .size(10.0)
+            .strong()
+            .color(GOLD_BRIGHT),
+    );
+    ui.checkbox(&mut studio.enable_ssao, "SSAO");
+    ui.add_enabled(
+        studio.enable_ssao,
+        egui::Slider::new(&mut studio.ssao_strength, 0.0..=1.5).text("SSAO Strength"),
+    );
+    ui.checkbox(&mut studio.enable_god_rays, "Volumetric God-Rays");
+    ui.add_enabled(
+        studio.enable_god_rays,
+        egui::Slider::new(&mut studio.god_ray_intensity, 0.0..=1.5).text("God-Ray Intensity"),
+    );
+    ui.checkbox(&mut studio.enable_normal_maps, "PBR Normal Maps");
 }
 
 fn draw_debug_and_sculpt_section(ui: &mut egui::Ui, studio: &mut StudioPanelState) {

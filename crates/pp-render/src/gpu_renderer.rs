@@ -23,12 +23,13 @@ use crate::textures::{PbrTextureAtlasData, generate_pbr_texture_atlas};
 const SHADOW_MAP_SIZE: u32 = 2048;
 const SHADOW_CASCADE_0_HALF: f32 = 16.0; // ~32m tight frustum around camera target
 const SHADOW_CASCADE_1_HALF: f32 = 62.0; // ~124m wide frustum around camera target
-const FRAME_UNIFORM_FLOATS: usize = 244;
+const FRAME_UNIFORM_FLOATS: usize = 304;
 const SHADOW_UNIFORM_FLOATS: usize = 36; // mat4 (16) + time_params (4) + 4*vec4 interactors (16)
 const POST_UNIFORM_FLOATS: usize = 16;
 const DRAW_INSTANCE_FLOATS: usize = 28;
 const FOLIAGE_INSTANCE_FLOATS: usize = 12;
 const PARTICLE_INSTANCE_FLOATS: usize = 12;
+const RIBBON_VERTEX_FLOATS: usize = 9;
 const MAX_POINT_LIGHTS: usize = 16;
 const MAX_INTERACTORS: usize = 4;
 const INITIAL_BONE_CAPACITY: usize = 64;
@@ -36,9 +37,15 @@ const DEFAULT_ATLAS_SIZE: u32 = 512;
 
 const SKY_WGSL: &str = include_str!("shaders/sky.wgsl");
 const SHADOW_WGSL: &str = include_str!("shaders/shadow.wgsl");
+const DEPTH_PREPASS_WGSL: &str = include_str!("shaders/depth_prepass.wgsl");
+const SSAO_WGSL: &str = include_str!("shaders/ssao.wgsl");
+const SSAO_BLUR_WGSL: &str = include_str!("shaders/ssao_blur.wgsl");
+const GODRAYS_WGSL: &str = include_str!("shaders/godrays.wgsl");
+const GODRAYS_COMPOSITE_WGSL: &str = include_str!("shaders/godrays_composite.wgsl");
 const PBR_SCENE_WGSL: &str = include_str!("shaders/pbr_scene.wgsl");
 const FOLIAGE_WGSL: &str = include_str!("shaders/foliage.wgsl");
 const PARTICLES_WGSL: &str = include_str!("shaders/particles.wgsl");
+const RIBBON_WGSL: &str = include_str!("shaders/ribbon.wgsl");
 const POST_WGSL: &str = include_str!("shaders/post_bloom_aces.wgsl");
 const DEBUG_LINES_WGSL: &str = include_str!("shaders/debug_lines.wgsl");
 
@@ -221,6 +228,34 @@ pub struct ParticleGpu {
     pub rotation: f32,
 }
 
+/// One vertex of a curved HDR weapon-slash ribbon (triangle list: 6 vertices per quad).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RibbonVertex {
+    /// World-space vertex position.
+    pub pos: [f32; 3],
+    /// Ribbon UV coordinates (`u` along trail length, `v` across blade width).
+    pub uv: [f32; 2],
+    /// Linear HDR RGBA color and opacity.
+    pub color: [f32; 4],
+}
+
+impl RibbonVertex {
+    /// Packs the vertex into 9 contiguous `f32` values (`[px, py, pz, u, v, r, g, b, a]`).
+    pub fn to_raw(&self) -> [f32; 9] {
+        [
+            self.pos[0],
+            self.pos[1],
+            self.pos[2],
+            self.uv[0],
+            self.uv[1],
+            self.color[0],
+            self.color[1],
+            self.color[2],
+            self.color[3],
+        ]
+    }
+}
+
 /// Atmosphere, fog, bloom, and color grading settings for a frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneLightingParams {
@@ -240,6 +275,16 @@ pub struct SceneLightingParams {
     pub interactors: [[f32; 4]; MAX_INTERACTORS],
     /// Number of valid entries in `interactors` (`0..=4`).
     pub interactor_count: usize,
+    /// Enables half-resolution screen-space ambient occlusion with bilateral blur.
+    pub enable_ssao: bool,
+    /// Enables half-resolution crepuscular volumetric god-rays.
+    pub enable_god_rays: bool,
+    /// Enables tangent-space and triplanar PBR normal-map perturbation.
+    pub enable_normal_maps: bool,
+    /// SSAO contact darkening strength applied to indirect/hemisphere ambient light.
+    pub ssao_strength: f32,
+    /// Additive scatter intensity for crepuscular volumetric god-rays.
+    pub god_ray_intensity: f32,
 }
 
 impl Default for SceneLightingParams {
@@ -253,6 +298,11 @@ impl Default for SceneLightingParams {
             time_sec: 0.0,
             interactors: [[0.0; 4]; MAX_INTERACTORS],
             interactor_count: 0,
+            enable_ssao: true,
+            enable_god_rays: true,
+            enable_normal_maps: true,
+            ssao_strength: 0.72,
+            god_ray_intensity: 0.42,
         }
     }
 }
@@ -274,6 +324,8 @@ pub struct SceneFrameInput<'a> {
     pub point_lights: &'a [PointLightGpu],
     /// Billboard particles rendered after opaque geometry.
     pub particles: &'a [ParticleGpu],
+    /// Curved HDR weapon-slash ribbon vertices (triangle list: 6 vertices per quad segment).
+    pub ribbon_vertices: &'a [RibbonVertex],
     /// Optional mesh handle used for instanced foliage.
     pub foliage_mesh: Option<GpuMeshId>,
     /// Optional unlit 3D debug wireframe overlay.
@@ -294,9 +346,16 @@ struct SurfaceContext {
 struct RenderTargets {
     hdr_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
+    ssao_raw_view: wgpu::TextureView,
+    ssao_blur_view: wgpu::TextureView,
     #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     offscreen_tex: Option<wgpu::Texture>,
     offscreen_view: Option<wgpu::TextureView>,
+    ssao_bind_group: wgpu::BindGroup,
+    ssao_blur_bind_group: wgpu::BindGroup,
+    godrays_view: wgpu::TextureView,
+    godrays_bind_group: wgpu::BindGroup,
+    godrays_composite_bind_group: wgpu::BindGroup,
     post_bind_group: wgpu::BindGroup,
 }
 
@@ -315,6 +374,7 @@ pub struct GpuSceneRenderer {
     shadow_uniform_bufs: [wgpu::Buffer; 2],
     post_uniform_buf: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
+    depth_prepass_bind_group: wgpu::BindGroup,
     shadow_bind_groups: [wgpu::BindGroup; 2],
     material_bgl: wgpu::BindGroupLayout,
     material_bind_group: wgpu::BindGroup,
@@ -328,6 +388,9 @@ pub struct GpuSceneRenderer {
     bone_capacity: usize,
     atlas_size: u32,
     atlas_init_ms: f64,
+    ssao_bgl: wgpu::BindGroupLayout,
+    ssao_blur_bgl: wgpu::BindGroupLayout,
+    godrays_composite_bgl: wgpu::BindGroupLayout,
     post_bgl: wgpu::BindGroupLayout,
     hdr_sampler: wgpu::Sampler,
 
@@ -337,11 +400,18 @@ pub struct GpuSceneRenderer {
     shadow_static_pipeline: wgpu::RenderPipeline,
     shadow_skinned_pipeline: wgpu::RenderPipeline,
     shadow_foliage_pipeline: wgpu::RenderPipeline,
+    depth_prepass_static_pipeline: wgpu::RenderPipeline,
+    depth_prepass_skinned_pipeline: wgpu::RenderPipeline,
+    ssao_pipeline: wgpu::RenderPipeline,
+    ssao_blur_pipeline: wgpu::RenderPipeline,
+    godrays_pipeline: wgpu::RenderPipeline,
+    godrays_composite_pipeline: wgpu::RenderPipeline,
     pbr_pipeline: wgpu::RenderPipeline,
     skinned_pbr_pipeline: wgpu::RenderPipeline,
     foliage_pipeline: wgpu::RenderPipeline,
     particle_additive_pipeline: wgpu::RenderPipeline,
     particle_alpha_pipeline: wgpu::RenderPipeline,
+    ribbon_pipeline: wgpu::RenderPipeline,
     debug_line_pipeline: wgpu::RenderPipeline,
     post_pipeline: wgpu::RenderPipeline,
 
@@ -359,6 +429,8 @@ pub struct GpuSceneRenderer {
     skinned_draw_instance_capacity: usize,
     particle_instance_buf: wgpu::Buffer,
     particle_instance_capacity: usize,
+    ribbon_vertex_buf: wgpu::Buffer,
+    ribbon_vertex_capacity: usize,
     debug_line_buf: wgpu::Buffer,
     debug_line_capacity: usize,
 }
@@ -669,6 +741,14 @@ impl GpuSceneRenderer {
                 count: None,
             }],
         });
+        let depth_prepass_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pp-depth-prepass-bg"),
+            layout: &shadow_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: frame_uniform_buf.as_entire_binding(),
+            }],
+        });
         let shadow_bind_groups = [
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("pp-shadow-bg-0"),
@@ -688,6 +768,88 @@ impl GpuSceneRenderer {
             }),
         ];
 
+        let ssao_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pp-ssao-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let ssao_blur_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pp-ssao-blur-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let godrays_composite_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("pp-godrays-composite-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pp-post-bgl"),
             entries: &[
@@ -811,17 +973,24 @@ impl GpuSceneRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
-        let material_bind_group = create_material_bind_group(
-            &device,
-            &material_bgl,
-            &albedo_array_view,
-            &normal_array_view,
-            &orm_array_view,
-            &material_sampler,
-            &bone_buffer,
-        );
 
         let shadow_bone_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pp-shadow-bone-bgl"),
@@ -860,6 +1029,22 @@ impl GpuSceneRenderer {
                 bind_group_layouts: &[Some(&shadow_bgl), Some(&shadow_bone_bgl)],
                 immediate_size: 0,
             });
+        let ssao_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pp-ssao-pipeline-layout"),
+            bind_group_layouts: &[Some(&ssao_bgl)],
+            immediate_size: 0,
+        });
+        let ssao_blur_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pp-ssao-blur-pipeline-layout"),
+            bind_group_layouts: &[Some(&ssao_blur_bgl)],
+            immediate_size: 0,
+        });
+        let godrays_composite_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("pp-godrays-composite-pipeline-layout"),
+                bind_group_layouts: &[Some(&godrays_composite_bgl)],
+                immediate_size: 0,
+            });
         let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pp-post-pipeline-layout"),
             bind_group_layouts: &[Some(&post_bgl)],
@@ -871,11 +1056,21 @@ impl GpuSceneRenderer {
         let shadow_skinned_pipeline =
             create_shadow_skinned_pipeline(&device, &shadow_skinned_layout);
         let shadow_foliage_pipeline = create_shadow_foliage_pipeline(&device, &shadow_layout);
+        let depth_prepass_static_pipeline =
+            create_depth_prepass_static_pipeline(&device, &shadow_layout);
+        let depth_prepass_skinned_pipeline =
+            create_depth_prepass_skinned_pipeline(&device, &shadow_skinned_layout);
+        let ssao_pipeline = create_ssao_pipeline(&device, &ssao_layout);
+        let ssao_blur_pipeline = create_ssao_blur_pipeline(&device, &ssao_blur_layout);
+        let godrays_pipeline = create_godrays_pipeline(&device, &ssao_layout);
+        let godrays_composite_pipeline =
+            create_godrays_composite_pipeline(&device, &godrays_composite_layout);
         let pbr_pipeline = create_pbr_pipeline(&device, &pbr_layout);
         let skinned_pbr_pipeline = create_skinned_pbr_pipeline(&device, &pbr_layout);
         let foliage_pipeline = create_foliage_pipeline(&device, &main_layout);
         let particle_additive_pipeline = create_particle_pipeline(&device, &main_layout, true);
         let particle_alpha_pipeline = create_particle_pipeline(&device, &main_layout, false);
+        let ribbon_pipeline = create_ribbon_pipeline(&device, &main_layout);
         let debug_line_pipeline = create_debug_line_pipeline(&device, &main_layout);
         let post_pipeline = create_post_pipeline(&device, &post_layout, output_format);
 
@@ -883,6 +1078,10 @@ impl GpuSceneRenderer {
         let targets = create_render_targets(
             &device,
             &RenderTargetSpec {
+                frame_uniform_buf: &frame_uniform_buf,
+                ssao_bgl: &ssao_bgl,
+                ssao_blur_bgl: &ssao_blur_bgl,
+                godrays_composite_bgl: &godrays_composite_bgl,
                 post_bgl: &post_bgl,
                 hdr_sampler: &hdr_sampler,
                 post_uniform_buf: &post_uniform_buf,
@@ -892,11 +1091,25 @@ impl GpuSceneRenderer {
                 create_offscreen,
             },
         );
+        let material_bind_group = create_material_bind_group(
+            &device,
+            &material_bgl,
+            &MaterialBindGroupSpec {
+                albedo_view: &albedo_array_view,
+                normal_view: &normal_array_view,
+                orm_view: &orm_array_view,
+                material_sampler: &material_sampler,
+                bone_buffer: &bone_buffer,
+                ssao_view: &targets.ssao_blur_view,
+                ssao_sampler: &hdr_sampler,
+            },
+        );
 
         let draw_instance_capacity = 256_usize;
         let skinned_draw_instance_capacity = 64_usize;
         let foliage_instance_capacity = 4096_usize;
         let particle_instance_capacity = 512_usize;
+        let ribbon_vertex_capacity = 512_usize;
         let debug_line_capacity = 1024_usize;
 
         let draw_instance_buf = create_vertex_buf(
@@ -919,6 +1132,11 @@ impl GpuSceneRenderer {
             "pp-particle-instances",
             particle_instance_capacity * PARTICLE_INSTANCE_FLOATS * core::mem::size_of::<f32>(),
         );
+        let ribbon_vertex_buf = create_vertex_buf(
+            &device,
+            "pp-ribbon-vertices",
+            ribbon_vertex_capacity * RIBBON_VERTEX_FLOATS * core::mem::size_of::<f32>(),
+        );
         let debug_line_buf = create_vertex_buf(
             &device,
             "pp-debug-lines",
@@ -938,6 +1156,7 @@ impl GpuSceneRenderer {
             shadow_uniform_bufs,
             post_uniform_buf,
             frame_bind_group,
+            depth_prepass_bind_group,
             shadow_bind_groups,
             material_bgl,
             material_bind_group,
@@ -951,6 +1170,9 @@ impl GpuSceneRenderer {
             bone_capacity,
             atlas_size,
             atlas_init_ms,
+            ssao_bgl,
+            ssao_blur_bgl,
+            godrays_composite_bgl,
             post_bgl,
             hdr_sampler,
             shadow_layer_views,
@@ -958,11 +1180,18 @@ impl GpuSceneRenderer {
             shadow_static_pipeline,
             shadow_skinned_pipeline,
             shadow_foliage_pipeline,
+            depth_prepass_static_pipeline,
+            depth_prepass_skinned_pipeline,
+            ssao_pipeline,
+            ssao_blur_pipeline,
+            godrays_pipeline,
+            godrays_composite_pipeline,
             pbr_pipeline,
             skinned_pbr_pipeline,
             foliage_pipeline,
             particle_additive_pipeline,
             particle_alpha_pipeline,
+            ribbon_pipeline,
             debug_line_pipeline,
             post_pipeline,
             targets,
@@ -977,6 +1206,8 @@ impl GpuSceneRenderer {
             skinned_draw_instance_capacity,
             particle_instance_buf,
             particle_instance_capacity,
+            ribbon_vertex_buf,
+            ribbon_vertex_capacity,
             debug_line_buf,
             debug_line_capacity,
         })
@@ -999,6 +1230,10 @@ impl GpuSceneRenderer {
         self.targets = create_render_targets(
             &self.device,
             &RenderTargetSpec {
+                frame_uniform_buf: &self.frame_uniform_buf,
+                ssao_bgl: &self.ssao_bgl,
+                ssao_blur_bgl: &self.ssao_blur_bgl,
+                godrays_composite_bgl: &self.godrays_composite_bgl,
                 post_bgl: &self.post_bgl,
                 hdr_sampler: &self.hdr_sampler,
                 post_uniform_buf: &self.post_uniform_buf,
@@ -1006,6 +1241,19 @@ impl GpuSceneRenderer {
                 width: w,
                 height: h,
                 create_offscreen: self.surface_ctx.is_none(),
+            },
+        );
+        self.material_bind_group = create_material_bind_group(
+            &self.device,
+            &self.material_bgl,
+            &MaterialBindGroupSpec {
+                albedo_view: &self.albedo_array_view,
+                normal_view: &self.normal_array_view,
+                orm_view: &self.orm_array_view,
+                material_sampler: &self.material_sampler,
+                bone_buffer: &self.bone_buffer,
+                ssao_view: &self.targets.ssao_blur_view,
+                ssao_sampler: &self.hdr_sampler,
             },
         );
     }
@@ -1217,6 +1465,11 @@ impl GpuSceneRenderer {
         let aspect = self.width.max(1) as f32 / self.height.max(1) as f32;
         let view = input.camera.view_matrix();
         let proj = input.camera.proj_matrix(aspect);
+        let inv_proj = if proj.determinant().abs() > 1e-8 {
+            proj.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
         let view_proj = proj * view;
         let inv_view_proj = if view_proj.determinant().abs() > 1e-8 {
             view_proj.inverse()
@@ -1231,18 +1484,47 @@ impl GpuSceneRenderer {
         let light_vp_0 = compute_shadow_vp(input.camera.target, sun_dir, SHADOW_CASCADE_0_HALF);
         let light_vp_1 = compute_shadow_vp(input.camera.target, sun_dir, SHADOW_CASCADE_1_HALF);
 
+        let sun_world = input.camera.position + sun_dir * 500.0;
+        let sun_clip = view_proj * Vec4::new(sun_world.x, sun_world.y, sun_world.z, 1.0);
+        let (sun_uv_x, sun_uv_y, sun_vis) = if sun_clip.w > 0.01 {
+            let ndc_x = sun_clip.x / sun_clip.w;
+            let ndc_y = sun_clip.y / sun_clip.w;
+            let uv_x = ndc_x * 0.5 + 0.5;
+            let uv_y = 0.5 - ndc_y * 0.5;
+            let off_x = (uv_x - 0.5).abs() - 0.5;
+            let off_y = (uv_y - 0.5).abs() - 0.5;
+            let edge_dist = off_x.max(0.0).hypot(off_y.max(0.0));
+            let fade = (1.0 - edge_dist / 0.85).clamp(0.0, 1.0);
+            let elev = sun_dir.y.clamp(0.0, 1.0).powf(0.35).max(0.18);
+            (uv_x, uv_y, fade * fade * elev)
+        } else {
+            (0.5, 0.5, 0.0)
+        };
+
+        let ssao_active = input.lighting.enable_ssao && input.lighting.ssao_strength > 0.001;
+        let godrays_active = input.lighting.enable_god_rays
+            && input.lighting.god_ray_intensity > 0.001
+            && sun_vis > 0.001;
+
         self.upload_frame_uniforms(
             input,
-            view_proj,
-            inv_view_proj,
-            light_vp_0,
-            light_vp_1,
-            sun_dir,
+            FrameMatrixPack {
+                view,
+                proj,
+                inv_proj,
+                view_proj,
+                inv_view_proj,
+                light_vp_0,
+                light_vp_1,
+                sun_dir,
+                sun_screen: [sun_uv_x, sun_uv_y, sun_vis],
+            },
         );
         self.upload_draw_instances(input.draw_items);
         self.upload_bone_matrices(input.bone_matrices);
         self.upload_skinned_draw_instances(input.skinned_draws);
         let (additive_range, alpha_range) = self.upload_particles(input.particles);
+        let ribbon_vert_count = self.upload_ribbon_vertices(input.ribbon_vertices);
         let debug_vert_count = self.upload_debug_lines(input.debug_lines);
 
         // Pass 1 & 2: 2-cascade directional shadow maps.
@@ -1313,7 +1595,132 @@ impl GpuSceneRenderer {
             }
         }
 
-        // Pass 3: Main HDR forward pass (Sky -> PBR Meshes -> Foliage -> Particles -> Debug Lines).
+        // Pass 3: Opaque depth prepass (Depth32Float for SSAO, God-Rays, and early-Z forward pass).
+        {
+            let mut dp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pp-depth-prepass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.targets.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            dp.set_bind_group(0, &self.depth_prepass_bind_group, &[]);
+            dp.set_pipeline(&self.depth_prepass_static_pipeline);
+            for (idx, item) in input.draw_items.iter().enumerate() {
+                if let Some(mesh) = self.meshes.get(item.mesh.0) {
+                    if mesh.index_count == 0 {
+                        continue;
+                    }
+                    let inst_off =
+                        (idx * DRAW_INSTANCE_FLOATS * core::mem::size_of::<f32>()) as u64;
+                    dp.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    dp.set_vertex_buffer(1, self.draw_instance_buf.slice(inst_off..));
+                    dp.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    dp.draw_indexed(0..mesh.index_count, 0, 0..1);
+                }
+            }
+            if !input.skinned_draws.is_empty() {
+                dp.set_pipeline(&self.depth_prepass_skinned_pipeline);
+                dp.set_bind_group(1, &self.shadow_bone_bind_group, &[]);
+                for (idx, item) in input.skinned_draws.iter().enumerate() {
+                    if let Some(mesh) = self.skinned_meshes.get(item.mesh.0) {
+                        if mesh.index_count == 0 {
+                            continue;
+                        }
+                        let inst_off =
+                            (idx * DRAW_INSTANCE_FLOATS * core::mem::size_of::<f32>()) as u64;
+                        dp.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        dp.set_vertex_buffer(1, self.skinned_draw_instance_buf.slice(inst_off..));
+                        dp.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        dp.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    }
+                }
+            }
+        }
+
+        // Pass 4 & 5: Half-res SSAO + depth-aware 5x5 bilateral blur.
+        if ssao_active {
+            let mut ao_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pp-ssao-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.ssao_raw_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            ao_pass.set_pipeline(&self.ssao_pipeline);
+            ao_pass.set_bind_group(0, &self.targets.ssao_bind_group, &[]);
+            ao_pass.draw(0..3, 0..1);
+            drop(ao_pass);
+
+            let mut blur_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pp-ssao-blur-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.ssao_blur_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            blur_pass.set_pipeline(&self.ssao_blur_pipeline);
+            blur_pass.set_bind_group(0, &self.targets.ssao_blur_bind_group, &[]);
+            blur_pass.draw(0..3, 0..1);
+        } else {
+            let _clear_ao = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pp-ssao-clear-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.ssao_blur_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+        }
+
+        // Pass 6: Half-res crepuscular volumetric god-rays evaluated against Depth32Float.
+        if godrays_active {
+            let mut gr_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pp-godrays-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets.godrays_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            gr_pass.set_pipeline(&self.godrays_pipeline);
+            gr_pass.set_bind_group(0, &self.targets.godrays_bind_group, &[]);
+            gr_pass.draw(0..3, 0..1);
+        }
+
+        // Pass 7: Main HDR forward pass (Sky -> PBR Meshes -> Foliage -> God-Rays -> Particles -> Ribbons -> Debug Lines).
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pp-hdr-scene-pass"),
@@ -1329,7 +1736,7 @@ impl GpuSceneRenderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.targets.depth_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
+                        load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -1338,11 +1745,11 @@ impl GpuSceneRenderer {
             });
             rp.set_bind_group(0, &self.frame_bind_group, &[]);
 
-            // Sky fullscreen triangle.
+            // Sky fullscreen triangle (passes only where prepass depth == 1.0).
             rp.set_pipeline(&self.sky_pipeline);
             rp.draw(0..3, 0..1);
 
-            // PBR meshes.
+            // PBR meshes (early-Z matched against depth prepass).
             rp.set_pipeline(&self.pbr_pipeline);
             rp.set_bind_group(1, &self.material_bind_group, &[]);
             for (idx, item) in input.draw_items.iter().enumerate() {
@@ -1391,6 +1798,14 @@ impl GpuSceneRenderer {
                 rp.draw_indexed(0..fmesh.index_count, 0, 0..self.foliage_instance_count);
             }
 
+            // Additive volumetric god-rays composite before bloom/ACES.
+            if godrays_active {
+                rp.set_pipeline(&self.godrays_composite_pipeline);
+                rp.set_bind_group(0, &self.targets.godrays_composite_bind_group, &[]);
+                rp.draw(0..3, 0..1);
+                rp.set_bind_group(0, &self.frame_bind_group, &[]);
+            }
+
             // Particles (alpha first, then additive).
             if alpha_range.1 > alpha_range.0 {
                 rp.set_pipeline(&self.particle_alpha_pipeline);
@@ -1403,6 +1818,13 @@ impl GpuSceneRenderer {
                 rp.draw(0..6, additive_range.0..additive_range.1);
             }
 
+            // Curved HDR weapon-slash ribbons (1 batched draw call).
+            if ribbon_vert_count >= 3 {
+                rp.set_pipeline(&self.ribbon_pipeline);
+                rp.set_vertex_buffer(0, self.ribbon_vertex_buf.slice(..));
+                rp.draw(0..ribbon_vert_count, 0..1);
+            }
+
             // Unlit debug lines.
             if debug_vert_count >= 2 {
                 rp.set_pipeline(&self.debug_line_pipeline);
@@ -1411,7 +1833,7 @@ impl GpuSceneRenderer {
             }
         }
 
-        // Pass 4: Bloom + ACES filmic tonemapping + split-tone grading to output target.
+        // Pass 8: Bloom + ACES filmic tonemapping + split-tone grading to output target.
         let output_view = match external_output_view {
             Some(v) => v,
             None => self.targets.offscreen_view.as_ref().ok_or_else(|| {
@@ -1440,15 +1862,7 @@ impl GpuSceneRenderer {
         Ok(())
     }
 
-    fn upload_frame_uniforms(
-        &self,
-        input: &SceneFrameInput<'_>,
-        view_proj: Mat4,
-        inv_view_proj: Mat4,
-        light_vp_0: Mat4,
-        light_vp_1: Mat4,
-        sun_dir: Vec3,
-    ) {
+    fn upload_frame_uniforms(&self, input: &SceneFrameInput<'_>, mats: FrameMatrixPack) {
         let atm = &input.lighting.atmosphere;
         let grading = color_grading_params(input.lighting.color_grading);
         let pl_count = input.point_lights.len().min(MAX_POINT_LIGHTS);
@@ -1460,17 +1874,22 @@ impl GpuSceneRenderer {
         };
 
         let mut data = [0.0_f32; FRAME_UNIFORM_FLOATS];
-        data[0..16].copy_from_slice(&view_proj.to_cols_array());
-        data[16..32].copy_from_slice(&inv_view_proj.to_cols_array());
-        data[32..48].copy_from_slice(&light_vp_0.to_cols_array());
-        data[48..64].copy_from_slice(&light_vp_1.to_cols_array());
+        data[0..16].copy_from_slice(&mats.view_proj.to_cols_array());
+        data[16..32].copy_from_slice(&mats.inv_view_proj.to_cols_array());
+        data[32..48].copy_from_slice(&mats.light_vp_0.to_cols_array());
+        data[48..64].copy_from_slice(&mats.light_vp_1.to_cols_array());
         data[64..68].copy_from_slice(&[
             input.camera.position.x,
             input.camera.position.y,
             input.camera.position.z,
             input.lighting.time_sec,
         ]);
-        data[68..72].copy_from_slice(&[sun_dir.x, sun_dir.y, sun_dir.z, atm.sun_intensity]);
+        data[68..72].copy_from_slice(&[
+            mats.sun_dir.x,
+            mats.sun_dir.y,
+            mats.sun_dir.z,
+            atm.sun_intensity,
+        ]);
         data[72..76].copy_from_slice(&[
             atm.sun_color.x,
             atm.sun_color.y,
@@ -1530,11 +1949,49 @@ impl GpuSceneRenderer {
                 pl.intensity,
             ]);
         }
+        let half_w = (self.width / 2).max(1) as f32;
+        let half_h = (self.height / 2).max(1) as f32;
+        let ssao_on = if input.lighting.enable_ssao {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let godrays_on = if input.lighting.enable_god_rays {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let normal_maps_on = if input.lighting.enable_normal_maps {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        data[244..260].copy_from_slice(&mats.view.to_cols_array());
+        data[260..276].copy_from_slice(&mats.proj.to_cols_array());
+        data[276..292].copy_from_slice(&mats.inv_proj.to_cols_array());
+        data[292..296].copy_from_slice(&[
+            ssao_on,
+            godrays_on,
+            normal_maps_on,
+            input.lighting.ssao_strength.clamp(0.0, 1.5),
+        ]);
+        data[296..300].copy_from_slice(&[
+            self.width.max(1) as f32,
+            self.height.max(1) as f32,
+            input.lighting.god_ray_intensity.clamp(0.0, 2.0),
+            1.0 / half_w,
+        ]);
+        data[300..304].copy_from_slice(&[
+            mats.sun_screen[0],
+            mats.sun_screen[1],
+            mats.sun_screen[2],
+            1.0 / half_h,
+        ]);
         self.queue
             .write_buffer(&self.frame_uniform_buf, 0, bytemuck::cast_slice(&data));
 
         // Shadow cascade uniforms.
-        for (idx, lvp) in [light_vp_0, light_vp_1].into_iter().enumerate() {
+        for (idx, lvp) in [mats.light_vp_0, mats.light_vp_1].into_iter().enumerate() {
             let mut sdata = [0.0_f32; SHADOW_UNIFORM_FLOATS];
             sdata[0..16].copy_from_slice(&lvp.to_cols_array());
             sdata[16..20].copy_from_slice(&[input.lighting.time_sec, icount as f32, 0.0, 0.0]);
@@ -1585,6 +2042,7 @@ impl GpuSceneRenderer {
             );
             self.draw_instance_capacity = new_cap;
         }
+        let max_layer = crate::textures::MATERIAL_ATLAS_LAYERS.saturating_sub(1) as u32;
         let mut raw = Vec::with_capacity(items.len() * DRAW_INSTANCE_FLOATS);
         for item in items {
             raw.extend_from_slice(&item.model.to_cols_array());
@@ -1593,7 +2051,7 @@ impl GpuSceneRenderer {
                 Some(em) => raw.extend_from_slice(&[em[0], em[1], em[2], 1.0]),
                 None => raw.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]),
             }
-            raw.extend_from_slice(&[item.material_id as f32, 0.0, 0.0, 0.0]);
+            raw.extend_from_slice(&[item.material_id.min(max_layer) as f32, 0.0, 0.0, 0.0]);
         }
         self.queue
             .write_buffer(&self.draw_instance_buf, 0, bytemuck::cast_slice(&raw));
@@ -1610,11 +2068,15 @@ impl GpuSceneRenderer {
             self.material_bind_group = create_material_bind_group(
                 &self.device,
                 &self.material_bgl,
-                &self.albedo_array_view,
-                &self.normal_array_view,
-                &self.orm_array_view,
-                &self.material_sampler,
-                &self.bone_buffer,
+                &MaterialBindGroupSpec {
+                    albedo_view: &self.albedo_array_view,
+                    normal_view: &self.normal_array_view,
+                    orm_view: &self.orm_array_view,
+                    material_sampler: &self.material_sampler,
+                    bone_buffer: &self.bone_buffer,
+                    ssao_view: &self.targets.ssao_blur_view,
+                    ssao_sampler: &self.hdr_sampler,
+                },
             );
             self.shadow_bone_bind_group = create_shadow_bone_bind_group(
                 &self.device,
@@ -1643,6 +2105,7 @@ impl GpuSceneRenderer {
             );
             self.skinned_draw_instance_capacity = new_cap;
         }
+        let max_layer = crate::textures::MATERIAL_ATLAS_LAYERS.saturating_sub(1) as u32;
         let mut raw = Vec::with_capacity(items.len() * DRAW_INSTANCE_FLOATS);
         for item in items {
             raw.extend_from_slice(&item.model.to_cols_array());
@@ -1655,7 +2118,7 @@ impl GpuSceneRenderer {
                 2.0,
             ]);
             raw.extend_from_slice(&[
-                item.material_id as f32,
+                item.material_id.min(max_layer) as f32,
                 item.bone_offset as f32,
                 item.bone_count.max(1) as f32,
                 0.0,
@@ -1666,6 +2129,29 @@ impl GpuSceneRenderer {
             0,
             bytemuck::cast_slice(&raw),
         );
+    }
+
+    fn upload_ribbon_vertices(&mut self, vertices: &[RibbonVertex]) -> u32 {
+        let usable = vertices.len() - (vertices.len() % 3);
+        if usable < 3 {
+            return 0;
+        }
+        if usable > self.ribbon_vertex_capacity {
+            let new_cap = usable.next_power_of_two().max(512);
+            self.ribbon_vertex_buf = create_vertex_buf(
+                &self.device,
+                "pp-ribbon-vertices",
+                new_cap * RIBBON_VERTEX_FLOATS * core::mem::size_of::<f32>(),
+            );
+            self.ribbon_vertex_capacity = new_cap;
+        }
+        let mut raw = Vec::with_capacity(usable * RIBBON_VERTEX_FLOATS);
+        for v in &vertices[..usable] {
+            raw.extend_from_slice(&v.to_raw());
+        }
+        self.queue
+            .write_buffer(&self.ribbon_vertex_buf, 0, bytemuck::cast_slice(&raw));
+        u32::try_from(usable).unwrap_or(u32::MAX)
     }
 
     fn upload_particles(&mut self, particles: &[ParticleGpu]) -> ((u32, u32), (u32, u32)) {
@@ -1978,14 +2464,20 @@ fn create_bone_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     })
 }
 
+struct MaterialBindGroupSpec<'a> {
+    albedo_view: &'a wgpu::TextureView,
+    normal_view: &'a wgpu::TextureView,
+    orm_view: &'a wgpu::TextureView,
+    material_sampler: &'a wgpu::Sampler,
+    bone_buffer: &'a wgpu::Buffer,
+    ssao_view: &'a wgpu::TextureView,
+    ssao_sampler: &'a wgpu::Sampler,
+}
+
 fn create_material_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    albedo_view: &wgpu::TextureView,
-    normal_view: &wgpu::TextureView,
-    orm_view: &wgpu::TextureView,
-    sampler: &wgpu::Sampler,
-    bone_buffer: &wgpu::Buffer,
+    spec: &MaterialBindGroupSpec<'_>,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("pp-material-bg"),
@@ -1993,23 +2485,31 @@ fn create_material_bind_group(
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(albedo_view),
+                resource: wgpu::BindingResource::TextureView(spec.albedo_view),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::TextureView(normal_view),
+                resource: wgpu::BindingResource::TextureView(spec.normal_view),
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: wgpu::BindingResource::TextureView(orm_view),
+                resource: wgpu::BindingResource::TextureView(spec.orm_view),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: wgpu::BindingResource::Sampler(sampler),
+                resource: wgpu::BindingResource::Sampler(spec.material_sampler),
             },
             wgpu::BindGroupEntry {
                 binding: 4,
-                resource: bone_buffer.as_entire_binding(),
+                resource: spec.bone_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(spec.ssao_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(spec.ssao_sampler),
             },
         ],
     })
@@ -2048,7 +2548,23 @@ fn create_vertex_buf(device: &wgpu::Device, label: &str, size_bytes: usize) -> w
     })
 }
 
+struct FrameMatrixPack {
+    view: Mat4,
+    proj: Mat4,
+    inv_proj: Mat4,
+    view_proj: Mat4,
+    inv_view_proj: Mat4,
+    light_vp_0: Mat4,
+    light_vp_1: Mat4,
+    sun_dir: Vec3,
+    sun_screen: [f32; 3],
+}
+
 struct RenderTargetSpec<'a> {
+    frame_uniform_buf: &'a wgpu::Buffer,
+    ssao_bgl: &'a wgpu::BindGroupLayout,
+    ssao_blur_bgl: &'a wgpu::BindGroupLayout,
+    godrays_composite_bgl: &'a wgpu::BindGroupLayout,
     post_bgl: &'a wgpu::BindGroupLayout,
     hdr_sampler: &'a wgpu::Sampler,
     post_uniform_buf: &'a wgpu::Buffer,
@@ -2059,6 +2575,9 @@ struct RenderTargetSpec<'a> {
 }
 
 fn create_render_targets(device: &wgpu::Device, spec: &RenderTargetSpec<'_>) -> RenderTargets {
+    let half_w = (spec.width / 2).max(1);
+    let half_h = (spec.height / 2).max(1);
+
     let hdr_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("pp-hdr-color"),
         size: wgpu::Extent3d {
@@ -2086,10 +2605,58 @@ fn create_render_targets(device: &wgpu::Device, spec: &RenderTargetSpec<'_>) -> 
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let ssao_raw_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pp-ssao-raw"),
+        size: wgpu::Extent3d {
+            width: half_w,
+            height: half_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let ssao_raw_view = ssao_raw_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let ssao_blur_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pp-ssao-blur"),
+        size: wgpu::Extent3d {
+            width: half_w,
+            height: half_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let ssao_blur_view = ssao_blur_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let godrays_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pp-godrays-half"),
+        size: wgpu::Extent3d {
+            width: half_w,
+            height: half_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let godrays_view = godrays_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     let mut offscreen_tex = None;
@@ -2116,6 +2683,67 @@ fn create_render_targets(device: &wgpu::Device, spec: &RenderTargetSpec<'_>) -> 
         }
     }
 
+    let ssao_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pp-ssao-bg"),
+        layout: spec.ssao_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: spec.frame_uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&depth_view),
+            },
+        ],
+    });
+    let ssao_blur_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pp-ssao-blur-bg"),
+        layout: spec.ssao_blur_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: spec.frame_uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&ssao_raw_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&depth_view),
+            },
+        ],
+    });
+    let godrays_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pp-godrays-bg"),
+        layout: spec.ssao_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: spec.frame_uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&depth_view),
+            },
+        ],
+    });
+    let godrays_composite_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pp-godrays-composite-bg"),
+        layout: spec.godrays_composite_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&godrays_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(spec.hdr_sampler),
+            },
+        ],
+    });
+
     let post_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("pp-post-bg"),
         layout: spec.post_bgl,
@@ -2138,9 +2766,16 @@ fn create_render_targets(device: &wgpu::Device, spec: &RenderTargetSpec<'_>) -> 
     RenderTargets {
         hdr_view,
         depth_view,
+        ssao_raw_view,
+        ssao_blur_view,
         #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
         offscreen_tex,
         offscreen_view,
+        ssao_bind_group,
+        ssao_blur_bind_group,
+        godrays_view,
+        godrays_bind_group,
+        godrays_composite_bind_group,
         post_bind_group,
     }
 }
@@ -2381,7 +3016,316 @@ fn create_sky_pipeline(
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_depth_prepass_static_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("pp-depth-prepass-static-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(DEPTH_PREPASS_WGSL.into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("pp-depth-prepass-static-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_static"),
+            buffers: &[Some(pbr_vertex_layout()), Some(draw_instance_layout())],
+            compilation_options: Default::default(),
+        },
+        fragment: None,
+        primitive: wgpu::PrimitiveState {
+            cull_mode: Some(wgpu::Face::Back),
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_depth_prepass_skinned_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("pp-depth-prepass-skinned-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(DEPTH_PREPASS_WGSL.into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("pp-depth-prepass-skinned-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_skinned"),
+            buffers: &[
+                Some(skinned_vertex_layout()),
+                Some(skinned_instance_layout()),
+            ],
+            compilation_options: Default::default(),
+        },
+        fragment: None,
+        primitive: wgpu::PrimitiveState {
+            cull_mode: Some(wgpu::Face::Back),
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_ssao_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("pp-ssao-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(SSAO_WGSL.into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("pp-ssao-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::R8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_ssao_blur_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("pp-ssao-blur-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(SSAO_BLUR_WGSL.into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("pp-ssao-blur-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::R8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_godrays_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("pp-godrays-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(GODRAYS_WGSL.into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("pp-godrays-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_godrays_composite_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("pp-godrays-composite-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(GODRAYS_COMPOSITE_WGSL.into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("pp-godrays-composite-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(false),
             depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_ribbon_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    const ATTRS: [wgpu::VertexAttribute; 3] = [
+        wgpu::VertexAttribute {
+            offset: 0,
+            shader_location: 0,
+            format: wgpu::VertexFormat::Float32x3,
+        },
+        wgpu::VertexAttribute {
+            offset: 12,
+            shader_location: 1,
+            format: wgpu::VertexFormat::Float32x2,
+        },
+        wgpu::VertexAttribute {
+            offset: 20,
+            shader_location: 2,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+    ];
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("pp-ribbon-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(RIBBON_WGSL.into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("pp-ribbon-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: (RIBBON_VERTEX_FLOATS * core::mem::size_of::<f32>()) as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &ATTRS,
+            })],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::SrcAlpha,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: None,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
@@ -2548,7 +3492,7 @@ fn create_pbr_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(true),
+            depth_write_enabled: Some(false),
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
@@ -2596,7 +3540,7 @@ fn create_skinned_pbr_pipeline(
         },
         depth_stencil: Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(true),
+            depth_write_enabled: Some(false),
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),

@@ -86,15 +86,16 @@ mod native_runner {
         }
 
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
-        let draw_count = built.draw_items.len();
+        let draw_count = built.draw_items.len() + built.skinned_draws.len();
         state.studio.draw_count = draw_count;
 
         let scene_input = SceneFrameInput {
             camera: built.camera,
             lighting: built.lighting,
             draw_items: &built.draw_items,
-            skinned_draws: &[],
-            bone_matrices: &[],
+            skinned_draws: &built.skinned_draws,
+            bone_matrices: &built.bone_matrices,
+            ribbon_vertices: &built.ribbon_vertices,
             point_lights: &built.point_lights,
             particles: &built.particles,
             foliage_mesh: Some(assets.grass_mesh),
@@ -164,7 +165,7 @@ mod native_runner {
         }
 
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
-        let draw_count = built.draw_items.len();
+        let draw_count = built.draw_items.len() + built.skinned_draws.len();
         let particle_count = built.particles.len();
         state.studio.draw_count = draw_count;
 
@@ -172,8 +173,9 @@ mod native_runner {
             camera: built.camera,
             lighting: built.lighting,
             draw_items: &built.draw_items,
-            skinned_draws: &[],
-            bone_matrices: &[],
+            skinned_draws: &built.skinned_draws,
+            bone_matrices: &built.bone_matrices,
+            ribbon_vertices: &built.ribbon_vertices,
             point_lights: &built.point_lights,
             particles: &built.particles,
             foliage_mesh: Some(assets.grass_mesh),
@@ -654,14 +656,15 @@ mod native_runner {
                     let scale = rt.window.scale_factor() as f32;
                     let built =
                         build_scene_frame(&rt.state, &rt.assets, w as f32 / h.max(1) as f32);
-                    rt.state.studio.draw_count = built.draw_items.len();
+                    rt.state.studio.draw_count = built.draw_items.len() + built.skinned_draws.len();
 
                     let scene_input = SceneFrameInput {
                         camera: built.camera,
                         lighting: built.lighting,
                         draw_items: &built.draw_items,
-                        skinned_draws: &[],
-                        bone_matrices: &[],
+                        skinned_draws: &built.skinned_draws,
+                        bone_matrices: &built.bone_matrices,
+                        ribbon_vertices: &built.ribbon_vertices,
                         point_lights: &built.point_lights,
                         particles: &built.particles,
                         foliage_mesh: Some(rt.assets.grass_mesh),
@@ -1093,14 +1096,15 @@ mod web_runner {
                     let scale = rt.window.scale_factor() as f32;
                     let built =
                         build_scene_frame(&rt.state, &rt.assets, w as f32 / h.max(1) as f32);
-                    rt.state.studio.draw_count = built.draw_items.len();
+                    rt.state.studio.draw_count = built.draw_items.len() + built.skinned_draws.len();
 
                     let scene_input = SceneFrameInput {
                         camera: built.camera,
                         lighting: built.lighting,
                         draw_items: &built.draw_items,
-                        skinned_draws: &[],
-                        bone_matrices: &[],
+                        skinned_draws: &built.skinned_draws,
+                        bone_matrices: &built.bone_matrices,
+                        ribbon_vertices: &built.ribbon_vertices,
                         point_lights: &built.point_lights,
                         particles: &built.particles,
                         foliage_mesh: Some(rt.assets.grass_mesh),
