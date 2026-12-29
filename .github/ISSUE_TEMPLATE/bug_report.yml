@@ -1,0 +1,29 @@
+name: Bug Report
+description: Report a reproducible bug in PlayPilot crates, tools, or samples.
+labels: ["bug"]
+body:
+  - type: input
+    id: component
+    attributes:
+      label: Crate / Component
+      placeholder: e.g., pp-base, pp-rhi, pp-script, pp-cook
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Provide minimal steps and exact commands to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: OS, Rust version, GPU/backend (if applicable)

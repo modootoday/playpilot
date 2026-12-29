@@ -1,0 +1,141 @@
+# specfold configuration for PlayPilot Engine.
+# Run `specfold explain config` for every key.
+[spec]
+schema = 1
+
+[owners]
+root = "playpilot"
+
+[local]
+path = ".spec.local"
+
+[files]
+inline_max_bytes = 4194304
+scan_max_bytes = 4194304
+
+[types.adr]
+require_when = { active = ["decision_makers"] }
+
+[types.sot]
+require_when = { active = ["owners"] }
+
+[check]
+d1 = "specific"
+count_paths = ["README.md"]
+
+[cites]
+paths = ["README.md", "AGENTS.md", "CLAUDE.md", ".agents/**/*.md"]
+
+# Agent execution assets (.agents/ is the sole source; .claude/ synced via copy_of).
+[[assets]]
+kind = "instructions"
+path = "AGENTS.md"
+
+[[assets]]
+kind = "instructions"
+path = "CLAUDE.md"
+
+[[assets]]
+kind = "rule"
+path = ".agents/rules"
+
+[[assets]]
+kind = "skill"
+path = ".agents/skills"
+
+[[assets]]
+kind = "agent"
+path = ".agents/agents"
+
+[[assets]]
+kind = "rule"
+path = ".claude/rules"
+copy_of = ".agents/rules"
+
+[[assets]]
+kind = "skill"
+path = ".claude/skills"
+copy_of = ".agents/skills"
+
+[[assets]]
+kind = "agent"
+path = ".claude/agents"
+copy_of = ".agents/agents"
+
+# Mechanical guards (verified by `specfold guard`).
+[[guards]]
+name = "ai-entry-size"
+about = "AGENTS.md stays within 12 KiB."
+paths = ["AGENTS.md"]
+max_file_bytes = 12288
+
+[[guards]]
+name = "ai-doc-size"
+about = "CLAUDE.md and each rule file stay within 6 KiB."
+paths = ["CLAUDE.md", ".agents/rules/*.md"]
+max_file_bytes = 6144
+
+[[guards]]
+name = "hangul-ban"
+about = "Tracked docs, agent assets, specs, and Rust source stay English-only (no Hangul)."
+paths = [
+  ".spec/**/*.md",
+  "AGENTS.md",
+  "CLAUDE.md",
+  ".agents/**/*.md",
+  ".claude/**/*.md",
+  "docs/**/*.md",
+  "README.md",
+  "CONTRIBUTING.md",
+  "SECURITY.md",
+  "CODE_OF_CONDUCT.md",
+  "crates/**/*.rs",
+]
+deny_regex = ['[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]']
+commit_messages = true
+level = "error"
+
+[[guards]]
+name = "secrets-and-credentials"
+about = "Block tokens, signing keys, and credentials in repository files and commit messages."
+secrets = true
+commit_messages = true
+level = "error"
+
+[[guards]]
+name = "secret-file-patterns"
+about = "Block .env, keystores, and credential files while allowing .env.example."
+deny_files = [
+  "**/.env",
+  "**/.env.*",
+  "**/auth.json",
+  "**/credentials*.json",
+  "**/*token*.json",
+  "**/config.vdf",
+  "**/ssfn*",
+  "**/*.pem",
+  "**/*.key",
+  "**/*.p12",
+  "**/*.pfx",
+]
+exclude = ["**/.env.example"]
+level = "error"
+
+[[guards]]
+name = "local-tier"
+about = "Nothing under .spec.local/ is committed; it has no canonical effect."
+deny_path_regex = ['^\.spec\.local/']
+level = "error"
+
+[[guards]]
+name = "lf-line-endings"
+about = "Text files use LF; .gitattributes enforces it and this guard catches CRLF."
+deny_regex = ['\r\n']
+exclude = ["**/*.bat", "**/*.cmd", "**/*.ps1"]
+level = "error"
+
+[[guards]]
+name = "binary-asset-quarantine"
+about = "Large raw art/DCC/media binaries stay out of the engine repository."
+deny_path_regex = ['\.(psd|blend|fbx|ma|mb|mp4|mov|webm|wav|flac)$']
+level = "error"
