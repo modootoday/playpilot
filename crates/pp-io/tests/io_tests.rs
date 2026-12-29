@@ -270,23 +270,37 @@ fn headless_platform_hal_achievements_stats_cloud_presence_and_overlay() -> Engi
         Err(EngineError::InvalidArgument(_))
     ));
 
-    hal.write_cloud_save("slot_0.sav", b"12345678")?;
-    assert!(hal.cloud_save_exists("slot_0.sav"));
-    assert_eq!(hal.read_cloud_save("slot_0.sav")?, b"12345678");
-    assert_eq!(hal.list_cloud_saves(), vec!["slot_0.sav".to_owned()]);
+    hal.write_cloud_save("slot_0", b"12345678")?;
+    assert!(hal.cloud_save_exists("slot_0"));
+    assert_eq!(hal.read_cloud_save("slot_0")?, b"12345678");
+    assert_eq!(hal.list_cloud_saves(), vec!["slot_0".to_owned()]);
 
-    hal.write_cloud_save("slot_0.sav", b"1234567890123456")?;
+    hal.write_cloud_save("slot_0", b"1234567890123456")?;
     assert_eq!(hal.cloud_bytes_used(), 16);
     assert!(matches!(
-        hal.write_cloud_save("slot_1.sav", b"x"),
+        hal.write_cloud_save("slot_1", b"x"),
         Err(EngineError::OutOfCapacity(_))
     ));
-    assert!(matches!(
-        hal.write_cloud_save("../escape.sav", b"x"),
-        Err(EngineError::InvalidArgument(_))
-    ));
-    assert!(hal.delete_cloud_save("slot_0.sav")?);
-    assert!(!hal.delete_cloud_save("slot_0.sav")?);
+    for unsafe_slot in [
+        "../escape",
+        ".",
+        "..",
+        "slot_0.sav",
+        "C:escape",
+        "slot:stream",
+        "dir/slot",
+        "dir\\slot",
+    ] {
+        assert!(
+            matches!(
+                hal.write_cloud_save(unsafe_slot, b"x"),
+                Err(EngineError::InvalidArgument(_))
+            ),
+            "expected slot '{unsafe_slot}' to be rejected"
+        );
+    }
+    assert!(hal.delete_cloud_save("slot_0")?);
+    assert!(!hal.delete_cloud_save("slot_0")?);
     assert_eq!(hal.cloud_bytes_used(), 0);
 
     hal.set_rich_presence("status", "Fighting Iron Warden")?;

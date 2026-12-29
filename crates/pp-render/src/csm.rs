@@ -178,6 +178,11 @@ fn validate_csm_inputs(
             "CSM max_far must be finite and greater than near".into(),
         ));
     }
+    if !(config.max_far / config.near).is_finite() {
+        return Err(EngineError::InvalidArgument(
+            "CSM max_far / near ratio must be finite".into(),
+        ));
+    }
     if !config.split_lambda.is_finite() || !(0.0..=1.0).contains(&config.split_lambda) {
         return Err(EngineError::InvalidArgument(
             "CSM split_lambda must be finite and in 0.0..=1.0".into(),

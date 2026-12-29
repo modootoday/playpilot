@@ -92,10 +92,10 @@ impl Default for NavAgentParams {
 }
 
 /// C-ABI function pointer returning the number of polygons in a nav backend.
-pub type NavPolyCountFn = extern "C" fn(ctx: *const c_void) -> u32;
+pub type NavPolyCountFn = unsafe extern "C" fn(ctx: *const c_void) -> u32;
 
 /// C-ABI function pointer finding the nearest polygon and snapped point to `query_pos`.
-pub type NavFindNearestPolyFn = extern "C" fn(
+pub type NavFindNearestPolyFn = unsafe extern "C" fn(
     ctx: *const c_void,
     query_pos: *const [f32; 3],
     max_distance: f32,
@@ -104,7 +104,7 @@ pub type NavFindNearestPolyFn = extern "C" fn(
 ) -> NavStatus;
 
 /// C-ABI function pointer sampling the surface height on `poly_index` at `xz_pos`.
-pub type NavSampleHeightFn = extern "C" fn(
+pub type NavSampleHeightFn = unsafe extern "C" fn(
     ctx: *const c_void,
     poly_index: u32,
     xz_pos: *const [f32; 2],
@@ -112,7 +112,7 @@ pub type NavSampleHeightFn = extern "C" fn(
 ) -> NavStatus;
 
 /// C-ABI function pointer computing a 3D waypoint path from `start` to `goal`.
-pub type NavFindPathFn = extern "C" fn(
+pub type NavFindPathFn = unsafe extern "C" fn(
     ctx: *const c_void,
     start: *const [f32; 3],
     goal: *const [f32; 3],
