@@ -1939,12 +1939,17 @@ impl GpuSceneRenderer {
         let exposure_mul = 2.0_f32.powf(grading.exposure);
         data[96..100].copy_from_slice(&[pl_count as f32, icount as f32, exposure_mul, manual_srgb]);
 
-        for i in 0..MAX_INTERACTORS {
+        for (i, interactor) in input
+            .lighting
+            .interactors
+            .iter()
+            .enumerate()
+            .take(MAX_INTERACTORS)
+        {
             let base = 100 + i * 4;
-            data[base..base + 4].copy_from_slice(&input.lighting.interactors[i]);
+            data[base..base + 4].copy_from_slice(interactor);
         }
-        for i in 0..pl_count {
-            let pl = &input.point_lights[i];
+        for (i, pl) in input.point_lights.iter().enumerate().take(pl_count) {
             let base = 116 + i * 8;
             data[base..base + 4].copy_from_slice(&[
                 pl.position.x,
@@ -2005,9 +2010,15 @@ impl GpuSceneRenderer {
             let mut sdata = [0.0_f32; SHADOW_UNIFORM_FLOATS];
             sdata[0..16].copy_from_slice(&lvp.to_cols_array());
             sdata[16..20].copy_from_slice(&[input.lighting.time_sec, icount as f32, 0.0, 0.0]);
-            for i in 0..MAX_INTERACTORS {
+            for (i, interactor) in input
+                .lighting
+                .interactors
+                .iter()
+                .enumerate()
+                .take(MAX_INTERACTORS)
+            {
                 let base = 20 + i * 4;
-                sdata[base..base + 4].copy_from_slice(&input.lighting.interactors[i]);
+                sdata[base..base + 4].copy_from_slice(interactor);
             }
             self.queue.write_buffer(
                 &self.shadow_uniform_bufs[idx],

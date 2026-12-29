@@ -2,17 +2,15 @@
 
 Thin provider entry pointer for **Claude Code** (Claude Opus / Sonnet).
 
-Read [`AGENTS.md`](AGENTS.md) for cross-tool governance and [`.spec/sot/ai-provider-isolation.sot.md`](.spec/sot/ai-provider-isolation.sot.md) for the binding isolation contract.
+Read [`AGENTS.md`](AGENTS.md) for cross-tool governance and [`.spec/sot/ai-provider-isolation.sot.md`](.spec/sot/ai-provider-isolation.sot.md) for the binding isolation & merge-gate contract.
 
-- **Permanent role (`P-claude`):** **3D Graphics, Shading, Art Direction, Animation Lookdev & Studio Visual UX.**
-- **Branch prefix:** `claude/<lane>/<slug>` (never push `main`, `agy/*`, or `codex/*`).
-- **Exclusive ownership:**
-  - `crates/pp-render/src/shaders/**`
-  - `crates/pp-render/src/{atmosphere,csm,gpu_renderer,particles,post,skinning,textures}.rs`
-  - `crates/pp-anim/src/{pose,ik,spring_bone}.rs`
-  - `crates/pp-editor/src/{egui_overlay,panels}.rs`
-  - `samples/pbr-showcase/src/**`, `samples/souls-sandbox/src/game/{renderer_bridge,world_builder}.rs`
+- **Permanent role (`P-claude`):** **3D Graphics, Shading, Atmosphere, Animation Lookdev & Visual Showcase.**
+- **Branch & merge authority:** Branch `claude/<lane>/<slug>` off fresh `origin/main`, open PR with green `ci / run` (native + `wasm32`). **Never push to `main` and never self-merge** — leave `main` squash-merge to the **Antigravity Integrator (`P-agy`)** or owner.
+- **Exclusive crate ownership (excluding `Cargo.toml`):**
+  - `crates/pp-render/**`
+  - `crates/pp-anim/**`
+  - `samples/pbr-showcase/**`
   - `site/assets/css/**`, `site/_sass/**`
-- **Strictly forbidden without `Provider-Override: approved-by-owner` (Level `A1`):** Ring 0-1 kernel, C-ABI seams, physics/audio/script/IO, `pp-cook`, codecs, `Cargo.toml`, `.spec/`, `.agents/`, `.github/`, `scripts/`. Request a handoff from the owning provider instead.
+- **Strictly forbidden without `Provider-Override: approved-by-owner` (Level `A1`):** All other crates (`pp-base`, `pp-jobs`, `pp-ecs`, `pp-assets`, `pp-rhi`, `pp-physics`, `pp-nav`, `pp-audio`, `pp-script`, `pp-io`, `pp-world`, `pp-editor`, `tools/pp-cook`, `samples/souls-sandbox`), all `Cargo.toml` manifests, `spec.toml`, `.spec/`, `.agents/`, `.github/`, `scripts/`. Request a handoff from the owning provider instead.
 - **Tracked language:** English only (rule `05-english-only`). Chat with the owner in Korean.
-- **Pre-push gate:** `cargo fmt --all -- --check && cargo clippy -p pp-render -p pp-anim -p pp-editor -p pbr-showcase --all-targets -- -D warnings && cargo test -p pp-render -p pp-anim -p pp-editor -p pbr-showcase`.
+- **Pre-push gate:** `cargo fmt --all -- --check && cargo clippy -p pp-render -p pp-anim -p pbr-showcase --all-targets -- -D warnings && cargo clippy --target wasm32-unknown-unknown -p souls-sandbox --no-default-features --features web-demo --lib -- -D warnings && cargo test -p pp-render -p pp-anim -p pbr-showcase`.

@@ -3,13 +3,14 @@ id: sot:playpilot/agy-automated-development
 title: Automated and parallel agent development governance
 status: active
 created: 2026-12-29T12:35:00Z
-updated: 2026-12-30T00:00:00Z
+updated: 2026-12-30T01:00:00Z
 owners: [role:engine-owner]
-tags: [agy, parallel, branches, pull-requests, autonomy, ci]
+tags: [agy, claude, codex, parallel, branches, pull-requests, autonomy, ci, main-protection]
 verify: manual
 rel:
   depends_on:
     - sot:playpilot/agent-governance
+    - sot:playpilot/ai-provider-isolation
     - sot:playpilot/language-english-only
     - sot:playpilot/public-surface
   governs:
@@ -20,14 +21,14 @@ rel:
 
 # Automated and parallel agent development governance
 
-Version 0.2.0. Normative workflow for branch lifecycle, parallel lanes, Pull Requests, and autonomy levels in `modootoday/playpilot`.
+Version 0.3.0. Normative workflow for branch lifecycle, `main` protection, 3-provider crate lanes, Pull Requests, CI gates, and autonomy levels in `modootoday/playpilot`.
 
 ## Rule
 
 ### 1. Branch taxonomy and zero-orphan invariant
 
 1. Every task branch follows: `<provider>/<lane>/<slug>` where:
-   - `<provider>` is one of: `agy` (Antigravity), `claude` (Claude), or `codex` (Codex) — see [[sot:playpilot/ai-provider-isolation]] for permanent file ownership boundaries.
+   - `<provider>` is one of: `agy` (Antigravity), `claude` (Claude), or `codex` (Codex) — see [[sot:playpilot/ai-provider-isolation]] for permanent crate ownership and merge authority.
    - `<lane>` is one of: `feat`, `fix`, `refactor`, `docs`, `test`, `verify`, `gov`, `int`, `revert`.
    - `<slug>` is lowercase ASCII kebab-case (3–48 chars).
 2. **1:1 Branch-to-PR binding:** One branch maps to one Pull Request. Delete branches on merge.
@@ -35,55 +36,65 @@ Version 0.2.0. Normative workflow for branch lifecycle, parallel lanes, Pull Req
 4. **Push scope:** Agents push only their own `<provider>/<lane>/<slug>` branch — never `main`, release tags, or foreign branches.
 5. **Linear history:** Rebase onto `origin/main` using `--force-with-lease=<branch>:<expected-sha>`. Never use plain `--force`.
 
-### 2. Ownership lanes and hot-file locks
+### 2. `main` branch protection and merge authority (GitHub ruleset `30811006`)
 
-At most **3 open agent PRs** targeting `main` may exist concurrently. Two open PRs MUST NOT claim the same Ownership Lane or modify the same Hot File simultaneously.
+The live repository ruleset **`main-history`** (`id: 30811006`, `enforcement: active`, `bypass_actors: []`) enforces:
 
-| Lane ID | Path scope |
-|---------|------------|
-| `L-core` | `crates/pp-base/`, `crates/pp-jobs/`, `crates/pp-ecs/`, `crates/pp-assets/` |
-| `L-render` | `crates/pp-rhi/`, `crates/pp-render/` |
-| `L-sim` | `crates/pp-physics/`, `crates/pp-nav/`, `crates/pp-anim/`, `crates/pp-audio/` |
-| `L-world` | `crates/pp-world/` |
-| `L-script` | `crates/pp-script/`, `crates/pp-io/` |
-| `L-tools` | `crates/pp-editor/`, `tools/pp-cook/`, `samples/` |
-| `L-gov` | `.spec/`, `.agents/`, `.claude/`, `AGENTS.md`, `CLAUDE.md`, `docs/`, `.github/`, root OSS files |
+1. **No deletion** and **no force-push** (`non_fast_forward`) on `~DEFAULT_BRANCH` (`main`).
+2. **Linear history** (`required_linear_history`) with **squash-only merges** via Pull Request (`allowed_merge_methods: ["squash"]`).
+3. **Required status check:** `"ci / run"` (GitHub Actions, `integration_id: 15368`) with **`strict_required_status_checks_policy: true`** (branch MUST be up to date with `main` before merging).
+4. **Zero bypass actors:** No agent or human actor bypasses PR or CI checks.
+5. **Merge separation:** `claude/*` and `codex/*` PRs are never self-merged; only the **Antigravity Integrator (`P-agy`)** squash-merges green `A0` PRs, while `A1`/`A2` remain owner-gated (see [[sot:playpilot/ai-provider-isolation]]).
 
-**Hot-File Lock List (Integrator-serialized):** `Cargo.toml`, `Cargo.lock`, `spec.toml`, `AGENTS.md`, `deny.toml`, `.spec/sot/crate-architecture.sot.md`.
+### 3. Provider lanes and hot-file locks
 
-### 3. Two-tier parallelism
+At most **3 open agent PRs** targeting `main` may exist concurrently (one active wave per provider lane). Two open PRs MUST NOT modify the same crate or Hot File simultaneously.
+
+| Provider Lane | Owned scope (excluding `Cargo.toml` manifests) |
+|---------------|------------------------------------------------|
+| **`P-claude`** (`claude/`) | `crates/pp-render/**`, `crates/pp-anim/**`, `samples/pbr-showcase/**`, `site/assets/css/**`, `site/_sass/**` |
+| **`P-codex`** (`codex/`) | `crates/pp-assets/**`, `crates/pp-world/**`, `crates/pp-nav/**` (excl. `src/abi.rs`), `tools/pp-cook/**` |
+| **`P-agy`** (`agy/`) | `crates/pp-base/**`, `crates/pp-jobs/**`, `crates/pp-ecs/**`, `crates/pp-rhi/**`, `crates/pp-physics/**`, `crates/pp-nav/src/abi.rs`, `crates/pp-audio/**`, `crates/pp-script/**`, `crates/pp-io/**`, `crates/pp-editor/**`, `samples/souls-sandbox/**`, governance, manifests, CI/Pages/docs |
+
+**Hot-File Lock List (`P-agy` serialized):** `Cargo.toml`, `crates/*/Cargo.toml`, `tools/*/Cargo.toml`, `samples/*/Cargo.toml`, `Cargo.lock`, `spec.toml`, `AGENTS.md`, `deny.toml`, `.spec/sot/crate-architecture.sot.md`, and all `**/abi.rs`.
+
+### 4. Two-tier parallelism
 
 - **Tier A (default — Integrator wave):** One session dispatches subagents on strictly disjoint files, reviews diffs, reconciles hot files, runs the pre-push gate once, pushes one branch, and opens one PR. Subagents never push or merge.
-- **Tier B (cross-session concurrent lanes):** Allowed only when open PRs < 3, Ownership Lanes are disjoint, and Hot Files do not collide.
+- **Tier B (cross-provider concurrent lanes):** `claude/`, `codex/`, and `agy/` run concurrently only while open PRs <= 3 and crate ownership / Hot Files remain strictly disjoint.
 
-### 4. Autonomy levels
+### 5. Autonomy levels
 
 | Level | Process | Examples |
 |-------|---------|----------|
-| **A0 Auto** | Open PR, pass required CI | Crate implementations, unit tests, samples, docs, patch/minor bumps |
-| **A1 Measured** | Apply `needs-human`, record verification metrics in PR body | `.github/workflows/**`, `.agents/rules/**`, governance SoTs, `AGENTS.md`, `LICENSE*`, `SECURITY.md`, new external deps / MSRV bumps |
-| **A2 Owner** | Stop before mutating; propose plan/patch in Korean chat or `needs-owner` issue | Repository rulesets/settings, secrets, visibility flips (private -> public), tags/releases/publishing, deleting foreign branches |
+| **A0 Auto** | Open PR, pass required `ci / run`, Integrator squash-merge | Scoped crate implementations, unit tests, samples, docs |
+| **A1 Measured** | Apply `needs-human`, record verification metrics in PR body, owner review | `.github/workflows/**`, `.agents/rules/**`, governance SoTs, `AGENTS.md`, `LICENSE*`, `SECURITY.md`, new external deps / MSRV bumps, `Provider-Override: approved-by-owner` |
+| **A2 Owner** | Stop before mutating; propose plan/patch in Korean chat or `needs-owner` issue | Repository rulesets/settings, secrets, visibility flips, tags/releases/publishing, deleting foreign branches |
 
-### 5. Local pre-push gate
+### 6. Local pre-push gate
 
-Before pushing any `agy/*` branch:
+Before pushing any `<provider>/*` branch:
 
-1. `specfold check` and `specfold guard` exit 0.
-2. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` exit 0 (when Cargo/Rust files change).
-3. Zero Hangul characters, zero secrets, Conventional Commit subjects (<= 72 chars), zero merge commits in topic branch.
+1. `specfold check` and `specfold guard` exit 0 (when specs/docs/rules change).
+2. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` (or scoped owned crates + full workspace before merge) exit 0.
+3. `cargo clippy --target wasm32-unknown-unknown -p souls-sandbox --no-default-features --features web-demo --lib -- -D warnings` exits 0 when engine/render/sample crates change.
+4. Zero Hangul characters, zero secrets, Conventional Commit subjects (<= 72 chars), zero merge commits in topic branch.
 
-### 6. CI runner standard
+### 7. Public CI standard (`.github/workflows/ci.yml`)
 
-GitHub Actions workflows use `runs-on: ${{ vars.CI runner configuration || 'ubuntu-latest' }}` and `timeout-minutes: 10` per job, triggering on `pull_request: branches: [main]` and `workflow_dispatch` (no duplicate `push: [main]` runs).
+1. Public CI runs job **`ci / run`** on `runs-on: ubuntu-latest` with `timeout-minutes: 20`.
+2. Triggers on `pull_request: branches: [main]`, `push: branches: [main]`, and `workflow_dispatch:`.
+3. Mandatory steps inside `ci / run`: `specfold check`, `specfold guard`, `cargo fmt --all -- --check`, native `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --target wasm32-unknown-unknown -p souls-sandbox --no-default-features --features web-demo --lib -- -D warnings`, `cargo test --workspace`, `cargo deny check licenses bans sources`, and headless smoke checks (`pbr-showcase`, `souls-sandbox`).
 
 ## Why
 
-Disciplined branching, bounded lanes, and explicit autonomy levels allow multiple AI agents and human contributors to ship continuously without clobbering shared files or leaking unreviewed changes.
+Explicit `main` branch protection, strict up-to-date CI checks (covering both native and WebGPU WASM targets), crate-level provider ownership, and a single Integrator merge gate keep parallel autonomous development fast without collisions, broken browser builds, or unverified merges.
 
 ## Verification
 
 Manual:
 
-1. Every remote `agy/*` branch has a corresponding PR.
-2. PR body contains `Summary`, `Parallel Lease`, `Verification`, and `Class` sections.
-3. `.github/workflows/ci.yml` matches the dynamic runner and timeout rules.
+1. Every remote `<provider>/*` branch maps 1:1 to a PR targeting `main`.
+2. Every PR body contains `Summary`, `Parallel Lease` (with `Provider`), `Verification`, and `Class` sections.
+3. GitHub ruleset `30811006` matches Section 2 (`strict_required_status_checks_policy: true`, `bypass_actors: []`, required check `"ci / run"`).
+4. `.github/workflows/ci.yml` matches Section 7 (`ubuntu-latest`, `timeout-minutes: 20`, native + `wasm32` WebGPU clippy).

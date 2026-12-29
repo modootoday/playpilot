@@ -1,18 +1,19 @@
-# Parallel agent and PR governance
+# Parallel agent, main protection, and PR governance
 
 Owning SoTs: [[sot:playpilot/agy-automated-development]], [[sot:playpilot/ai-provider-isolation]].
 
 ## Must
 
 - Use fresh task-scoped branches `<provider>/<lane>/<slug>` (`agy|claude|codex` / `feat|fix|refactor|docs|test|verify|gov|int|revert`).
-- Respect permanent provider file boundaries (`[[sot:playpilot/ai-provider-isolation]]`, rule `97-ai-provider-isolation`).
+- Respect permanent crate-level provider boundaries (rule `97-ai-provider-isolation`) and Hot-File Locks (all `Cargo.toml`, `Cargo.lock`, `spec.toml`, `AGENTS.md`, `deny.toml`, `[[sot:playpilot/crate-architecture]]`, `**/abi.rs`).
 - Zero-orphan invariant: open a Draft or Ready PR in the same turn as pushing a `<provider>/*` branch.
-- Cap open agent PRs targeting `main` at **3**. Keep Ownership Lanes (`L-core`, `L-render`, `L-sim`, `L-world`, `L-script`, `L-tools`, `L-gov`) and Hot Files (`Cargo.toml`, `Cargo.lock`, `spec.toml`, `AGENTS.md`, `deny.toml`, `[[sot:playpilot/crate-architecture]]`) disjoint across concurrent PRs.
-- Prefer Tier A (one Integrator wave with disjoint subagents) over competing open PRs.
+- Cap open agent PRs targeting `main` at **3** (one wave per provider lane).
+- Satisfy GitHub ruleset `main-history` (`30811006`): PR + squash-only merge, linear history, rebased onto latest `origin/main` (`strict_required_status_checks_policy: true`), and green required check `ci / run` (native + `wasm32` WebGPU clippy).
+- Respect Integrator merge gate: Claude and Codex never self-merge into `main`; Antigravity (`P-agy`) squash-merges verified `A0` PRs; `A1`/`A2` require owner approval.
 - Include `Summary`, `Parallel Lease` (with `Provider`), `Verification`, and `Class` (`A0`/`A1`/`A2`) in every PR body.
-- Run `specfold check`, `specfold guard`, and scoped Rust checks before pushing.
 
 ## Must not
 
-- Push `main`, tags, or another session's branch.
+- Push `main`, tags, or another provider's branch.
+- Merge with failing/missing `ci / run` or stale base behind `origin/main`.
 - Execute Level `A2` actions (rulesets, secrets, visibility flips, releases, deleting foreign branches) without explicit owner approval.

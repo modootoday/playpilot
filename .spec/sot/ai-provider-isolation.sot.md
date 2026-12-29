@@ -1,11 +1,11 @@
 ---
 id: sot:playpilot/ai-provider-isolation
-title: Permanent 3-provider AI role isolation and ownership boundaries
+title: Permanent 3-provider AI role isolation, crate ownership, and merge gate
 status: active
 created: 2026-12-30T00:00:00Z
-updated: 2026-12-30T00:30:00Z
+updated: 2026-12-30T01:00:00Z
 owners: [role:engine-owner]
-tags: [governance, ai-providers, claude, codex, antigravity, isolation, ownership]
+tags: [governance, ai-providers, claude, codex, antigravity, isolation, ownership, merge-gate]
 verify: manual
 rel:
   depends_on:
@@ -21,61 +21,69 @@ rel:
     - GEMINI.md
 ---
 
-# Permanent 3-provider AI role isolation and ownership boundaries
+# Permanent 3-provider AI role isolation, crate ownership, and merge gate
 
-Version 0.2.0. Normative isolation contract assigning **disjoint, non-overlapping responsibilities and file ownership** across **Claude**, **Codex**, and **Antigravity** in `modootoday/playpilot`.
+Version 0.3.0. Normative isolation contract assigning **strictly disjoint, crate-level responsibilities, file ownership, and merge authority** across **Claude**, **Codex**, and **Antigravity** in `modootoday/playpilot`.
 
 ## Rule
 
-### 1. Three-provider isolation model
+### 1. Three-provider isolation model (crate-level ownership)
 
-Each AI provider holds a permanent capability lane matched to its strongest model characteristics:
+Each AI provider owns whole crates and cohesive domains matched to its strongest model characteristics, eliminating shared `lib.rs` bottlenecks across providers:
 
-| Provider | ID | Branch prefix | Model focus | Permanent R&R |
-|----------|----|---------------|-------------|---------------|
-| **Claude** | `P-claude` | `claude/` | Claude Opus / Sonnet | **3D Graphics, Shading, Art Direction, Animation Lookdev & Studio Visual UX** (WGSL shaders, PBR atmosphere/CSM/post/particles/skinning/textures, procedural pose/IK/spring-bone lookdev, `egui` Studio visual layout, showcase scenes, site styling) |
-| **Codex** | `P-codex` | `codex/` | OpenAI Codex / GPT-5.x reasoning | **3D Geometry, Render Graph Compilers, Procedural Terrain/Foliage, Asset Codecs, Nav Algorithms & Verification** (`wgpu`/`null` RHI backends, DAG render graph compiler, mesh/pipeline/registry logic, `.ppfh`/`PPMH`/`PPSK`/`PPAN`/`PPTX` codecs, `pp-cook` glTF pipeline, terrain/foliage/streaming, NavMesh/SSFA/crowd algorithms, adversarial tests) |
-| **Antigravity** | `P-agy` | `agy/` | Gemini Neon / Carbon / Helium | **Core Engine Stability, Systems Architecture, C-ABI Contracts, Simulation/Scripting/I/O, Governance, Integration, CI/CD & Release Gatekeeper** (Rings 0-1 kernel, C-ABI headers/vtables, physics/audio/script/IO, ECS/world state/netcode, gameplay loop, Cargo manifests, Specfold SoTs, agent rules, CI/Pages/WASM infra, release gates) |
+| Provider | ID | Branch prefix | Model focus | Permanent R&R | Merge authority |
+|----------|----|---------------|-------------|---------------|-----------------|
+| **Claude** | `P-claude` | `claude/` | Claude Opus / Sonnet | **3D Graphics, Shading, Atmosphere, Animation Lookdev & Visual Showcase** (`pp-render`, `pp-anim`, `pbr-showcase`, `site/` CSS/Sass) | PR + green `ci / run` only (**never self-merges**) |
+| **Codex** | `P-codex` | `codex/` | OpenAI Codex / GPT-5.x reasoning | **3D Geometry, Procedural World, Navigation, Binary Asset Codecs & Offline Cooker** (`pp-assets`, `pp-world`, `pp-nav` excl. `abi.rs`, `tools/pp-cook`) | PR + green `ci / run` only (**never self-merges**) |
+| **Antigravity** | `P-agy` | `agy/` | Gemini Neon / Carbon / Helium | **Core Kernel Stability, RHI/Physics/Audio/Script/IO, AI Studio Core, C-ABI Locks, Governance, CI/CD & `main` Integrator** (`pp-base`, `pp-jobs`, `pp-ecs`, `pp-rhi`, `pp-physics`, `pp-nav/src/abi.rs`, `pp-audio`, `pp-script`, `pp-io`, `pp-editor`, `souls-sandbox`, manifests, `.spec/`, `.agents/`, `.claude/`, `.github/`, `scripts/`, `docs/`, `site/` content) | Integrator squash-merge on `A0` after green `ci / run` + up-to-date `main`; `A1`/`A2` owner-gated |
 
 ### 2. Exclusive path boundaries
 
 1. **`claude` (`P-claude`):**
-   - `crates/pp-render/src/shaders/**`
-   - `crates/pp-render/src/{atmosphere,csm,gpu_renderer,particles,post,skinning,textures}.rs`
-   - `crates/pp-anim/src/{pose,ik,spring_bone}.rs`
-   - `crates/pp-editor/src/{egui_overlay,panels}.rs`
-   - `samples/pbr-showcase/src/**`
-   - `samples/souls-sandbox/src/game/{renderer_bridge,world_builder}.rs`
+   - `crates/pp-render/**` (excluding `Cargo.toml`)
+   - `crates/pp-anim/**` (excluding `Cargo.toml`)
+   - `samples/pbr-showcase/**` (excluding `Cargo.toml`)
    - `site/assets/css/**`, `site/_sass/**`
 2. **`codex` (`P-codex`):**
-   - `crates/pp-rhi/src/{null_backend,wgpu_backend}.rs`, `crates/pp-rhi/tests/**`
-   - `crates/pp-render/src/{graph,mesh,pipeline,shader_registry}.rs`, `crates/pp-render/tests/**`
-   - `crates/pp-assets/src/{heightfield,mesh_codec,rig_codec,tex_codec}.rs`, `crates/pp-assets/tests/**`
-   - `crates/pp-world/src/{terrain,foliage,streaming}.rs`
-   - `crates/pp-nav/src/{mesh,path,crowd}.rs`, `crates/pp-nav/tests/**`
-   - `tools/pp-cook/**`
+   - `crates/pp-assets/**` (excluding `Cargo.toml`)
+   - `crates/pp-world/**` (excluding `Cargo.toml`)
+   - `crates/pp-nav/**` (excluding `Cargo.toml` and `crates/pp-nav/src/abi.rs`)
+   - `tools/pp-cook/**` (excluding `Cargo.toml`)
 3. **`antigravity` (`P-agy`):**
-   - `crates/pp-base/**`, `crates/pp-jobs/**`, `crates/pp-ecs/**`, `crates/pp-physics/**`, `crates/pp-audio/**`, `crates/pp-script/**`, `crates/pp-io/**`
-   - C-ABI seams and crate roots (`abi.rs`, `device.rs`, `handles.rs`, `lib.rs`), `pp-assets` registry/streaming/budget, `pp-anim` graph/root-motion/tests, `pp-world` state/netcode/tests, `pp-editor` scene/gizmo/tests, `souls-sandbox` core loop, Luau scripts & web runtime
-   - All `Cargo.toml` manifests, `spec.toml`, `deny.toml`, `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml`, `.spec/**`, `.agents/**`, `.claude/**`, `.github/**`, `scripts/**`, `docs/**`, `third_party/cc0-manifest.toml`, root OSS files, entry routers (`AGENTS.md`, `CLAUDE.md`, `CODEX.md`, `GEMINI.md`), and `site/` non-styling content.
+   - `crates/pp-base/**`, `crates/pp-jobs/**`, `crates/pp-ecs/**`
+   - `crates/pp-rhi/**`, `crates/pp-physics/**`, `crates/pp-nav/src/abi.rs`, `crates/pp-audio/**`, `crates/pp-script/**`, `crates/pp-io/**`
+   - `crates/pp-editor/**`, `samples/souls-sandbox/**`
+   - All `Cargo.toml` manifests (`Cargo.toml`, `crates/*/Cargo.toml`, `tools/*/Cargo.toml`, `samples/*/Cargo.toml`), `spec.toml`, `deny.toml`, `clippy.toml`, `rustfmt.toml`, `rust-toolchain.toml`, `.gitignore`, `.gitmodules`, `.gitattributes`, `.spec/**`, `.agents/**`, `.claude/**`, `.github/**`, `AGENTS.md`, `CLAUDE.md`, `CODEX.md`, `GEMINI.md`, `scripts/**`, `docs/**`, `third_party/**`, root OSS files, and `site/` non-styling content.
 
-### 3. Forbidden cross-boundary mutations and handoff protocol
+### 3. Separation of merge authority (Integrator Gate)
+
+1. **No direct pushes to `main`:** Enforced by GitHub ruleset `main-history` (`30811006`, `bypass_actors: []`, `squash` only, `required_linear_history`, `strict_required_status_checks_policy: true`, required check `"ci / run"`).
+2. **Claude and Codex MUST NOT merge any PR into `main`.** They branch `<provider>/<lane>/<slug>`, pass local checks, open a PR with `Provider: claude|codex`, verify `ci / run` (native + `wasm32` WebGPU) is `SUCCESS`, and leave merge execution to the Integrator Gate.
+3. **Antigravity (`P-agy`) acts as the `main` Integrator for Level `A0` PRs** only after verifying:
+   - modified paths respect the author provider's exclusive crate boundary (or carry `Provider-Override: approved-by-owner`),
+   - branch is rebased onto latest `origin/main` (`strict_required_status_checks_policy: true`),
+   - required check `ci / run` (including `specfold`, `fmt`, native + `wasm32` `clippy`, tests, `cargo-deny`, headless smokes) is `SUCCESS`, and
+   - no open regression or private-leak defect exists.
+4. **Level `A1` PRs** (governance SoTs, rules, workflows, Cargo deps, MSRV, `Provider-Override: approved-by-owner`) require metrics in the PR body and owner review; **Level `A2` actions** (rulesets, secrets, visibility flips, SemVer tags, `crates.io` publish, deleting foreign branches) require explicit owner sign-off.
+
+### 4. Forbidden cross-boundary mutations and handoff protocol
 
 1. A provider MUST NOT edit files owned by another provider.
-2. When a task requires a cross-boundary contract change (for example, Claude needs a new uniform field exported from `pp-render/src/lib.rs`, or Codex needs a new dependency in `Cargo.toml`), the requesting provider stops before editing the foreign file and posts a concise handoff summary naming:
+2. When a task requires a cross-boundary contract change (for example, Claude needs a new dependency in `Cargo.toml` or a new `pp-editor` UI hook, or Codex needs a new C-ABI field in `pp-nav/src/abi.rs`), the requesting provider stops before editing the foreign file and posts a concise handoff summary naming:
    - target provider (`claude`, `codex`, or `antigravity`),
-   - target path(s) and minimal trait/struct/ABI contract needed, and
+   - target path(s) and minimal trait/struct/ABI/dependency contract needed, and
    - verification command expected from the owning provider.
-3. Emergency or owner-authorized cross-boundary integration edits require the explicit PR body or commit trailer:
+3. Owner-authorized cross-boundary integration edits require the explicit PR body or commit trailer:
    - `Provider-Override: approved-by-owner` (Level `A1`, documented justification required).
 
 ## Why
 
-Permanent isolation prevents conflicting edits across visual lookdev, algorithmic 3D geometry/compilers, and core engine stability while matching each model family to its strongest capability.
+Whole-crate ownership removes single-file `lib.rs` contention between visual lookdev, procedural/codec engineering, and core systems stability. Separating PR authoring from `main` squash-merging under strict GitHub branch protection prevents merge races and unverified regressions during autonomous multi-provider goal execution.
 
 ## Verification
 
 Manual:
 
-1. Pull requests use their provider branch prefix (`claude/`, `codex/`, `agy/`) and modify only paths owned by that provider unless `Provider-Override: approved-by-owner` is recorded.
-2. `specfold check` and `specfold guard` exit 0.
+1. Every PR uses its provider branch prefix (`claude/`, `codex/`, `agy/`), modifies only owned paths unless `Provider-Override: approved-by-owner` is present, and passes `ci / run` (native + `wasm32` WebGPU).
+2. GitHub ruleset `30811006` (`main-history`) reports `enforcement: active`, `bypass_actors: []`, `strict_required_status_checks_policy: true`, and required check `"ci / run"`.
+3. `specfold check` and `specfold guard` exit 0.

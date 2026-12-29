@@ -1,21 +1,21 @@
 ---
 title: AI Provider Isolation
-description: Permanent role separation and file ownership boundaries for Claude, Codex, and Antigravity.
+description: Permanent crate-level role separation, main branch protection, CI gates, and merge authority across Claude, Codex, and Antigravity.
 ---
 # AI Provider Isolation
 
-PlayPilot permanently isolates responsibilities and file ownership across three AI providers so each model family operates strictly inside its strongest domain.
+PlayPilot permanently isolates whole-crate ownership and merge authority across three AI providers under strict GitHub `main` protection (`main-history` ruleset: squash-only PRs, linear history, up-to-date base required, and mandatory `ci / run` covering both native and `wasm32` WebGPU checks).
 
 ## Provider Matrix
 
-| Provider | Branch Prefix | Permanent R&R | Entry Pointer |
-| --- | --- | --- | --- |
-| **Claude** (`P-claude`) | `claude/` | 3D graphics, WGSL shaders, PBR lighting/atmosphere/post, animation lookdev, `egui` Studio visual UX, showcase scenes, site styling | `CLAUDE.md` |
-| **Codex** (`P-codex`) | `codex/` | 3D geometry, RHI backends, DAG render graph compiler, binary asset codecs (`PPHF`/`PPMH`/`PPSK`/`PPAN`/`PPTX`), `tools/pp-cook`, terrain/foliage/streaming, NavMesh/SSFA/crowd algorithms, adversarial tests | `CODEX.md` |
-| **Antigravity** (`P-agy`) | `agy/` | Core kernel (`pp-base`, `pp-jobs`, `pp-ecs`), C-ABI contracts, physics/audio/script/IO, simulation state, Cargo manifests, Specfold governance, CI/Pages/WASM pipelines, release gates | `GEMINI.md` |
+| Provider | Branch Prefix | Exclusive Crates (excl. `Cargo.toml`) | Merge Authority | Entry Pointer |
+| --- | --- | --- | --- | --- |
+| **Claude** (`P-claude`) | `claude/` | `pp-render`, `pp-anim`, `samples/pbr-showcase`, `site/` CSS/Sass | PR + green `ci / run` only (never self-merges) | `CLAUDE.md` |
+| **Codex** (`P-codex`) | `codex/` | `pp-assets`, `pp-world`, `pp-nav` (excl. `abi.rs`), `tools/pp-cook` | PR + green `ci / run` only (never self-merges) | `CODEX.md` |
+| **Antigravity** (`P-agy`) | `agy/` | `pp-base`, `pp-jobs`, `pp-ecs`, `pp-rhi`, `pp-physics`, `pp-nav/src/abi.rs`, `pp-audio`, `pp-script`, `pp-io`, `pp-editor`, `samples/souls-sandbox`, manifests, governance, CI/Pages/docs | Integrator squash-merge on `A0` after green `ci / run`; `A1`/`A2` owner-gated | `GEMINI.md` |
 
 ## Cross-Boundary Handoff
 
-Providers must not modify files owned by another provider. When a cross-boundary change is needed, stop and hand off to the owning provider with the target path, contract change, and verification command. Owner-authorized cross-boundary edits require `Provider-Override: approved-by-owner` (Level `A1`).
+Providers must not modify crates owned by another provider. When a cross-boundary change is needed, stop and hand off to the owning provider with the target path, contract change, and verification command. Owner-authorized cross-boundary edits require `Provider-Override: approved-by-owner` (Level `A1`).
 
-For the full canonical contract, see `.spec/sot/ai-provider-isolation.sot.md` in the repository.
+For the full canonical contract, see `.spec/sot/ai-provider-isolation.sot.md` and `.spec/sot/agy-automated-development.sot.md` in the repository.
