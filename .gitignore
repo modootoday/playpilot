@@ -7,6 +7,19 @@ Cargo.lock
 *.pppak
 *.ppcache
 
+# Specfold local-only tier & delete backups
+.spec.local/
+.specfold/
+
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
 # OS / Editor
 .DS_Store
 Thumbs.db
