@@ -32,10 +32,13 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 }
 
 fn bright_extract(c: vec3<f32>, thresh: f32) -> vec3<f32> {
-    let luma = max(c.r, max(c.g, c.b));
-    let soft = clamp((luma - thresh + 0.35) / 0.70, 0.0, 1.0);
-    let contrib = max(luma - thresh, 0.0) + soft * soft * 0.25;
-    return c * (contrib / max(luma, 1e-4));
+    let luma = dot(max(c, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+    let soft_knee = thresh + 0.18;
+    let soft = clamp((luma - soft_knee + 0.42) / 0.84, 0.0, 1.0);
+    let contrib = max(luma - soft_knee, 0.0) + soft * soft * 0.18;
+    // Gently cap single-channel bloom spill so golden flames glow warmly without turning flat white-yellow.
+    let weight = min(contrib / max(luma, 1e-4), 0.85);
+    return min(c, vec3<f32>(4.5)) * weight;
 }
 
 fn aces_filmic(x: vec3<f32>) -> vec3<f32> {

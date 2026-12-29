@@ -260,15 +260,7 @@ pub fn build_and_upload_world(
         [1.15, 0.78, 0.22],
     ))?;
     let brazier_stand = renderer.upload_mesh(&build_brazier_stand_mesh())?;
-    let brazier_ember = renderer.upload_mesh(&build_sphere_mesh(
-        0.28,
-        8,
-        12,
-        [1.0, 0.72, 0.26, 1.0],
-        0.35,
-        0.0,
-        [5.8, 2.9, 0.55],
-    ))?;
+    let brazier_ember = renderer.upload_mesh(&build_brazier_ember_bed_mesh())?;
     let grace_pedestal = renderer.upload_mesh(&build_grace_pedestal_mesh())?;
     let grace_flame_mesh = renderer.upload_mesh(&build_grace_flame_mesh())?;
     let fog_gate_mesh = renderer.upload_mesh(&build_fog_gate_mesh(9.4, 11.4))?;
@@ -526,18 +518,18 @@ pub fn build_and_upload_world(
         });
     }
 
-    // Scatter 8,500+ low lush wind-swept olive/golden-moss grass blades!
+    // Scatter 15,500 lush low wind-swept dark-olive / muted-sage / golden-wheat grass blades!
     let foliage_system = FoliageSystem::scatter(
         terrain,
         ScatterConfig {
             seed: 0xA54E_6A7E_0001,
-            count: 9_600,
-            min_radius: 1.8,
-            max_radius: 56.0,
-            max_slope: 0.36,
-            min_scale: 0.68,
-            max_scale: 1.15,
-            center: [0.0, 6.0],
+            count: 15_500,
+            min_radius: 1.4,
+            max_radius: 64.0,
+            max_slope: 0.44,
+            min_scale: 0.72,
+            max_scale: 1.24,
+            center: [0.0, 8.0],
         },
     )?;
 
@@ -552,31 +544,32 @@ pub fn build_and_upload_world(
     for inst in foliage_system.instances() {
         // Keep central causeway paving and boss arena stone medallion mostly clear.
         let road_dx = (inst.x - causeway_center_x(inst.z)).abs();
-        if (-4.5..=25.0).contains(&inst.z) && road_dx < 2.25 {
+        if (-4.5..=25.0).contains(&inst.z) && road_dx < 2.05 {
             continue;
         }
         let grace_d = ((inst.x - GRACE_POS.x).powi(2) + (inst.z - GRACE_POS.z).powi(2)).sqrt();
-        if grace_d < 1.55 {
+        if grace_d < 1.35 {
             continue;
         }
         let da = ((inst.x - ARENA_CENTER.x).powi(2) + (inst.z - ARENA_CENTER.z).powi(2)).sqrt();
-        if da < ARENA_RADIUS - 3.2 {
+        if da < ARENA_RADIUS - 2.6 {
             continue;
         }
         let warm = next_f();
-        let moss = next_f();
+        let sage = next_f();
+        // Rich dark-olive / muted-sage base blending to golden-wheat tips (zero neon-lime!).
         gpu_blades.push(FoliageInstanceGpu {
             position: Vec3::new(inst.x, inst.y - 0.05, inst.z),
-            scale: inst.scale * (0.72 + moss * 0.32),
-            height_mul: 0.42 + next_f() * 0.48,
+            scale: inst.scale * (0.78 + sage * 0.36),
+            height_mul: 0.48 + next_f() * 0.56,
             yaw: inst.yaw,
             phase: next_f() * TAU,
             color: [
-                0.55 + warm * 0.30,
-                0.62 + warm * 0.18 + moss * 0.08,
-                0.30 + moss * 0.12,
+                0.38 + warm * 0.30,
+                0.42 + warm * 0.16 + sage * 0.10,
+                0.22 + sage * 0.10,
             ],
-            tip_boost: 0.32 + warm * 0.25,
+            tip_boost: 0.28 + warm * 0.26,
         });
     }
     let grass_count = gpu_blades.len();
@@ -637,43 +630,65 @@ fn upload_player_knight_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<
         None,
     );
 
-    let mut torso = build_box_mesh(Vec3::new(0.185, 0.22, 0.135), steel, 0.30, 0.92, [0.0; 3]);
-    let chest_trim = build_box_mesh(Vec3::new(0.19, 0.035, 0.145), gold, 0.24, 0.95, [0.0; 3]);
+    let mut torso = build_box_mesh(Vec3::new(0.205, 0.23, 0.145), steel, 0.30, 0.92, [0.0; 3]);
+    let cuirass_ridge = build_box_mesh(Vec3::new(0.11, 0.20, 0.032), steel, 0.26, 0.94, [0.0; 3]);
+    torso.append_transformed(
+        &cuirass_ridge,
+        Mat4::from_translation(Vec3::new(0.0, 0.02, -0.145)),
+        None,
+        None,
+    );
+    let back_plate = build_box_mesh(
+        Vec3::new(0.170, 0.20, 0.018),
+        dark_steel,
+        0.34,
+        0.88,
+        [0.0; 3],
+    );
+    torso.append_transformed(
+        &back_plate,
+        Mat4::from_translation(Vec3::new(0.0, 0.02, 0.128)),
+        None,
+        None,
+    );
+    let chest_trim = build_box_mesh(Vec3::new(0.215, 0.036, 0.155), gold, 0.24, 0.95, [0.0; 3]);
     torso.append_transformed(
         &chest_trim,
-        Mat4::from_translation(Vec3::new(0.0, 0.34, 0.0)),
+        Mat4::from_translation(Vec3::new(0.0, 0.18, 0.0)),
         None,
         None,
     );
-    let collar = build_cylinder_mesh(0.11, 0.14, 0.08, 10, dark_steel, [0.36, 0.88], [0.0; 3]);
+    let collar = build_cylinder_mesh(0.125, 0.15, 0.09, 10, dark_steel, [0.36, 0.88], [0.0; 3]);
     torso.append_transformed(
         &collar,
-        Mat4::from_translation(Vec3::new(0.0, 0.46, 0.0)),
+        Mat4::from_translation(Vec3::new(0.0, 0.26, 0.0)),
         None,
         None,
     );
-    // Layered pauldrons.
-    let pauldron = build_sphere_mesh(0.125, 7, 10, steel, 0.26, 0.94, [0.0; 3]);
-    torso.append_transformed(
-        &pauldron,
-        Mat4::from_scale_rotation_translation(
-            Vec3::new(1.18, 0.82, 1.0),
-            Quat::IDENTITY,
-            Vec3::new(-0.23, 0.42, 0.0),
-        ),
-        None,
-        None,
-    );
-    torso.append_transformed(
-        &pauldron,
-        Mat4::from_scale_rotation_translation(
-            Vec3::new(1.18, 0.82, 1.0),
-            Quat::IDENTITY,
-            Vec3::new(0.23, 0.42, 0.0),
-        ),
-        None,
-        None,
-    );
+    // Grounded layered pauldrons tucked snugly onto the shoulders.
+    let pauldron = build_sphere_mesh(0.135, 8, 12, steel, 0.26, 0.94, [0.0; 3]);
+    let pauldron_rim = build_cylinder_mesh(0.14, 0.12, 0.04, 10, gold, [0.22, 0.96], [0.0; 3]);
+    for side in [-1.0_f32, 1.0_f32] {
+        torso.append_transformed(
+            &pauldron,
+            Mat4::from_scale_rotation_translation(
+                Vec3::new(1.18, 0.84, 1.06),
+                Quat::from_rotation_z(-side * 0.22),
+                Vec3::new(side * 0.21, 0.20, 0.0),
+            ),
+            None,
+            None,
+        );
+        torso.append_transformed(
+            &pauldron_rim,
+            Mat4::from_rotation_translation(
+                Quat::from_rotation_z(-side * 0.35),
+                Vec3::new(side * 0.23, 0.14, 0.0),
+            ),
+            None,
+            None,
+        );
+    }
     // Center torso box so proximal origin sits at waist.
     let mut torso_shifted = MeshData::new();
     torso_shifted.append_transformed(
@@ -720,30 +735,54 @@ fn upload_player_knight_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<
         None,
     );
 
-    let upper_arm = build_limb_segment(0.068, 0.058, 0.30, dark_steel, [0.38, 0.85]);
-    let forearm = build_limb_segment(0.058, 0.046, 0.28, steel, [0.28, 0.92]);
-    let thigh = build_limb_segment(0.088, 0.072, 0.45, leather, [0.68, 0.18]);
-    let mut shin = build_limb_segment(0.072, 0.056, 0.45, steel, [0.28, 0.92]);
-    let boot = build_box_mesh(
-        Vec3::new(0.060, 0.042, 0.115),
+    let upper_arm = build_limb_segment(0.084, 0.072, 0.30, dark_steel, [0.38, 0.85]);
+    let mut forearm = build_limb_segment(0.072, 0.058, 0.28, steel, [0.28, 0.92]);
+    let gauntlet = build_box_mesh(
+        Vec3::new(0.056, 0.055, 0.062),
         dark_steel,
-        0.42,
-        0.84,
+        0.34,
+        0.90,
+        [0.0; 3],
+    );
+    forearm.append_transformed(
+        &gauntlet,
+        Mat4::from_translation(Vec3::new(0.0, -0.26, 0.0)),
+        None,
+        None,
+    );
+    let thigh = build_limb_segment(0.108, 0.088, 0.45, leather, [0.64, 0.22]);
+    let mut shin = build_limb_segment(0.090, 0.070, 0.45, steel, [0.28, 0.92]);
+    let knee_guard = build_sphere_mesh(0.082, 6, 9, gold, 0.26, 0.94, [0.0; 3]);
+    shin.append_transformed(
+        &knee_guard,
+        Mat4::from_scale_rotation_translation(
+            Vec3::new(0.95, 1.0, 0.72),
+            Quat::IDENTITY,
+            Vec3::new(0.0, -0.02, -0.058),
+        ),
+        None,
+        None,
+    );
+    let boot = build_box_mesh(
+        Vec3::new(0.070, 0.048, 0.13),
+        dark_steel,
+        0.40,
+        0.86,
         [0.0; 3],
     );
     shin.append_transformed(
         &boot,
-        Mat4::from_translation(Vec3::new(0.0, -0.43, -0.045)),
+        Mat4::from_translation(Vec3::new(0.0, -0.43, -0.05)),
         None,
         None,
     );
 
     let weapon = build_tapered_blade_mesh(1.12, 0.095, 0.032, [0.80, 0.83, 0.88, 1.0], [0.0; 3]);
-    let shield = build_heater_shield_mesh(0.56, 0.78, 0.065, crimson, gold);
+    let shield = build_heater_shield_mesh(0.58, 0.80, 0.075, [0.38, 0.08, 0.09, 1.0], gold);
     let cape_segment = build_box_mesh(
-        Vec3::new(0.20, 0.16, 0.012),
-        [0.34, 0.065, 0.070, 1.0],
-        0.90,
+        Vec3::new(0.24, 0.165, 0.015),
+        [0.32, 0.055, 0.062, 1.0],
+        0.92,
         0.02,
         [0.0; 3],
     );
@@ -828,10 +867,10 @@ fn upload_sentinel_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<Chara
         None,
     );
 
-    let upper_arm = build_limb_segment(0.060, 0.052, 0.30, rust, [0.64, 0.72]);
-    let forearm = build_limb_segment(0.052, 0.044, 0.28, bronze, [0.52, 0.78]);
-    let thigh = build_limb_segment(0.078, 0.065, 0.45, rust, [0.72, 0.42]);
-    let shin = build_limb_segment(0.065, 0.050, 0.45, bronze, [0.56, 0.76]);
+    let upper_arm = build_limb_segment(0.074, 0.064, 0.30, rust, [0.64, 0.72]);
+    let forearm = build_limb_segment(0.064, 0.054, 0.28, bronze, [0.52, 0.78]);
+    let thigh = build_limb_segment(0.094, 0.078, 0.45, rust, [0.72, 0.42]);
+    let shin = build_limb_segment(0.078, 0.062, 0.45, bronze, [0.56, 0.76]);
 
     // Halberd polearm.
     let mut weapon = build_cylinder_mesh(
@@ -911,16 +950,30 @@ fn upload_boss_warden_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<Ch
         None,
     );
 
-    let mut torso = build_box_mesh(Vec3::new(0.23, 0.25, 0.165), obsidian, 0.28, 0.94, [0.0; 3]);
+    let mut torso = build_box_mesh(Vec3::new(0.255, 0.27, 0.18), obsidian, 0.30, 0.92, [0.0; 3]);
+    let chest_plate = build_box_mesh(Vec3::new(0.16, 0.22, 0.045), gunmetal, 0.26, 0.94, [0.0; 3]);
+    torso.append_transformed(
+        &chest_plate,
+        Mat4::from_translation(Vec3::new(0.0, 0.02, -0.17)),
+        None,
+        None,
+    );
+    let gorget = build_cylinder_mesh(0.15, 0.185, 0.10, 12, gunmetal, [0.28, 0.92], [0.0; 3]);
+    torso.append_transformed(
+        &gorget,
+        Mat4::from_translation(Vec3::new(0.0, 0.28, 0.0)),
+        None,
+        None,
+    );
     // Ornate golden rib filigree across the breastplate.
     for i in 0..3 {
-        let ry = 0.08 + i as f32 * 0.10;
+        let ry = -0.06 + i as f32 * 0.10;
         let rib = build_box_mesh(
-            Vec3::new(0.21 - i as f32 * 0.018, 0.018, 0.175),
+            Vec3::new(0.235 - i as f32 * 0.015, 0.020, 0.195),
             gold,
             0.22,
             0.96,
-            [0.22, 0.12, 0.02],
+            [0.20, 0.10, 0.02],
         );
         torso.append_transformed(
             &rib,
@@ -929,16 +982,16 @@ fn upload_boss_warden_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<Ch
             None,
         );
     }
-    // Imposing layered flared pauldrons with gold edges.
-    let pauldron_big = build_sphere_mesh(0.175, 8, 12, obsidian, 0.26, 0.95, [0.0; 3]);
-    let pauldron_trim = build_sphere_mesh(0.145, 7, 10, gold, 0.22, 0.96, [0.0; 3]);
+    // Imposing layered flared pauldrons anchored tightly into the cuirass.
+    let pauldron_big = build_sphere_mesh(0.19, 8, 12, obsidian, 0.26, 0.95, [0.0; 3]);
+    let pauldron_trim = build_sphere_mesh(0.155, 7, 10, gold, 0.22, 0.96, [0.0; 3]);
     for side in [-1.0_f32, 1.0_f32] {
         torso.append_transformed(
             &pauldron_big,
             Mat4::from_scale_rotation_translation(
-                Vec3::new(1.32, 0.78, 1.15),
-                Quat::from_rotation_z(-side * 0.26),
-                Vec3::new(side * 0.29, 0.45, 0.0),
+                Vec3::new(1.30, 0.80, 1.16),
+                Quat::from_rotation_z(-side * 0.24),
+                Vec3::new(side * 0.27, 0.21, 0.0),
             ),
             None,
             None,
@@ -946,9 +999,9 @@ fn upload_boss_warden_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<Ch
         torso.append_transformed(
             &pauldron_trim,
             Mat4::from_scale_rotation_translation(
-                Vec3::new(1.25, 0.55, 1.05),
+                Vec3::new(1.22, 0.56, 1.06),
                 Quat::from_rotation_z(-side * 0.34),
-                Vec3::new(side * 0.34, 0.48, 0.0),
+                Vec3::new(side * 0.31, 0.24, 0.0),
             ),
             None,
             None,
@@ -962,28 +1015,44 @@ fn upload_boss_warden_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<Ch
         None,
     );
 
-    // Tall horned iron crown helm with molten amber visor glow!
-    let mut head = build_cylinder_mesh(0.125, 0.102, 0.28, 12, obsidian, [0.24, 0.95], [0.0; 3]);
-    let crown_band = build_cylinder_mesh(0.118, 0.122, 0.048, 12, gold, [0.20, 0.96], [0.0; 3]);
+    // Tall horned iron crown helm with recessed dark visor & twin glowing amber/crimson slit eyes!
+    let mut head = build_cylinder_mesh(0.132, 0.108, 0.30, 12, obsidian, [0.24, 0.95], [0.0; 3]);
+    let crown_band = build_cylinder_mesh(0.125, 0.128, 0.052, 12, gold, [0.20, 0.96], [0.0; 3]);
     head.append_transformed(
         &crown_band,
-        Mat4::from_translation(Vec3::new(0.0, 0.12, 0.0)),
+        Mat4::from_translation(Vec3::new(0.0, 0.125, 0.0)),
         None,
         None,
     );
-    let glow_visor = build_box_mesh(
-        Vec3::new(0.095, 0.022, 0.03),
-        [1.0, 0.72, 0.25, 1.0],
-        0.2,
-        0.0,
-        ember_glow,
+    let visor_slot = build_box_mesh(
+        Vec3::new(0.102, 0.032, 0.032),
+        [0.03, 0.02, 0.025, 1.0],
+        0.72,
+        0.15,
+        [0.0; 3],
     );
     head.append_transformed(
-        &glow_visor,
-        Mat4::from_translation(Vec3::new(0.0, 0.035, -0.11)),
+        &visor_slot,
+        Mat4::from_translation(Vec3::new(0.0, 0.038, -0.108)),
         None,
         None,
     );
+    for side in [-1.0_f32, 1.0_f32] {
+        let eye_slit = build_box_mesh(
+            Vec3::new(0.032, 0.011, 0.018),
+            [1.0, 0.42, 0.16, 1.0],
+            0.15,
+            0.0,
+            [5.2, 1.35, 0.25],
+        );
+        head.append_transformed(
+            &eye_slit,
+            Mat4::from_translation(Vec3::new(side * 0.044, 0.040, -0.124)),
+            None,
+            None,
+        );
+    }
+    let _ = ember_glow;
     // Swept jagged iron horns/spires forming an unmistakable silhouette!
     for side in [-1.0_f32, 1.0_f32] {
         let horn = build_cylinder_mesh(0.036, 0.004, 0.34, 7, gunmetal, [0.26, 0.92], [0.0; 3]);
@@ -1020,12 +1089,30 @@ fn upload_boss_warden_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<Ch
         None,
     );
 
-    let upper_arm = build_limb_segment(0.088, 0.072, 0.30, gunmetal, [0.34, 0.90]);
-    let forearm = build_limb_segment(0.074, 0.056, 0.28, obsidian, [0.26, 0.94]);
-    let thigh = build_limb_segment(0.110, 0.088, 0.45, gunmetal, [0.36, 0.88]);
-    let mut shin = build_limb_segment(0.088, 0.068, 0.45, obsidian, [0.26, 0.94]);
+    let upper_arm = build_limb_segment(0.106, 0.088, 0.30, gunmetal, [0.34, 0.90]);
+    let mut forearm = build_limb_segment(0.090, 0.070, 0.28, obsidian, [0.26, 0.94]);
+    let boss_gauntlet = build_box_mesh(Vec3::new(0.068, 0.066, 0.074), gold, 0.24, 0.95, [0.0; 3]);
+    forearm.append_transformed(
+        &boss_gauntlet,
+        Mat4::from_translation(Vec3::new(0.0, -0.26, 0.0)),
+        None,
+        None,
+    );
+    let thigh = build_limb_segment(0.132, 0.106, 0.45, gunmetal, [0.36, 0.88]);
+    let mut shin = build_limb_segment(0.108, 0.084, 0.45, obsidian, [0.26, 0.94]);
+    let boss_knee = build_sphere_mesh(0.10, 7, 10, gold, 0.22, 0.96, [0.0; 3]);
+    shin.append_transformed(
+        &boss_knee,
+        Mat4::from_scale_rotation_translation(
+            Vec3::new(0.95, 1.0, 0.76),
+            Quat::IDENTITY,
+            Vec3::new(0.0, -0.02, -0.068),
+        ),
+        None,
+        None,
+    );
     let boot = build_box_mesh(
-        Vec3::new(0.078, 0.052, 0.14),
+        Vec3::new(0.092, 0.060, 0.155),
         obsidian,
         0.28,
         0.94,
@@ -1033,7 +1120,7 @@ fn upload_boss_warden_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<Ch
     );
     shin.append_transformed(
         &boot,
-        Mat4::from_translation(Vec3::new(0.0, -0.43, -0.05)),
+        Mat4::from_translation(Vec3::new(0.0, -0.43, -0.055)),
         None,
         None,
     );
@@ -1047,10 +1134,10 @@ fn upload_boss_warden_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<Ch
         [0.14, 0.06, 0.01],
     );
     let cape_segment = build_box_mesh(
-        Vec3::new(0.24, 0.17, 0.014),
-        [0.28, 0.06, 0.065, 1.0],
-        0.90,
-        0.04,
+        Vec3::new(0.28, 0.175, 0.016),
+        [0.24, 0.052, 0.058, 1.0],
+        0.92,
+        0.03,
         [0.0; 3],
     );
 
@@ -1104,89 +1191,238 @@ fn build_limb_segment(
     out
 }
 
+fn push_flat_ring(
+    m: &mut MeshData,
+    inner_r: f32,
+    outer_r: f32,
+    y: f32,
+    segs: usize,
+    color: [f32; 4],
+    rough_metal: [f32; 2],
+) {
+    for i in 0..segs {
+        let a0 = i as f32 / segs as f32 * TAU;
+        let a1 = (i + 1) as f32 / segs as f32 * TAU;
+        let (s0, c0) = a0.sin_cos();
+        let (s1, c1) = a1.sin_cos();
+        let u0 = i as f32 / segs as f32;
+        let u1 = (i + 1) as f32 / segs as f32;
+        m.push_quad(
+            pp_render::PbrVertex::new(
+                [c0 * inner_r, y, s0 * inner_r],
+                [0.0, 1.0, 0.0],
+                color,
+                [u0, 0.0, rough_metal[0], rough_metal[1]],
+                [0.0; 3],
+                1.0,
+            ),
+            pp_render::PbrVertex::new(
+                [c1 * inner_r, y, s1 * inner_r],
+                [0.0, 1.0, 0.0],
+                color,
+                [u1, 0.0, rough_metal[0], rough_metal[1]],
+                [0.0; 3],
+                1.0,
+            ),
+            pp_render::PbrVertex::new(
+                [c1 * outer_r, y, s1 * outer_r],
+                [0.0, 1.0, 0.0],
+                color,
+                [u1, 1.0, rough_metal[0], rough_metal[1]],
+                [0.0; 3],
+                1.0,
+            ),
+            pp_render::PbrVertex::new(
+                [c0 * outer_r, y, s0 * outer_r],
+                [0.0, 1.0, 0.0],
+                color,
+                [u0, 1.0, rough_metal[0], rough_metal[1]],
+                [0.0; 3],
+                1.0,
+            ),
+        );
+    }
+}
+
 fn build_arena_medallion_mesh(radius: f32) -> MeshData {
     let mut m = MeshData::new();
-    let outer = build_cylinder_mesh(
+    // Single flat high-roughness ash-stone slab base (top at y = 0.025).
+    let base = build_cylinder_mesh(
         radius,
-        radius * 0.99,
-        0.14,
-        32,
-        [0.19, 0.185, 0.18, 1.0],
-        [0.84, 0.05],
+        radius * 0.996,
+        0.12,
+        40,
+        [0.175, 0.170, 0.172, 1.0],
+        [0.91, 0.02],
         [0.0; 3],
     );
     m.append_transformed(
-        &outer,
-        Mat4::from_translation(Vec3::new(0.0, -0.04, 0.0)),
+        &base,
+        Mat4::from_translation(Vec3::new(0.0, -0.035, 0.0)),
         None,
         None,
     );
-    let inner = build_cylinder_mesh(
+    // Concentric carved stone rings inlaid cleanly above base (zero z-fighting!).
+    push_flat_ring(
+        &mut m,
         radius * 0.62,
-        radius * 0.61,
-        0.16,
-        24,
-        [0.24, 0.23, 0.215, 1.0],
-        [0.78, 0.08],
-        [0.0; 3],
+        radius * 0.86,
+        0.030,
+        40,
+        [0.155, 0.150, 0.155, 1.0],
+        [0.92, 0.02],
     );
-    m.append_transformed(
-        &inner,
-        Mat4::from_translation(Vec3::new(0.0, -0.02, 0.0)),
-        None,
-        None,
+    push_flat_ring(
+        &mut m,
+        radius * 0.28,
+        radius * 0.56,
+        0.030,
+        36,
+        [0.215, 0.205, 0.195, 1.0],
+        [0.88, 0.03],
     );
-    let gold_ring = build_cylinder_mesh(
-        radius * 0.635,
-        radius * 0.635,
-        0.06,
-        32,
-        [0.64, 0.48, 0.20, 1.0],
-        [0.38, 0.85],
-        [0.0; 3],
+    // Muted antique-bronze inlaid medallion rings.
+    push_flat_ring(
+        &mut m,
+        radius * 0.585,
+        radius * 0.618,
+        0.035,
+        48,
+        [0.48, 0.36, 0.18, 1.0],
+        [0.54, 0.68],
     );
-    m.append_transformed(
-        &gold_ring,
-        Mat4::from_translation(Vec3::new(0.0, 0.045, 0.0)),
-        None,
-        None,
+    push_flat_ring(
+        &mut m,
+        radius * 0.248,
+        radius * 0.278,
+        0.035,
+        40,
+        [0.52, 0.39, 0.20, 1.0],
+        [0.52, 0.72],
     );
+    push_flat_ring(
+        &mut m,
+        radius * 0.865,
+        radius * 0.892,
+        0.034,
+        48,
+        [0.36, 0.28, 0.16, 1.0],
+        [0.62, 0.52],
+    );
+    // 8 radial carved bronze compass spokes uniting inner and outer rings.
+    for i in 0..8_usize {
+        let a = i as f32 / 8.0 * TAU;
+        let mid_r = radius * 0.43;
+        let spoke = build_box_mesh(
+            Vec3::new(0.28, 0.012, radius * 0.165),
+            [0.46, 0.35, 0.18, 1.0],
+            0.54,
+            0.66,
+            [0.0; 3],
+        );
+        m.append_transformed(
+            &spoke,
+            Mat4::from_rotation_translation(
+                Quat::from_rotation_y(-a),
+                Vec3::new(a.sin() * mid_r, 0.036, a.cos() * mid_r),
+            ),
+            None,
+            None,
+        );
+    }
     m
 }
 
 fn build_brazier_stand_mesh() -> MeshData {
     let mut m = MeshData::new();
-    let iron = [0.14, 0.135, 0.13, 1.0];
-    let bronze = [0.38, 0.26, 0.14, 1.0];
+    let iron = [0.11, 0.11, 0.12, 1.0];
+    let bronze = [0.28, 0.21, 0.13, 1.0];
     let base = build_cylinder_mesh(
-        0.46,
+        0.48,
         0.30,
-        0.24,
+        0.26,
         8,
-        [0.24, 0.23, 0.22, 1.0],
-        [0.86, 0.06],
+        [0.20, 0.195, 0.19, 1.0],
+        [0.88, 0.04],
         [0.0; 3],
     );
     m.append_transformed(
         &base,
-        Mat4::from_translation(Vec3::new(0.0, 0.12, 0.0)),
+        Mat4::from_translation(Vec3::new(0.0, 0.13, 0.0)),
         None,
         None,
     );
-    let stem = build_cylinder_mesh(0.11, 0.09, 1.05, 8, iron, [0.46, 0.86], [0.0; 3]);
+    let stem = build_cylinder_mesh(0.11, 0.088, 1.02, 8, iron, [0.54, 0.82], [0.0; 3]);
     m.append_transformed(
         &stem,
         Mat4::from_translation(Vec3::new(0.0, 0.72, 0.0)),
         None,
         None,
     );
-    let bowl = build_cylinder_mesh(0.18, 0.46, 0.34, 10, bronze, [0.38, 0.88], [0.0; 3]);
+    // Flared wrought-iron fire bowl.
+    let bowl_low = build_cylinder_mesh(0.17, 0.42, 0.24, 10, iron, [0.48, 0.86], [0.0; 3]);
     m.append_transformed(
-        &bowl,
-        Mat4::from_translation(Vec3::new(0.0, 1.34, 0.0)),
+        &bowl_low,
+        Mat4::from_translation(Vec3::new(0.0, 1.28, 0.0)),
         None,
         None,
     );
+    let bowl_rim = build_cylinder_mesh(0.42, 0.46, 0.09, 10, bronze, [0.42, 0.88], [0.0; 3]);
+    m.append_transformed(
+        &bowl_rim,
+        Mat4::from_translation(Vec3::new(0.0, 1.44, 0.0)),
+        None,
+        None,
+    );
+    // Sculpted vertical dark-iron cage ribs framing the ember bed!
+    for i in 0..6_usize {
+        let a = i as f32 / 6.0 * TAU;
+        let rib = build_box_mesh(Vec3::new(0.024, 0.22, 0.036), iron, 0.46, 0.88, [0.0; 3]);
+        let pos = Vec3::new(a.cos() * 0.37, 1.56, a.sin() * 0.37);
+        let rot = Quat::from_rotation_y(-a) * Quat::from_rotation_z(-0.22);
+        m.append_transformed(&rib, Mat4::from_rotation_translation(rot, pos), None, None);
+    }
+    m
+}
+
+fn build_brazier_ember_bed_mesh() -> MeshData {
+    let mut m = MeshData::new();
+    // Low mounded bed of glowing coals + warm inner flame tips (replaces UFO glow saucer!).
+    let coal_bed = build_cylinder_mesh(
+        0.34,
+        0.24,
+        0.14,
+        9,
+        [0.14, 0.06, 0.04, 1.0],
+        [0.82, 0.05],
+        [2.2, 0.52, 0.08],
+    );
+    m.append_transformed(
+        &coal_bed,
+        Mat4::from_translation(Vec3::new(0.0, -0.02, 0.0)),
+        None,
+        None,
+    );
+    for i in 0..5_usize {
+        let a = i as f32 / 5.0 * TAU + 0.4;
+        let r = if i == 0 { 0.0 } else { 0.14 };
+        let h = if i == 0 { 0.34 } else { 0.22 };
+        let ember = build_cylinder_mesh(
+            0.095,
+            0.012,
+            h,
+            6,
+            [1.0, 0.58, 0.16, 1.0],
+            [0.35, 0.0],
+            [3.6, 1.35, 0.18],
+        );
+        m.append_transformed(
+            &ember,
+            Mat4::from_translation(Vec3::new(a.cos() * r, h * 0.42, a.sin() * r)),
+            None,
+            None,
+        );
+    }
     m
 }
 
@@ -1194,20 +1430,15 @@ fn build_grace_pedestal_mesh() -> MeshData {
     let mut m = MeshData::new();
     let obsidian = [0.10, 0.10, 0.115, 1.0];
     let gold = [0.84, 0.64, 0.24, 1.0];
-    let ring = build_cylinder_mesh(0.95, 0.88, 0.16, 16, obsidian, [0.42, 0.28], [0.0; 3]);
+    let ring = build_cylinder_mesh(0.95, 0.88, 0.16, 16, obsidian, [0.48, 0.22], [0.0; 3]);
     m.append_transformed(
         &ring,
         Mat4::from_translation(Vec3::new(0.0, 0.08, 0.0)),
         None,
         None,
     );
-    let rim = build_cylinder_mesh(0.98, 0.96, 0.05, 16, gold, [0.26, 0.94], [0.22, 0.14, 0.02]);
-    m.append_transformed(
-        &rim,
-        Mat4::from_translation(Vec3::new(0.0, 0.17, 0.0)),
-        None,
-        None,
-    );
+    // Hollow antique-gold halo ring around the obsidian pedestal instead of a flat filled disc!
+    push_flat_ring(&mut m, 0.78, 0.90, 0.168, 24, gold, [0.28, 0.92]);
     let root = build_cylinder_mesh(0.24, 0.12, 0.55, 10, obsidian, [0.50, 0.22], [0.0; 3]);
     m.append_transformed(
         &root,

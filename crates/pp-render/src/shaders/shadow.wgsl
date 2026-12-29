@@ -34,6 +34,7 @@ fn vs_foliage(in: FoliageVsIn) -> @builtin(position) vec4<f32> {
     let yaw = in.inst_rot_phase.x;
     let h_mul = in.inst_rot_phase.y;
     let phase = in.inst_rot_phase.z;
+    let stiff = max(in.inst_rot_phase.w, 0.2);
     let s = sin(yaw);
     let c = cos(yaw);
     let sc = in.inst_pos_scale.w;
@@ -41,10 +42,32 @@ fn vs_foliage(in: FoliageVsIn) -> @builtin(position) vec4<f32> {
     let rot = vec3<f32>(local.x * c - local.z * s, local.y, local.x * s + local.z * c);
     var wp = in.inst_pos_scale.xyz + rot;
 
-    let bend = in.uv_rm.y * in.uv_rm.y;
+    let ht = clamp(in.uv_rm.y, 0.0, 1.0);
+    let bend = ht * ht;
     let t = shadow.time_params.x;
-    let wind = sin(t * 1.9 + wp.x * 0.25 + wp.z * 0.19 + phase) * 0.16 * bend;
-    wp.x = wp.x + wind;
-    wp.z = wp.z + wind * 0.45;
+
+    // Multi-frequency wind sway matching foliage.wgsl.
+    let gust = sin(t * 1.45 + wp.x * 0.16 + wp.z * 0.13 + phase) * 0.55
+             + sin(t * 3.10 + wp.x * 0.42 - wp.z * 0.35 + phase * 1.7) * 0.25;
+    wp.x = wp.x + (gust * 0.20 + 0.05) * bend / stiff;
+    wp.z = wp.z + gust * 0.11 * bend / stiff;
+    wp.y = wp.y - abs(gust) * 0.03 * bend;
+
+    // Radial push bend away from up to 4 dynamic interactors.
+    let icount = i32(clamp(shadow.time_params.y, 0.0, 4.0));
+    for (var i = 0; i < icount; i = i + 1) {
+        let ip = shadow.interactors[i].xyz;
+        let rad = max(shadow.interactors[i].w, 0.2);
+        let diff = wp.xz - ip.xz;
+        let d = length(diff);
+        if (d < rad && d > 1e-4) {
+            let push = 1.0 - d / rad;
+            let dir = diff / d;
+            wp.x = wp.x + dir.x * push * 0.65 * bend;
+            wp.z = wp.z + dir.y * push * 0.65 * bend;
+            wp.y = wp.y - push * 0.28 * bend;
+        }
+    }
+
     return shadow.light_vp * vec4<f32>(wp, 1.0);
 }

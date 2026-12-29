@@ -135,6 +135,102 @@ pub fn render_demo_screenshot(path: &str, shot: DemoShot) -> EngineResult<()> {
     Ok(())
 }
 
+/// Runs a headless 1280x720 real-GPU benchmark (`3` warmup frames + `frames` timed frames)
+/// with the `egui` HUD composed, printing frame-time percentiles and scene counters.
+pub fn run_bench_frames(frames: u32, shot: DemoShot) -> EngineResult<()> {
+    let bench_count = frames.max(1);
+    let width = 1280_u32;
+    let height = 720_u32;
+
+    let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+    let mut overlay =
+        EguiOverlayRenderer::new_offscreen(renderer.device(), renderer.surface_format());
+
+    let terrain = build_ashen_terrain()?;
+    let assets = build_and_upload_world(&mut renderer, &terrain)?;
+    let mut state =
+        AshenGameState::new(terrain, assets.obstacles.clone(), false, assets.grass_count)?;
+    state.studio.render_adapter = renderer.adapter_name().to_owned();
+
+    match shot {
+        DemoShot::Overview => state.setup_overview_shot(),
+        DemoShot::Boss => state.setup_boss_shot(),
+        DemoShot::Phase2 => state.setup_phase2_shot(),
+    }
+
+    let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
+    let draw_count = built.draw_items.len();
+    let particle_count = built.particles.len();
+    state.studio.draw_count = draw_count;
+
+    let scene_input = SceneFrameInput {
+        camera: built.camera,
+        lighting: built.lighting,
+        draw_items: &built.draw_items,
+        point_lights: &built.point_lights,
+        particles: &built.particles,
+        foliage_mesh: Some(assets.grass_mesh),
+        debug_lines: built.debug_lines.as_ref(),
+    };
+
+    // Warm up GPU pipelines and buffers (3 frames).
+    for _ in 0..3 {
+        let scene_rgba = renderer.render_frame_to_rgba8(&scene_input)?;
+        let _ = compose_egui_overlay(
+            &renderer,
+            &mut overlay,
+            width,
+            height,
+            &scene_rgba,
+            &built.hud,
+            &mut state,
+        )?;
+    }
+
+    let mut samples_ms = Vec::with_capacity(bench_count as usize);
+    for _ in 0..bench_count {
+        let t0 = Instant::now();
+        let scene_rgba = renderer.render_frame_to_rgba8(&scene_input)?;
+        let _ = compose_egui_overlay(
+            &renderer,
+            &mut overlay,
+            width,
+            height,
+            &scene_rgba,
+            &built.hud,
+            &mut state,
+        )?;
+        samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    samples_ms.sort_by(|a, b| a.total_cmp(b));
+    let min_ms = samples_ms[0];
+    let max_ms = samples_ms[samples_ms.len() - 1];
+    let sum_ms: f64 = samples_ms.iter().sum();
+    let avg_ms = sum_ms / samples_ms.len() as f64;
+    let p95_idx = ((samples_ms.len() as f64 * 0.95).ceil() as usize)
+        .saturating_sub(1)
+        .min(samples_ms.len() - 1);
+    let p95_ms = samples_ms[p95_idx];
+    let equiv_fps = if avg_ms > 0.0001 {
+        1000.0 / avg_ms
+    } else {
+        0.0
+    };
+
+    println!(
+        "souls-sandbox bench ok: shot={} frames={} size={width}x{height} adapter=\"{}\" backend={} blades={} draws={} particles={} min_ms={min_ms:.2} avg_ms={avg_ms:.2} p95_ms={p95_ms:.2} max_ms={max_ms:.2} equiv_fps={equiv_fps:.1}",
+        shot.as_str(),
+        bench_count,
+        renderer.adapter_name(),
+        renderer.backend_name(),
+        assets.grass_count,
+        draw_count,
+        particle_count,
+    );
+    Ok(())
+}
+
 fn compose_egui_overlay(
     renderer: &GpuSceneRenderer,
     overlay: &mut EguiOverlayRenderer,

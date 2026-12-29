@@ -17,6 +17,11 @@ enum RunMode {
         path: String,
         shot: String,
     },
+    #[cfg(feature = "native-demo")]
+    BenchFrames {
+        frames: u32,
+        shot: String,
+    },
 }
 
 fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
@@ -50,6 +55,29 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
                 };
             }
             #[cfg(feature = "native-demo")]
+            "--bench-frames" => {
+                i += 1;
+                let count_str = items.get(i).ok_or_else(|| {
+                    EngineError::InvalidArgument(
+                        "--bench-frames requires a positive integer frame count".into(),
+                    )
+                })?;
+                let frames: u32 = count_str.parse().map_err(|_| {
+                    EngineError::InvalidArgument(format!(
+                        "invalid frame count '{count_str}' for --bench-frames"
+                    ))
+                })?;
+                if frames == 0 {
+                    return Err(EngineError::InvalidArgument(
+                        "--bench-frames count must be at least 1".into(),
+                    ));
+                }
+                mode = RunMode::BenchFrames {
+                    frames,
+                    shot: "boss".to_owned(),
+                };
+            }
+            #[cfg(feature = "native-demo")]
             "--shot" => {
                 i += 1;
                 let shot_name = items.get(i).ok_or_else(|| {
@@ -57,17 +85,21 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
                         "--shot requires a preset name (overview, boss, phase2)".into(),
                     )
                 })?;
-                if let RunMode::RenderScreenshot { shot, .. } = &mut mode {
-                    *shot = shot_name.clone();
-                } else {
-                    return Err(EngineError::InvalidArgument(
-                        "--shot must follow --render-screenshot <path>".into(),
-                    ));
+                match &mut mode {
+                    RunMode::RenderScreenshot { shot, .. } | RunMode::BenchFrames { shot, .. } => {
+                        *shot = shot_name.clone();
+                    }
+                    _ => {
+                        return Err(EngineError::InvalidArgument(
+                            "--shot must follow --render-screenshot <path> or --bench-frames <N>"
+                                .into(),
+                        ));
+                    }
                 }
             }
             other => {
                 return Err(EngineError::InvalidArgument(format!(
-                    "unsupported argument '{other}' (expected --headless-sim-smoke, --play, or --render-screenshot <path> [--shot overview|boss|phase2])"
+                    "unsupported argument '{other}' (expected --headless-sim-smoke, --play, --render-screenshot <path> [--shot overview|boss|phase2], or --bench-frames <N> [--shot overview|boss|phase2])"
                 )));
             }
         }
@@ -105,6 +137,22 @@ fn main() -> ExitCode {
                 }
             };
             return match souls_sandbox::game::render_demo_screenshot(&path, parsed_shot) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("souls-sandbox error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        RunMode::BenchFrames { frames, shot } => {
+            let parsed_shot = match souls_sandbox::game::DemoShot::parse(&shot) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("souls-sandbox error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            return match souls_sandbox::game::run_bench_frames(frames, parsed_shot) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("souls-sandbox error: {err}");
