@@ -139,6 +139,7 @@ cargo run -p souls-sandbox -- --headless-sim-smoke
 - [Contributing Guide](docs/contributing.md)
 - Community files: [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), [`SECURITY.md`](SECURITY.md)
 - Release & SemVer policy: [`.spec/sot/release-and-versioning.sot.md`](.spec/sot/release-and-versioning.sot.md)
+- Permanent 3-provider AI isolation (`Claude` / `Codex` / `Antigravity`): [`.spec/sot/ai-provider-isolation.sot.md`](.spec/sot/ai-provider-isolation.sot.md) & copy-ready kits in [`providers/`](providers/README.md)
 - Agent & maintainer governance router: [`AGENTS.md`](AGENTS.md)
 
 ## CC0-1.0 Third-Party Asset Verification
