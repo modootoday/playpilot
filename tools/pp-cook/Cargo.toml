@@ -1,0 +1,26 @@
+[package]
+name = "pp-cook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "PlayPilot offline deterministic asset cooker CLI"
+
+[lib]
+name = "pp_cook"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pp-cook"
+path = "src/main.rs"
+
+[dependencies]
+pp-base = { path = "../../crates/pp-base" }
+pp-assets = { path = "../../crates/pp-assets" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

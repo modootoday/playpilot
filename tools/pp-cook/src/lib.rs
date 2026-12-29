@@ -1,0 +1,18 @@
+//! Offline deterministic asset cooker library and CLI support for PlayPilot.
+//!
+//! All binary container layouts, heightfield codecs, asset identifiers, and
+//! FNV-1a checksums are reused directly from `pp-assets` and `pp-base`.
+
+#![forbid(unsafe_code)]
+
+pub mod cooker;
+pub mod manifest;
+
+pub use cooker::{
+    CookConfig, CookReport, PakInspectionEntry, VerifyReport, cook_directory, inspect_pak_file,
+    verify_pak_file,
+};
+pub use manifest::{
+    AssetEntryManifest, BossManifest, CombatManifest, CookManifest, HeightfieldManifest,
+    MANIFEST_SCHEMA_VERSION, WorldManifest, validate_logical_path,
+};
