@@ -3,7 +3,7 @@ id: sot:playpilot/crate-architecture
 title: Crate architecture, dependency rings, and C-ABI seams
 status: active
 created: 2026-12-29T12:35:00Z
-updated: 2026-12-29T13:48:35Z
+updated: 2026-12-29T14:05:00Z
 owners: [role:engine-owner]
 tags: [architecture, crates, rings, c-abi, rhi, modularity]
 verify: manual
@@ -41,10 +41,10 @@ A crate in Ring `N` MAY depend only on crates in Rings `<= N - 1` (plus explicit
 | **2** | `pp-script` | Implemented (host tests; 0.1.0 pre-release) | Sandboxed **Luau** VM with gradual static typing, tick budgets, fault quarantine, and hot reload |
 | **2** | `pp-io` | Implemented (headless tests; 0.1.0 pre-release) | Windowing, input action maps/rebinding/haptics/glyphs, networking, Steamworks/platform HAL |
 | **3** | `pp-render` | Implemented (headless tests; 0.1.0 pre-release) | Automatic Render Graph (DAG), PBR (Forward+/Deferred), CSM, volumetrics, GPU compute particles, bloom/LUT |
-| **3** | `pp-world` | Planned | 3-ring world partition streaming, `f64` floating origin, CDLOD terrain, GPU foliage, persistent flags/saves |
+| **3** | `pp-world` | Implemented (headless tests; 0.1.0 pre-release) | 3-ring world partition streaming, `f64` floating origin, CDLOD terrain, GPU foliage, persistent flags/saves |
 | **4** | `pp-editor` | Implemented (headless tests; 0.1.0 pre-release) | Native docking studio editor (hierarchy, gizmos, terrain/foliage brushes, hitbox & render-graph debuggers) |
 | **4** | `tools/pp-cook` | Implemented (host tests; 0.1.0 pre-release) | Offline Asset Cooker CLI (`glTF`/textures/manifests -> `.pppak`, KTX2/BC7, Meshopt/Meshlets, baked NavMesh) |
-| **4** | `samples/*` | `pbr-showcase` Implemented (headless tests; 0.1.0 pre-release) | Standalone validation sandboxes (`pbr-showcase`, `souls-sandbox`) — never imported by engine crates |
+| **4** | `samples/*` | `pbr-showcase`, `souls-sandbox` Implemented (headless tests; 0.1.0 pre-release) | Standalone validation sandboxes (`pbr-showcase`, `souls-sandbox`) — never imported by engine crates |
 
 ### 2. Swappable backend seams (Trait + C-ABI)
 
