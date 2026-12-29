@@ -3,6 +3,7 @@
 
 pub mod combat_live;
 pub mod renderer_bridge;
+pub mod systems;
 #[cfg(all(target_arch = "wasm32", feature = "web-demo"))]
 pub mod web_storage;
 pub mod world_builder;
@@ -25,6 +26,7 @@ mod native_runner {
 
     use super::combat_live::{AshenGameState, LiveFrameInput};
     use super::renderer_bridge::build_scene_frame;
+    use super::systems::WeaponKind;
     use super::world_builder::{
         AshenWorldAssets, build_and_upload_world, build_ashen_terrain, rebuild_terrain_mesh,
     };
@@ -38,17 +40,20 @@ mod native_runner {
         Boss,
         /// Blazing Phase 2 Kindled eruption with ember storm and golden banner.
         Phase2,
+        /// Live `F1` PlayPilot Studio Panel open with selected pillar cyan-gold AABB & `F5` NavMesh.
+        Editor,
     }
 
     impl DemoShot {
-        /// Parses a CLI shot name (`overview`, `boss`, `phase2`).
+        /// Parses a CLI shot name (`overview`, `boss`, `phase2`, `editor`).
         pub fn parse(name: &str) -> EngineResult<Self> {
             match name {
                 "overview" => Ok(Self::Overview),
                 "boss" => Ok(Self::Boss),
                 "phase2" => Ok(Self::Phase2),
+                "editor" => Ok(Self::Editor),
                 other => Err(EngineError::InvalidArgument(format!(
-                    "unsupported shot '{other}' (expected overview, boss, or phase2)"
+                    "unsupported shot '{other}' (expected overview, boss, phase2, or editor)"
                 ))),
             }
         }
@@ -59,6 +64,7 @@ mod native_runner {
                 Self::Overview => "overview",
                 Self::Boss => "boss",
                 Self::Phase2 => "phase2",
+                Self::Editor => "editor",
             }
         }
     }
@@ -75,14 +81,21 @@ mod native_runner {
 
         let terrain = build_ashen_terrain()?;
         let assets = build_and_upload_world(&mut renderer, &terrain)?;
-        let mut state =
-            AshenGameState::new(terrain, assets.obstacles.clone(), false, assets.grass_count)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
         state.studio.render_adapter = renderer.adapter_name().to_owned();
 
         match shot {
             DemoShot::Overview => state.setup_overview_shot(),
             DemoShot::Boss => state.setup_boss_shot(),
             DemoShot::Phase2 => state.setup_phase2_shot(),
+            DemoShot::Editor => state.setup_editor_shot(),
         }
 
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
@@ -154,14 +167,21 @@ mod native_runner {
 
         let terrain = build_ashen_terrain()?;
         let assets = build_and_upload_world(&mut renderer, &terrain)?;
-        let mut state =
-            AshenGameState::new(terrain, assets.obstacles.clone(), false, assets.grass_count)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
         state.studio.render_adapter = renderer.adapter_name().to_owned();
 
         match shot {
             DemoShot::Overview => state.setup_overview_shot(),
             DemoShot::Boss => state.setup_boss_shot(),
             DemoShot::Phase2 => state.setup_phase2_shot(),
+            DemoShot::Editor => state.setup_editor_shot(),
         }
 
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
@@ -388,6 +408,7 @@ mod native_runner {
         state: AshenGameState,
         input_state: WindowInputState,
         pending_edges: LiveFrameInput,
+        last_cursor_px: [f32; 2],
         last_frame: Instant,
         avg_frame_ms: f32,
     }
@@ -462,9 +483,10 @@ mod native_runner {
                     return;
                 }
             };
-            let mut state = match AshenGameState::new(
+            let mut state = match AshenGameState::new_with_colliders(
                 terrain,
                 assets.obstacles.clone(),
+                assets.parapet_colliders.clone(),
                 true,
                 assets.grass_count,
             ) {
@@ -475,6 +497,11 @@ mod native_runner {
                     return;
                 }
             };
+            if let Err(err) = state.populate_editor_props(&assets.editable_templates) {
+                self.fatal_error = Some(err);
+                event_loop.exit();
+                return;
+            }
             state.studio.render_adapter = renderer.adapter_name().to_owned();
             state.setup_overview_shot();
             state.hide_boss_bar_override = false;
@@ -497,6 +524,7 @@ mod native_runner {
                 state,
                 input_state,
                 pending_edges: LiveFrameInput::default(),
+                last_cursor_px: [640.0, 360.0],
                 last_frame: Instant::now(),
                 avg_frame_ms: 16.6,
             });
@@ -537,10 +565,15 @@ mod native_runner {
                     rt.renderer
                         .resize(new_size.width.max(1), new_size.height.max(1));
                 }
+                WindowEvent::CursorMoved { position, .. } => {
+                    rt.last_cursor_px = [position.x as f32, position.y as f32];
+                }
                 WindowEvent::KeyboardInput { event: key_ev, .. } => {
                     let pressed = key_ev.state == ElementState::Pressed;
                     if let PhysicalKey::Code(code) = key_ev.physical_key {
                         if pressed && !key_ev.repeat {
+                            let ctrl_down = rt.input_state.is_key_down("LCTRL")
+                                || rt.input_state.is_key_down("RCTRL");
                             match code {
                                 KeyCode::Escape => {
                                     if rt.state.studio.visible {
@@ -571,6 +604,25 @@ mod native_runner {
                                 KeyCode::KeyH => {
                                     rt.state.show_controls_hint = !rt.state.show_controls_hint;
                                 }
+                                KeyCode::Digit1 => {
+                                    rt.pending_edges.swap_weapon_slot =
+                                        Some(WeaponKind::LongswordShield);
+                                }
+                                KeyCode::Digit2 => {
+                                    rt.pending_edges.swap_weapon_slot =
+                                        Some(WeaponKind::ColossalGreatsword);
+                                }
+                                KeyCode::Digit3 => {
+                                    rt.pending_edges.swap_weapon_slot =
+                                        Some(WeaponKind::TwinDaggers);
+                                }
+                                KeyCode::KeyF => rt.pending_edges.skill_pressed = true,
+                                KeyCode::KeyZ if ctrl_down => {
+                                    rt.pending_edges.undo_pressed = true;
+                                }
+                                KeyCode::KeyY if ctrl_down => {
+                                    rt.pending_edges.redo_pressed = true;
+                                }
                                 KeyCode::Space => rt.pending_edges.roll_pressed = true,
                                 KeyCode::KeyC => rt.pending_edges.parry_pressed = true,
                                 KeyCode::KeyR => rt.pending_edges.heal_pressed = true,
@@ -592,7 +644,15 @@ mod native_runner {
                     if !consumed && pressed {
                         match button {
                             winit::event::MouseButton::Left => {
-                                if rt.input_state.is_key_down("LSHIFT")
+                                if rt.state.studio.visible && rt.state.studio.picking_enabled {
+                                    let (w, h) = rt.renderer.size();
+                                    let u =
+                                        (rt.last_cursor_px[0] / w.max(1) as f32).clamp(0.0, 1.0);
+                                    let v =
+                                        (rt.last_cursor_px[1] / h.max(1) as f32).clamp(0.0, 1.0);
+                                    rt.state
+                                        .pick_editor_entity([u, v], w as f32 / h.max(1) as f32);
+                                } else if rt.input_state.is_key_down("LSHIFT")
                                     || rt.input_state.is_key_down("RSHIFT")
                                 {
                                     rt.pending_edges.heavy_attack_pressed = true;
@@ -734,6 +794,7 @@ mod web_runner {
 
     use super::combat_live::{AshenGameState, LiveFrameInput};
     use super::renderer_bridge::build_scene_frame;
+    use super::systems::WeaponKind;
     use super::world_builder::{
         AshenWorldAssets, build_and_upload_world, build_ashen_terrain, rebuild_terrain_mesh,
     };
@@ -750,6 +811,7 @@ mod web_runner {
         state: AshenGameState,
         input_state: WindowInputState,
         pending_edges: LiveFrameInput,
+        last_cursor_px: [f32; 2],
         last_frame: Instant,
         avg_frame_ms: f32,
         audio_unlocked: bool,
@@ -885,9 +947,10 @@ mod web_runner {
                     return;
                 }
             };
-            let mut state = match AshenGameState::new(
+            let mut state = match AshenGameState::new_with_colliders(
                 terrain,
                 assets.obstacles.clone(),
+                assets.parapet_colliders.clone(),
                 true,
                 assets.grass_count,
             ) {
@@ -897,6 +960,10 @@ mod web_runner {
                     return;
                 }
             };
+            if let Err(err) = state.populate_editor_props(&assets.editable_templates) {
+                set_status(&format!("Editor props init failed: {err}"), true);
+                return;
+            }
             state.studio.render_adapter = renderer.adapter_name().to_owned();
             state.setup_overview_shot();
             state.hide_boss_bar_override = false;
@@ -919,6 +986,7 @@ mod web_runner {
                 state,
                 input_state,
                 pending_edges: LiveFrameInput::default(),
+                last_cursor_px: [640.0, 360.0],
                 last_frame: Instant::now(),
                 avg_frame_ms: 16.6,
                 audio_unlocked: false,
@@ -958,6 +1026,9 @@ mod web_runner {
                     rt.renderer
                         .resize(new_size.width.max(1), new_size.height.max(1));
                 }
+                WindowEvent::CursorMoved { position, .. } => {
+                    rt.last_cursor_px = [position.x as f32, position.y as f32];
+                }
                 WindowEvent::KeyboardInput { event: key_ev, .. } => {
                     let pressed = key_ev.state == ElementState::Pressed;
                     if let PhysicalKey::Code(code) = key_ev.physical_key {
@@ -966,6 +1037,8 @@ mod web_runner {
                                 rt.state.audio.unlock_and_pump();
                                 rt.audio_unlocked = true;
                             }
+                            let ctrl_down = rt.input_state.is_key_down("LCTRL")
+                                || rt.input_state.is_key_down("RCTRL");
                             match code {
                                 KeyCode::Escape => {
                                     if rt.state.studio.visible {
@@ -994,6 +1067,25 @@ mod web_runner {
                                 KeyCode::F9 => rt.pending_edges.load_pressed = true,
                                 KeyCode::KeyH => {
                                     rt.state.show_controls_hint = !rt.state.show_controls_hint;
+                                }
+                                KeyCode::Digit1 => {
+                                    rt.pending_edges.swap_weapon_slot =
+                                        Some(WeaponKind::LongswordShield);
+                                }
+                                KeyCode::Digit2 => {
+                                    rt.pending_edges.swap_weapon_slot =
+                                        Some(WeaponKind::ColossalGreatsword);
+                                }
+                                KeyCode::Digit3 => {
+                                    rt.pending_edges.swap_weapon_slot =
+                                        Some(WeaponKind::TwinDaggers);
+                                }
+                                KeyCode::KeyF => rt.pending_edges.skill_pressed = true,
+                                KeyCode::KeyZ if ctrl_down => {
+                                    rt.pending_edges.undo_pressed = true;
+                                }
+                                KeyCode::KeyY if ctrl_down => {
+                                    rt.pending_edges.redo_pressed = true;
                                 }
                                 KeyCode::Space => rt.pending_edges.roll_pressed = true,
                                 KeyCode::KeyC => rt.pending_edges.parry_pressed = true,
@@ -1028,7 +1120,15 @@ mod web_runner {
                     if !consumed && pressed {
                         match button {
                             MouseButton::Left => {
-                                if rt.input_state.is_key_down("LSHIFT")
+                                if rt.state.studio.visible && rt.state.studio.picking_enabled {
+                                    let (w, h) = rt.renderer.size();
+                                    let u =
+                                        (rt.last_cursor_px[0] / w.max(1) as f32).clamp(0.0, 1.0);
+                                    let v =
+                                        (rt.last_cursor_px[1] / h.max(1) as f32).clamp(0.0, 1.0);
+                                    rt.state
+                                        .pick_editor_entity([u, v], w as f32 / h.max(1) as f32);
+                                } else if rt.input_state.is_key_down("LSHIFT")
                                     || rt.input_state.is_key_down("RSHIFT")
                                 {
                                     rt.pending_edges.heavy_attack_pressed = true;

@@ -28,6 +28,14 @@ pub const ARENA_CENTER: Vec3 = Vec3::new(0.0, 0.0, -24.0);
 pub const ARENA_RADIUS: f32 = 22.0;
 /// Center of the shimmering golden Fog Gate portal.
 pub const FOG_GATE_POS: Vec3 = Vec3::new(0.0, 0.0, -3.0);
+/// Floor message rune positioned along the Overlook Shrine path.
+pub const FLOOR_MESSAGE_POS: Vec3 = Vec3::new(-1.85, 0.0, 20.6);
+/// Golden Seed chest guarded by the Pale Bridge Captain on Zone 2 north landing.
+pub const GOLDEN_CHEST_POS: Vec3 = Vec3::new(3.15, 0.0, 2.2);
+/// Mini-boss Pale Bridge Captain spawn on the ruined causeway bridge.
+pub const CAPTAIN_SPAWN_POS: Vec3 = Vec3::new(0.35, 0.0, 1.6);
+/// Visual scale factor for the taller bronze-silver Pale Bridge Captain mini-boss.
+pub const CAPTAIN_SCALE: f32 = 1.35;
 /// Colossal Golden World Tree position on the northern cliff.
 pub const WORLD_TREE_POS: Vec3 = Vec3::new(10.0, 0.0, -78.0);
 /// Visual scale factor for the towering 3.6m Ashen Warden boss.
@@ -200,12 +208,34 @@ pub struct BrazierAnchor {
     pub phase: f32,
 }
 
-/// Solid pillar obstacle for simple XZ circle collision so fighters stay inside ruins.
+/// Solid pillar obstacle for simple XZ circle collision & NavMesh cutouts.
 #[derive(Debug, Clone, Copy)]
 pub struct PillarObstacle {
     pub x: f32,
     pub z: f32,
     pub radius: f32,
+}
+
+/// Static oriented box collider registered inside `DemoPhysics` (bridge parapets, piers).
+#[derive(Debug, Clone, Copy)]
+pub struct StaticBoxCollider {
+    pub center: Vec3,
+    pub half_extents: Vec3,
+    pub yaw: f32,
+}
+
+/// Template used to populate `SceneEditorState` with editable world props.
+#[derive(Debug, Clone)]
+pub struct EditablePropTemplate {
+    pub label: String,
+    pub position: Vec3,
+    pub yaw_deg: f32,
+    pub scale: f32,
+    pub half_extents: Vec3,
+    pub mesh: GpuMeshId,
+    pub material_id: u32,
+    pub emissive_override: Option<[f32; 3]>,
+    pub casts_shadow: bool,
 }
 
 /// Uploaded GPU mesh handles and static layout data for the entire playable scene.
@@ -216,14 +246,24 @@ pub struct AshenWorldAssets {
     pub fog_gate_model: Mat4,
     pub grace_flame_mesh: GpuMeshId,
     pub grace_flame_pos: Vec3,
+    pub chest_lid_mesh: GpuMeshId,
+    pub chest_pos: Vec3,
+    pub message_rune_pos: Vec3,
     pub bloodstain_mesh: GpuMeshId,
     pub slash_arc_mesh: GpuMeshId,
     pub shockwave_ring_mesh: GpuMeshId,
     pub static_draws: Vec<SceneDrawItem>,
+    pub editable_templates: Vec<EditablePropTemplate>,
     pub braziers: Vec<BrazierAnchor>,
     pub obstacles: Vec<PillarObstacle>,
+    pub parapet_colliders: Vec<StaticBoxCollider>,
     pub player_meshes: CharacterMeshSet,
+    pub weapon_longsword: GpuMeshId,
+    pub weapon_greatsword: GpuMeshId,
+    pub weapon_dagger: GpuMeshId,
+    pub player_shield: GpuMeshId,
     pub sentinel_meshes: CharacterMeshSet,
+    pub captain_meshes: CharacterMeshSet,
     pub boss_meshes: CharacterMeshSet,
     pub grass_count: usize,
     pub foliage_system: FoliageSystem,
@@ -278,6 +318,10 @@ pub fn build_and_upload_world_with_grass(
     let brazier_ember = renderer.upload_mesh(&build_brazier_ember_bed_mesh())?;
     let grace_pedestal = renderer.upload_mesh(&build_grace_pedestal_mesh())?;
     let grace_flame_mesh = renderer.upload_mesh(&build_grace_flame_mesh())?;
+    let message_rune_mesh = renderer.upload_mesh(&build_floor_message_mesh())?;
+    let chest_base_mesh = renderer.upload_mesh(&build_chest_base_mesh())?;
+    let chest_lid_mesh = renderer.upload_mesh(&build_chest_lid_mesh())?;
+    let parapet_mesh = renderer.upload_mesh(&build_bridge_parapet_mesh())?;
     let fog_gate_mesh = renderer.upload_mesh(&build_fog_gate_mesh(9.4, 11.4))?;
     let bloodstain_mesh = renderer.upload_mesh(&build_bloodstain_mesh())?;
     let slash_arc_mesh = renderer.upload_mesh(&build_slash_arc_mesh())?;
@@ -286,8 +330,10 @@ pub fn build_and_upload_world_with_grass(
     let cliff_rock = renderer.upload_mesh(&build_rock_cluster_mesh())?;
 
     let mut static_draws = Vec::new();
+    let mut editable_templates = Vec::new();
     let mut braziers = Vec::new();
     let mut obstacles = Vec::new();
+    let mut parapet_colliders = Vec::new();
 
     let h_at = |x: f32, z: f32| terrain.height_at(x, z);
 
@@ -317,16 +363,69 @@ pub fn build_and_upload_world_with_grass(
         .with_material(mat_stone),
     );
 
-    // Site of Grace pedestal near spawn.
+    // Site of Grace pedestal near spawn (editable in F1 Studio!).
     let grace_y = h_at(GRACE_POS.x, GRACE_POS.z);
-    static_draws.push(
-        SceneDrawItem::new(
-            grace_pedestal,
-            Mat4::from_translation(Vec3::new(GRACE_POS.x, grace_y, GRACE_POS.z)),
-        )
-        .with_material(mat_flagstone_bronze),
-    );
+    editable_templates.push(EditablePropTemplate {
+        label: "SiteOfGrace_Pedestal".into(),
+        position: Vec3::new(GRACE_POS.x, grace_y, GRACE_POS.z),
+        yaw_deg: 0.0,
+        scale: 1.0,
+        half_extents: Vec3::new(0.95, 0.45, 0.95),
+        mesh: grace_pedestal,
+        material_id: mat_flagstone_bronze,
+        emissive_override: None,
+        casts_shadow: true,
+    });
     let grace_flame_pos = Vec3::new(GRACE_POS.x, grace_y + 0.92, GRACE_POS.z);
+
+    // Zone 1 glowing Floor Message rune (editable in F1 Studio!).
+    let msg_y = h_at(FLOOR_MESSAGE_POS.x, FLOOR_MESSAGE_POS.z);
+    let message_rune_pos = Vec3::new(FLOOR_MESSAGE_POS.x, msg_y, FLOOR_MESSAGE_POS.z);
+    editable_templates.push(EditablePropTemplate {
+        label: "FloorMessage_Rune".into(),
+        position: message_rune_pos + Vec3::new(0.0, 0.08, 0.0),
+        yaw_deg: 12.0,
+        scale: 1.0,
+        half_extents: Vec3::new(0.65, 0.22, 0.42),
+        mesh: message_rune_mesh,
+        material_id: mat_flagstone_bronze,
+        emissive_override: Some([1.4, 1.05, 0.45]),
+        casts_shadow: false,
+    });
+
+    // Zone 2 Golden Seed Chest guarded by Pale Bridge Captain (editable in F1 Studio!).
+    let chest_y = h_at(GOLDEN_CHEST_POS.x, GOLDEN_CHEST_POS.z);
+    let chest_pos = Vec3::new(GOLDEN_CHEST_POS.x, chest_y, GOLDEN_CHEST_POS.z);
+    editable_templates.push(EditablePropTemplate {
+        label: "GoldenSeed_Chest".into(),
+        position: chest_pos,
+        yaw_deg: -110.0,
+        scale: 1.0,
+        half_extents: Vec3::new(0.75, 0.55, 0.52),
+        mesh: chest_base_mesh,
+        material_id: mat_flagstone_bronze,
+        emissive_override: None,
+        casts_shadow: true,
+    });
+
+    // Zone 2 Ruined Bridge parapet low walls with REAL physics box colliders (seated deep into terrain!).
+    let parapet_z_stops = [12.4_f32, 8.8_f32, 5.2_f32];
+    for pz in parapet_z_stops {
+        let road_cx = causeway_center_x(pz);
+        for side in [-1.0_f32, 1.0_f32] {
+            let px = road_cx + side * 4.55;
+            let py = h_at(px, pz) - 0.45;
+            static_draws.push(
+                SceneDrawItem::new(parapet_mesh, Mat4::from_translation(Vec3::new(px, py, pz)))
+                    .with_material(mat_stone),
+            );
+            parapet_colliders.push(StaticBoxCollider {
+                center: Vec3::new(px, py + 0.62, pz),
+                half_extents: Vec3::new(0.36, 0.62, 1.38),
+                yaw: 0.0,
+            });
+        }
+    }
 
     // Winding stone causeway paving slabs from spawn overlook to Fog Gate.
     for i in 0..14_usize {
@@ -492,20 +591,21 @@ pub fn build_and_upload_world_with_grass(
         }
         let broken = i % 3 == 1 || i == 6;
         let cy = h_at(cx, cz) - 0.85;
-        static_draws.push(
-            SceneDrawItem::new(
-                if broken {
-                    pillar_cath_broken
-                } else {
-                    pillar_cathedral
-                },
-                Mat4::from_rotation_translation(
-                    Quat::from_rotation_y(-angle),
-                    Vec3::new(cx, cy, cz),
-                ),
-            )
-            .with_material(mat_stone),
-        );
+        editable_templates.push(EditablePropTemplate {
+            label: format!("CathedralPillar_{i:02}"),
+            position: Vec3::new(cx, cy, cz),
+            yaw_deg: (-angle).to_degrees(),
+            scale: 1.0,
+            half_extents: Vec3::new(1.05, if broken { 5.6 } else { 7.25 }, 1.05),
+            mesh: if broken {
+                pillar_cath_broken
+            } else {
+                pillar_cathedral
+            },
+            material_id: mat_stone,
+            emissive_override: None,
+            casts_shadow: true,
+        });
         obstacles.push(PillarObstacle {
             x: cx,
             z: cz,
@@ -563,10 +663,17 @@ pub fn build_and_upload_world_with_grass(
     ];
     for (idx, (bx, bz, radius, intensity)) in brazier_spots.into_iter().enumerate() {
         let by = h_at(bx, bz);
-        static_draws.push(
-            SceneDrawItem::new(brazier_stand, Mat4::from_translation(Vec3::new(bx, by, bz)))
-                .with_material(mat_steel),
-        );
+        editable_templates.push(EditablePropTemplate {
+            label: format!("Brazier_{idx:02}"),
+            position: Vec3::new(bx, by, bz),
+            yaw_deg: 0.0,
+            scale: 1.0,
+            half_extents: Vec3::new(0.48, 0.82, 0.48),
+            mesh: brazier_stand,
+            material_id: mat_steel,
+            emissive_override: None,
+            casts_shadow: true,
+        });
         static_draws.push(SceneDrawItem::new(
             brazier_ember,
             Mat4::from_translation(Vec3::new(bx, by + 1.48, bz)),
@@ -636,9 +743,14 @@ pub fn build_and_upload_world_with_grass(
     let grass_count = gpu_blades.len();
     renderer.update_foliage_instances(&gpu_blades);
 
-    // Upload articulated character meshes.
+    // Upload articulated character meshes + 3 swappable weapons + Pale Bridge Captain!
     let player_meshes = upload_player_knight_meshes(renderer)?;
+    let weapon_longsword = player_meshes.weapon;
+    let player_shield = player_meshes.shield.unwrap_or(weapon_longsword);
+    let weapon_greatsword = renderer.upload_mesh(&build_colossal_greatsword_mesh())?;
+    let weapon_dagger = renderer.upload_mesh(&build_curved_dagger_mesh())?;
     let sentinel_meshes = upload_sentinel_meshes(renderer)?;
+    let captain_meshes = upload_bridge_captain_meshes(renderer)?;
     let boss_meshes = upload_boss_warden_meshes(renderer)?;
 
     Ok(AshenWorldAssets {
@@ -648,14 +760,24 @@ pub fn build_and_upload_world_with_grass(
         fog_gate_model,
         grace_flame_mesh,
         grace_flame_pos,
+        chest_lid_mesh,
+        chest_pos,
+        message_rune_pos,
         bloodstain_mesh,
         slash_arc_mesh,
         shockwave_ring_mesh,
         static_draws,
+        editable_templates,
         braziers,
         obstacles,
+        parapet_colliders,
         player_meshes,
+        weapon_longsword,
+        weapon_greatsword,
+        weapon_dagger,
+        player_shield,
         sentinel_meshes,
+        captain_meshes,
         boss_meshes,
         grass_count,
         foliage_system,
@@ -1296,6 +1418,275 @@ pub fn yaw_facing(from: Vec3, to: Vec3) -> f32 {
     } else {
         (-dx).atan2(-dz)
     }
+}
+
+/// Towering bronze-silver halberdier mini-boss mesh set ("Pale Bridge Captain").
+fn upload_bridge_captain_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<CharacterMeshSet> {
+    let bronze_silver = [0.34, 0.30, 0.25, 1.0];
+    let bright_trim = [0.80, 0.72, 0.50, 1.0];
+    let cloak = [0.14, 0.22, 0.28, 1.0];
+
+    let skinned_data = build_skinned_humanoid_mesh(HumanoidMeshConfig {
+        scale: 1.0,
+        primary_color: bronze_silver,
+        trim_color: bright_trim,
+        cloth_color: cloak,
+        visor_emissive: [3.8, 2.5, 0.72],
+        horned_crown: false,
+        heavy_armor: true,
+    });
+    let skinned_mesh = renderer.upload_skinned_mesh(&skinned_data)?;
+
+    // Ornate Captain Halberd with broader bronze axe head + spear tip.
+    let shaft = build_cylinder_mesh(
+        0.028,
+        0.024,
+        2.35,
+        8,
+        [0.14, 0.10, 0.06, 1.0],
+        [0.78, 0.15],
+        [0.0; 3],
+    );
+    let spear = build_tapered_blade_mesh(0.76, 0.10, 0.030, [0.58, 0.56, 0.52, 1.0], [0.0; 3]);
+    let axe_wing = build_box_mesh(
+        Vec3::new(0.26, 0.20, 0.022),
+        [0.64, 0.52, 0.28, 1.0],
+        0.38,
+        0.82,
+        [0.0; 3],
+    );
+    let mut weapon = MeshData::new();
+    weapon.append_transformed(
+        &shaft,
+        Mat4::from_translation(Vec3::new(0.0, 0.85, 0.0)),
+        None,
+        None,
+    );
+    weapon.append_transformed(
+        &spear,
+        Mat4::from_translation(Vec3::new(0.0, 1.85, 0.0)),
+        None,
+        None,
+    );
+    weapon.append_transformed(
+        &axe_wing,
+        Mat4::from_translation(Vec3::new(0.22, 1.72, 0.0)),
+        None,
+        None,
+    );
+
+    let cape_segment = build_box_mesh(Vec3::new(0.25, 0.16, 0.015), cloak, 0.90, 0.02, [0.0; 3]);
+
+    Ok(CharacterMeshSet {
+        skinned_mesh,
+        bind_pose_inv: skinned_data.bind_pose_inv,
+        weapon: renderer.upload_mesh(&weapon)?,
+        shield: None,
+        cape_segment: renderer.upload_mesh(&cape_segment)?,
+        weapon_material_id: MaterialAtlasId::HammeredSteel as u32,
+        shield_material_id: MaterialAtlasId::FlagstoneBronze as u32,
+        cape_material_id: MaterialAtlasId::WovenCloth as u32,
+    })
+}
+
+/// Massive two-handed Colossal Ash Greatsword mesh (`[2]` weapon slot).
+fn build_colossal_greatsword_mesh() -> MeshData {
+    let mut m = MeshData::new();
+    let blade = build_tapered_blade_mesh(
+        1.88,
+        0.19,
+        0.062,
+        [0.24, 0.22, 0.24, 1.0],
+        [0.55, 0.18, 0.04],
+    );
+    m.append_transformed(
+        &blade,
+        Mat4::from_translation(Vec3::new(0.0, 0.18, 0.0)),
+        None,
+        None,
+    );
+    let guard = build_box_mesh(
+        Vec3::new(0.28, 0.045, 0.068),
+        [0.72, 0.50, 0.18, 1.0],
+        0.38,
+        0.82,
+        [0.0; 3],
+    );
+    m.append_transformed(
+        &guard,
+        Mat4::from_translation(Vec3::new(0.0, 0.16, 0.0)),
+        None,
+        None,
+    );
+    let pommel = build_sphere_mesh(0.055, 8, 10, [0.68, 0.48, 0.18, 1.0], 0.35, 0.85, [0.0; 3]);
+    m.append_transformed(
+        &pommel,
+        Mat4::from_translation(Vec3::new(0.0, -0.18, 0.0)),
+        None,
+        None,
+    );
+    m
+}
+
+/// Agile curved dagger blade mesh (`[3]` Twin Curved Daggers, mounted in both hands).
+fn build_curved_dagger_mesh() -> MeshData {
+    let mut m = MeshData::new();
+    let lower = build_tapered_blade_mesh(
+        0.44,
+        0.058,
+        0.020,
+        [0.70, 0.68, 0.72, 1.0],
+        [0.28, 0.05, 0.10],
+    );
+    m.append_transformed(
+        &lower,
+        Mat4::from_rotation_translation(Quat::from_rotation_z(0.14), Vec3::new(0.0, 0.04, 0.0)),
+        None,
+        None,
+    );
+    let tip = build_tapered_blade_mesh(
+        0.32,
+        0.042,
+        0.014,
+        [0.82, 0.72, 0.78, 1.0],
+        [0.45, 0.08, 0.16],
+    );
+    m.append_transformed(
+        &tip,
+        Mat4::from_rotation_translation(Quat::from_rotation_z(0.36), Vec3::new(-0.04, 0.40, 0.0)),
+        None,
+        None,
+    );
+    let guard = build_box_mesh(
+        Vec3::new(0.09, 0.022, 0.032),
+        [0.58, 0.18, 0.24, 1.0],
+        0.38,
+        0.72,
+        [0.0; 3],
+    );
+    m.append_transformed(
+        &guard,
+        Mat4::from_translation(Vec3::new(0.0, 0.03, 0.0)),
+        None,
+        None,
+    );
+    m
+}
+
+/// Luminous ivory-gold floor message rune tablet for Zone 1 Overlook Shrine.
+fn build_floor_message_mesh() -> MeshData {
+    let mut m = MeshData::new();
+    let base = build_box_mesh(
+        Vec3::new(0.62, 0.022, 0.34),
+        [0.95, 0.76, 0.38, 0.85],
+        0.25,
+        0.10,
+        [2.6, 1.85, 0.65],
+    );
+    m.append_transformed(&base, Mat4::IDENTITY, None, None);
+    for i in -2..=2_i32 {
+        let mark = build_box_mesh(
+            Vec3::new(0.038, 0.032, 0.19),
+            [1.0, 0.90, 0.62, 1.0],
+            0.20,
+            0.0,
+            [4.2, 3.0, 1.1],
+        );
+        m.append_transformed(
+            &mark,
+            Mat4::from_rotation_translation(
+                Quat::from_rotation_y(i as f32 * 0.18),
+                Vec3::new(i as f32 * 0.18, 0.015, 0.0),
+            ),
+            None,
+            None,
+        );
+    }
+    m
+}
+
+/// Ornate dark-oak & antique-gold Golden Seed treasure chest base.
+fn build_chest_base_mesh() -> MeshData {
+    let mut m = MeshData::new();
+    let wood = [0.22, 0.13, 0.075, 1.0];
+    let gold = [0.85, 0.62, 0.20, 1.0];
+    let body = build_box_mesh(Vec3::new(0.68, 0.32, 0.44), wood, 0.74, 0.08, [0.0; 3]);
+    m.append_transformed(
+        &body,
+        Mat4::from_translation(Vec3::new(0.0, 0.32, 0.0)),
+        None,
+        None,
+    );
+    let trim = build_box_mesh(Vec3::new(0.71, 0.06, 0.47), gold, 0.32, 0.88, [0.0; 3]);
+    m.append_transformed(
+        &trim,
+        Mat4::from_translation(Vec3::new(0.0, 0.60, 0.0)),
+        None,
+        None,
+    );
+    let clasp = build_box_mesh(
+        Vec3::new(0.11, 0.14, 0.05),
+        gold,
+        0.26,
+        0.92,
+        [1.2, 0.85, 0.22],
+    );
+    m.append_transformed(
+        &clasp,
+        Mat4::from_translation(Vec3::new(0.0, 0.50, -0.46)),
+        None,
+        None,
+    );
+    m
+}
+
+/// Hinged domed lid of the Golden Seed chest (pivots around back edge when opened).
+fn build_chest_lid_mesh() -> MeshData {
+    let mut m = MeshData::new();
+    let wood = [0.24, 0.14, 0.08, 1.0];
+    let gold = [0.88, 0.65, 0.22, 1.0];
+    let slab = build_box_mesh(Vec3::new(0.69, 0.13, 0.45), wood, 0.70, 0.10, [0.0; 3]);
+    m.append_transformed(
+        &slab,
+        Mat4::from_translation(Vec3::new(0.0, 0.13, -0.44)),
+        None,
+        None,
+    );
+    let arch = build_box_mesh(Vec3::new(0.69, 0.05, 0.46), gold, 0.30, 0.90, [0.0; 3]);
+    m.append_transformed(
+        &arch,
+        Mat4::from_translation(Vec3::new(0.0, 0.26, -0.44)),
+        None,
+        None,
+    );
+    m
+}
+
+/// Low broken gothic stone parapet wall flanking the Zone 2 ruined causeway bridge.
+fn build_bridge_parapet_mesh() -> MeshData {
+    let mut m = MeshData::new();
+    let stone = [0.26, 0.25, 0.24, 1.0];
+    let wall = build_box_mesh(Vec3::new(0.32, 0.52, 1.32), stone, 0.90, 0.04, [0.0; 3]);
+    m.append_transformed(
+        &wall,
+        Mat4::from_translation(Vec3::new(0.0, 0.52, 0.0)),
+        None,
+        None,
+    );
+    let cap = build_box_mesh(
+        Vec3::new(0.40, 0.12, 1.40),
+        [0.32, 0.30, 0.28, 1.0],
+        0.86,
+        0.04,
+        [0.0; 3],
+    );
+    m.append_transformed(
+        &cap,
+        Mat4::from_translation(Vec3::new(0.0, 1.08, 0.0)),
+        None,
+        None,
+    );
+    m
 }
 
 #[inline]

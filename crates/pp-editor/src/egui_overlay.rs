@@ -135,6 +135,22 @@ pub struct StudioPanelState {
     pub mood_index: usize,
     /// Display names for selectable lighting moods.
     pub mood_names: Vec<String>,
+    /// Whether interactive 3D viewport entity picking is enabled.
+    pub picking_enabled: bool,
+    /// Display label for the currently selected entity, if any.
+    pub selected_entity_label: Option<String>,
+    /// Editable position `[x, y, z]` of the currently selected entity.
+    pub selected_position: [f32; 3],
+    /// Editable yaw angle in degrees (`-180..=180`) of the selected entity.
+    pub selected_yaw_deg: f32,
+    /// Editable uniform scale factor (`0.2..=4.0`) of the selected entity.
+    pub selected_scale: f32,
+    /// Number of undoable transform commands currently available.
+    pub undo_count: usize,
+    /// Number of redoable transform commands currently available.
+    pub redo_count: usize,
+    /// Muted status message reporting the latest scene JSON export/import result.
+    pub scene_json_status: String,
     /// Toggle for wireframe/collision debug overlays (`F5`).
     pub show_debug_wireframes: bool,
     /// Toggle for interactive terrain sculpting mode.
@@ -173,6 +189,14 @@ impl Default for StudioPanelState {
             god_ray_intensity: 0.42,
             mood_index: 0,
             mood_names: Vec::new(),
+            picking_enabled: false,
+            selected_entity_label: None,
+            selected_position: [0.0; 3],
+            selected_yaw_deg: 0.0,
+            selected_scale: 1.0,
+            undo_count: 0,
+            redo_count: 0,
+            scene_json_status: String::new(),
             show_debug_wireframes: false,
             sculpt_enabled: false,
             sculpt_mode_index: 0,
@@ -200,6 +224,16 @@ pub struct StudioPanelActions {
     pub reset_encounter: bool,
     /// Requests toggling phase 2 on the active boss encounter for testing.
     pub toggle_boss_phase2: bool,
+    /// Requests undoing the most recent transform command.
+    pub undo_transform: bool,
+    /// Requests redoing the most recently undone transform command.
+    pub redo_transform: bool,
+    /// Requests committing edited transform fields on the selected entity.
+    pub commit_selected_transform: bool,
+    /// Requests exporting the current scene blueprint as JSON.
+    pub export_scene_json: bool,
+    /// Requests importing a scene blueprint from JSON.
+    pub import_scene_json: bool,
     /// Set to `Some(new_index)` when the user selects a different mood preset.
     pub mood_changed: Option<usize>,
 }
@@ -1306,6 +1340,8 @@ fn draw_studio_panel(
                     draw_gold_rule(ui);
                     draw_render_graph_section(ui, graph_inspector);
                     draw_gold_rule(ui);
+                    draw_scene_inspector_section(ui, studio, actions);
+                    draw_gold_rule(ui);
                     draw_lighting_section(ui, studio, actions);
                     draw_gold_rule(ui);
                     draw_debug_and_sculpt_section(ui, studio);
@@ -1496,6 +1532,126 @@ fn draw_render_graph_section(ui: &mut egui::Ui, inspector: &RenderGraphInspector
             );
         }
     }
+}
+
+fn draw_scene_inspector_section(
+    ui: &mut egui::Ui,
+    studio: &mut StudioPanelState,
+    actions: &mut StudioPanelActions,
+) {
+    egui::CollapsingHeader::new(
+        RichText::new("SCENE INSPECTOR")
+            .size(11.0)
+            .strong()
+            .color(GOLD_BRIGHT),
+    )
+    .id_salt("studio_scene_inspector")
+    .default_open(true)
+    .show(ui, |ui| {
+        ui.checkbox(&mut studio.picking_enabled, "Enable 3D Picking");
+        ui.add_space(3.0);
+
+        if let Some(label) = studio.selected_entity_label.as_deref() {
+            Frame::new()
+                .fill(OBSIDIAN_CARD)
+                .stroke(Stroke::new(0.9, GOLD_MID))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(label).size(11.5).strong().color(GOLD_BRIGHT));
+                });
+            ui.add_space(4.0);
+
+            let mut transform_changed = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Pos").size(11.0).color(IVORY_SOFT));
+                ui.label(RichText::new("X").size(10.5).color(HP_CRIMSON_GLOW));
+                transform_changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut studio.selected_position[0])
+                            .speed(0.1)
+                            .fixed_decimals(2),
+                    )
+                    .changed();
+                ui.label(RichText::new("Y").size(10.5).color(STAMINA_EMERALD_GLOW));
+                transform_changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut studio.selected_position[1])
+                            .speed(0.1)
+                            .fixed_decimals(2),
+                    )
+                    .changed();
+                ui.label(RichText::new("Z").size(10.5).color(FP_CERULEAN_GLOW));
+                transform_changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut studio.selected_position[2])
+                            .speed(0.1)
+                            .fixed_decimals(2),
+                    )
+                    .changed();
+            });
+
+            transform_changed |= ui
+                .add(
+                    egui::Slider::new(&mut studio.selected_yaw_deg, -180.0..=180.0)
+                        .text("Yaw (deg)")
+                        .suffix("°"),
+                )
+                .changed();
+            transform_changed |= ui
+                .add(egui::Slider::new(&mut studio.selected_scale, 0.2..=4.0).text("Scale"))
+                .changed();
+
+            if transform_changed {
+                actions.commit_selected_transform = true;
+            }
+        } else {
+            ui.label(
+                RichText::new("No entity selected")
+                    .size(10.5)
+                    .color(IVORY_MUTED),
+            );
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    studio.undo_count > 0,
+                    egui::Button::new(format!("Undo ({})", studio.undo_count)),
+                )
+                .clicked()
+            {
+                actions.undo_transform = true;
+            }
+            if ui
+                .add_enabled(
+                    studio.redo_count > 0,
+                    egui::Button::new(format!("Redo ({})", studio.redo_count)),
+                )
+                .clicked()
+            {
+                actions.redo_transform = true;
+            }
+        });
+
+        ui.horizontal(|ui| {
+            if ui.button("Export JSON").clicked() {
+                actions.export_scene_json = true;
+            }
+            if ui.button("Import JSON").clicked() {
+                actions.import_scene_json = true;
+            }
+        });
+
+        if !studio.scene_json_status.is_empty() {
+            ui.label(
+                RichText::new(&studio.scene_json_status)
+                    .size(10.5)
+                    .color(IVORY_MUTED),
+            );
+        }
+    });
 }
 
 fn draw_lighting_section(

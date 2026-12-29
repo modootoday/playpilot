@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use pp_base::{DQuat, DVec3, Vec3, WorldTransform};
+use pp_base::{DQuat, DVec3, Mat4, Vec3, Vec4, WorldTransform};
 use pp_ecs::EntityId;
 use serde::{Deserialize, Serialize};
 
@@ -303,4 +303,101 @@ impl Default for UndoRedoStack {
     fn default() -> Self {
         Self::new(DEFAULT_HISTORY_CAPACITY)
     }
+}
+
+/// Converts normalized screen coordinates `[u, v]` (`0..=1`, top-left origin)
+/// into a world-space ray `(origin, normalized_dir)` using `inv_view_proj`.
+///
+/// Unprojects the near (`z = 0.0`) and far (`z = 1.0`) planes following `wgpu`
+/// zero-to-one (`ZO`) depth conventions. Returns `None` if inputs are
+/// non-finite, if either unprojected homogeneous coordinate has `|w| <= 1e-6`,
+/// or if the resulting ray direction has negligible length.
+pub fn screen_to_world_ray(screen_uv: [f32; 2], inv_view_proj: Mat4) -> Option<(Vec3, Vec3)> {
+    let [u, v] = screen_uv;
+    if !u.is_finite() || !v.is_finite() || !inv_view_proj.is_finite() {
+        return None;
+    }
+
+    let ndc_x = u * 2.0 - 1.0;
+    let ndc_y = 1.0 - v * 2.0;
+
+    let near_clip = inv_view_proj * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+    let far_clip = inv_view_proj * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+    if !near_clip.is_finite()
+        || !far_clip.is_finite()
+        || near_clip.w.abs() <= 1e-6
+        || far_clip.w.abs() <= 1e-6
+    {
+        return None;
+    }
+
+    let near_world = near_clip.truncate() / near_clip.w;
+    let far_world = far_clip.truncate() / far_clip.w;
+    if !near_world.is_finite() || !far_world.is_finite() {
+        return None;
+    }
+
+    let dir = far_world - near_world;
+    let len = dir.length();
+    if !len.is_finite() || len <= 1e-6 {
+        return None;
+    }
+
+    let normalized_dir = dir / len;
+    if !normalized_dir.is_finite() {
+        return None;
+    }
+
+    Some((near_world, normalized_dir))
+}
+
+/// Computes the nearest non-negative intersection distance `t >= 0.0` between
+/// the ray `origin + t * dir` and the axis-aligned bounding box `[min, max]`.
+///
+/// Uses the slab intersection method with explicit guards for parallel axes
+/// (`|dir.axis| <= 1e-8`), zero-length rays, inverted bounds (`min > max`),
+/// non-finite inputs, and origins lying inside the box (returns `Some(0.0)`).
+pub fn ray_aabb_intersect(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
+    if !origin.is_finite() || !dir.is_finite() || !min.is_finite() || !max.is_finite() {
+        return None;
+    }
+    if min.x > max.x || min.y > max.y || min.z > max.z {
+        return None;
+    }
+    if dir.x.abs() <= 1e-8 && dir.y.abs() <= 1e-8 && dir.z.abs() <= 1e-8 {
+        return None;
+    }
+
+    let mut t_min = 0.0_f32;
+    let mut t_max = f32::INFINITY;
+
+    let axes = [
+        (origin.x, dir.x, min.x, max.x),
+        (origin.y, dir.y, min.y, max.y),
+        (origin.z, dir.z, min.z, max.z),
+    ];
+    for (o, d, b_min, b_max) in axes {
+        if d.abs() <= 1e-8 {
+            if o < b_min || o > b_max {
+                return None;
+            }
+        } else {
+            let inv_d = 1.0 / d;
+            let mut t1 = (b_min - o) * inv_d;
+            let mut t2 = (b_max - o) * inv_d;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            t_min = t_min.max(t1);
+            t_max = t_max.min(t2);
+            if t_min > t_max {
+                return None;
+            }
+        }
+    }
+
+    if !t_min.is_finite() || t_max < 0.0 {
+        return None;
+    }
+    Some(if t_min == 0.0 { 0.0 } else { t_min })
 }

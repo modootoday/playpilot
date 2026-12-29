@@ -1,8 +1,10 @@
+use pp_base::{Mat4, Vec4};
 use pp_editor::{
     DQuat, DVec3, EditorDockLayout, EditorSession, EngineError, EntityId, FrameStats, GizmoMode,
     GizmoSnap, HotReloadKind, HotReloadMonitor, LocalTransform, Parent, ProfilerHistory,
     RenderGraphInspector, RenderGraphPassView, SCENE_BLUEPRINT_VERSION, SceneBlueprint,
     SceneEntityEntry, TransformCommand, UndoRedoStack, Vec3, World, WorldTransform,
+    ray_aabb_intersect, screen_to_world_ray,
 };
 
 fn dummy_entity(index: u32) -> EntityId {
@@ -362,4 +364,138 @@ fn hot_reload_monitor_and_dock_layout_defaults() {
     assert!(!layout.hitbox_debug);
     assert!(EditorDockLayout::all_visible().hitbox_debug);
     assert!(!EditorDockLayout::minimal().profiler);
+}
+
+#[test]
+fn ray_aabb_intersect_handles_hits_misses_parallel_inside_and_behind() {
+    let min = Vec3::new(-1.0, -1.0, -1.0);
+    let max = Vec3::new(1.0, 1.0, 1.0);
+
+    // Hit center straight along -Z.
+    let t_center = ray_aabb_intersect(Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z, min, max);
+    assert!(t_center.is_some_and(|t| (t - 4.0).abs() < 1e-5));
+
+    // Miss completely.
+    assert_eq!(
+        ray_aabb_intersect(Vec3::new(3.0, 0.0, 5.0), Vec3::NEG_Z, min, max),
+        None
+    );
+
+    // Parallel ray inside X/Y slab hits Z face.
+    let t_parallel_hit = ray_aabb_intersect(
+        Vec3::new(0.5, -0.5, 4.0),
+        Vec3::new(0.0, 0.0, -1.0),
+        min,
+        max,
+    );
+    assert!(t_parallel_hit.is_some_and(|t| (t - 3.0).abs() < 1e-5));
+
+    // Parallel ray outside X slab misses.
+    assert_eq!(
+        ray_aabb_intersect(
+            Vec3::new(1.5, 0.0, 4.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            min,
+            max
+        ),
+        None
+    );
+
+    // Ray origin strictly inside the box returns Some(0.0).
+    assert_eq!(
+        ray_aabb_intersect(Vec3::new(0.25, -0.1, 0.0), Vec3::X, min, max),
+        Some(0.0)
+    );
+
+    // Ray pointing away from a box behind the camera returns None.
+    assert_eq!(
+        ray_aabb_intersect(Vec3::new(0.0, 0.0, 5.0), Vec3::Z, min, max),
+        None
+    );
+
+    // Inverted bounds, zero direction, and non-finite inputs return None.
+    assert_eq!(
+        ray_aabb_intersect(Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z, max, min),
+        None
+    );
+    assert_eq!(ray_aabb_intersect(Vec3::ZERO, Vec3::ZERO, min, max), None);
+    assert_eq!(
+        ray_aabb_intersect(Vec3::splat(f32::NAN), Vec3::NEG_Z, min, max),
+        None
+    );
+    assert_eq!(
+        ray_aabb_intersect(Vec3::ZERO, Vec3::splat(f32::INFINITY), min, max),
+        None
+    );
+}
+
+fn test_look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let f = (target - eye).normalize();
+    let s = f.cross(up).normalize();
+    let u = s.cross(f);
+    Mat4::from_cols(
+        Vec4::new(s.x, u.x, -f.x, 0.0),
+        Vec4::new(s.y, u.y, -f.y, 0.0),
+        Vec4::new(s.z, u.z, -f.z, 0.0),
+        Vec4::new(-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0),
+    )
+}
+
+fn test_perspective_rh_zo(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> Mat4 {
+    let (sin_f, cos_f) = (0.5 * fov_y_rad).sin_cos();
+    let h = cos_f / sin_f;
+    let w = h / aspect;
+    let r = z_far / (z_near - z_far);
+    Mat4::from_cols(
+        Vec4::new(w, 0.0, 0.0, 0.0),
+        Vec4::new(0.0, h, 0.0, 0.0),
+        Vec4::new(0.0, 0.0, r, -1.0),
+        Vec4::new(0.0, 0.0, r * z_near, 0.0),
+    )
+}
+
+#[test]
+fn screen_to_world_ray_round_trips_perspective_and_guards_invalid_inputs() {
+    let eye = Vec3::new(2.0, 3.0, 10.0);
+    let target = Vec3::new(0.0, 1.0, 0.0);
+    let view = test_look_at_rh(eye, target, Vec3::Y);
+    let proj = test_perspective_rh_zo(60.0_f32.to_radians(), 16.0 / 9.0, 0.5, 100.0);
+    let view_proj = proj * view;
+    let inv_view_proj = view_proj.inverse();
+
+    // Center pixel aims directly toward target from the near plane.
+    let (origin, dir) = screen_to_world_ray([0.5, 0.5], inv_view_proj).unwrap();
+    let expected_dir = (target - eye).normalize();
+    assert!((dir.length() - 1.0).abs() < 1e-5);
+    assert!(dir.dot(expected_dir) > 1.0 - 1e-5);
+    assert!((origin - (eye + expected_dir * 0.5)).length() < 1e-4);
+
+    // Arbitrary world point projects to UV whose unprojected ray passes right through it.
+    let world_pt = Vec3::new(-1.5, 2.25, 1.5);
+    let clip = view_proj * world_pt.extend(1.0);
+    let ndc = clip.truncate() / clip.w;
+    let uv = [(ndc.x + 1.0) * 0.5, (1.0 - ndc.y) * 0.5];
+    let (pt_origin, pt_dir) = screen_to_world_ray(uv, inv_view_proj).unwrap();
+    let to_pt = (world_pt - pt_origin).normalize();
+    assert!(pt_dir.dot(to_pt) > 1.0 - 1e-5);
+
+    // Verify top-left origin convention: u < 0.5 is left, v < 0.5 is up.
+    let (_, top_left_dir) = screen_to_world_ray([0.1, 0.1], inv_view_proj).unwrap();
+    let (_, bottom_right_dir) = screen_to_world_ray([0.9, 0.9], inv_view_proj).unwrap();
+    assert!(top_left_dir.y > bottom_right_dir.y);
+
+    // Round-trip into ray_aabb_intersect hits a box centered at world_pt.
+    let box_min = world_pt - Vec3::splat(0.25);
+    let box_max = world_pt + Vec3::splat(0.25);
+    assert!(ray_aabb_intersect(pt_origin, pt_dir, box_min, box_max).is_some());
+
+    // Guards against degenerate zero matrix, NaN UV, and zero-length direction.
+    assert_eq!(screen_to_world_ray([0.5, 0.5], Mat4::ZERO), None);
+    assert_eq!(screen_to_world_ray([f32::NAN, 0.5], inv_view_proj), None);
+    assert_eq!(
+        screen_to_world_ray([0.5, 0.5], Mat4::from_scale(Vec3::new(1.0, 1.0, 0.0))),
+        None
+    );
+    let near_only = Mat4::from_cols(Vec4::X, Vec4::Y, Vec4::ZERO, Vec4::W);
+    assert_eq!(screen_to_world_ray([0.5, 0.5], near_only), None);
 }
