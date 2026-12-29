@@ -1,0 +1,355 @@
+use pp_audio::{
+    AudioBackend, AudioBus, AudioListener, AudioMixer, MusicStemState, NullAudioBackend,
+    ReverbZone, SoftLimiter, SoundPlayDesc, SpatialParams, compute_spatial_gains,
+    sample_reverb_mix,
+};
+use pp_base::{EngineError, Vec3};
+
+fn approx_eq(a: f32, b: f32, eps: f32) {
+    assert!(
+        (a - b).abs() <= eps,
+        "expected {a} to be within {eps} of {b} (diff = {})",
+        (a - b).abs()
+    );
+}
+
+#[test]
+fn mixer_bus_hierarchy_mute_and_snapshot_restore() {
+    let mut mixer = AudioMixer::new();
+    for bus in AudioBus::ALL {
+        assert_eq!(mixer.volume(bus), 1.0);
+        assert!(!mixer.is_muted(bus));
+        assert_eq!(mixer.effective_gain(bus), 1.0);
+    }
+
+    mixer.set_volume(AudioBus::Master, 0.5).unwrap();
+    mixer.set_volume(AudioBus::Sfx, 0.8).unwrap();
+    mixer.set_volume(AudioBus::Music, 0.6).unwrap();
+    approx_eq(mixer.effective_gain(AudioBus::Master), 0.5, 1e-6);
+    approx_eq(mixer.effective_gain(AudioBus::Sfx), 0.4, 1e-6);
+    approx_eq(mixer.effective_gain(AudioBus::Music), 0.3, 1e-6);
+    approx_eq(mixer.effective_gain(AudioBus::Ui), 0.5, 1e-6);
+
+    let snap = mixer.snapshot();
+
+    mixer.set_muted(AudioBus::Sfx, true);
+    assert!(mixer.is_effectively_muted(AudioBus::Sfx));
+    assert!(!mixer.is_effectively_muted(AudioBus::Music));
+    assert_eq!(mixer.effective_gain(AudioBus::Sfx), 0.0);
+    approx_eq(mixer.effective_gain(AudioBus::Music), 0.3, 1e-6);
+
+    mixer.set_muted(AudioBus::Master, true);
+    for bus in AudioBus::ALL {
+        assert!(mixer.is_effectively_muted(bus));
+        assert_eq!(mixer.effective_gain(bus), 0.0);
+        assert_eq!(mixer.mix_stereo(bus, 1.0, -1.0), (0.0, 0.0));
+    }
+
+    mixer.restore(&snap).unwrap();
+    assert!(!mixer.is_effectively_muted(AudioBus::Master));
+    assert!(!mixer.is_effectively_muted(AudioBus::Sfx));
+    approx_eq(mixer.effective_gain(AudioBus::Sfx), 0.4, 1e-6);
+    approx_eq(mixer.effective_gain(AudioBus::Music), 0.3, 1e-6);
+
+    assert!(matches!(
+        mixer.set_volume(AudioBus::Voice, -0.1),
+        Err(EngineError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        mixer.set_volume(AudioBus::Ambient, f32::NAN),
+        Err(EngineError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        mixer.set_volume(AudioBus::Ui, f32::INFINITY),
+        Err(EngineError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn soft_limiter_bounds_peaks_smoothly_and_sanitizes_nans() {
+    let limiter = SoftLimiter::new(0.7, 0.98).unwrap();
+
+    // Linear passthrough below threshold.
+    assert_eq!(limiter.process_sample(0.0), 0.0);
+    assert_eq!(limiter.process_sample(0.5), 0.5);
+    assert_eq!(limiter.process_sample(-0.7), -0.7);
+
+    // Continuity at knee onset.
+    approx_eq(limiter.process_sample(0.7001), 0.7001, 1e-4);
+
+    // Odd symmetry and monotonic soft bounding under severe overdrive.
+    let mut prev = 0.7;
+    for input in [0.8, 1.0, 2.0, 10.0, 1_000.0, 1e20] {
+        let pos = limiter.process_sample(input);
+        let neg = limiter.process_sample(-input);
+        assert!(pos.is_finite());
+        assert!(pos <= limiter.ceiling);
+        assert!(pos >= prev - 1e-6);
+        approx_eq(pos, -neg, 1e-6);
+        prev = pos;
+    }
+
+    // NaN and infinities never escape.
+    assert_eq!(limiter.process_sample(f32::NAN), 0.0);
+    assert_eq!(limiter.process_sample(f32::INFINITY), limiter.ceiling);
+    assert_eq!(limiter.process_sample(f32::NEG_INFINITY), -limiter.ceiling);
+
+    // Stereo-linked limiting preserves pan ratio and isolates NaNs per channel.
+    let (l, r) = limiter.process_frame(4.0, 2.0);
+    assert!(l.is_finite() && r.is_finite());
+    assert!(l <= limiter.ceiling && r <= limiter.ceiling);
+    approx_eq(l / r, 2.0, 1e-5);
+
+    let (nl, nr) = limiter.process_frame(f32::NAN, 0.5);
+    assert_eq!(nl, 0.0);
+    approx_eq(nr, 0.5, 1e-6);
+
+    let (il, ir) = limiter.process_frame(f32::INFINITY, 0.5);
+    assert_eq!(il, limiter.ceiling);
+    approx_eq(ir, 0.5, 1e-6);
+
+    let mut buffer = [0.2, 5.0, -5.0, f32::NAN, f32::NEG_INFINITY];
+    limiter.process_buffer(&mut buffer);
+    for sample in buffer {
+        assert!(sample.is_finite() && sample.abs() <= limiter.ceiling);
+    }
+
+    // Invalid configuration is rejected.
+    assert!(SoftLimiter::new(1.0, 1.0).is_err());
+    assert!(SoftLimiter::new(-0.1, 1.0).is_err());
+    assert!(SoftLimiter::new(0.5, 0.0).is_err());
+    assert!(SoftLimiter::new(f32::NAN, 1.0).is_err());
+}
+
+#[test]
+fn spatial_equal_power_pan_symmetry_and_attenuation() {
+    let listener = AudioListener::new(Vec3::ZERO, Vec3::NEG_Z, Vec3::Y);
+    let params = SpatialParams::new(2.0, 20.0, 1.0).unwrap();
+
+    // Dead center (straight ahead at ref distance).
+    let front = compute_spatial_gains(&listener, Vec3::new(0.0, 0.0, -2.0), &params);
+    approx_eq(front.distance_gain, 1.0, 1e-6);
+    approx_eq(front.left, front.right, 1e-6);
+    approx_eq(
+        front.left * front.left + front.right * front.right,
+        1.0,
+        1e-5,
+    );
+
+    // Co-located source plays centered at full gain.
+    let origin = compute_spatial_gains(&listener, Vec3::ZERO, &params);
+    approx_eq(origin.distance_gain, 1.0, 1e-6);
+    approx_eq(origin.left, origin.right, 1e-6);
+
+    // Hard left and hard right symmetry at ref distance.
+    let left = compute_spatial_gains(&listener, Vec3::new(-2.0, 0.0, 0.0), &params);
+    let right = compute_spatial_gains(&listener, Vec3::new(2.0, 0.0, 0.0), &params);
+    approx_eq(left.left, right.right, 1e-6);
+    approx_eq(left.right, right.left, 1e-6);
+    approx_eq(left.left, 1.0, 1e-6);
+    approx_eq(left.right, 0.0, 1e-6);
+
+    // Constant equal-power energy across arbitrary angles at ref distance.
+    for deg in (-90..=90).step_by(15) {
+        let rad = (deg as f32).to_radians();
+        let pos = Vec3::new(rad.sin() * 2.0, 0.0, -rad.cos() * 2.0);
+        let g = compute_spatial_gains(&listener, pos, &params);
+        let power = g.left * g.left + g.right * g.right;
+        approx_eq(power, 1.0, 1e-5);
+    }
+
+    // Inverse-distance attenuation: at 2 * ref_distance with rolloff = 1.0 => gain = 0.5.
+    let half = compute_spatial_gains(&listener, Vec3::new(0.0, 0.0, -4.0), &params);
+    approx_eq(half.distance_gain, 0.5, 1e-6);
+    assert!(half.left < front.left && half.right < front.right);
+
+    // Beyond max_distance => completely silent.
+    let far = compute_spatial_gains(&listener, Vec3::new(0.0, 0.0, -20.0), &params);
+    assert_eq!(far.distance_gain, 0.0);
+    assert_eq!(far.left, 0.0);
+    assert_eq!(far.right, 0.0);
+
+    // Zero rolloff preserves unity gain inside max_distance.
+    let flat_params = SpatialParams::new(1.0, 10.0, 0.0).unwrap();
+    let flat = compute_spatial_gains(&listener, Vec3::new(0.0, 0.0, -9.0), &flat_params);
+    approx_eq(flat.distance_gain, 1.0, 1e-6);
+
+    // Degenerate listener axes and NaN positions never produce NaNs.
+    let degenerate = AudioListener::new(Vec3::ZERO, Vec3::Y, Vec3::Y);
+    let deg_gains = compute_spatial_gains(&degenerate, Vec3::new(2.0, 0.0, 0.0), &params);
+    assert!(deg_gains.left.is_finite() && deg_gains.right.is_finite());
+
+    let nan_gains = compute_spatial_gains(&listener, Vec3::new(f32::NAN, 0.0, 0.0), &params);
+    assert_eq!(nan_gains.left, 0.0);
+    assert_eq!(nan_gains.right, 0.0);
+    assert_eq!(nan_gains.distance_gain, 0.0);
+
+    assert!(SpatialParams::new(0.0, 10.0, 1.0).is_err());
+    assert!(SpatialParams::new(5.0, 4.0, 1.0).is_err());
+    assert!(SpatialParams::new(1.0, 10.0, -0.5).is_err());
+}
+
+#[test]
+fn reverb_zone_smooth_falloff_and_overlap_blending() {
+    let cave = ReverbZone::new(Vec3::ZERO, 10.0, 0.8, 2.4).unwrap();
+    let hall = ReverbZone::new(Vec3::new(8.0, 0.0, 0.0), 10.0, 0.5, 1.2).unwrap();
+    let zones = [cave, hall];
+
+    // Outside all zones.
+    let dry = sample_reverb_mix(Vec3::new(50.0, 0.0, 0.0), &zones);
+    assert_eq!(dry.wet_mix, 0.0);
+    assert_eq!(dry.decay_sec, 0.0);
+
+    // Exact center of a single zone.
+    let single = sample_reverb_mix(Vec3::ZERO, &[cave]);
+    approx_eq(single.wet_mix, 0.8, 1e-6);
+    approx_eq(single.decay_sec, 2.4, 1e-6);
+
+    // Halfway to boundary: smoothstep(0.5) == 0.5.
+    let mid = sample_reverb_mix(Vec3::new(5.0, 0.0, 0.0), &[cave]);
+    approx_eq(mid.wet_mix, 0.4, 1e-6);
+    approx_eq(mid.decay_sec, 2.4, 1e-6);
+
+    // Boundary edge fades cleanly to zero.
+    let edge = sample_reverb_mix(Vec3::new(10.0, 0.0, 0.0), &[cave]);
+    assert_eq!(edge.wet_mix, 0.0);
+    assert_eq!(edge.decay_sec, 0.0);
+
+    // Overlap produces higher wet mix than either zone alone at midpoint, bounded in [0, 1],
+    // with decay time strictly between the two zones' decays.
+    let overlap = sample_reverb_mix(Vec3::new(4.0, 0.0, 0.0), &zones);
+    assert!(overlap.wet_mix > 0.4 && overlap.wet_mix <= 1.0);
+    assert!(overlap.decay_sec > 1.2 && overlap.decay_sec < 2.4);
+
+    // NaN position yields dry default.
+    let nan_sample = sample_reverb_mix(Vec3::new(f32::NAN, 0.0, 0.0), &zones);
+    assert_eq!(nan_sample.wet_mix, 0.0);
+    assert_eq!(nan_sample.decay_sec, 0.0);
+
+    // Invalid zone parameters are rejected.
+    assert!(ReverbZone::new(Vec3::ZERO, 0.0, 0.5, 1.0).is_err());
+    assert!(ReverbZone::new(Vec3::ZERO, 5.0, 1.5, 1.0).is_err());
+    assert!(ReverbZone::new(Vec3::ZERO, 5.0, 0.5, -1.0).is_err());
+}
+
+#[test]
+fn music_stem_crossfade_preserves_equal_power_energy() {
+    let calm = MusicStemState::from_tension(0.0);
+    approx_eq(calm.calm, 1.0, 1e-6);
+    approx_eq(calm.explore, 0.0, 1e-6);
+    approx_eq(calm.combat, 0.0, 1e-6);
+    approx_eq(calm.boss, 0.0, 1e-6);
+
+    let explore = MusicStemState::from_tension(1.0 / 3.0);
+    approx_eq(explore.explore, 1.0, 1e-5);
+    approx_eq(explore.calm, 0.0, 1e-5);
+
+    let combat = MusicStemState::from_tension(2.0 / 3.0);
+    approx_eq(combat.combat, 1.0, 1e-5);
+    approx_eq(combat.explore, 0.0, 1e-5);
+
+    let boss = MusicStemState::from_tension(1.0);
+    approx_eq(boss.boss, 1.0, 1e-6);
+    approx_eq(boss.combat, 0.0, 1e-6);
+
+    for step in 0..=60 {
+        let t = step as f32 / 60.0;
+        let state = MusicStemState::from_tension(t);
+        approx_eq(state.energy(), 1.0, 1e-5);
+    }
+
+    // Out-of-range and NaN values clamp safely.
+    assert_eq!(MusicStemState::from_tension(-2.0), calm);
+    assert_eq!(MusicStemState::from_tension(2.0), boss);
+    assert_eq!(MusicStemState::from_tension(f32::NAN), calm);
+
+    // Smooth transition converges toward target without overshooting.
+    let mut current = calm;
+    for _ in 0..60 {
+        current.move_towards(boss, 1.0 / 30.0, 4.0);
+    }
+    approx_eq(current.boss, 1.0, 1e-3);
+    approx_eq(current.calm, 0.0, 1e-3);
+}
+
+#[test]
+fn null_audio_backend_voice_lifecycle_spatial_limiter_and_teardown() {
+    let mut backend = NullAudioBackend::with_max_voices(3).unwrap();
+    let zone = ReverbZone::new(Vec3::new(3.0, 0.0, 0.0), 10.0, 0.6, 1.8).unwrap();
+    backend.set_reverb_zones(vec![zone]).unwrap();
+    backend.set_music_tension(1.0).unwrap();
+
+    // Spawn 2D looping voice + 3D finite voice + 2D overdrive voice.
+    let mut loop_desc = SoundPlayDesc::new_2d(101, AudioBus::Ambient, 0.4);
+    loop_desc.looping = true;
+    let h_loop = backend.play(&loop_desc).unwrap();
+
+    let mut sfx_desc = SoundPlayDesc::new_3d(
+        202,
+        AudioBus::Sfx,
+        0.8,
+        Vec3::new(3.0, 0.0, 0.0),
+        SpatialParams::new(1.0, 20.0, 1.0).unwrap(),
+    );
+    sfx_desc.duration_sec = Some(0.5);
+    let h_sfx = backend.play(&sfx_desc).unwrap();
+
+    let mut loud_desc = SoundPlayDesc::new_2d(303, AudioBus::Ui, 4.0);
+    loud_desc.looping = true;
+    let h_loud = backend.play(&loud_desc).unwrap();
+
+    assert_eq!(backend.active_voice_count(), 3);
+    assert!(matches!(
+        backend.play(&loop_desc),
+        Err(EngineError::OutOfCapacity(_))
+    ));
+
+    // Verify 3D voice pans hard right and samples zone center reverb.
+    let sfx_state = backend.voice_state(h_sfx).unwrap();
+    approx_eq(sfx_state.spatial_gains.right, 1.0 / 3.0, 1e-5);
+    approx_eq(sfx_state.spatial_gains.left, 0.0, 1e-5);
+    approx_eq(sfx_state.reverb.wet_mix, 0.6, 1e-6);
+    approx_eq(sfx_state.reverb.decay_sec, 1.8, 1e-6);
+
+    // Tick drives stem crossfade, limiter peak bounding, and non-looping expiry.
+    backend.tick(0.25).unwrap();
+    assert_eq!(backend.active_voice_count(), 3);
+    let ceiling = backend.mixer().limiter().ceiling;
+    let (out_l, out_r) = backend.last_output();
+    assert!(out_l.is_finite() && out_r.is_finite());
+    assert!(out_l.abs() <= ceiling && out_r.abs() <= ceiling);
+    assert!(out_r >= out_l);
+    assert!(backend.music_stems().boss > 0.0);
+
+    // Advance past finite duration: h_sfx expires, looping voices remain alive.
+    backend.tick(0.3).unwrap();
+    assert!(!backend.is_playing(h_sfx));
+    assert!(backend.is_playing(h_loop));
+    assert!(backend.is_playing(h_loud));
+    assert_eq!(backend.active_voice_count(), 2);
+
+    // Double-stop returns NotFound; ABA stale handle stays invalid after reuse.
+    assert!(matches!(backend.stop(h_sfx), Err(EngineError::NotFound(_))));
+    let h_reused = backend.play(&sfx_desc).unwrap();
+    assert_ne!(h_reused, h_sfx);
+    assert!(!backend.is_playing(h_sfx));
+    assert!(backend.is_playing(h_reused));
+
+    // Master mute silences rendered output.
+    backend.mixer_mut().set_muted(AudioBus::Master, true);
+    let muted_frame = backend.render_stereo_frame();
+    assert_eq!(muted_frame, (0.0, 0.0));
+
+    // Clean teardown invalidates all handles and clears state.
+    backend.shutdown();
+    assert!(backend.is_shut_down());
+    assert_eq!(backend.active_voice_count(), 0);
+    assert!(backend.reverb_zones().is_empty());
+    assert!(!backend.is_playing(h_loop));
+    assert!(!backend.is_playing(h_loud));
+    assert!(!backend.is_playing(h_reused));
+    assert!(matches!(
+        backend.stop(h_loop),
+        Err(EngineError::NotFound(_))
+    ));
+}

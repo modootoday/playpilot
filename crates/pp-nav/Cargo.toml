@@ -1,0 +1,18 @@
+[package]
+name = "pp-nav"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "PlayPilot swappable 3D navigation mesh, SSFA funnel pathfinding, and crowd steering"
+
+[dependencies]
+pp-base = { path = "../pp-base" }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

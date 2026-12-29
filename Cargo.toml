@@ -6,6 +6,10 @@ members = [
     "crates/pp-ecs",
     "crates/pp-assets",
     "crates/pp-rhi",
+    "crates/pp-physics",
+    "crates/pp-nav",
+    "crates/pp-anim",
+    "crates/pp-audio",
     "crates/pp-script",
     "crates/pp-io",
     "crates/pp-render",
@@ -35,4 +39,5 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 mlua = { version = "=0.12.3", features = ["luau", "vendored", "send"] }
 proptest = "1.12.0"
+rapier3d = "=0.22.0"
 wgpu = "=30.0.1"
