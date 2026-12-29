@@ -10,11 +10,12 @@ description = "Swappable low-level GPU RHI abstraction and C-ABI descriptors for
 
 [features]
 default = []
-wgpu-backend = ["dep:wgpu"]
+wgpu-backend = ["dep:wgpu", "dep:pollster"]
 
 [dependencies]
 pp-base = { path = "../pp-base" }
 wgpu = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
 
 [lints]
 workspace = true

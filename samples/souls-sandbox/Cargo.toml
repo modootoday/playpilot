@@ -16,6 +16,22 @@ path = "src/lib.rs"
 name = "souls-sandbox"
 path = "src/main.rs"
 
+[features]
+default = []
+native-demo = [
+    "pp-rhi/wgpu-backend",
+    "pp-render/gpu-renderer",
+    "pp-audio/native-audio",
+    "pp-io/windowed",
+    "pp-editor/egui-overlay",
+    "pp-physics/rapier-backend",
+    "dep:wgpu",
+    "dep:winit",
+    "dep:egui",
+    "dep:pollster",
+    "dep:png",
+]
+
 [dependencies]
 pp-base = { path = "../../crates/pp-base" }
 pp-jobs = { path = "../../crates/pp-jobs" }
@@ -33,6 +49,11 @@ pp-world = { path = "../../crates/pp-world" }
 pp-editor = { path = "../../crates/pp-editor" }
 pp-cook = { path = "../../tools/pp-cook" }
 serde_json.workspace = true
+wgpu = { workspace = true, optional = true }
+winit = { workspace = true, optional = true }
+egui = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -55,10 +55,24 @@ Higher-level crates MUST program against PlayPilot traits/handles, never leaking
 | Graphics / GPU | `pp-rhi` | `wgpu` (DX12 / Vulkan / Metal) | Native Vulkan 1.3 (`ash`) / DX12 Ultimate |
 | Physics | `pp-physics` | `Rapier3D` (Apache-2.0) | `Jolt Physics` (C++ MIT via C-ABI) |
 | Navigation | `pp-nav` | Pure-Rust 3D NavMesh + Crowd | `Recast/Detour` (C++ Zlib via C-ABI) |
-| Audio | `pp-audio` | Pure-Rust / `kira` | Native platform DSP / middleware C-ABI |
-| Platform / Store | `pp-io` | Headless / Desktop no-op | `Steamworks` C-ABI / console HAL |
+| Audio | `pp-audio` | Pure-Rust synth + `cpal` | Native platform DSP / middleware C-ABI |
+| Platform / Store | `pp-io` | Headless / `winit` desktop | `Steamworks` C-ABI / console HAL |
 
-### 3. Membership changes
+### 3. Opt-in hardware feature flags (default headless preserved)
+
+Default `cargo test --workspace` MUST remain strictly headless with zero window, GPU adapter, or audio device requirements. Live hardware and UI integrations are gated behind opt-in Cargo features while keeping Ring `0 -> 4` strictly acyclic (`pp-render` never depends on `pp-world`; samples bridge Ring 3 crates):
+
+| Crate | Feature | Enables |
+|-------|---------|---------|
+| `pp-rhi` | `wgpu-backend` | Live `WgpuRhiBackend` (`wgpu` + `pollster`, zero `wgpu` leakage in `RhiDevice`) |
+| `pp-physics` | `rapier-backend` | Optional `Rapier3D` backend behind `PhysicsBackend` |
+| `pp-render` | `gpu-renderer` | Live `GpuSceneRenderer` (`wgpu` HDR forward PBR, 2-cascade PCF shadows, sky, foliage, particles, bloom + ACES, PNG export) |
+| `pp-audio` | `native-audio` | Dedicated OS output stream via `cpal` driving `ProceduralSynth` + `AudioMixer` |
+| `pp-io` | `windowed` | `winit` keyboard/mouse adapters feeding `ActionMap` / `InputBuffer` |
+| `pp-editor` | `egui-overlay` | Live `egui` + `egui-winit` + `egui-wgpu` generic HUD and studio overlay |
+| `samples/*` | `native-demo` | Interactive windowed demo + `--render-screenshot` offscreen GPU capture |
+
+### 4. Membership changes
 
 Adding, removing, or renaming a workspace crate MUST update this SoT first (Spec-first commit order) before editing root `Cargo.toml`.
 

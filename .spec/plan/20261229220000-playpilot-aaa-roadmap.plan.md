@@ -160,9 +160,38 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
   - Full workspace `cargo test --workspace` exits 0 headlessly; sample replay hashes match across clean runs.
   - **Level A2 Owner Gate:** Repository visibility change (private -> public), branch protection/ruleset lock, CI runner configuration, semantic version tag (`v0.1.0` / `v1.0.0`), and crate publication are executed **only** after explicit repository owner approval.
 
+## Phase 2 Milestones (M7-M9: Live Native GPU, Audio, Overlay & Playable AAA Demo)
+
+### M7 — Live GPU Renderer, `WgpuRhiBackend`, Humanoid Pose & Procedural Spatial Audio [IN PROGRESS]
+
+- **Scope:** `pp-rhi` (`wgpu-backend`), `pp-audio` (`synth` + `native-audio`), `pp-anim` (`pose`), `pp-render` (`mesh` + WGSL shaders + `gpu-renderer`), `samples/pbr-showcase` (`native-demo` `--render-screenshot`).
+- **Exit Gates:**
+  - Zero `unsafe` (`#![forbid(unsafe_code)]` preserved across all 17 crates; zero `#[derive(bytemuck::Pod)]`).
+  - `WgpuRhiBackend::new_headless()` passes buffer/texture/shader lifecycle tests with 0 leaks.
+  - `ProceduralSynth` produces bounded finite stereo PCM for all SFX kinds and tension ramp `0.0 -> 1.0`.
+  - `evaluate_humanoid_pose` produces valid finite 14-segment transforms with IK grounding and clear windup/active/recovery arcs.
+  - `pbr-showcase --features native-demo -- --render-screenshot` renders a real GPU 1280x720 PNG inspected visually.
+  - License audit via `cargo metadata --format-version 1 --locked --all-features` passes `deny.toml` with zero copyleft-only or wildcard dependencies.
+
+### M8 — Playable AAA Demo: *PlayPilot: Ashen Gate* [PLANNED]
+
+- **Scope:** `pp-io` (`windowed`), `pp-editor` (`egui-overlay`), `samples/souls-sandbox` (`native-demo` interactive 1280x720 game + `--render-screenshot --shot overview|boss|phase2`).
+- **Exit Gates:**
+  - Existing `--headless-sim-smoke` remains deterministic and bit-identical (`digest=0x8d7bc50f71b5858c`).
+  - Live world features Site of Grace, gothic ruins, 6,000+ wind/interactor grass blades, Golden World Tree, patrolling sentinels, Fog Gate, multi-phase delayed-attack boss driven by hot-reloadable Luau (`F2`), bloodstain replay, and dark-fantasy HUD + `F1` Studio Overlay.
+  - All 3 offscreen RTX 2070 SUPER screenshots (`overview`, `boss`, `phase2`) inspected visually with zero black/corrupted frames.
+
+### M9 — Art-Direction Polish, GPU Benchmark Receipt & Docs Closeout [PLANNED]
+
+- **Scope:** Shader/material/lighting/HUD polish informed by M8 screenshots, 60-frame offscreen GPU benchmark receipt in `.spec/evidence/`, updated `README.md` and `docs/getting-started.md`.
+- **Exit Gates:**
+  - Polished final PNG screenshots inspected visually.
+  - Full default + `--all-features` lint/test/doc/specfold/license matrix exits 0 with independent read-only verifier sign-off.
+  - Level A2 actions (`v0.1.0` tag, `Public` visibility flip) remain untouched pending owner approval.
+
 ## Milestone Dependency Flow
 
-- `M0` (Governance Lock) -> `M1` (Rings 0-1 Spine) -> `M2` (Ring 2 Seams) -> `M3` (Ring 3 Render & World) -> `M4` (Cooker & Editor) -> `M5` (Validation Sandboxes) -> `M6` (Hardening & A2 Release Gate).
+- `M0` (Governance Lock) -> `M1` (Rings 0-1 Spine) -> `M2` (Ring 2 Seams) -> `M3` (Ring 3 Render & World) -> `M4` (Cooker & Editor) -> `M5` (Validation Sandboxes) -> `M6` (Hardening & A2 Release Gate) -> `M7` (Live GPU/Audio/Pose) -> `M8` (Playable Ashen Gate Demo) -> `M9` (Polish, Bench & Closeout).
 - Tier B parallel lanes may overlap strictly across disjoint Ownership Lanes inside a milestone (for example `L-render`, `L-sim`, and `L-script` during `M2`) while keeping open PRs <= 3 and serializing Hot Files through the Integrator.
 
 ## Verification

@@ -12,6 +12,19 @@ description = "Headless PBR render graph, atmosphere, shader hot-reload, and edi
 name = "pbr-showcase"
 path = "src/main.rs"
 
+[features]
+default = []
+native-demo = [
+    "pp-rhi/wgpu-backend",
+    "pp-render/gpu-renderer",
+    "pp-io/windowed",
+    "pp-editor/egui-overlay",
+    "dep:wgpu",
+    "dep:winit",
+    "dep:pollster",
+    "dep:png",
+]
+
 [dependencies]
 pp-base = { path = "../../crates/pp-base" }
 pp-assets = { path = "../../crates/pp-assets" }
@@ -19,6 +32,10 @@ pp-rhi = { path = "../../crates/pp-rhi" }
 pp-render = { path = "../../crates/pp-render" }
 pp-io = { path = "../../crates/pp-io" }
 pp-editor = { path = "../../crates/pp-editor" }
+wgpu = { workspace = true, optional = true }
+winit = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
 
 [lints]
 workspace = true

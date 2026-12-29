@@ -8,11 +8,26 @@ homepage.workspace = true
 authors.workspace = true
 description = "Headless native studio editor core, gizmo undo/redo, scene blueprints, and inspector view models for PlayPilot"
 
+[features]
+default = []
+egui-overlay = [
+    "dep:egui",
+    "dep:egui-wgpu",
+    "dep:egui-winit",
+    "dep:wgpu",
+    "dep:winit",
+]
+
 [dependencies]
 pp-base = { path = "../pp-base" }
 pp-ecs = { path = "../pp-ecs" }
 serde.workspace = true
 serde_json.workspace = true
+egui = { workspace = true, optional = true }
+egui-wgpu = { workspace = true, optional = true }
+egui-winit = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+winit = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -500,3 +500,88 @@ fn spring_bone_clamps_dt_spikes_and_sanitizes_nan_config() {
     chain.update(rest[0], Quat::IDENTITY, 1.0 / 60.0, &[]);
     assert!(chain.positions().iter().all(|p| p.is_finite()));
 }
+
+#[test]
+fn humanoid_pose_all_kinds_finite_including_non_finite_inputs() {
+    use pp_anim::{CombatAnimPoseKind, evaluate_humanoid_pose};
+
+    let sample_times = [0.0, 0.25, 0.5, 0.75, 0.99, 1.0];
+    for kind in CombatAnimPoseKind::ALL {
+        for t in sample_times {
+            let pose = evaluate_humanoid_pose(kind, t, 3.2, 0.15, [0.04, -0.05]);
+            assert!(pose.is_finite(), "non-finite pose for {kind:?} at t={t}");
+        }
+        // NaN/Inf stress check.
+        let bad = evaluate_humanoid_pose(
+            kind,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            [f32::NAN, f32::INFINITY],
+        );
+        assert!(
+            bad.is_finite(),
+            "non-finite pose for {kind:?} with NaN/Inf inputs"
+        );
+    }
+}
+
+#[test]
+fn humanoid_pose_weapon_arcs_and_dodge_roll_rotation() {
+    use pp_anim::{CombatAnimPoseKind, evaluate_humanoid_pose};
+
+    // DelayedWindup: raised high overhead during hold, slams sharply lower at release.
+    let wind_hold =
+        evaluate_humanoid_pose(CombatAnimPoseKind::DelayedWindup, 0.55, 0.0, 0.0, [0.0; 2]);
+    let wind_slam =
+        evaluate_humanoid_pose(CombatAnimPoseKind::DelayedWindup, 0.92, 0.0, 0.0, [0.0; 2]);
+    let tip_hold = wind_hold
+        .weapon_socket
+        .transform_point3(Vec3::new(0.0, 1.2, 0.0));
+    let tip_slam = wind_slam
+        .weapon_socket
+        .transform_point3(Vec3::new(0.0, 1.2, 0.0));
+    assert!(
+        tip_hold.y > tip_slam.y + 0.8,
+        "expected DelayedWindup overhead drop: hold_y={} slam_y={}",
+        tip_hold.y,
+        tip_slam.y
+    );
+
+    // LightSlash sweeps clearly across lateral X axis.
+    let ls_wind = evaluate_humanoid_pose(CombatAnimPoseKind::LightSlash, 0.28, 0.0, 0.0, [0.0; 2]);
+    let ls_end = evaluate_humanoid_pose(CombatAnimPoseKind::LightSlash, 0.62, 0.0, 0.0, [0.0; 2]);
+    let ls_dist = (ls_wind.weapon_socket.transform_point3(Vec3::Y)
+        - ls_end.weapon_socket.transform_point3(Vec3::Y))
+    .length();
+    assert!(
+        ls_dist > 0.7,
+        "expected strong LightSlash arc, got {ls_dist}"
+    );
+
+    // HeavyCleave sweeps vertically from raised coil into low slam.
+    let hc_wind = evaluate_humanoid_pose(CombatAnimPoseKind::HeavyCleave, 0.45, 0.0, 0.0, [0.0; 2]);
+    let hc_end = evaluate_humanoid_pose(CombatAnimPoseKind::HeavyCleave, 0.72, 0.0, 0.0, [0.0; 2]);
+    let hc_dist = (hc_wind.weapon_socket.transform_point3(Vec3::Y)
+        - hc_end.weapon_socket.transform_point3(Vec3::Y))
+    .length();
+    assert!(
+        hc_dist > 0.9,
+        "expected strong HeavyCleave arc, got {hc_dist}"
+    );
+
+    // DodgeRoll completes a full ~360 deg pitch rotation.
+    let r0 = evaluate_humanoid_pose(CombatAnimPoseKind::DodgeRoll, 0.0, 4.0, 0.0, [0.0; 2]);
+    let r_mid = evaluate_humanoid_pose(CombatAnimPoseKind::DodgeRoll, 0.5, 4.0, 0.0, [0.0; 2]);
+    let r_end = evaluate_humanoid_pose(CombatAnimPoseKind::DodgeRoll, 1.0, 4.0, 0.0, [0.0; 2]);
+    assert!((r0.root_pitch).abs() < 1e-4);
+    assert!((r_mid.root_pitch - (-std::f32::consts::PI)).abs() < 0.05);
+    assert!((r_end.root_pitch - (-std::f32::consts::TAU)).abs() < 0.05);
+
+    // KneelRest kneels lower than Idle; Dead lies near the ground.
+    let idle = evaluate_humanoid_pose(CombatAnimPoseKind::Idle, 0.0, 0.0, 0.0, [0.0; 2]);
+    let rest = evaluate_humanoid_pose(CombatAnimPoseKind::KneelRest, 0.0, 0.0, 0.0, [0.0; 2]);
+    let dead = evaluate_humanoid_pose(CombatAnimPoseKind::Dead, 1.0, 0.0, 0.0, [0.0; 2]);
+    assert!(rest.pelvis.w_axis.y < idle.pelvis.w_axis.y - 0.30);
+    assert!(dead.pelvis.w_axis.y < rest.pelvis.w_axis.y - 0.25);
+}
