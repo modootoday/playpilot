@@ -2,11 +2,15 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "headless-cook")]
 use std::process::ExitCode;
 
+#[cfg(feature = "headless-cook")]
 use pp_base::{EngineError, EngineResult};
+#[cfg(feature = "headless-cook")]
 use souls_sandbox::run_headless_sandbox;
 
+#[cfg(feature = "headless-cook")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RunMode {
     HeadlessSmoke,
@@ -24,6 +28,7 @@ enum RunMode {
     },
 }
 
+#[cfg(feature = "headless-cook")]
 fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
     let items: Vec<String> = args.into_iter().collect();
     #[cfg(feature = "native-demo")]
@@ -108,6 +113,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
     Ok(mode)
 }
 
+#[cfg(feature = "headless-cook")]
 fn main() -> ExitCode {
     let mode = match parse_mode(std::env::args()) {
         Ok(m) => m,
@@ -211,3 +217,6 @@ fn main() -> ExitCode {
     );
     ExitCode::SUCCESS
 }
+
+#[cfg(not(feature = "headless-cook"))]
+fn main() {}

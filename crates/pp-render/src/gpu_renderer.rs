@@ -2,9 +2,13 @@
 //! procedural twilight/golden-hour sky, wind-swept instanced foliage, HDR
 //! billboard particles, bloom + ACES filmic tonemapping, and debug lines.
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
 use std::fs::{self, File};
+#[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
 use std::io::BufWriter;
+#[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
 use std::path::Path;
+#[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
 use std::sync::mpsc;
 
 use pp_base::{EngineError, EngineResult, Mat4, Vec3, Vec4};
@@ -235,6 +239,7 @@ struct SurfaceContext {
 struct RenderTargets {
     hdr_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     offscreen_tex: Option<wgpu::Texture>,
     offscreen_view: Option<wgpu::TextureView>,
     post_bind_group: wgpu::BindGroup,
@@ -288,6 +293,7 @@ pub struct GpuSceneRenderer {
 
 impl GpuSceneRenderer {
     /// Creates a headless renderer targeting an offscreen `Rgba8UnormSrgb` texture.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     pub fn new_headless(width: u32, height: u32) -> EngineResult<Self> {
         let w = width.max(1);
         let h = height.max(1);
@@ -377,30 +383,61 @@ impl GpuSceneRenderer {
         )
     }
 
+    /// Asynchronously creates a renderer directly from a window/display target.
+    pub async fn new_for_window_async(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+    ) -> EngineResult<Self> {
+        #[cfg(target_arch = "wasm32")]
+        let instance_desc = wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::BROWSER_WEBGPU,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+
+        let instance = wgpu::Instance::new(instance_desc);
+        let surface = instance.create_surface(target).map_err(|err| {
+            EngineError::Internal(format!("failed to create wgpu surface: {err}"))
+        })?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: Some(&surface),
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(|err| {
+                EngineError::Internal(format!("failed to request GPU adapter: {err}"))
+            })?;
+
+        #[cfg(target_arch = "wasm32")]
+        let required_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        #[cfg(not(target_arch = "wasm32"))]
+        let required_limits = wgpu::Limits::default();
+
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("pp-render-window-device"),
+                required_limits,
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| EngineError::Internal(format!("failed to request GPU device: {err}")))?;
+
+        Self::new_for_surface(instance, adapter, device, queue, surface, width, height)
+    }
+
     /// Convenience helper creating a renderer directly from a window/display target.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     pub fn new_for_window(
         target: impl Into<wgpu::SurfaceTarget<'static>>,
         width: u32,
         height: u32,
     ) -> EngineResult<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let surface = instance.create_surface(target).map_err(|err| {
-            EngineError::Internal(format!("failed to create wgpu surface: {err}"))
-        })?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            apply_limit_buckets: false,
-        }))
-        .map_err(|err| EngineError::Internal(format!("failed to request GPU adapter: {err}")))?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("pp-render-window-device"),
-            ..Default::default()
-        }))
-        .map_err(|err| EngineError::Internal(format!("failed to request GPU device: {err}")))?;
-
-        Self::new_for_surface(instance, adapter, device, queue, surface, width, height)
+        pollster::block_on(Self::new_for_window_async(target, width, height))
     }
 
     fn init_internal(
@@ -800,6 +837,7 @@ impl GpuSceneRenderer {
     }
 
     /// Renders a frame to the offscreen target and reads back packed RGBA8 pixels.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     pub fn render_frame_to_rgba8(&mut self, input: &SceneFrameInput<'_>) -> EngineResult<Vec<u8>> {
         if self.targets.offscreen_tex.is_none() || self.targets.offscreen_view.is_none() {
             return Err(EngineError::InvalidArgument(
@@ -1394,6 +1432,7 @@ impl GpuSceneRenderer {
     }
 
     /// Encodes and saves a packed RGBA8 image buffer as a PNG file.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     pub fn save_rgba8_png(
         path: impl AsRef<Path>,
         width: u32,
@@ -1529,7 +1568,10 @@ fn create_render_targets(device: &wgpu::Device, spec: &RenderTargetSpec<'_>) -> 
     });
     let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let (offscreen_tex, offscreen_view) = if spec.create_offscreen {
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    let mut offscreen_tex = None;
+    let mut offscreen_view = None;
+    if spec.create_offscreen {
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("pp-offscreen-output"),
             size: wgpu::Extent3d {
@@ -1544,11 +1586,12 @@ fn create_render_targets(device: &wgpu::Device, spec: &RenderTargetSpec<'_>) -> 
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        (Some(tex), Some(view))
-    } else {
-        (None, None)
-    };
+        offscreen_view = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+        #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+        {
+            offscreen_tex = Some(tex);
+        }
+    }
 
     let post_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("pp-post-bg"),
@@ -1572,6 +1615,7 @@ fn create_render_targets(device: &wgpu::Device, spec: &RenderTargetSpec<'_>) -> 
     RenderTargets {
         hdr_view,
         depth_view,
+        #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
         offscreen_tex,
         offscreen_view,
         post_bind_group,

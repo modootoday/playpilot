@@ -11,14 +11,17 @@ description = "Full 14-crate + pp-cook headless AAA Souls vertical slice sandbox
 [lib]
 name = "souls_sandbox"
 path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
 
 [[bin]]
 name = "souls-sandbox"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["headless-cook"]
+headless-cook = ["dep:pp-cook", "pp-script/luau"]
 native-demo = [
+    "headless-cook",
     "pp-rhi/wgpu-backend",
     "pp-render/gpu-renderer",
     "pp-audio/native-audio",
@@ -30,6 +33,23 @@ native-demo = [
     "dep:egui",
     "dep:pollster",
     "dep:png",
+    "dep:web-time",
+]
+web-demo = [
+    "pp-rhi/webgpu",
+    "pp-render/webgpu",
+    "pp-audio/web-audio",
+    "pp-io/windowed",
+    "pp-editor/egui-overlay-web",
+    "dep:wgpu",
+    "dep:winit",
+    "dep:egui",
+    "dep:web-time",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:js-sys",
+    "dep:web-sys",
+    "dep:console_error_panic_hook",
 ]
 
 [dependencies]
@@ -42,18 +62,32 @@ pp-physics = { path = "../../crates/pp-physics" }
 pp-nav = { path = "../../crates/pp-nav" }
 pp-anim = { path = "../../crates/pp-anim" }
 pp-audio = { path = "../../crates/pp-audio" }
-pp-script = { path = "../../crates/pp-script" }
+pp-script = { path = "../../crates/pp-script", default-features = false }
 pp-io = { path = "../../crates/pp-io" }
 pp-render = { path = "../../crates/pp-render" }
 pp-world = { path = "../../crates/pp-world" }
 pp-editor = { path = "../../crates/pp-editor" }
-pp-cook = { path = "../../tools/pp-cook" }
+pp-cook = { path = "../../tools/pp-cook", optional = true }
 serde_json.workspace = true
 wgpu = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 egui = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
+web-time = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = [
+    "Window",
+    "Document",
+    "Element",
+    "HtmlCanvasElement",
+    "Storage",
+    "Performance",
+    "CssStyleDeclaration",
+] }
+console_error_panic_hook = { workspace = true, optional = true }
 
 [lints]
 workspace = true

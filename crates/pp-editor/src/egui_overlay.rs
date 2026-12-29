@@ -1,7 +1,7 @@
 //! Game-agnostic `egui` + `wgpu` overlay renderer providing a dark-fantasy
 //! obsidian and antique-gold HUD and the docked PlayPilot Studio inspector.
 
-use std::time::Instant;
+use web_time::Instant;
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, LayerId, Layout, Margin, Order, Painter,

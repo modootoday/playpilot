@@ -190,10 +190,23 @@ impl PakWriter {
     }
 
     /// Serializes the container and writes it to `path`.
+    ///
+    /// On `wasm32`, returns [`EngineError::InvalidArgument`] because direct
+    /// filesystem I/O is unavailable.
     pub fn write_to_file(self, path: impl AsRef<Path>) -> EngineResult<()> {
-        let bytes = self.finish()?;
-        std::fs::write(path, bytes)?;
-        Ok(())
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = path;
+            Err(EngineError::InvalidArgument(
+                "filesystem pak I/O is unavailable on wasm32".to_owned(),
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let bytes = self.finish()?;
+            std::fs::write(path, bytes)?;
+            Ok(())
+        }
     }
 }
 
@@ -360,9 +373,22 @@ impl PakReader {
     }
 
     /// Reads a `.pppak` container from disk into memory and validates it.
+    ///
+    /// On `wasm32`, returns [`EngineError::InvalidArgument`] because direct
+    /// filesystem I/O is unavailable.
     pub fn open_file(path: impl AsRef<Path>) -> EngineResult<Self> {
-        let bytes = std::fs::read(path)?;
-        Self::from_bytes(Arc::from(bytes))
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = path;
+            Err(EngineError::InvalidArgument(
+                "filesystem pak I/O is unavailable on wasm32".to_owned(),
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let bytes = std::fs::read(path)?;
+            Self::from_bytes(Arc::from(bytes))
+        }
     }
 
     /// Number of entries in the archive.
@@ -561,6 +587,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn pak_write_and_open_file_round_trip() {
         let temp_path = std::env::temp_dir().join(format!(

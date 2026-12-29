@@ -5,7 +5,7 @@ Clean-room, open-source-oriented native 3D game engine built in **Rust** with sw
 - **Homepage:** <https://playpilot.io>
 - **Repository:** <https://github.com/modootoday/playpilot>
 - **License:** Dual-licensed under [`MIT`](LICENSE-MIT) or [`Apache-2.0`](LICENSE-APACHE) (see [`LICENSE`](LICENSE))
-- **Status:** Pre-1.0 (`0.1.0`) — all 14 engine crates, `tools/pp-cook`, both validation sandboxes, the live `wgpu` renderer, and the playable **"PlayPilot: Ashen Gate"** 3D demo are implemented (`201` default tests passing across `54` suites; **`208`** unique tests with opt-in hardware features). See [M9 GPU demo & benchmark evidence](.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md) and [M6 headless evidence](.spec/evidence/20261229231000-m6-engine-verification/index.evidence.md). Human owner interactive live-window playtest, Linux/macOS CI matrix, `cargo-deny` advisory DB check, native C/C++ DLL swap proof, `v0.1.0` tag, and `public` visibility flip remain pending (`A2`).
+- **Status:** Pre-1.0 (`0.1.0`) — all 14 engine crates, `tools/pp-cook`, both validation sandboxes, the live `wgpu` renderer, and the playable **"PlayPilot: Ashen Gate"** 3D demo (native **and** WebGPU + WASM SIMD128 browser target) are implemented (`205` default + `wasm_vm` tests passing across `59` suites; **`212`** unique tests with opt-in native hardware features). See [M10 WebGPU/WASM evidence](.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md), [M9 GPU demo & benchmark evidence](.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md), and [M6 headless evidence](.spec/evidence/20261229231000-m6-engine-verification/index.evidence.md). Cross-browser Safari/Firefox WebGPU QA, human owner interactive audio/pointer-lock playtest, Binaryen `>= 119` `wasm-opt` pass, Linux/macOS CI matrix, `cargo-deny` advisory DB check, native C/C++ DLL swap proof, `v0.1.0` tag, and `public` visibility flip remain pending (`A2`).
 
 ## Architecture Overview
 
@@ -84,6 +84,21 @@ cargo run -p souls-sandbox --features native-demo --release -- --bench-frames 60
 | `H` | Toggle controls hint |
 | `Tab` / `Esc` | Toggle cursor grab / Close overlay or exit |
 
+## WebGPU + WASM (Browser)
+
+Build the optimized SIMD128 `wasm32-unknown-unknown` bundle (`[profile.wasm-release]`, `wasm-bindgen 0.2.130`) and serve it locally — **zero COOP/COEP headers required**:
+
+```powershell
+.\samples\souls-sandbox\web\build-wasm.ps1
+python -m http.server 8088 --bind 127.0.0.1 --directory samples\souls-sandbox\web
+```
+
+Open `http://127.0.0.1:8088/` in a WebGPU-capable browser (Chrome/Edge 113+, Safari 26+, or Firefox Nightly with `dom.webgpu.enabled = true`).
+
+- **Bundle size (zero `.wasm` committed to git):** `souls_sandbox_bg.wasm` is `6,041,384 bytes` (`5.76 MiB`) raw / **`1,847,910 bytes` (`1.76 MiB`) gzip-9**; `souls_sandbox.js` is `103,799 bytes`.
+- **Single-threaded web runtime:** `pp-jobs` runs inline and `pp-audio` schedules lookahead stereo PCM via Web Audio `AudioBufferSourceNode`, so neither `SharedArrayBuffer` nor `AudioWorklet` (nor COOP/COEP isolation headers) is required.
+- **Post-link optimization note:** Binaryen `wasm-opt 117` crashes on Rust 1.99 SIMD128 (`Precompute.cpp:838`); `build-wasm.ps1` gracefully retains the fat-LTO LLVM `wasm-release` output and recommends Binaryen `>= 119` for the post-link pass.
+
 ## Quickstart (Verification & Headless Smoke)
 
 ```bash
@@ -99,11 +114,12 @@ cargo run -p souls-sandbox -- --headless-sim-smoke
 
 ## Current Scope & Verification Notes
 
-- **Verified (Windows MSVC `rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan`):**
-  - `cargo test --workspace`: `201 passed, 0 failed, 0 ignored` (`54` suites), or **`208`** unique tests with opt-in hardware features (`pp-rhi --features wgpu-backend` +1, `pp-render --features gpu-renderer` +1, `pp-io --features windowed` +5).
-  - Offscreen `1280x720` `--release` 60-frame benchmark (`--bench-frames 60 --shot boss`, 3 warmup + 60 timed frames w/ `egui` HUD, **`13,829`** grass blades): **`avg 6.18 ms/frame` (`161.8 equiv FPS`, `min 4.94 ms`, `p95 7.90 ms`, `max 10.43 ms`)**. See [M9 verification evidence](.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md).
-  - Deterministic headless simulation digests, `.pppak`/`.ppfh` round-trips, and recursive SPDX audit (`391` packages with `--all-features`, `0` disallowed).
-- **Pending / owner `A2` sign-off:** Human owner interactive live-window playtest confirmation (OS audio/mouse/window), Linux/macOS hosted CI matrix, `cargo-deny` advisory database check, native C/C++ plug-in DLL swap proof, `v0.1.0` tag, `crates.io` publish, and repository visibility flip (`private` -> `public`).
+- **Verified (Windows MSVC `rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` + Chromium WebView WebGPU):**
+  - `cargo test --workspace` + `pp-script --no-default-features`: `205 passed, 0 failed, 0 ignored` (`59` suites), or **`212`** unique tests with opt-in native hardware features (`pp-rhi --features wgpu-backend` +1, `pp-render --features gpu-renderer` +1, `pp-io --features windowed` +5).
+  - WebGPU + WASM SIMD128 browser demo (`1.76 MiB` gzip-9, zero COOP/COEP headers): live 3D *PlayPilot: Ashen Gate* verified in Chromium WebView (`1280x800`, `0` console errors, `0` failed network requests). See [M10 WebGPU/WASM verification evidence](.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md).
+  - Offscreen `1280x720` `--release` 60-frame native benchmark (`--bench-frames 60 --shot boss`, 3 warmup + 60 timed frames w/ `egui` HUD, **`13,829`** grass blades): **`avg 6.18 ms/frame` (`161.8 equiv FPS`, `min 4.94 ms`, `p95 7.90 ms`, `max 10.43 ms`)**. See [M9 verification evidence](.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md).
+  - Deterministic headless simulation digests, `.pppak`/`.ppfh` round-trips, and recursive SPDX audit (`392` packages with `--all-features`, `0` disallowed).
+- **Pending / owner `A2` sign-off:** Cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, swapchain pacing), Binaryen `>= 119` `wasm-opt` pass, Linux/macOS hosted CI matrix, `cargo-deny` advisory database check, native C/C++ plug-in DLL swap proof, `v0.1.0` tag, `crates.io` publish, and repository visibility flip (`private` -> `public`).
 
 ## Documentation & Community
 

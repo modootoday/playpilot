@@ -10,7 +10,7 @@
 
 pub mod atmosphere;
 pub mod csm;
-#[cfg(feature = "gpu-renderer")]
+#[cfg(any(feature = "gpu-renderer", feature = "webgpu"))]
 pub mod gpu_renderer;
 pub mod graph;
 pub mod mesh;
@@ -23,7 +23,7 @@ pub use atmosphere::{
     AtmosphereParams, EnvironmentMood, VolumetricFogParams, henyey_greenstein, interpolate_mood,
 };
 pub use csm::{CsmConfig, CsmSplit, OrthoExtents, compute_csm_splits};
-#[cfg(feature = "gpu-renderer")]
+#[cfg(any(feature = "gpu-renderer", feature = "webgpu"))]
 pub use gpu_renderer::{
     FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, ParticleGpu, PointLightGpu, RenderCamera,
     SceneDrawItem, SceneFrameInput, SceneLightingParams,

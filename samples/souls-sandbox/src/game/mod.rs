@@ -1,182 +1,107 @@
-//! Native live window runner (`PlayPilot: Ashen Gate`) and offscreen
-//! composed screenshot exporter (`overview`, `boss`, `phase2`).
+//! Live window runner (`PlayPilot: Ashen Gate`) for native desktop and browser
+//! WebGPU + WASM, plus native offscreen screenshot/benchmark exporters.
 
 pub mod combat_live;
 pub mod renderer_bridge;
+#[cfg(all(target_arch = "wasm32", feature = "web-demo"))]
+pub mod web_storage;
 pub mod world_builder;
 
-use std::sync::Arc;
-use std::sync::mpsc;
-use std::time::Instant;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-demo"))]
+mod native_runner {
+    use std::sync::{Arc, mpsc};
 
-use pp_base::{EngineError, EngineResult};
-use pp_editor::EguiOverlayRenderer;
-use pp_io::WindowInputState;
-use pp_render::{GpuSceneRenderer, SceneFrameInput};
-use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{CursorGrabMode, Window, WindowId};
+    use pp_base::{EngineError, EngineResult};
+    use pp_editor::EguiOverlayRenderer;
+    use pp_io::WindowInputState;
+    use pp_render::{GpuSceneRenderer, SceneFrameInput};
+    use web_time::Instant;
+    use winit::application::ApplicationHandler;
+    use winit::dpi::LogicalSize;
+    use winit::event::{DeviceEvent, DeviceId, ElementState, WindowEvent};
+    use winit::event_loop::{ActiveEventLoop, EventLoop};
+    use winit::keyboard::{KeyCode, PhysicalKey};
+    use winit::window::{CursorGrabMode, Window, WindowId};
 
-use self::combat_live::{AshenGameState, LiveFrameInput};
-use self::renderer_bridge::build_scene_frame;
-use self::world_builder::{
-    AshenWorldAssets, build_and_upload_world, build_ashen_terrain, rebuild_terrain_mesh,
-};
+    use super::combat_live::{AshenGameState, LiveFrameInput};
+    use super::renderer_bridge::build_scene_frame;
+    use super::world_builder::{
+        AshenWorldAssets, build_and_upload_world, build_ashen_terrain, rebuild_terrain_mesh,
+    };
 
-/// Preset camera/encounter compositions for `--render-screenshot`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DemoShot {
-    /// Elevated southern spawn cliff overlooking Site of Grace, causeway arches, and Golden World Tree.
-    Overview,
-    /// Inside Pale Gate Cathedral mid-`DelayedWindup` overhead cleave against Ashen Warden.
-    Boss,
-    /// Blazing Phase 2 Kindled eruption with ember storm and golden banner.
-    Phase2,
-}
+    /// Preset camera/encounter compositions for `--render-screenshot`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum DemoShot {
+        /// Elevated southern spawn cliff overlooking Site of Grace, causeway arches, and Golden World Tree.
+        Overview,
+        /// Inside Pale Gate Cathedral mid-`DelayedWindup` overhead cleave against Ashen Warden.
+        Boss,
+        /// Blazing Phase 2 Kindled eruption with ember storm and golden banner.
+        Phase2,
+    }
 
-impl DemoShot {
-    /// Parses a CLI shot name (`overview`, `boss`, `phase2`).
-    pub fn parse(name: &str) -> EngineResult<Self> {
-        match name {
-            "overview" => Ok(Self::Overview),
-            "boss" => Ok(Self::Boss),
-            "phase2" => Ok(Self::Phase2),
-            other => Err(EngineError::InvalidArgument(format!(
-                "unsupported shot '{other}' (expected overview, boss, or phase2)"
-            ))),
+    impl DemoShot {
+        /// Parses a CLI shot name (`overview`, `boss`, `phase2`).
+        pub fn parse(name: &str) -> EngineResult<Self> {
+            match name {
+                "overview" => Ok(Self::Overview),
+                "boss" => Ok(Self::Boss),
+                "phase2" => Ok(Self::Phase2),
+                other => Err(EngineError::InvalidArgument(format!(
+                    "unsupported shot '{other}' (expected overview, boss, or phase2)"
+                ))),
+            }
+        }
+
+        /// Canonical label for logging.
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::Overview => "overview",
+                Self::Boss => "boss",
+                Self::Phase2 => "phase2",
+            }
         }
     }
 
-    /// Canonical label for logging.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Overview => "overview",
-            Self::Boss => "boss",
-            Self::Phase2 => "phase2",
+    /// Renders a real-GPU 1280x720 screenshot with the dark-fantasy `egui` HUD composed on top.
+    pub fn render_demo_screenshot(path: &str, shot: DemoShot) -> EngineResult<()> {
+        let width = 1280_u32;
+        let height = 720_u32;
+        let t_start = Instant::now();
+
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let mut overlay =
+            EguiOverlayRenderer::new_offscreen(renderer.device(), renderer.surface_format());
+
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state =
+            AshenGameState::new(terrain, assets.obstacles.clone(), false, assets.grass_count)?;
+        state.studio.render_adapter = renderer.adapter_name().to_owned();
+
+        match shot {
+            DemoShot::Overview => state.setup_overview_shot(),
+            DemoShot::Boss => state.setup_boss_shot(),
+            DemoShot::Phase2 => state.setup_phase2_shot(),
         }
-    }
-}
 
-/// Renders a real-GPU 1280x720 screenshot with the dark-fantasy `egui` HUD composed on top.
-pub fn render_demo_screenshot(path: &str, shot: DemoShot) -> EngineResult<()> {
-    let width = 1280_u32;
-    let height = 720_u32;
-    let t_start = Instant::now();
+        let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
+        let draw_count = built.draw_items.len();
+        state.studio.draw_count = draw_count;
 
-    let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
-    let mut overlay =
-        EguiOverlayRenderer::new_offscreen(renderer.device(), renderer.surface_format());
+        let scene_input = SceneFrameInput {
+            camera: built.camera,
+            lighting: built.lighting,
+            draw_items: &built.draw_items,
+            point_lights: &built.point_lights,
+            particles: &built.particles,
+            foliage_mesh: Some(assets.grass_mesh),
+            debug_lines: built.debug_lines.as_ref(),
+        };
 
-    let terrain = build_ashen_terrain()?;
-    let assets = build_and_upload_world(&mut renderer, &terrain)?;
-    let mut state =
-        AshenGameState::new(terrain, assets.obstacles.clone(), false, assets.grass_count)?;
-    state.studio.render_adapter = renderer.adapter_name().to_owned();
-
-    match shot {
-        DemoShot::Overview => state.setup_overview_shot(),
-        DemoShot::Boss => state.setup_boss_shot(),
-        DemoShot::Phase2 => state.setup_phase2_shot(),
-    }
-
-    let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
-    let draw_count = built.draw_items.len();
-    state.studio.draw_count = draw_count;
-
-    let scene_input = SceneFrameInput {
-        camera: built.camera,
-        lighting: built.lighting,
-        draw_items: &built.draw_items,
-        point_lights: &built.point_lights,
-        particles: &built.particles,
-        foliage_mesh: Some(assets.grass_mesh),
-        debug_lines: built.debug_lines.as_ref(),
-    };
-
-    let render_start = Instant::now();
-    let scene_rgba = renderer.render_frame_to_rgba8(&scene_input)?;
-    let composed_rgba = compose_egui_overlay(
-        &renderer,
-        &mut overlay,
-        width,
-        height,
-        &scene_rgba,
-        &built.hud,
-        &mut state,
-    )?;
-    let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
-    let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-
-    GpuSceneRenderer::save_rgba8_png(path, width, height, &composed_rgba)?;
-
-    let mut min_l = 255.0_f32;
-    let mut max_l = 0.0_f32;
-    let mut sum_l = 0.0_f64;
-    let pixel_count = (width * height) as usize;
-    for px in composed_rgba.as_chunks::<4>().0 {
-        let l = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
-        min_l = min_l.min(l);
-        max_l = max_l.max(l);
-        sum_l += f64::from(l);
-    }
-    let avg_l = sum_l / pixel_count as f64;
-    println!(
-        "souls-sandbox screenshot ok: shot={} path={path} size={width}x{height} adapter=\"{}\" backend={} blades={} draws={} particles={} render_ms={render_ms:.2} total_ms={total_ms:.2} luma_min={min_l:.1} luma_avg={avg_l:.1} luma_max={max_l:.1}",
-        shot.as_str(),
-        renderer.adapter_name(),
-        renderer.backend_name(),
-        assets.grass_count,
-        draw_count,
-        built.particles.len(),
-    );
-    Ok(())
-}
-
-/// Runs a headless 1280x720 real-GPU benchmark (`3` warmup frames + `frames` timed frames)
-/// with the `egui` HUD composed, printing frame-time percentiles and scene counters.
-pub fn run_bench_frames(frames: u32, shot: DemoShot) -> EngineResult<()> {
-    let bench_count = frames.max(1);
-    let width = 1280_u32;
-    let height = 720_u32;
-
-    let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
-    let mut overlay =
-        EguiOverlayRenderer::new_offscreen(renderer.device(), renderer.surface_format());
-
-    let terrain = build_ashen_terrain()?;
-    let assets = build_and_upload_world(&mut renderer, &terrain)?;
-    let mut state =
-        AshenGameState::new(terrain, assets.obstacles.clone(), false, assets.grass_count)?;
-    state.studio.render_adapter = renderer.adapter_name().to_owned();
-
-    match shot {
-        DemoShot::Overview => state.setup_overview_shot(),
-        DemoShot::Boss => state.setup_boss_shot(),
-        DemoShot::Phase2 => state.setup_phase2_shot(),
-    }
-
-    let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
-    let draw_count = built.draw_items.len();
-    let particle_count = built.particles.len();
-    state.studio.draw_count = draw_count;
-
-    let scene_input = SceneFrameInput {
-        camera: built.camera,
-        lighting: built.lighting,
-        draw_items: &built.draw_items,
-        point_lights: &built.point_lights,
-        particles: &built.particles,
-        foliage_mesh: Some(assets.grass_mesh),
-        debug_lines: built.debug_lines.as_ref(),
-    };
-
-    // Warm up GPU pipelines and buffers (3 frames).
-    for _ in 0..3 {
+        let render_start = Instant::now();
         let scene_rgba = renderer.render_frame_to_rgba8(&scene_input)?;
-        let _ = compose_egui_overlay(
+        let composed_rgba = compose_egui_overlay(
             &renderer,
             &mut overlay,
             width,
@@ -185,512 +110,1083 @@ pub fn run_bench_frames(frames: u32, shot: DemoShot) -> EngineResult<()> {
             &built.hud,
             &mut state,
         )?;
+        let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+
+        GpuSceneRenderer::save_rgba8_png(path, width, height, &composed_rgba)?;
+
+        let mut min_l = 255.0_f32;
+        let mut max_l = 0.0_f32;
+        let mut sum_l = 0.0_f64;
+        let pixel_count = (width * height) as usize;
+        for px in composed_rgba.as_chunks::<4>().0 {
+            let l = 0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32;
+            min_l = min_l.min(l);
+            max_l = max_l.max(l);
+            sum_l += f64::from(l);
+        }
+        let avg_l = sum_l / pixel_count as f64;
+        println!(
+            "souls-sandbox screenshot ok: shot={} path={path} size={width}x{height} adapter=\"{}\" backend={} blades={} draws={} particles={} render_ms={render_ms:.2} total_ms={total_ms:.2} luma_min={min_l:.1} luma_avg={avg_l:.1} luma_max={max_l:.1}",
+            shot.as_str(),
+            renderer.adapter_name(),
+            renderer.backend_name(),
+            assets.grass_count,
+            draw_count,
+            built.particles.len(),
+        );
+        Ok(())
     }
 
-    let mut samples_ms = Vec::with_capacity(bench_count as usize);
-    for _ in 0..bench_count {
-        let t0 = Instant::now();
-        let scene_rgba = renderer.render_frame_to_rgba8(&scene_input)?;
-        let _ = compose_egui_overlay(
-            &renderer,
-            &mut overlay,
-            width,
-            height,
-            &scene_rgba,
-            &built.hud,
-            &mut state,
-        )?;
-        samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    /// Runs a headless 1280x720 real-GPU benchmark (`3` warmup frames + `frames` timed frames)
+    /// with the `egui` HUD composed, printing frame-time percentiles and scene counters.
+    pub fn run_bench_frames(frames: u32, shot: DemoShot) -> EngineResult<()> {
+        let bench_count = frames.max(1);
+        let width = 1280_u32;
+        let height = 720_u32;
+
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let mut overlay =
+            EguiOverlayRenderer::new_offscreen(renderer.device(), renderer.surface_format());
+
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state =
+            AshenGameState::new(terrain, assets.obstacles.clone(), false, assets.grass_count)?;
+        state.studio.render_adapter = renderer.adapter_name().to_owned();
+
+        match shot {
+            DemoShot::Overview => state.setup_overview_shot(),
+            DemoShot::Boss => state.setup_boss_shot(),
+            DemoShot::Phase2 => state.setup_phase2_shot(),
+        }
+
+        let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
+        let draw_count = built.draw_items.len();
+        let particle_count = built.particles.len();
+        state.studio.draw_count = draw_count;
+
+        let scene_input = SceneFrameInput {
+            camera: built.camera,
+            lighting: built.lighting,
+            draw_items: &built.draw_items,
+            point_lights: &built.point_lights,
+            particles: &built.particles,
+            foliage_mesh: Some(assets.grass_mesh),
+            debug_lines: built.debug_lines.as_ref(),
+        };
+
+        for _ in 0..3 {
+            let scene_rgba = renderer.render_frame_to_rgba8(&scene_input)?;
+            let _ = compose_egui_overlay(
+                &renderer,
+                &mut overlay,
+                width,
+                height,
+                &scene_rgba,
+                &built.hud,
+                &mut state,
+            )?;
+        }
+
+        let mut samples_ms = Vec::with_capacity(bench_count as usize);
+        for _ in 0..bench_count {
+            let t0 = Instant::now();
+            let scene_rgba = renderer.render_frame_to_rgba8(&scene_input)?;
+            let _ = compose_egui_overlay(
+                &renderer,
+                &mut overlay,
+                width,
+                height,
+                &scene_rgba,
+                &built.hud,
+                &mut state,
+            )?;
+            samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        samples_ms.sort_by(|a, b| a.total_cmp(b));
+        let min_ms = samples_ms[0];
+        let max_ms = samples_ms[samples_ms.len() - 1];
+        let sum_ms: f64 = samples_ms.iter().sum();
+        let avg_ms = sum_ms / samples_ms.len() as f64;
+        let p95_idx = ((samples_ms.len() as f64 * 0.95).ceil() as usize)
+            .saturating_sub(1)
+            .min(samples_ms.len() - 1);
+        let p95_ms = samples_ms[p95_idx];
+        let equiv_fps = if avg_ms > 0.0001 {
+            1000.0 / avg_ms
+        } else {
+            0.0
+        };
+
+        println!(
+            "souls-sandbox bench ok: shot={} frames={} size={width}x{height} adapter=\"{}\" backend={} blades={} draws={} particles={} min_ms={min_ms:.2} avg_ms={avg_ms:.2} p95_ms={p95_ms:.2} max_ms={max_ms:.2} equiv_fps={equiv_fps:.1}",
+            shot.as_str(),
+            bench_count,
+            renderer.adapter_name(),
+            renderer.backend_name(),
+            assets.grass_count,
+            draw_count,
+            particle_count,
+        );
+        Ok(())
     }
 
-    samples_ms.sort_by(|a, b| a.total_cmp(b));
-    let min_ms = samples_ms[0];
-    let max_ms = samples_ms[samples_ms.len() - 1];
-    let sum_ms: f64 = samples_ms.iter().sum();
-    let avg_ms = sum_ms / samples_ms.len() as f64;
-    let p95_idx = ((samples_ms.len() as f64 * 0.95).ceil() as usize)
-        .saturating_sub(1)
-        .min(samples_ms.len() - 1);
-    let p95_ms = samples_ms[p95_idx];
-    let equiv_fps = if avg_ms > 0.0001 {
-        1000.0 / avg_ms
-    } else {
-        0.0
-    };
+    fn compose_egui_overlay(
+        renderer: &GpuSceneRenderer,
+        overlay: &mut EguiOverlayRenderer,
+        width: u32,
+        height: u32,
+        scene_rgba: &[u8],
+        hud: &pp_editor::GameHudFrame,
+        state: &mut AshenGameState,
+    ) -> EngineResult<Vec<u8>> {
+        let device = renderer.device();
+        let queue = renderer.queue();
+        let format = renderer.surface_format();
 
-    println!(
-        "souls-sandbox bench ok: shot={} frames={} size={width}x{height} adapter=\"{}\" backend={} blades={} draws={} particles={} min_ms={min_ms:.2} avg_ms={avg_ms:.2} p95_ms={p95_ms:.2} max_ms={max_ms:.2} equiv_fps={equiv_fps:.1}",
-        shot.as_str(),
-        bench_count,
-        renderer.adapter_name(),
-        renderer.backend_name(),
-        assets.grass_count,
-        draw_count,
-        particle_count,
-    );
-    Ok(())
-}
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ashen-compose-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
 
-fn compose_egui_overlay(
-    renderer: &GpuSceneRenderer,
-    overlay: &mut EguiOverlayRenderer,
-    width: u32,
-    height: u32,
-    scene_rgba: &[u8],
-    hud: &pp_editor::GameHudFrame,
-    state: &mut AshenGameState,
-) -> EngineResult<Vec<u8>> {
-    let device = renderer.device();
-    let queue = renderer.queue();
-    let format = renderer.surface_format();
-
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("ashen-compose-target"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        scene_rgba,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width * 4),
-            rows_per_image: Some(height),
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("ashen-compose-encoder"),
-    });
-    let _ = overlay.render_offscreen(
-        device,
-        queue,
-        &mut encoder,
-        &view,
-        (width, height),
-        hud,
-        &mut state.studio,
-        &state.profiler,
-        &state.graph_inspector,
-        &state.hot_reload,
-    );
-
-    let unpadded_row = width * 4;
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let padded_row = unpadded_row.div_ceil(align) * align;
-    let readback_size = u64::from(padded_row) * u64::from(height);
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("ashen-compose-readback"),
-        size: readback_size,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            scene_rgba,
+            wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(padded_row),
+                bytes_per_row: Some(width * 4),
                 rows_per_image: Some(height),
             },
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit(Some(encoder.finish()));
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
 
-    let slice = readback.slice(..);
-    let (tx, rx) = mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    let _ = device.poll(wgpu::PollType::Wait {
-        submission_index: None,
-        timeout: None,
-    });
-    rx.recv()
-        .map_err(|_| EngineError::Internal("overlay readback channel closed".into()))?
-        .map_err(|err| EngineError::Internal(format!("overlay readback map failed: {err}")))?;
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ashen-compose-encoder"),
+        });
+        let _ = overlay.render_offscreen(
+            device,
+            queue,
+            &mut encoder,
+            &view,
+            (width, height),
+            hud,
+            &mut state.studio,
+            &state.profiler,
+            &state.graph_inspector,
+            &state.hot_reload,
+        );
 
-    let mapped = slice
-        .get_mapped_range()
-        .map_err(|err| EngineError::Internal(format!("overlay readback view failed: {err}")))?;
-    let mut out = Vec::with_capacity((unpadded_row * height) as usize);
-    for row in 0..height as usize {
-        let start = row * padded_row as usize;
-        out.extend_from_slice(&mapped[start..start + unpadded_row as usize]);
+        let unpadded_row = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row = unpadded_row.div_ceil(align) * align;
+        let readback_size = u64::from(padded_row) * u64::from(height);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ashen-compose-readback"),
+            size: readback_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv()
+            .map_err(|_| EngineError::Internal("overlay readback channel closed".into()))?
+            .map_err(|err| EngineError::Internal(format!("overlay readback map failed: {err}")))?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|err| EngineError::Internal(format!("overlay readback view failed: {err}")))?;
+        let mut out = Vec::with_capacity((unpadded_row * height) as usize);
+        for row in 0..height as usize {
+            let start = row * padded_row as usize;
+            out.extend_from_slice(&mapped[start..start + unpadded_row as usize]);
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok(out)
     }
-    drop(mapped);
-    readback.unmap();
-    Ok(out)
-}
 
-/// Launches the live interactive 1280x720 window titled `"PlayPilot: Ashen Gate"`.
-pub fn run_live_demo() -> EngineResult<()> {
-    let event_loop = EventLoop::new()
-        .map_err(|err| EngineError::Internal(format!("failed to create event loop: {err}")))?;
-    let mut app = AshenApp::default();
-    event_loop
-        .run_app(&mut app)
-        .map_err(|err| EngineError::Internal(format!("event loop exited with error: {err}")))?;
-    if let Some(err) = app.fatal_error {
-        return Err(err);
+    /// Launches the live interactive 1280x720 window titled `"PlayPilot: Ashen Gate"`.
+    pub fn run_live_demo() -> EngineResult<()> {
+        let event_loop = EventLoop::new()
+            .map_err(|err| EngineError::Internal(format!("failed to create event loop: {err}")))?;
+        let mut app = AshenApp::default();
+        event_loop
+            .run_app(&mut app)
+            .map_err(|err| EngineError::Internal(format!("event loop exited with error: {err}")))?;
+        if let Some(err) = app.fatal_error {
+            return Err(err);
+        }
+        Ok(())
     }
-    Ok(())
-}
 
-struct LiveRuntime {
-    window: Arc<Window>,
-    renderer: GpuSceneRenderer,
-    overlay: EguiOverlayRenderer,
-    assets: AshenWorldAssets,
-    state: AshenGameState,
-    input_state: WindowInputState,
-    pending_edges: LiveFrameInput,
-    last_frame: Instant,
-    avg_frame_ms: f32,
-}
+    struct LiveRuntime {
+        window: Arc<Window>,
+        renderer: GpuSceneRenderer,
+        overlay: EguiOverlayRenderer,
+        assets: AshenWorldAssets,
+        state: AshenGameState,
+        input_state: WindowInputState,
+        pending_edges: LiveFrameInput,
+        last_frame: Instant,
+        avg_frame_ms: f32,
+    }
 
-#[derive(Default)]
-struct AshenApp {
-    runtime: Option<LiveRuntime>,
-    fatal_error: Option<EngineError>,
-}
+    #[derive(Default)]
+    struct AshenApp {
+        runtime: Option<LiveRuntime>,
+        fatal_error: Option<EngineError>,
+    }
 
-impl AshenApp {
-    fn set_cursor_grabbed(window: &Window, grabbed: bool) {
-        if grabbed {
-            let locked = window.set_cursor_grab(CursorGrabMode::Locked);
-            if locked.is_err() {
-                let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+    impl AshenApp {
+        fn set_cursor_grabbed(window: &Window, grabbed: bool) {
+            if grabbed {
+                let locked = window.set_cursor_grab(CursorGrabMode::Locked);
+                if locked.is_err() {
+                    let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+                }
+                window.set_cursor_visible(false);
+            } else {
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                window.set_cursor_visible(true);
             }
-            window.set_cursor_visible(false);
-        } else {
-            let _ = window.set_cursor_grab(CursorGrabMode::None);
-            window.set_cursor_visible(true);
         }
     }
-}
 
-impl ApplicationHandler for AshenApp {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.runtime.is_some() {
-            return;
-        }
-        let attrs = Window::default_attributes()
-            .with_title("PlayPilot: Ashen Gate")
-            .with_inner_size(LogicalSize::new(1280.0_f64, 720.0_f64));
-        let window = match event_loop.create_window(attrs) {
-            Ok(w) => Arc::new(w),
-            Err(err) => {
-                self.fatal_error = Some(EngineError::Internal(format!(
-                    "failed to create demo window: {err}"
-                )));
-                event_loop.exit();
+    impl ApplicationHandler for AshenApp {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            if self.runtime.is_some() {
                 return;
             }
-        };
-        let size = window.inner_size();
-        let width = size.width.max(1);
-        let height = size.height.max(1);
+            let attrs = Window::default_attributes()
+                .with_title("PlayPilot: Ashen Gate")
+                .with_inner_size(LogicalSize::new(1280.0_f64, 720.0_f64));
+            let window = match event_loop.create_window(attrs) {
+                Ok(w) => Arc::new(w),
+                Err(err) => {
+                    self.fatal_error = Some(EngineError::Internal(format!(
+                        "failed to create demo window: {err}"
+                    )));
+                    event_loop.exit();
+                    return;
+                }
+            };
+            let size = window.inner_size();
+            let width = size.width.max(1);
+            let height = size.height.max(1);
 
-        let mut renderer =
-            match GpuSceneRenderer::new_for_window(Arc::clone(&window), width, height) {
-                Ok(r) => r,
+            let mut renderer =
+                match GpuSceneRenderer::new_for_window(Arc::clone(&window), width, height) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        self.fatal_error = Some(err);
+                        event_loop.exit();
+                        return;
+                    }
+                };
+            let overlay =
+                EguiOverlayRenderer::new(renderer.device(), renderer.surface_format(), &window);
+            let terrain = match build_ashen_terrain() {
+                Ok(t) => t,
                 Err(err) => {
                     self.fatal_error = Some(err);
                     event_loop.exit();
                     return;
                 }
             };
-        let overlay =
-            EguiOverlayRenderer::new(renderer.device(), renderer.surface_format(), &window);
-        let terrain = match build_ashen_terrain() {
-            Ok(t) => t,
-            Err(err) => {
-                self.fatal_error = Some(err);
-                event_loop.exit();
-                return;
-            }
-        };
-        let assets = match build_and_upload_world(&mut renderer, &terrain) {
-            Ok(a) => a,
-            Err(err) => {
-                self.fatal_error = Some(err);
-                event_loop.exit();
-                return;
-            }
-        };
-        let mut state = match AshenGameState::new(
-            terrain,
-            assets.obstacles.clone(),
-            true,
-            assets.grass_count,
-        ) {
-            Ok(s) => s,
-            Err(err) => {
-                self.fatal_error = Some(err);
-                event_loop.exit();
-                return;
-            }
-        };
-        state.studio.render_adapter = renderer.adapter_name().to_owned();
-        state.setup_overview_shot();
-        // Reset overview camera framing override into live camera rig looking down the vista.
-        state.hide_boss_bar_override = false;
-        state.prompt_text = None;
-        state.particles.clear();
-        state.camera_rig.yaw = core::f32::consts::PI;
-        state.camera_rig.pitch = -0.14;
-        state.camera_rig.desired_distance = 5.4;
-        state.camera_rig.current_distance = 5.4;
+            let assets = match build_and_upload_world(&mut renderer, &terrain) {
+                Ok(a) => a,
+                Err(err) => {
+                    self.fatal_error = Some(err);
+                    event_loop.exit();
+                    return;
+                }
+            };
+            let mut state = match AshenGameState::new(
+                terrain,
+                assets.obstacles.clone(),
+                true,
+                assets.grass_count,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.fatal_error = Some(err);
+                    event_loop.exit();
+                    return;
+                }
+            };
+            state.studio.render_adapter = renderer.adapter_name().to_owned();
+            state.setup_overview_shot();
+            state.hide_boss_bar_override = false;
+            state.prompt_text = None;
+            state.particles.clear();
+            state.camera_rig.yaw = core::f32::consts::PI;
+            state.camera_rig.pitch = -0.14;
+            state.camera_rig.desired_distance = 5.4;
+            state.camera_rig.current_distance = 5.4;
 
-        let mut input_state = WindowInputState::new();
-        input_state.cursor_grabbed = true;
-        Self::set_cursor_grabbed(&window, true);
+            let mut input_state = WindowInputState::new();
+            input_state.cursor_grabbed = true;
+            Self::set_cursor_grabbed(&window, true);
 
-        self.runtime = Some(LiveRuntime {
-            window,
-            renderer,
-            overlay,
-            assets,
-            state,
-            input_state,
-            pending_edges: LiveFrameInput::default(),
-            last_frame: Instant::now(),
-            avg_frame_ms: 16.6,
-        });
-    }
-
-    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
-        let Some(rt) = &mut self.runtime else {
-            return;
-        };
-        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
-            && rt.input_state.cursor_grabbed
-            && !rt.state.studio.visible
-        {
-            rt.input_state.on_mouse_motion(dx, dy);
+            self.runtime = Some(LiveRuntime {
+                window,
+                renderer,
+                overlay,
+                assets,
+                state,
+                input_state,
+                pending_edges: LiveFrameInput::default(),
+                last_frame: Instant::now(),
+                avg_frame_ms: 16.6,
+            });
         }
-    }
 
-    fn window_event(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
-        event: WindowEvent,
-    ) {
-        let Some(rt) = &mut self.runtime else {
-            return;
-        };
-        let consumed = rt.overlay.on_window_event(&rt.window, &event);
-        match event {
-            WindowEvent::CloseRequested => {
-                event_loop.exit();
+        fn device_event(
+            &mut self,
+            _event_loop: &ActiveEventLoop,
+            _id: DeviceId,
+            event: DeviceEvent,
+        ) {
+            let Some(rt) = &mut self.runtime else {
+                return;
+            };
+            if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+                && rt.input_state.cursor_grabbed
+                && !rt.state.studio.visible
+            {
+                rt.input_state.on_mouse_motion(dx, dy);
             }
-            WindowEvent::Resized(new_size) => {
-                rt.renderer
-                    .resize(new_size.width.max(1), new_size.height.max(1));
-            }
-            WindowEvent::KeyboardInput { event: key_ev, .. } => {
-                let pressed = key_ev.state == ElementState::Pressed;
-                if let PhysicalKey::Code(code) = key_ev.physical_key {
-                    if pressed && !key_ev.repeat {
-                        match code {
-                            KeyCode::Escape => {
-                                if rt.state.studio.visible {
-                                    rt.state.studio.visible = false;
-                                    rt.input_state.cursor_grabbed = true;
-                                    Self::set_cursor_grabbed(&rt.window, true);
-                                } else {
-                                    event_loop.exit();
+        }
+
+        fn window_event(
+            &mut self,
+            event_loop: &ActiveEventLoop,
+            _window_id: WindowId,
+            event: WindowEvent,
+        ) {
+            let Some(rt) = &mut self.runtime else {
+                return;
+            };
+            let consumed = rt.overlay.on_window_event(&rt.window, &event);
+            match event {
+                WindowEvent::CloseRequested => {
+                    event_loop.exit();
+                }
+                WindowEvent::Resized(new_size) => {
+                    rt.renderer
+                        .resize(new_size.width.max(1), new_size.height.max(1));
+                }
+                WindowEvent::KeyboardInput { event: key_ev, .. } => {
+                    let pressed = key_ev.state == ElementState::Pressed;
+                    if let PhysicalKey::Code(code) = key_ev.physical_key {
+                        if pressed && !key_ev.repeat {
+                            match code {
+                                KeyCode::Escape => {
+                                    if rt.state.studio.visible {
+                                        rt.state.studio.visible = false;
+                                        rt.input_state.cursor_grabbed = true;
+                                        Self::set_cursor_grabbed(&rt.window, true);
+                                    } else {
+                                        event_loop.exit();
+                                    }
+                                    return;
                                 }
-                                return;
+                                KeyCode::Tab => {
+                                    let next_grab = !rt.input_state.cursor_grabbed;
+                                    rt.input_state.cursor_grabbed = next_grab;
+                                    Self::set_cursor_grabbed(&rt.window, next_grab);
+                                }
+                                KeyCode::F1 => {
+                                    let show = !rt.state.studio.visible;
+                                    rt.state.studio.visible = show;
+                                    rt.input_state.cursor_grabbed = !show;
+                                    Self::set_cursor_grabbed(&rt.window, !show);
+                                }
+                                KeyCode::F2 => rt.pending_edges.hot_reload_pressed = true,
+                                KeyCode::F3 => rt.pending_edges.cycle_mood_pressed = true,
+                                KeyCode::F5 => rt.pending_edges.toggle_debug_pressed = true,
+                                KeyCode::F6 => rt.pending_edges.save_pressed = true,
+                                KeyCode::F9 => rt.pending_edges.load_pressed = true,
+                                KeyCode::KeyH => {
+                                    rt.state.show_controls_hint = !rt.state.show_controls_hint;
+                                }
+                                KeyCode::Space => rt.pending_edges.roll_pressed = true,
+                                KeyCode::KeyC => rt.pending_edges.parry_pressed = true,
+                                KeyCode::KeyR => rt.pending_edges.heal_pressed = true,
+                                KeyCode::KeyE => rt.pending_edges.interact_pressed = true,
+                                KeyCode::KeyQ => rt.pending_edges.lock_on_pressed = true,
+                                _ => {}
                             }
-                            KeyCode::Tab => {
-                                let next_grab = !rt.input_state.cursor_grabbed;
-                                rt.input_state.cursor_grabbed = next_grab;
-                                Self::set_cursor_grabbed(&rt.window, next_grab);
+                        }
+                        if !consumed || !pressed {
+                            rt.input_state.on_key_event(code, pressed);
+                        }
+                    }
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    let pressed = state == ElementState::Pressed;
+                    if !consumed || !pressed {
+                        rt.input_state.on_mouse_button(button, pressed);
+                    }
+                    if !consumed && pressed {
+                        match button {
+                            winit::event::MouseButton::Left => {
+                                if rt.input_state.is_key_down("LSHIFT")
+                                    || rt.input_state.is_key_down("RSHIFT")
+                                {
+                                    rt.pending_edges.heavy_attack_pressed = true;
+                                } else {
+                                    rt.pending_edges.light_attack_pressed = true;
+                                }
                             }
-                            KeyCode::F1 => {
-                                let show = !rt.state.studio.visible;
-                                rt.state.studio.visible = show;
-                                rt.input_state.cursor_grabbed = !show;
-                                Self::set_cursor_grabbed(&rt.window, !show);
+                            winit::event::MouseButton::Right => {
+                                rt.pending_edges.heavy_attack_pressed = true;
                             }
-                            KeyCode::F2 => rt.pending_edges.hot_reload_pressed = true,
-                            KeyCode::F3 => rt.pending_edges.cycle_mood_pressed = true,
-                            KeyCode::F5 => rt.pending_edges.toggle_debug_pressed = true,
-                            KeyCode::F6 => rt.pending_edges.save_pressed = true,
-                            KeyCode::F9 => rt.pending_edges.load_pressed = true,
-                            KeyCode::KeyH => {
-                                rt.state.show_controls_hint = !rt.state.show_controls_hint;
+                            winit::event::MouseButton::Middle => {
+                                rt.pending_edges.lock_on_pressed = true;
                             }
-                            KeyCode::Space => rt.pending_edges.roll_pressed = true,
-                            KeyCode::KeyC => rt.pending_edges.parry_pressed = true,
-                            KeyCode::KeyR => rt.pending_edges.heal_pressed = true,
-                            KeyCode::KeyE => rt.pending_edges.interact_pressed = true,
-                            KeyCode::KeyQ => rt.pending_edges.lock_on_pressed = true,
                             _ => {}
                         }
                     }
-                    if !consumed || !pressed {
-                        rt.input_state.on_key_event(code, pressed);
-                    }
                 }
-            }
-            WindowEvent::MouseInput { state, button, .. } => {
-                let pressed = state == ElementState::Pressed;
-                if !consumed || !pressed {
-                    rt.input_state.on_mouse_button(button, pressed);
-                }
-                if !consumed && pressed {
-                    match button {
-                        winit::event::MouseButton::Left => {
-                            if rt.input_state.is_key_down("LSHIFT")
-                                || rt.input_state.is_key_down("RSHIFT")
-                            {
-                                rt.pending_edges.heavy_attack_pressed = true;
-                            } else {
-                                rt.pending_edges.light_attack_pressed = true;
-                            }
+                WindowEvent::RedrawRequested => {
+                    let now = Instant::now();
+                    let dt = now
+                        .duration_since(rt.last_frame)
+                        .as_secs_f32()
+                        .clamp(0.0, 0.1);
+                    rt.last_frame = now;
+                    let frame_ms = (dt * 1000.0).clamp(0.1, 100.0);
+                    rt.avg_frame_ms = rt.avg_frame_ms * 0.90 + frame_ms * 0.10;
+
+                    let mut frame_input = std::mem::take(&mut rt.pending_edges);
+                    let fwd = f32::from(
+                        rt.input_state.is_key_down("W") || rt.input_state.is_key_down("UP"),
+                    ) - f32::from(
+                        rt.input_state.is_key_down("S") || rt.input_state.is_key_down("DOWN"),
+                    );
+                    let right = f32::from(
+                        rt.input_state.is_key_down("D") || rt.input_state.is_key_down("RIGHT"),
+                    ) - f32::from(
+                        rt.input_state.is_key_down("A") || rt.input_state.is_key_down("LEFT"),
+                    );
+                    frame_input.move_x = right;
+                    frame_input.move_z = fwd;
+                    frame_input.sprint = rt.input_state.is_key_down("LSHIFT")
+                        || rt.input_state.is_key_down("RSHIFT");
+                    frame_input.block_held = rt.input_state.is_key_down("V")
+                        || rt.input_state.is_key_down("LCTRL")
+                        || rt.input_state.is_key_down("RCTRL");
+                    frame_input.lmb_held = rt.input_state.is_key_down("MouseLeft");
+                    let [mdx, mdy] = rt.input_state.take_mouse_delta();
+                    frame_input.mouse_dx = mdx;
+                    frame_input.mouse_dy = mdy;
+
+                    rt.state.update_frame(dt, &frame_input, rt.avg_frame_ms);
+
+                    if rt.state.terrain_dirty {
+                        if let Ok(mesh) = rebuild_terrain_mesh(&rt.state.terrain) {
+                            let _ = rt.renderer.replace_mesh(rt.assets.terrain_mesh, &mesh);
                         }
-                        winit::event::MouseButton::Right => {
-                            rt.pending_edges.heavy_attack_pressed = true;
-                        }
-                        winit::event::MouseButton::Middle => {
-                            rt.pending_edges.lock_on_pressed = true;
-                        }
-                        _ => {}
+                        rt.state.terrain_dirty = false;
                     }
-                }
-            }
-            WindowEvent::RedrawRequested => {
-                let now = Instant::now();
-                let dt = now
-                    .duration_since(rt.last_frame)
-                    .as_secs_f32()
-                    .clamp(0.0, 0.1);
-                rt.last_frame = now;
-                let frame_ms = (dt * 1000.0).clamp(0.1, 100.0);
-                rt.avg_frame_ms = rt.avg_frame_ms * 0.90 + frame_ms * 0.10;
 
-                let mut frame_input = std::mem::take(&mut rt.pending_edges);
-                let fwd =
-                    f32::from(rt.input_state.is_key_down("W") || rt.input_state.is_key_down("UP"))
-                        - f32::from(
-                            rt.input_state.is_key_down("S") || rt.input_state.is_key_down("DOWN"),
-                        );
-                let right = f32::from(
-                    rt.input_state.is_key_down("D") || rt.input_state.is_key_down("RIGHT"),
-                ) - f32::from(
-                    rt.input_state.is_key_down("A") || rt.input_state.is_key_down("LEFT"),
-                );
-                frame_input.move_x = right;
-                frame_input.move_z = fwd;
-                frame_input.sprint =
-                    rt.input_state.is_key_down("LSHIFT") || rt.input_state.is_key_down("RSHIFT");
-                frame_input.block_held = rt.input_state.is_key_down("V")
-                    || rt.input_state.is_key_down("LCTRL")
-                    || rt.input_state.is_key_down("RCTRL");
-                frame_input.lmb_held = rt.input_state.is_key_down("MouseLeft");
-                let [mdx, mdy] = rt.input_state.take_mouse_delta();
-                frame_input.mouse_dx = mdx;
-                frame_input.mouse_dy = mdy;
+                    let (w, h) = rt.renderer.size();
+                    let scale = rt.window.scale_factor() as f32;
+                    let built =
+                        build_scene_frame(&rt.state, &rt.assets, w as f32 / h.max(1) as f32);
+                    rt.state.studio.draw_count = built.draw_items.len();
 
-                rt.state.update_frame(dt, &frame_input, rt.avg_frame_ms);
+                    let scene_input = SceneFrameInput {
+                        camera: built.camera,
+                        lighting: built.lighting,
+                        draw_items: &built.draw_items,
+                        point_lights: &built.point_lights,
+                        particles: &built.particles,
+                        foliage_mesh: Some(rt.assets.grass_mesh),
+                        debug_lines: built.debug_lines.as_ref(),
+                    };
 
-                // Rebuild terrain GPU mesh if sculpted via F1 Studio panel.
-                if rt.state.terrain_dirty {
-                    if let Ok(mesh) = rebuild_terrain_mesh(&rt.state.terrain) {
-                        let _ = rt.renderer.replace_mesh(rt.assets.terrain_mesh, &mesh);
+                    let overlay = &mut rt.overlay;
+                    let window = &rt.window;
+                    let state = &mut rt.state;
+                    let hud = &built.hud;
+                    let mut actions = pp_editor::StudioPanelActions::default();
+                    let render_res = rt.renderer.render_frame_to_surface(
+                        &scene_input,
+                        |device, queue, encoder, view| {
+                            actions = overlay.render(
+                                device,
+                                queue,
+                                encoder,
+                                view,
+                                window,
+                                (w, h, scale),
+                                hud,
+                                &mut state.studio,
+                                &state.profiler,
+                                &state.graph_inspector,
+                                &state.hot_reload,
+                            );
+                        },
+                    );
+                    if let Err(err) = render_res {
+                        eprintln!("render error: {err}");
                     }
-                    rt.state.terrain_dirty = false;
+                    rt.state.apply_studio_actions(&actions);
                 }
-
-                let (w, h) = rt.renderer.size();
-                let scale = rt.window.scale_factor() as f32;
-                let built = build_scene_frame(&rt.state, &rt.assets, w as f32 / h.max(1) as f32);
-                rt.state.studio.draw_count = built.draw_items.len();
-
-                let scene_input = SceneFrameInput {
-                    camera: built.camera,
-                    lighting: built.lighting,
-                    draw_items: &built.draw_items,
-                    point_lights: &built.point_lights,
-                    particles: &built.particles,
-                    foliage_mesh: Some(rt.assets.grass_mesh),
-                    debug_lines: built.debug_lines.as_ref(),
-                };
-
-                let overlay = &mut rt.overlay;
-                let window = &rt.window;
-                let state = &mut rt.state;
-                let hud = &built.hud;
-                let mut actions = pp_editor::StudioPanelActions::default();
-                let render_res = rt.renderer.render_frame_to_surface(
-                    &scene_input,
-                    |device, queue, encoder, view| {
-                        actions = overlay.render(
-                            device,
-                            queue,
-                            encoder,
-                            view,
-                            window,
-                            (w, h, scale),
-                            hud,
-                            &mut state.studio,
-                            &state.profiler,
-                            &state.graph_inspector,
-                            &state.hot_reload,
-                        );
-                    },
-                );
-                if let Err(err) = render_res {
-                    eprintln!("render error: {err}");
-                }
-                rt.state.apply_studio_actions(&actions);
+                _ => {}
             }
-            _ => {}
         }
-    }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(rt) = &self.runtime {
-            rt.window.request_redraw();
+        fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+            if let Some(rt) = &self.runtime {
+                rt.window.request_redraw();
+            }
         }
     }
 }
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-demo"))]
+pub use native_runner::{DemoShot, render_demo_screenshot, run_bench_frames, run_live_demo};
+
+#[cfg(all(target_arch = "wasm32", feature = "web-demo"))]
+mod web_runner {
+    use std::sync::Arc;
+
+    use pp_base::EngineResult;
+    use pp_editor::EguiOverlayRenderer;
+    use pp_io::WindowInputState;
+    use pp_render::{GpuSceneRenderer, SceneFrameInput};
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::prelude::wasm_bindgen;
+    use web_time::Instant;
+    use winit::application::ApplicationHandler;
+    use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
+    use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+    use winit::keyboard::{KeyCode, PhysicalKey};
+    use winit::platform::web::{EventLoopExtWebSys, WindowAttributesExtWebSys};
+    use winit::window::{CursorGrabMode, Window, WindowId};
+
+    use super::combat_live::{AshenGameState, LiveFrameInput};
+    use super::renderer_bridge::build_scene_frame;
+    use super::world_builder::{
+        AshenWorldAssets, build_and_upload_world, build_ashen_terrain, rebuild_terrain_mesh,
+    };
+
+    enum WebEvent {
+        RendererReady(EngineResult<GpuSceneRenderer>),
+    }
+
+    struct WebRuntime {
+        window: Arc<Window>,
+        renderer: GpuSceneRenderer,
+        overlay: EguiOverlayRenderer,
+        assets: AshenWorldAssets,
+        state: AshenGameState,
+        input_state: WindowInputState,
+        pending_edges: LiveFrameInput,
+        last_frame: Instant,
+        avg_frame_ms: f32,
+        audio_unlocked: bool,
+    }
+
+    struct WebAshenApp {
+        proxy: EventLoopProxy<WebEvent>,
+        window: Option<Arc<Window>>,
+        runtime: Option<WebRuntime>,
+        init_started: bool,
+    }
+
+    impl WebAshenApp {
+        fn new(proxy: EventLoopProxy<WebEvent>) -> Self {
+            Self {
+                proxy,
+                window: None,
+                runtime: None,
+                init_started: false,
+            }
+        }
+
+        fn set_cursor_grabbed(window: &Window, grabbed: bool) {
+            if grabbed {
+                let locked = window.set_cursor_grab(CursorGrabMode::Locked);
+                if locked.is_err() {
+                    let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+                }
+                window.set_cursor_visible(false);
+            } else {
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                window.set_cursor_visible(true);
+            }
+        }
+    }
+
+    impl ApplicationHandler<WebEvent> for WebAshenApp {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            if self.init_started {
+                return;
+            }
+            self.init_started = true;
+            set_status("Acquiring WebGPU canvas...", false);
+
+            let Some(web_win) = web_sys::window() else {
+                set_status("Browser window object is unavailable.", true);
+                return;
+            };
+            let Some(doc) = web_win.document() else {
+                set_status("Browser document object is unavailable.", true);
+                return;
+            };
+            let canvas = doc
+                .get_element_by_id("playpilot-canvas")
+                .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok());
+            let Some(canvas) = canvas else {
+                set_status("Missing <canvas id=\"playpilot-canvas\"> element.", true);
+                return;
+            };
+
+            let dpr = web_win.device_pixel_ratio().max(1.0);
+            let css_w = web_win
+                .inner_width()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1280.0)
+                .max(1.0);
+            let css_h = web_win
+                .inner_height()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(720.0)
+                .max(1.0);
+            let width = (css_w * dpr).round().max(1.0) as u32;
+            let height = (css_h * dpr).round().max(1.0) as u32;
+            canvas.set_width(width);
+            canvas.set_height(height);
+
+            let attrs = Window::default_attributes()
+                .with_title("PlayPilot: Ashen Gate")
+                .with_canvas(Some(canvas));
+            let window = match event_loop.create_window(attrs) {
+                Ok(w) => Arc::new(w),
+                Err(err) => {
+                    set_status(&format!("Failed to attach winit window: {err}"), true);
+                    return;
+                }
+            };
+            self.window = Some(Arc::clone(&window));
+
+            set_status("Initializing WebGPU adapter and device...", false);
+            let proxy = self.proxy.clone();
+            let init_window = Arc::clone(&window);
+            wasm_bindgen_futures::spawn_local(async move {
+                let res = GpuSceneRenderer::new_for_window_async(init_window, width, height).await;
+                let _ = proxy.send_event(WebEvent::RendererReady(res));
+            });
+        }
+
+        fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: WebEvent) {
+            let WebEvent::RendererReady(result) = event;
+            let Some(window) = self.window.as_ref().map(Arc::clone) else {
+                set_status("Window lost during WebGPU initialization.", true);
+                return;
+            };
+            let mut renderer = match result {
+                Ok(r) => r,
+                Err(err) => {
+                    set_status(
+                        &format!(
+                            "WebGPU initialization failed: {err}. Please use a WebGPU-capable browser (Chrome/Edge 113+, Safari 26+, or Firefox Nightly with dom.webgpu.enabled)."
+                        ),
+                        true,
+                    );
+                    return;
+                }
+            };
+
+            set_status("Building Ashen Highlands scene...", false);
+            let overlay =
+                EguiOverlayRenderer::new(renderer.device(), renderer.surface_format(), &window);
+            let terrain = match build_ashen_terrain() {
+                Ok(t) => t,
+                Err(err) => {
+                    set_status(&format!("Terrain generation failed: {err}"), true);
+                    return;
+                }
+            };
+            let assets = match build_and_upload_world(&mut renderer, &terrain) {
+                Ok(a) => a,
+                Err(err) => {
+                    set_status(&format!("World asset upload failed: {err}"), true);
+                    return;
+                }
+            };
+            let mut state = match AshenGameState::new(
+                terrain,
+                assets.obstacles.clone(),
+                true,
+                assets.grass_count,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    set_status(&format!("Game simulation init failed: {err}"), true);
+                    return;
+                }
+            };
+            state.studio.render_adapter = renderer.adapter_name().to_owned();
+            state.setup_overview_shot();
+            state.hide_boss_bar_override = false;
+            state.prompt_text = None;
+            state.particles.clear();
+            state.camera_rig.yaw = core::f32::consts::PI;
+            state.camera_rig.pitch = -0.14;
+            state.camera_rig.desired_distance = 5.4;
+            state.camera_rig.current_distance = 5.4;
+
+            let input_state = WindowInputState::new();
+            set_status("Ready", false);
+            hide_loading_overlay();
+
+            self.runtime = Some(WebRuntime {
+                window: Arc::clone(&window),
+                renderer,
+                overlay,
+                assets,
+                state,
+                input_state,
+                pending_edges: LiveFrameInput::default(),
+                last_frame: Instant::now(),
+                avg_frame_ms: 16.6,
+                audio_unlocked: false,
+            });
+            window.request_redraw();
+        }
+
+        fn device_event(
+            &mut self,
+            _event_loop: &ActiveEventLoop,
+            _id: DeviceId,
+            event: DeviceEvent,
+        ) {
+            let Some(rt) = &mut self.runtime else {
+                return;
+            };
+            if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+                && rt.input_state.cursor_grabbed
+                && !rt.state.studio.visible
+            {
+                rt.input_state.on_mouse_motion(dx, dy);
+            }
+        }
+
+        fn window_event(
+            &mut self,
+            _event_loop: &ActiveEventLoop,
+            _window_id: WindowId,
+            event: WindowEvent,
+        ) {
+            let Some(rt) = &mut self.runtime else {
+                return;
+            };
+            let consumed = rt.overlay.on_window_event(&rt.window, &event);
+            match event {
+                WindowEvent::Resized(new_size) => {
+                    rt.renderer
+                        .resize(new_size.width.max(1), new_size.height.max(1));
+                }
+                WindowEvent::KeyboardInput { event: key_ev, .. } => {
+                    let pressed = key_ev.state == ElementState::Pressed;
+                    if let PhysicalKey::Code(code) = key_ev.physical_key {
+                        if pressed && !key_ev.repeat {
+                            if !rt.audio_unlocked {
+                                rt.state.audio.unlock_and_pump();
+                                rt.audio_unlocked = true;
+                            }
+                            match code {
+                                KeyCode::Escape => {
+                                    if rt.state.studio.visible {
+                                        rt.state.studio.visible = false;
+                                    } else {
+                                        rt.input_state.cursor_grabbed = false;
+                                        Self::set_cursor_grabbed(&rt.window, false);
+                                    }
+                                    return;
+                                }
+                                KeyCode::Tab => {
+                                    let next_grab = !rt.input_state.cursor_grabbed;
+                                    rt.input_state.cursor_grabbed = next_grab;
+                                    Self::set_cursor_grabbed(&rt.window, next_grab);
+                                }
+                                KeyCode::F1 => {
+                                    let show = !rt.state.studio.visible;
+                                    rt.state.studio.visible = show;
+                                    rt.input_state.cursor_grabbed = !show;
+                                    Self::set_cursor_grabbed(&rt.window, !show);
+                                }
+                                KeyCode::F2 => rt.pending_edges.hot_reload_pressed = true,
+                                KeyCode::F3 => rt.pending_edges.cycle_mood_pressed = true,
+                                KeyCode::F5 => rt.pending_edges.toggle_debug_pressed = true,
+                                KeyCode::F6 => rt.pending_edges.save_pressed = true,
+                                KeyCode::F9 => rt.pending_edges.load_pressed = true,
+                                KeyCode::KeyH => {
+                                    rt.state.show_controls_hint = !rt.state.show_controls_hint;
+                                }
+                                KeyCode::Space => rt.pending_edges.roll_pressed = true,
+                                KeyCode::KeyC => rt.pending_edges.parry_pressed = true,
+                                KeyCode::KeyR => rt.pending_edges.heal_pressed = true,
+                                KeyCode::KeyE => rt.pending_edges.interact_pressed = true,
+                                KeyCode::KeyQ => rt.pending_edges.lock_on_pressed = true,
+                                _ => {}
+                            }
+                        }
+                        if !consumed || !pressed {
+                            rt.input_state.on_key_event(code, pressed);
+                        }
+                    }
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    let pressed = state == ElementState::Pressed;
+                    if pressed && !rt.audio_unlocked {
+                        rt.state.audio.unlock_and_pump();
+                        rt.audio_unlocked = true;
+                    }
+                    if pressed
+                        && !consumed
+                        && !rt.state.studio.visible
+                        && !rt.input_state.cursor_grabbed
+                    {
+                        rt.input_state.cursor_grabbed = true;
+                        Self::set_cursor_grabbed(&rt.window, true);
+                    }
+                    if !consumed || !pressed {
+                        rt.input_state.on_mouse_button(button, pressed);
+                    }
+                    if !consumed && pressed {
+                        match button {
+                            MouseButton::Left => {
+                                if rt.input_state.is_key_down("LSHIFT")
+                                    || rt.input_state.is_key_down("RSHIFT")
+                                {
+                                    rt.pending_edges.heavy_attack_pressed = true;
+                                } else {
+                                    rt.pending_edges.light_attack_pressed = true;
+                                }
+                            }
+                            MouseButton::Right => {
+                                rt.pending_edges.heavy_attack_pressed = true;
+                            }
+                            MouseButton::Middle => {
+                                rt.pending_edges.lock_on_pressed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    let now = Instant::now();
+                    let dt = now
+                        .duration_since(rt.last_frame)
+                        .as_secs_f32()
+                        .clamp(0.0, 0.1);
+                    rt.last_frame = now;
+                    let frame_ms = (dt * 1000.0).clamp(0.1, 100.0);
+                    rt.avg_frame_ms = rt.avg_frame_ms * 0.90 + frame_ms * 0.10;
+
+                    if rt.audio_unlocked {
+                        rt.state.audio.pump();
+                    }
+
+                    let mut frame_input = std::mem::take(&mut rt.pending_edges);
+                    let fwd = f32::from(
+                        rt.input_state.is_key_down("W") || rt.input_state.is_key_down("UP"),
+                    ) - f32::from(
+                        rt.input_state.is_key_down("S") || rt.input_state.is_key_down("DOWN"),
+                    );
+                    let right = f32::from(
+                        rt.input_state.is_key_down("D") || rt.input_state.is_key_down("RIGHT"),
+                    ) - f32::from(
+                        rt.input_state.is_key_down("A") || rt.input_state.is_key_down("LEFT"),
+                    );
+                    frame_input.move_x = right;
+                    frame_input.move_z = fwd;
+                    frame_input.sprint = rt.input_state.is_key_down("LSHIFT")
+                        || rt.input_state.is_key_down("RSHIFT");
+                    frame_input.block_held = rt.input_state.is_key_down("V")
+                        || rt.input_state.is_key_down("LCTRL")
+                        || rt.input_state.is_key_down("RCTRL");
+                    frame_input.lmb_held = rt.input_state.is_key_down("MouseLeft");
+                    let [mdx, mdy] = rt.input_state.take_mouse_delta();
+                    frame_input.mouse_dx = mdx;
+                    frame_input.mouse_dy = mdy;
+
+                    rt.state.update_frame(dt, &frame_input, rt.avg_frame_ms);
+
+                    if rt.state.terrain_dirty {
+                        if let Ok(mesh) = rebuild_terrain_mesh(&rt.state.terrain) {
+                            let _ = rt.renderer.replace_mesh(rt.assets.terrain_mesh, &mesh);
+                        }
+                        rt.state.terrain_dirty = false;
+                    }
+
+                    let (w, h) = rt.renderer.size();
+                    let scale = rt.window.scale_factor() as f32;
+                    let built =
+                        build_scene_frame(&rt.state, &rt.assets, w as f32 / h.max(1) as f32);
+                    rt.state.studio.draw_count = built.draw_items.len();
+
+                    let scene_input = SceneFrameInput {
+                        camera: built.camera,
+                        lighting: built.lighting,
+                        draw_items: &built.draw_items,
+                        point_lights: &built.point_lights,
+                        particles: &built.particles,
+                        foliage_mesh: Some(rt.assets.grass_mesh),
+                        debug_lines: built.debug_lines.as_ref(),
+                    };
+
+                    let overlay = &mut rt.overlay;
+                    let window = &rt.window;
+                    let state = &mut rt.state;
+                    let hud = &built.hud;
+                    let mut actions = pp_editor::StudioPanelActions::default();
+                    if let Err(err) = rt.renderer.render_frame_to_surface(
+                        &scene_input,
+                        |device, queue, encoder, view| {
+                            actions = overlay.render(
+                                device,
+                                queue,
+                                encoder,
+                                view,
+                                window,
+                                (w, h, scale),
+                                hud,
+                                &mut state.studio,
+                                &state.profiler,
+                                &state.graph_inspector,
+                                &state.hot_reload,
+                            );
+                        },
+                    ) {
+                        set_status(&format!("Render error: {err}"), true);
+                    }
+                    rt.state.apply_studio_actions(&actions);
+                    rt.window.request_redraw();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn set_status(message: &str, is_error: bool) {
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let Some(doc) = win.document() else {
+            return;
+        };
+        if let Some(el) = doc.get_element_by_id("status") {
+            el.set_text_content(Some(message));
+            let _ = el.set_attribute("data-state", if is_error { "error" } else { "info" });
+        }
+        if is_error {
+            if let Some(overlay) = doc.get_element_by_id("loading-overlay") {
+                let _ = overlay.set_attribute("class", "overlay visible");
+            }
+            if let Some(banner) = doc.get_element_by_id("error-banner") {
+                let _ = banner.set_attribute("class", "error-banner visible");
+            }
+            if let Some(spinner) = doc.get_element_by_id("spinner") {
+                let _ = spinner.set_attribute("class", "spinner hidden");
+            }
+        }
+    }
+
+    fn hide_loading_overlay() {
+        let Some(win) = web_sys::window() else {
+            return;
+        };
+        let Some(doc) = win.document() else {
+            return;
+        };
+        if let Some(overlay) = doc.get_element_by_id("loading-overlay") {
+            let _ = overlay.set_attribute("class", "overlay hidden");
+        }
+    }
+
+    /// WASM entry point attaching *PlayPilot: Ashen Gate* to `#playpilot-canvas`.
+    #[wasm_bindgen(start)]
+    pub fn start_web_demo() {
+        console_error_panic_hook::set_once();
+        let event_loop = match EventLoop::<WebEvent>::with_user_event().build() {
+            Ok(el) => el,
+            Err(err) => {
+                set_status(
+                    &format!("Failed to initialize browser event loop: {err}"),
+                    true,
+                );
+                return;
+            }
+        };
+        let proxy = event_loop.create_proxy();
+        let app = WebAshenApp::new(proxy);
+        event_loop.spawn_app(app);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-demo"))]
+pub use web_runner::start_web_demo;

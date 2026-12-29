@@ -1,9 +1,9 @@
 ---
 id: plan:playpilot/20261229220000
-title: PlayPilot AAA Engine Roadmap (M0-M9)
+title: PlayPilot AAA Engine Roadmap (M0-M10)
 status: active
 created: 2026-12-29T12:55:00Z
-updated: 2026-12-29T15:30:00Z
+updated: 2026-12-29T16:00:00Z
 tags: [roadmap, aaa, milestones, governance, ci, architecture]
 verify: manual
 rel:
@@ -14,7 +14,7 @@ rel:
     - adr:playpilot/20261229213500
 ---
 
-# PlayPilot AAA Engine Roadmap (M0-M9)
+# PlayPilot AAA Engine Roadmap (M0-M10)
 
 Active execution plan for taking **PlayPilot** from its `0.1.0` scaffold (`pp-base`) to a clean-room, native AAA-oriented, open-source (`MIT OR Apache-2.0`) 3D engine release candidate.
 
@@ -30,16 +30,20 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
 6. **Headless CI Verification:** Core simulation, ECS, assets, scripting, physics, navigation, and animation crates build and execute `cargo test` in headless CI without requiring a window, GPU adapter, or audio device.
 7. **Supply-Chain and Governance Hygiene:** `specfold check` (0 errors), `specfold guard` (0 errors, 0 warnings), `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo deny check` (when dependencies are added and tool is installed) all exit 0. Tracked files and commits stay 100% English-only with LF endings.
 
-## Current Status (M0-M8 Merged, M9 Verified Pending PR #11 Merge)
+## Current Status (M0-M9 Merged, M10 Verified Pending PR #12 Merge)
 
 - **Workspace:** 17 members implemented (`14` engine crates + `tools/pp-cook` + `samples/pbr-showcase` + `samples/souls-sandbox`), all enforcing `#![forbid(unsafe_code)]`.
-- **Verified M9 receipt (Windows MSVC `rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `wgpu 30.0.1`, branch `agy/feat/m9-ashen-gate-polish-and-evidence`, see [`.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md`](../evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md)):**
-  - `cargo test --workspace`: `201 passed, 0 failed, 0 ignored` (54 suites); with opt-in hardware features (`pp-rhi --features wgpu-backend` +1, `pp-render --features gpu-renderer` +1, `pp-io --features windowed` +5) -> **`208` unique tests passing**.
-  - `pbr-showcase --headless-smoke`: exit 0 (`frames=3 passes=9 barriers=15 aliased_bytes=133511184 saved_bytes=13478400 leaks=0`).
-  - `souls-sandbox --headless-sim-smoke`: exit 0 (`ticks=600 digest=0x8d7bc50f71b5858c pak_entries=5 pak_crc=0x40ce0a8b parries=1 stance_breaks=2 guard_counters=1 ripostes=1 roll_evades=1 swept_hits=2 hot_reload=true phase2=true grace_rest=1 perm_flag=true save_ok=true bloodstain_frames=75 render_frames=3 leaks=0`).
+- **Verified M10 receipt (Windows MSVC `rustc 1.99.0`, `wasm32-unknown-unknown` SIMD128, Chromium WebView WebGPU, branch `agy/feat/m10-webgpu-wasm-target`, see [`.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md`](../evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md)):**
+  - `cargo test --workspace` + `pp-script --no-default-features`: `205 passed, 0 failed, 0 ignored` (59 suites); with opt-in native hardware features (`pp-rhi --features wgpu-backend` +1, `pp-render --features gpu-renderer` +1, `pp-io --features windowed` +5) -> **`212` unique tests passing**.
+  - Optimized `[profile.wasm-release]` SIMD128 bundle (`wasm-bindgen 0.2.130`, zero `.wasm` committed to git): `souls_sandbox_bg.wasm` `6,041,384 bytes` (`5.76 MiB`) raw / `1,847,910 bytes` (`1.76 MiB`) gzip-9; `souls_sandbox.js` `103,799 bytes`.
+  - Live Chromium WebView at `http://127.0.0.1:8088/`: `1280x800` live 3D *PlayPilot: Ashen Gate*, `0` console errors, `0` failed network requests (`GET /`, `/pkg/souls_sandbox.js`, `/pkg/souls_sandbox_bg.wasm` all HTTP `200`).
+  - `cargo clippy -p souls-sandbox --target wasm32-unknown-unknown --lib --no-default-features --features web-demo -- -D warnings` and `cargo clippy --workspace --all-targets -- -D warnings`: both exit `0`.
+  - `pbr-showcase --headless-smoke`: exit `0` (`leaks=0`); `souls-sandbox --headless-sim-smoke`: exit `0` (`digest=0x8d7bc50f71b5858c`, `leaks=0`).
+  - Recursive SPDX license audit (`--all-features` vs `deny.toml`): `392` packages (`17` ws + `375` ext), `0` disallowed, `0` missing, `0` non-`crates.io`, `0` external wildcards (only new dep: `console_error_panic_hook 0.1.7`).
+- **Verified M9 receipt (Windows MSVC `rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `wgpu 30.0.1`, PR #11 `44c1e1c`, see [`.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md`](../evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md)):**
   - Offscreen `1280x720` `--release` 60-frame benchmark (`--bench-frames 60 --shot boss`, 3 warmup + 60 timed frames w/ `egui` HUD, `13,829` grass blades): `min_ms=4.94 avg_ms=6.18 p95_ms=7.90 max_ms=10.43 equiv_fps=161.8`.
   - Earlier M6 headless receipt preserved at [`.spec/evidence/20261229231000-m6-engine-verification/index.evidence.md`](../evidence/20261229231000-m6-engine-verification/index.evidence.md).
-- **Pending release items:** Human owner interactive live-window playtest (OS audio/mouse/window), Linux/macOS CI matrix execution, `cargo-deny` advisory DB check, native C/C++ plug-in DLL swap proof, and Level A2 release actions (`v0.1.0` tag, `crates.io` publish, and `public` visibility flip).
+- **Pending release items:** Cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest (audio unlock, pointer lock, combat feel, swapchain pacing), Binaryen `>= 119` `wasm-opt` pass, Linux/macOS CI matrix execution, `cargo-deny` advisory DB check, native C/C++ plug-in DLL swap proof, and Level A2 release actions (`v0.1.0` tag, `crates.io` publish, and `public` visibility flip).
 - **CI runner status:** Hosted GitHub Actions jobs remain blocked by the organization Actions budget (public `ubuntu-latest` workflow `ci / run`). Local pre-push gates remain mandatory until hosted or self-hosted runners are enabled by the owner.
 
 ## Milestones
@@ -185,9 +189,9 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
   - Live world features Site of Grace, gothic ruins, `13,829` wind/interactor grass blades, Golden World Tree, patrolling sentinels, Fog Gate, multi-phase delayed-attack boss driven by hot-reloadable Luau (`F2`), bloodstain replay, and dark-fantasy HUD + `F1` Studio Overlay.
   - Offscreen RTX 2070 SUPER screenshots (`overview`, `boss`, `phase2`) rendered at `1280x720` via Vulkan (`wgpu 30.0.1`).
 
-### M9 — Art-Direction Polish, GPU Benchmark Receipt & Docs Closeout [DONE — pending final PR #11 merge]
+### M9 — Art-Direction Polish, GPU Benchmark Receipt & Docs Closeout [DONE]
 
-- **Evidence:** Branch `agy/feat/m9-ashen-gate-polish-and-evidence`; full receipt recorded in [`.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md`](../evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md).
+- **Evidence:** PR #11 (`44c1e1c`); full receipt recorded in [`.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md`](../evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md).
 - **Verified metrics (Windows MSVC `rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan`):**
   - Default `cargo test --workspace`: `201 passed, 0 failed, 0 ignored` (54 suites); opt-in hardware tests (`wgpu-backend` +1, `gpu-renderer` +1, `windowed` +5) -> **`208` unique tests passing**.
   - `cargo doc --workspace --no-deps`, `cargo clippy --workspace --all-targets -- -D warnings`, and `--all-features -- -D warnings`: all exit `0`.
@@ -196,9 +200,22 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
   - Recursive SPDX license audit (`cargo metadata --format-version 1 --locked --all-features` vs `deny.toml`): `391` packages (`17` ws + `374` ext), `0` disallowed, `0` missing, `0` non-`crates.io`, `0` external wildcards (`cargo-deny` advisory DB check pending local install/CI).
 - **Pending items:** Human owner interactive live-window playtest confirmation, Linux/macOS CI matrix, native C/C++ plug-in DLL swap proof, and Level A2 release actions (`v0.1.0` tag, `crates.io` publish, `Public` visibility flip).
 
+### M10 — Optimized WebGPU + WASM Target (`wasm32-unknown-unknown`) & Browser Demo [DONE — pending final PR #12 merge]
+
+- **Evidence:** Full receipt recorded in [`.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md`](../evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md) (branch `agy/feat/m10-webgpu-wasm-target`, pending PR #12 merge).
+- **Scope:** `[profile.wasm-release]` + SIMD128, `pp-jobs` inline WASM fallback, `pp-assets` in-memory WASM guard, `pp-script` pure-Rust `wasm_vm` fallback (`--no-default-features`), `pp-audio` `web-audio` Web Audio API scheduler, `pp-rhi`/`pp-render` `webgpu` + async `<canvas>` startup, `pp-editor` `egui-overlay-web` (`web-time`), `samples/souls-sandbox` `web-demo` (`cdylib`, `localStorage` saves, 6,500-blade web preset, `web/index.html`, `web/build-wasm.ps1`).
+- **Verified metrics (Windows MSVC `rustc 1.99.0`, `wasm32-unknown-unknown` SIMD128, `wasm-bindgen 0.2.130`, Chromium WebView WebGPU):**
+  - Bundle sizes (zero `.wasm` committed to git): `souls_sandbox_bg.wasm` `6,041,384 bytes` (`5.76 MiB`) raw / `1,847,910 bytes` (`1.76 MiB`) gzip-9; `souls_sandbox.js` `103,799 bytes`. Binaryen `wasm-opt 117` crashed on Rust 1.99 SIMD128 (`Precompute.cpp:838`), so `build-wasm.ps1` gracefully retains fat-LTO LLVM `wasm-release` output and suggests Binaryen `>= 119`.
+  - Live browser check (`http://127.0.0.1:8088/`, then stopped): live 3D *PlayPilot: Ashen Gate* on `#playpilot-canvas` (`1280x800`), `#error-banner` hidden, `#status` cleared after init, `0` console errors, `0` failed network requests (`GET /`, `/pkg/souls_sandbox.js`, `/pkg/souls_sandbox_bg.wasm` all HTTP `200`), zero COOP/COEP headers required.
+  - `cargo clippy -p souls-sandbox --target wasm32-unknown-unknown --lib --no-default-features --features web-demo -- -D warnings` and `cargo clippy --workspace --all-targets -- -D warnings`: exit `0`.
+  - `cargo test --workspace` + `pp-script --no-default-features`: `205 passed, 0 failed, 0 ignored` (59 suites; **`212`** unique tests with opt-in native hardware suites).
+  - `pbr-showcase --headless-smoke`: exit `0` (`leaks=0`); `souls-sandbox --headless-sim-smoke`: exit `0` (`digest=0x8d7bc50f71b5858c`, `leaks=0`).
+  - Recursive SPDX license audit (`--all-features` vs `deny.toml`): `392` packages (`17` ws + `375` ext), `0` disallowed, `0` missing, `0` non-`crates.io`, `0` external wildcards (only new dep: `console_error_panic_hook 0.1.7`).
+- **Pending items:** Cross-browser Safari/Firefox WebGPU QA, human interactive audio/pointer-lock playtest, Binaryen `>= 119` `wasm-opt` pass, Linux/macOS CI matrix, `cargo-deny` advisory DB check, native C/C++ plug-in DLL swap proof, and Level A2 actions (`v0.1.0` tag, `crates.io` publish, `Public` flip).
+
 ## Milestone Dependency Flow
 
-- `M0` (Governance Lock) -> `M1` (Rings 0-1 Spine) -> `M2` (Ring 2 Seams) -> `M3` (Ring 3 Render & World) -> `M4` (Cooker & Editor) -> `M5` (Validation Sandboxes) -> `M6` (Hardening & A2 Release Gate) -> `M7` (Live GPU/Audio/Pose) -> `M8` (Playable Ashen Gate Demo) -> `M9` (Polish, Bench & Closeout).
+- `M0` (Governance Lock) -> `M1` (Rings 0-1 Spine) -> `M2` (Ring 2 Seams) -> `M3` (Ring 3 Render & World) -> `M4` (Cooker & Editor) -> `M5` (Validation Sandboxes) -> `M6` (Hardening & A2 Release Gate) -> `M7` (Live GPU/Audio/Pose) -> `M8` (Playable Ashen Gate Demo) -> `M9` (Polish, Bench & Closeout) -> `M10` (WebGPU + WASM Target).
 - Tier B parallel lanes may overlap strictly across disjoint Ownership Lanes inside a milestone (for example `L-render`, `L-sim`, and `L-script` during `M2`) while keeping open PRs <= 3 and serializing Hot Files through the Integrator.
 
 ## Verification
