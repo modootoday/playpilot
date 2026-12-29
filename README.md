@@ -5,11 +5,11 @@ Clean-room, open-source-oriented native 3D game engine built in **Rust** with sw
 - **Homepage:** <https://playpilot.io>
 - **Repository:** <https://github.com/modootoday/playpilot>
 - **License:** Dual-licensed under [`MIT`](LICENSE-MIT) or [`Apache-2.0`](LICENSE-APACHE) (see [`LICENSE`](LICENSE))
-- **Status:** Pre-1.0 (`0.1.0`) — all 14 engine crates, `tools/pp-cook`, both validation sandboxes, the live `wgpu` renderer, and the playable **"PlayPilot: Ashen Gate"** 3D demo (native **and** WebGPU + WASM SIMD128 browser target) are implemented (`205` default + `wasm_vm` tests passing across `59` suites; **`212`** unique tests with opt-in native hardware features). See [M10 WebGPU/WASM evidence](.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md), [M9 GPU demo & benchmark evidence](.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md), and [M6 headless evidence](.spec/evidence/20261229231000-m6-engine-verification/index.evidence.md). Cross-browser Safari/Firefox WebGPU QA, human owner interactive audio/pointer-lock playtest, Binaryen `>= 119` `wasm-opt` pass, Linux/macOS CI matrix, `cargo-deny` advisory DB check, native C/C++ DLL swap proof, `v0.1.0` tag, and `public` visibility flip remain pending (`A2`).
+- **Status:** Pre-1.0 (`0.1.0`) — all 14 engine crates, `tools/pp-cook` (including glTF 2.0 `.glb`/`.gltf` & `.png` -> `.pppak`), both validation sandboxes, the live `wgpu` PBR renderer (6-layer `512x512` atlas, 14-bone GPU skinning, half-res SSAO, twilight volumetric clouds, crepuscular god-rays, HDR weapon slash ribbons), and the playable **"PlayPilot: Ashen Gate"** 3-zone 3D demo (native **and** WebGPU + WASM SIMD128 browser target) are implemented with **0 Windows MSVC warnings**. See [M14 Phase 3 evidence](.spec/evidence/20261230020000-m14-phase3-aaa-verification/index.evidence.md), [M10 WebGPU/WASM evidence](.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md), [M9 GPU demo evidence](.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md), and [M6 headless evidence](.spec/evidence/20261229231000-m6-engine-verification/index.evidence.md). Cross-browser Safari/Firefox WebGPU QA, human owner interactive audio/pointer-lock playtest, Binaryen `>= 119` `wasm-opt` pass, Linux/macOS CI matrix, `cargo-deny` advisory DB check, native C/C++ DLL dynamic loading proof, `v0.1.0` tag, and `public` visibility flip remain pending (`A2`).
 
 ## Architecture Overview
 
-1. **Zero-Copy Data & Packaging:** GUID-indexed `.pppak` (`PPAK` v1) asset packs cooked offline by `tools/pp-cook` with `.ppfh` (`PPHF` v1) heightfield chunks.
+1. **Zero-Copy Data & Packaging:** GUID-indexed `.pppak` (`PPAK` v1) asset packs cooked offline by `tools/pp-cook` with `.ppfh` (`PPHF` v1) heightfields, `.ppmesh` (`PPMH` v1) meshes, `.pptex` (`PPTX` v1) mipmapped textures, and glTF 2.0 (`.glb`/`.gltf` + `.png`) import.
 2. **Swappable Low-Level Seams:**
    - Graphics (`pp-rhi`): `NullRhiBackend` default for headless tests; optional `wgpu-backend` (`wgpu 30.0.1`), C-ABI vtable ready for native Vulkan 1.3 / DX12 Ultimate.
    - Physics (`pp-physics`): Deterministic `BuiltinPhysicsWorld` default; optional `rapier-backend` (`Rapier3D 0.22.0`), C-ABI vtable ready for `Jolt Physics`.
@@ -59,6 +59,7 @@ Capture offscreen showcase PNGs or run the 60-frame GPU benchmark:
 cargo run -p souls-sandbox --features native-demo --release -- --render-screenshot overview.png --shot overview
 cargo run -p souls-sandbox --features native-demo --release -- --render-screenshot boss.png --shot boss
 cargo run -p souls-sandbox --features native-demo --release -- --render-screenshot phase2.png --shot phase2
+cargo run -p souls-sandbox --features native-demo --release -- --render-screenshot editor.png --shot editor
 cargo run -p souls-sandbox --features native-demo --release -- --bench-frames 60 --shot boss
 ```
 
@@ -69,17 +70,20 @@ cargo run -p souls-sandbox --features native-demo --release -- --bench-frames 60
 | `WASD` | Move |
 | `Shift` | Sprint |
 | `Space` | Dodge roll |
-| `LMB` | Light attack |
+| `1` / `2` / `3` | Swap weapon (`Longsword & Shield` / `Colossal Ash Greatsword` / `Twin Curved Daggers`) |
+| `LMB` | Light attack / Critical Riposte (on stance-broken foe) |
 | `RMB` / `Shift+LMB` | Heavy attack |
+| `F` | Weapon FP Skill |
 | `V` / `Ctrl` | Guard / Block |
 | `C` | Parry |
-| `R` | Heal (flask) |
+| `R` | Heal (flask — `3` base, `5` after Golden Seed chest) |
 | `Q` / `MMB` | Target lock-on |
-| `E` | Interact (Grace / Fog Gate) |
-| `F1` | Toggle Studio Overlay |
+| `E` | Interact (Site of Grace / Chest / Fog Gate) |
+| `F1` | Toggle PlayPilot Studio (3D picking, transform inspector, Undo/Redo, JSON blueprint, SSAO/God-Rays) |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo Studio scene edits |
 | `F2` | Hot-reload Luau boss AI script |
 | `F3` | Cycle atmosphere mood |
-| `F5` | Toggle debug visualization |
+| `F5` | Toggle NavMesh / hitbox debug visualization |
 | `F6` / `F9` | Save / Load |
 | `H` | Toggle controls hint |
 | `Tab` / `Esc` | Toggle cursor grab / Close overlay or exit |
@@ -89,13 +93,13 @@ cargo run -p souls-sandbox --features native-demo --release -- --bench-frames 60
 Build the optimized SIMD128 `wasm32-unknown-unknown` bundle (`[profile.wasm-release]`, `wasm-bindgen 0.2.130`) and serve it locally — **zero COOP/COEP headers required**:
 
 ```powershell
-.\samples\souls-sandbox\web\build-wasm.ps1
+.\samples\souls-sandbox\web\build-wasm.ps1 -SkipOptimize
 python -m http.server 8088 --bind 127.0.0.1 --directory samples\souls-sandbox\web
 ```
 
 Open `http://127.0.0.1:8088/` in a WebGPU-capable browser (Chrome/Edge 113+, Safari 26+, or Firefox Nightly with `dom.webgpu.enabled = true`).
 
-- **Bundle size (zero `.wasm` committed to git):** `souls_sandbox_bg.wasm` is `6,041,384 bytes` (`5.76 MiB`) raw / **`1,847,910 bytes` (`1.76 MiB`) gzip-9**; `souls_sandbox.js` is `103,799 bytes`.
+- **Bundle size (zero `.wasm` committed to git):** `souls_sandbox_bg.wasm` is `6,339,087 bytes` (`6.05 MiB`) raw / **`1,940,206 bytes` (`1.85 MiB`) gzip-9**; `souls_sandbox.js` is `106,286 bytes` (`17,332 bytes` gzip-9).
 - **Single-threaded web runtime:** `pp-jobs` runs inline and `pp-audio` schedules lookahead stereo PCM via Web Audio `AudioBufferSourceNode`, so neither `SharedArrayBuffer` nor `AudioWorklet` (nor COOP/COEP isolation headers) is required.
 - **Post-link optimization note:** Binaryen `wasm-opt 117` crashes on Rust 1.99 SIMD128 (`Precompute.cpp:838`); `build-wasm.ps1` gracefully retains the fat-LTO LLVM `wasm-release` output and recommends Binaryen `>= 119` for the post-link pass.
 
@@ -114,11 +118,12 @@ cargo run -p souls-sandbox -- --headless-sim-smoke
 
 ## Current Scope & Verification Notes
 
-- **Verified (Windows MSVC `rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` + Chromium WebView WebGPU):**
-  - `cargo test --workspace` + `pp-script --no-default-features`: `205 passed, 0 failed, 0 ignored` (`59` suites), or **`212`** unique tests with opt-in native hardware features (`pp-rhi --features wgpu-backend` +1, `pp-render --features gpu-renderer` +1, `pp-io --features windowed` +5).
-  - WebGPU + WASM SIMD128 browser demo (`1.76 MiB` gzip-9, zero COOP/COEP headers): live 3D *PlayPilot: Ashen Gate* verified in Chromium WebView (`1280x800`, `0` console errors, `0` failed network requests). See [M10 WebGPU/WASM verification evidence](.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md).
-  - Offscreen `1280x720` `--release` 60-frame native benchmark (`--bench-frames 60 --shot boss`, 3 warmup + 60 timed frames w/ `egui` HUD, **`13,829`** grass blades): **`avg 6.18 ms/frame` (`161.8 equiv FPS`, `min 4.94 ms`, `p95 7.90 ms`, `max 10.43 ms`)**. See [M9 verification evidence](.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md).
-  - Deterministic headless simulation digests, `.pppak`/`.ppfh` round-trips, and recursive SPDX audit (`392` packages with `--all-features`, `0` disallowed).
+- **Observed (Windows MSVC `rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` + Chromium WebView WebGPU):**
+  - `cargo build --workspace`: **0 warnings** (zero MSVC PDB collision warnings after renaming lib `souls_sandbox_core`).
+  - `cargo test --workspace` + `pp-script --no-default-features`: **`228 passed, 0 failed, 0 ignored`** (`224` default + `4` `wasm_vm`), or **`237` unique tests passing** with opt-in hardware/window suites (`wgpu-backend` +1, `gpu-renderer` +3, `windowed` +5).
+  - WebGPU + WASM SIMD128 browser demo (`1.85 MiB` gzip-9, zero COOP/COEP headers): live 3D *PlayPilot: Ashen Gate* and docked `F1` Studio overlay running in Chromium WebView (`1280x800`, `0` console errors, `0` failed network requests) after WGSL `textureSampleGrad` uniformity fix. See [M14 Phase 3 evidence](.spec/evidence/20261230020000-m14-phase3-aaa-verification/index.evidence.md).
+  - Offscreen `1280x720` `--release` 60-frame native benchmark (`--bench-frames 60 --shot boss`, 3 warmup + 60 timed frames w/ `egui` HUD, **`13,829`** grass blades, 10-pass graph incl. SSAO/clouds/god-rays/skinning): **`avg 5.53 ms/frame` (`180.9 equiv FPS`, `min 4.96 ms`, `p95 6.31 ms`, `max 6.53 ms`)**.
+  - Deterministic headless simulation digests, `.pppak`/`.ppfh`/`.ppmesh`/`.pptex` + glTF 2.0 round-trips, pure-safe C-ABI plug-in conformance tests (`pp-physics`, `pp-nav`, `pp-rhi`), and recursive SPDX audit (`398` packages with `--all-features`, `0` disallowed).
 - **Pending / owner `A2` sign-off:** Cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, swapchain pacing), Binaryen `>= 119` `wasm-opt` pass, Linux/macOS hosted CI matrix, `cargo-deny` advisory database check, native C/C++ plug-in DLL swap proof, `v0.1.0` tag, `crates.io` publish, and repository visibility flip (`private` -> `public`).
 
 ## Documentation & Community
