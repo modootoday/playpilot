@@ -242,10 +242,11 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
 
 ## Phase 4 Milestones (M15-M16: CC0 `gitlink` Assets & GitHub Pages WebGPU Portal)
 
-### M15 — CC0 Ultra-High-Res PBR & Rigging `gitlink` Pipeline [IN PROGRESS]
+### M15 — CC0 Ultra-High-Res PBR & Rigging `gitlink` Pipeline [DONE]
 
-- **Scope:** `third_party/` pinned `CC0-1.0` Git submodules (`gitlink` mode `160000`), `third_party/cc0-manifest.toml`, `scripts/init-cc0-assets.{ps1,sh}`, `pp-assets` (`PPSK` v1 skeleton + `PPAN` v1 animation codecs + `evaluate_skin_matrices`), `tools/pp-cook` (`cook_gltf_file` sandboxed external URIs, embedded GLB images, skins, animations, `cc0_gitlink_tests.rs`), `samples/pbr-showcase` (`--render-cc0-test` RTX 2070 SUPER proof).
-- **Exit Gates:** Only mode `160000` gitlinks under `third_party/`; strict CC0 allowlist blocking non-CC0 assets; deterministic cook & finite bone evaluation across all 7 CC0 targets; visually inspected `FlightHelmet` (2K PBR) and animated rigged `blocky_03_knight.glb` renders.
+- **Evidence:** [`.spec/evidence/20261230030000-m15-cc0-gitlink-verification/index.evidence.md`](../evidence/20261230030000-m15-cc0-gitlink-verification/index.evidence.md).
+- **Scope:** `third_party/` pinned `CC0-1.0` Git submodules (`gitlink` mode `160000`), `third_party/cc0-manifest.toml`, `scripts/init-cc0-assets.{ps1,sh}`, `pp-assets` (`PPSK` v1 skeleton + `PPAN` v1 animation codecs + `evaluate_skin_matrices`), `tools/pp-cook` (`cook_gltf_file` sandboxed external URIs, embedded GLB images, skins, animations, `cc0_gitlink_tests.rs`), `pp-render` (arbitrary-bone `upload_skinned_mesh_with_bones`), `samples/pbr-showcase` (`--render-cc0-test` RTX 2070 SUPER proof).
+- **Exit Gates:** Only mode `160000` gitlinks under `third_party/`; strict CC0 allowlist blocking non-CC0 assets; deterministic cook & finite bone evaluation across all 7 CC0 targets (`21.25s`); visually inspected `FlightHelmet` (`94,722` tris, `8.53 ms`) and 22-joint animated `blocky_03_knight.glb` (`3.19 ms`) renders.
 
 ### M16 — GitHub Pages (`jekyll-theme-modootoday`) Live WebGPU Demo & Editor [PLANNED]
 
