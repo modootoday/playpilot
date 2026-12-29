@@ -1,0 +1,30 @@
+//! Swappable low-level GPU Render Hardware Interface (RHI) and C-ABI
+//! descriptors for the PlayPilot engine.
+//!
+//! Higher-level crates program exclusively against [`RhiDevice`],
+//! [`RhiCommand`], opaque generational handles, and `#[repr(C)]` descriptors
+//! without depending on concrete GPU backend types.
+
+#![forbid(unsafe_code)]
+
+pub mod abi;
+pub mod device;
+pub mod handles;
+pub mod null_backend;
+
+pub use abi::{
+    RHI_C_ABI_VERSION, RhiBackendKind, RhiBufferDesc, RhiBufferUsage, RhiCAbiVTable,
+    RhiCapabilities, RhiCullMode, RhiDeviceLimits, RhiLoadOp, RhiPipelineDesc,
+    RhiPrimitiveTopology, RhiRawHandle, RhiResourceCounts, RhiShaderDesc, RhiShaderFormat,
+    RhiShaderStage, RhiStatus, RhiStoreOp, RhiTextureDesc, RhiTextureFormat, RhiTextureUsage,
+};
+pub use device::{
+    RhiBarrierKind, RhiClearColor, RhiColorAttachment, RhiCommand, RhiDepthAttachment, RhiDevice,
+    RhiIndexFormat, RhiRenderPassDesc,
+};
+pub use handles::{
+    BindGroupHandle, BindGroupMarker, BufferHandle, BufferMarker, PipelineHandle, PipelineMarker,
+    ShaderHandle, ShaderMarker, TextureHandle, TextureMarker, from_raw_handle, invalid_raw_handle,
+    to_raw_handle,
+};
+pub use null_backend::NullRhiBackend;

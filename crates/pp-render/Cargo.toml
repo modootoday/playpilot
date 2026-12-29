@@ -1,0 +1,17 @@
+[package]
+name = "pp-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Automatic render graph DAG, atmosphere, CSM, GPU particles, color grading, and shader hot reload for PlayPilot"
+
+[dependencies]
+pp-base = { path = "../pp-base" }
+pp-assets = { path = "../pp-assets" }
+pp-rhi = { path = "../pp-rhi" }
+
+[lints]
+workspace = true
