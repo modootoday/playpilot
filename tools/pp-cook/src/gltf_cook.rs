@@ -2,16 +2,45 @@
 //! cooking into canonical `PPMH` (`MeshAssetChunk`) and `PPTX`
 //! (`TextureAssetChunk`) representations.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
 use std::io::Cursor;
+use std::path::{Component, Path, PathBuf};
 
 use pp_assets::{
-    MAX_MESH_INDICES, MAX_MESH_NAME_BYTES, MAX_MESH_VERTICES, MAX_TEX_DIMENSION, MeshAssetChunk,
-    MeshVertex, TextureAssetChunk, TexturePixelFormat, generate_rgba8_mipmaps,
+    AnimationClipChunk, JointAnimChannel, MAX_ANIM_CHANNELS, MAX_MESH_INDICES, MAX_MESH_NAME_BYTES,
+    MAX_MESH_VERTICES, MAX_SKELETON_JOINTS, MAX_TEX_DIMENSION, MeshAssetChunk, MeshVertex,
+    SkeletonAssetChunk, SkeletonJoint, TextureAssetChunk, TexturePixelFormat,
+    generate_rgba8_mipmaps,
 };
 use pp_base::{EngineError, EngineResult};
 
 const MAX_EMBEDDED_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PNG_DECODE_BYTES: usize = (MAX_TEX_DIMENSION as usize) * (MAX_TEX_DIMENSION as usize) * 8;
+
+/// Named cooked texture extracted from a glTF 2.0 material/image entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CookedTextureAsset {
+    /// Logical texture name derived from glTF image name or URI stem.
+    pub name: String,
+    /// Image index inside the source glTF document.
+    pub image_index: usize,
+    /// Decoded RGBA8 mipmapped texture chunk.
+    pub chunk: TextureAssetChunk,
+}
+
+/// Complete scene cooked from a `.glb` or `.gltf` file with optional sibling `.bin`/`.png` assets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CookedGltfScene {
+    /// Cooked static and skinned triangle mesh primitives (`PPMH` v1).
+    pub meshes: Vec<MeshAssetChunk>,
+    /// Cooked mipmapped PBR PNG textures (`PPTX` v1).
+    pub textures: Vec<CookedTextureAsset>,
+    /// Cooked skeletal hierarchies (`PPSK` v1).
+    pub skeletons: Vec<SkeletonAssetChunk>,
+    /// Cooked TRS animation clips (`PPAN` v1).
+    pub animations: Vec<AnimationClipChunk>,
+}
 
 /// Decodes a `.glb` or self-contained `.gltf` buffer strictly in memory (zero
 /// filesystem traversal) and cooks all triangle mesh primitives into
@@ -23,6 +52,54 @@ pub fn cook_gltf_bytes(bytes: &[u8], logical_name: &str) -> EngineResult<Vec<Mes
     })?;
 
     let buffers = resolve_in_memory_buffers(&gltf, logical_name)?;
+    extract_meshes(&gltf, &buffers, logical_name)
+}
+
+/// Decodes a `.glb` or `.gltf` file on disk (allowing sandboxed relative sibling `.bin`
+/// and `.png` URIs strictly inside the file's parent directory) and extracts meshes,
+/// mipmapped PBR PNG textures, skeletons, and TRS animation clips.
+pub fn cook_gltf_file(path: &Path) -> EngineResult<CookedGltfScene> {
+    let raw_bytes = fs::read(path).map_err(|err| {
+        EngineError::Io(format!(
+            "failed to read glTF file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let logical_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("asset.gltf");
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let canon_base = fs::canonicalize(base_dir).map_err(|err| {
+        EngineError::Io(format!(
+            "failed to canonicalize glTF dir '{}': {err}",
+            base_dir.display()
+        ))
+    })?;
+
+    let gltf = gltf::Gltf::from_slice(&raw_bytes).map_err(|err| {
+        EngineError::InvalidArgument(format!("failed to parse glTF '{logical_name}': {err}"))
+    })?;
+
+    let buffers = resolve_sandboxed_buffers(&gltf, &canon_base, logical_name)?;
+    let meshes = extract_meshes(&gltf, &buffers, logical_name)?;
+    let textures = extract_png_textures(&gltf, &buffers, &canon_base, logical_name)?;
+    let (skeletons, node_to_joint) = extract_skeletons(&gltf, &buffers, logical_name)?;
+    let animations = extract_animations(&gltf, &buffers, &node_to_joint, logical_name)?;
+
+    Ok(CookedGltfScene {
+        meshes,
+        textures,
+        skeletons,
+        animations,
+    })
+}
+
+fn extract_meshes(
+    gltf: &gltf::Gltf,
+    buffers: &[Vec<u8>],
+    logical_name: &str,
+) -> EngineResult<Vec<MeshAssetChunk>> {
     let mesh_count = gltf.document.meshes().len();
     let base_stem = logical_stem(logical_name);
     let mut chunks = Vec::new();
@@ -717,4 +794,408 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
         end -= 1;
     }
     s[..end].to_owned()
+}
+
+fn resolve_sandboxed_child(
+    canon_base: &Path,
+    uri: &str,
+    logical_name: &str,
+) -> EngineResult<PathBuf> {
+    let decoded = percent_decode_utf8(uri).map_err(|msg| {
+        EngineError::InvalidArgument(format!("glTF '{logical_name}' invalid URI '{uri}': {msg}"))
+    })?;
+    if decoded.contains('\\') || decoded.contains(':') {
+        return Err(EngineError::InvalidArgument(format!(
+            "glTF '{logical_name}' rejects non-relative URI '{uri}'"
+        )));
+    }
+    let rel = Path::new(&decoded);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(EngineError::InvalidArgument(format!(
+            "glTF '{logical_name}' rejects escaping URI '{uri}'"
+        )));
+    }
+    let candidate = canon_base.join(rel);
+    let canon = fs::canonicalize(&candidate).map_err(|err| {
+        EngineError::Io(format!(
+            "glTF '{logical_name}' missing referenced file '{uri}': {err}"
+        ))
+    })?;
+    if !canon.starts_with(canon_base) {
+        return Err(EngineError::InvalidArgument(format!(
+            "glTF '{logical_name}' URI '{uri}' escapes source directory"
+        )));
+    }
+    Ok(canon)
+}
+
+fn percent_decode_utf8(input: &str) -> Result<String, String> {
+    let raw = input.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0_usize;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            if i + 2 >= raw.len() {
+                return Err("truncated percent escape".into());
+            }
+            let hi = hex_nibble(raw[i + 1])?;
+            let lo = hex_nibble(raw[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 after percent decode".into())
+}
+
+fn hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("invalid hex digit '{b}'")),
+    }
+}
+
+fn resolve_sandboxed_buffers(
+    gltf: &gltf::Gltf,
+    canon_base: &Path,
+    logical_name: &str,
+) -> EngineResult<Vec<Vec<u8>>> {
+    let mut resolved = Vec::with_capacity(gltf.document.buffers().len());
+    for buffer in gltf.document.buffers() {
+        let data = match buffer.source() {
+            gltf::buffer::Source::Bin => {
+                let blob = gltf.blob.as_ref().ok_or_else(|| {
+                    EngineError::InvalidArgument(format!(
+                        "glTF '{logical_name}' buffer {} missing BIN chunk",
+                        buffer.index()
+                    ))
+                })?;
+                if blob.len() > MAX_EMBEDDED_BUFFER_BYTES {
+                    return Err(EngineError::OutOfCapacity(format!(
+                        "glTF '{logical_name}' BIN chunk exceeds {MAX_EMBEDDED_BUFFER_BYTES} bytes"
+                    )));
+                }
+                blob.clone()
+            }
+            gltf::buffer::Source::Uri(uri) if uri.starts_with("data:") => {
+                decode_data_uri_base64(uri, logical_name, buffer.index())?
+            }
+            gltf::buffer::Source::Uri(uri) => {
+                let file_path = resolve_sandboxed_child(canon_base, uri, logical_name)?;
+                let meta = fs::metadata(&file_path)
+                    .map_err(|err| EngineError::Io(format!("failed to stat '{uri}': {err}")))?;
+                if meta.len() as usize > MAX_EMBEDDED_BUFFER_BYTES {
+                    return Err(EngineError::OutOfCapacity(format!(
+                        "glTF '{logical_name}' buffer '{uri}' exceeds {MAX_EMBEDDED_BUFFER_BYTES} bytes"
+                    )));
+                }
+                fs::read(&file_path).map_err(|err| {
+                    EngineError::Io(format!("failed to read glTF buffer '{uri}': {err}"))
+                })?
+            }
+        };
+        if data.len() < buffer.length() {
+            return Err(EngineError::InvalidArgument(format!(
+                "glTF '{logical_name}' buffer {} length {} < declared {}",
+                buffer.index(),
+                data.len(),
+                buffer.length()
+            )));
+        }
+        resolved.push(data);
+    }
+    Ok(resolved)
+}
+
+fn extract_png_textures(
+    gltf: &gltf::Gltf,
+    buffers: &[Vec<u8>],
+    canon_base: &Path,
+    logical_name: &str,
+) -> EngineResult<Vec<CookedTextureAsset>> {
+    let mut srgb_images = HashSet::new();
+    for mat in gltf.document.materials() {
+        if let Some(info) = mat.pbr_metallic_roughness().base_color_texture() {
+            srgb_images.insert(info.texture().source().index());
+        }
+        if let Some(info) = mat.emissive_texture() {
+            srgb_images.insert(info.texture().source().index());
+        }
+    }
+
+    let mut textures = Vec::new();
+    for image in gltf.document.images() {
+        let img_idx = image.index();
+        let (bytes, fallback_name) = match image.source() {
+            gltf::image::Source::View { view, mime_type } => {
+                if mime_type != "image/png" {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "glTF '{logical_name}' image {img_idx} uses unsupported MIME type '{mime_type}' (expected image/png)"
+                    )));
+                }
+                let buf = buffers.get(view.buffer().index()).ok_or_else(|| {
+                    EngineError::InvalidArgument(format!(
+                        "glTF '{logical_name}' image {img_idx} references missing buffer"
+                    ))
+                })?;
+                let start = view.offset();
+                let end = start.checked_add(view.length()).ok_or_else(|| {
+                    EngineError::InvalidArgument("image bufferView offset overflow".into())
+                })?;
+                let slice = buf.get(start..end).ok_or_else(|| {
+                    EngineError::InvalidArgument("image bufferView out of bounds".into())
+                })?;
+                (slice.to_vec(), format!("image_{img_idx}"))
+            }
+            gltf::image::Source::Uri { uri, .. } if uri.starts_with("data:") => {
+                let b = decode_data_uri_base64(uri, logical_name, img_idx)?;
+                (b, format!("image_{img_idx}"))
+            }
+            gltf::image::Source::Uri { uri, .. } => {
+                let file_path = resolve_sandboxed_child(canon_base, uri, logical_name)?;
+                let b = fs::read(&file_path).map_err(|err| {
+                    EngineError::Io(format!("failed to read glTF image '{uri}': {err}"))
+                })?;
+                (b, logical_stem(uri))
+            }
+        };
+
+        let srgb = srgb_images.contains(&img_idx);
+        let chunk = cook_png_bytes(&bytes, srgb)?;
+        let name = image
+            .name()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(fallback_name);
+        textures.push(CookedTextureAsset {
+            name: truncate_utf8(&name, MAX_MESH_NAME_BYTES),
+            image_index: img_idx,
+            chunk,
+        });
+    }
+    Ok(textures)
+}
+
+type NodeJointMap = HashMap<usize, (usize, u16)>;
+
+fn extract_skeletons(
+    gltf: &gltf::Gltf,
+    buffers: &[Vec<u8>],
+    logical_name: &str,
+) -> EngineResult<(Vec<SkeletonAssetChunk>, NodeJointMap)> {
+    let mut node_parent: HashMap<usize, usize> = HashMap::new();
+    for node in gltf.document.nodes() {
+        for child in node.children() {
+            node_parent.insert(child.index(), node.index());
+        }
+    }
+
+    let mut skeletons = Vec::new();
+    let mut node_to_joint: HashMap<usize, (usize, u16)> = HashMap::new();
+
+    for skin in gltf.document.skins() {
+        let skin_idx = skin.index();
+        let joint_nodes: Vec<gltf::Node<'_>> = skin.joints().collect();
+        if joint_nodes.len() > MAX_SKELETON_JOINTS {
+            return Err(EngineError::OutOfCapacity(format!(
+                "glTF '{logical_name}' skin {skin_idx} has {} joints (> {MAX_SKELETON_JOINTS})",
+                joint_nodes.len()
+            )));
+        }
+
+        let mut local_map: HashMap<usize, u16> = HashMap::with_capacity(joint_nodes.len());
+        for (ji, node) in joint_nodes.iter().enumerate() {
+            let ji_u16 = u16::try_from(ji)
+                .map_err(|_| EngineError::OutOfCapacity("joint index overflow u16".into()))?;
+            local_map.insert(node.index(), ji_u16);
+            node_to_joint
+                .entry(node.index())
+                .or_insert((skin_idx, ji_u16));
+        }
+
+        let reader = skin.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+        let ibms: Vec<[f32; 16]> = match reader.read_inverse_bind_matrices() {
+            Some(iter) => iter
+                .map(|m| {
+                    let mut cols = [0.0_f32; 16];
+                    for c in 0..4 {
+                        cols[c * 4..c * 4 + 4].copy_from_slice(&m[c]);
+                    }
+                    cols
+                })
+                .collect(),
+            None => vec![
+                [
+                    1.0, 0.0, 0.0, 0.0, // col 0
+                    0.0, 1.0, 0.0, 0.0, // col 1
+                    0.0, 0.0, 1.0, 0.0, // col 2
+                    0.0, 0.0, 0.0, 1.0, // col 3
+                ];
+                joint_nodes.len()
+            ],
+        };
+        if ibms.len() < joint_nodes.len() {
+            return Err(EngineError::InvalidArgument(format!(
+                "glTF '{logical_name}' skin {skin_idx} inverseBindMatrices ({}) < joints ({})",
+                ibms.len(),
+                joint_nodes.len()
+            )));
+        }
+
+        let mut joints = Vec::with_capacity(joint_nodes.len());
+        for (ji, node) in joint_nodes.iter().enumerate() {
+            let (t, r, s) = node.transform().decomposed();
+            let parent = node_parent
+                .get(&node.index())
+                .and_then(|pn| local_map.get(pn).copied());
+            let name = node
+                .name()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("joint_{ji}"));
+            joints.push(SkeletonJoint {
+                name: truncate_utf8(&name, MAX_MESH_NAME_BYTES),
+                parent,
+                local_translation: t,
+                local_rotation: r,
+                local_scale: s,
+                inverse_bind_matrix: ibms[ji],
+            });
+        }
+
+        let skin_name = skin
+            .name()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}_skin_{skin_idx}", logical_stem(logical_name)));
+        skeletons.push(SkeletonAssetChunk {
+            name: truncate_utf8(&skin_name, MAX_MESH_NAME_BYTES),
+            joints,
+        });
+    }
+
+    Ok((skeletons, node_to_joint))
+}
+
+fn extract_animations(
+    gltf: &gltf::Gltf,
+    buffers: &[Vec<u8>],
+    node_to_joint: &NodeJointMap,
+    logical_name: &str,
+) -> EngineResult<Vec<AnimationClipChunk>> {
+    let mut clips = Vec::new();
+    for anim in gltf.document.animations() {
+        let mut by_joint: BTreeMap<u16, JointAnimChannel> = BTreeMap::new();
+        let mut duration_sec = 0.0_f32;
+
+        for channel in anim.channels() {
+            let target_node = channel.target().node().index();
+            let Some(&(_skin_idx, joint_idx)) = node_to_joint.get(&target_node) else {
+                continue;
+            };
+            let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
+            let Some(inputs) = reader.read_inputs() else {
+                continue;
+            };
+            let times: Vec<f32> = inputs
+                .map(|t| if t.is_finite() && t >= 0.0 { t } else { 0.0 })
+                .collect();
+            if times.is_empty() {
+                continue;
+            }
+            if let Some(&last_t) = times.last() {
+                duration_sec = duration_sec.max(last_t);
+            }
+
+            let entry = by_joint
+                .entry(joint_idx)
+                .or_insert_with(|| JointAnimChannel {
+                    joint_index: joint_idx,
+                    translation_times: Vec::new(),
+                    translations: Vec::new(),
+                    rotation_times: Vec::new(),
+                    rotations: Vec::new(),
+                    scale_times: Vec::new(),
+                    scales: Vec::new(),
+                });
+
+            if let Some(outputs) = reader.read_outputs() {
+                match outputs {
+                    gltf::animation::util::ReadOutputs::Translations(iter) => {
+                        let vals: Vec<[f32; 3]> = iter.collect();
+                        if vals.len() == times.len()
+                            && vals.iter().all(|v| v.iter().all(|c| c.is_finite()))
+                        {
+                            entry.translation_times = normalize_monotonic(times);
+                            entry.translations = vals;
+                        }
+                    }
+                    gltf::animation::util::ReadOutputs::Rotations(iter) => {
+                        let vals: Vec<[f32; 4]> = iter.into_f32().collect();
+                        if vals.len() == times.len()
+                            && vals.iter().all(|v| v.iter().all(|c| c.is_finite()))
+                        {
+                            entry.rotation_times = normalize_monotonic(times);
+                            entry.rotations = vals;
+                        }
+                    }
+                    gltf::animation::util::ReadOutputs::Scales(iter) => {
+                        let vals: Vec<[f32; 3]> = iter.collect();
+                        if vals.len() == times.len()
+                            && vals.iter().all(|v| v.iter().all(|c| c.is_finite()))
+                        {
+                            entry.scale_times = normalize_monotonic(times);
+                            entry.scales = vals;
+                        }
+                    }
+                    gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => {}
+                }
+            }
+        }
+
+        if by_joint.is_empty() {
+            continue;
+        }
+        if by_joint.len() > MAX_ANIM_CHANNELS {
+            return Err(EngineError::OutOfCapacity(format!(
+                "glTF '{logical_name}' animation '{}' has {} channels (> {MAX_ANIM_CHANNELS})",
+                anim.name().unwrap_or("unnamed"),
+                by_joint.len()
+            )));
+        }
+        let name = anim
+            .name()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}_anim_{}", logical_stem(logical_name), anim.index()));
+        clips.push(AnimationClipChunk {
+            name: truncate_utf8(&name, MAX_MESH_NAME_BYTES),
+            duration_sec,
+            channels: by_joint.into_values().collect(),
+        });
+    }
+    Ok(clips)
+}
+
+fn normalize_monotonic(mut times: Vec<f32>) -> Vec<f32> {
+    let mut prev = 0.0_f32;
+    for t in &mut times {
+        if *t < prev {
+            *t = prev;
+        }
+        prev = *t;
+    }
+    times
 }

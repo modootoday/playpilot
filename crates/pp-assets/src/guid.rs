@@ -126,6 +126,8 @@ pub enum AssetKind {
     Audio = 6,
     Manifest = 7,
     Raw = 8,
+    Skeleton = 9,
+    Animation = 10,
 }
 
 impl AssetKind {
@@ -148,6 +150,8 @@ impl AssetKind {
             6 => Some(Self::Audio),
             7 => Some(Self::Manifest),
             8 => Some(Self::Raw),
+            9 => Some(Self::Skeleton),
+            10 => Some(Self::Animation),
             _ => None,
         }
     }
@@ -165,6 +169,8 @@ impl AssetKind {
             Self::Audio => "audio",
             Self::Manifest => "manifest",
             Self::Raw => "raw",
+            Self::Skeleton => "skeleton",
+            Self::Animation => "animation",
         }
     }
 }
@@ -380,13 +386,15 @@ mod tests {
             AssetKind::Audio,
             AssetKind::Manifest,
             AssetKind::Raw,
+            AssetKind::Skeleton,
+            AssetKind::Animation,
         ];
         for kind in all {
             assert_eq!(AssetKind::from_u8(kind.to_u8()), Some(kind));
             assert_eq!(AssetKind::try_from(kind.to_u8()), Ok(kind));
             assert_eq!(kind.to_string(), kind.as_str());
         }
-        assert_eq!(AssetKind::from_u8(9), None);
+        assert_eq!(AssetKind::from_u8(11), None);
         assert!(AssetKind::try_from(255).is_err());
     }
 

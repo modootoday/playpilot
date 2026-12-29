@@ -8,6 +8,7 @@ pub mod guid;
 pub mod heightfield;
 pub mod mesh_codec;
 pub mod pak;
+pub mod rig_codec;
 pub mod stream;
 pub mod tex_codec;
 
@@ -23,6 +24,13 @@ pub use mesh_codec::{
     encode_mesh,
 };
 pub use pak::{PAK_HEADER_SIZE, PAK_MAGIC, PAK_VERSION, PakEntry, PakReader, PakWriter};
+pub use rig_codec::{
+    ANIM_MAGIC, ANIM_VERSION, AnimationClipChunk, JointAnimChannel, MAX_ANIM_CHANNELS,
+    MAX_ANIM_KEYFRAMES, MAX_RIG_NAME_BYTES, MAX_SKELETON_JOINTS, NO_PARENT_JOINT,
+    RIG_CHECKSUM_SIZE, SKELETON_MAGIC, SKELETON_VERSION, SkeletonAssetChunk, SkeletonJoint,
+    decode_animation, decode_skeleton, encode_animation, encode_skeleton, evaluate_skin_matrices,
+    validate_animation, validate_skeleton,
+};
 pub use stream::{HotReloadEvent, NoopReloadSource, ReloadSource, StepReport, StreamingLoader};
 pub use tex_codec::{
     MAX_TEX_DIMENSION, TEX_CHECKSUM_SIZE, TEX_HEADER_SIZE, TEX_MAGIC, TEX_VERSION,
