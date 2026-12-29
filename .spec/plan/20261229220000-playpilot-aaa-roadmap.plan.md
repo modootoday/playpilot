@@ -240,9 +240,21 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
 - **Scope:** Rename lib `souls_sandbox_core` (zero MSVC PDB collision warnings), pure-safe `extern "C"` vtable plug-in conformance tests (`pp-physics`, `pp-nav`), visual/UI/WGSL polish (including `textureSampleGrad` Tint uniformity fix and bounded `egui::Panel::right` slider width), full M11-M13 sync to `wasm32-unknown-unknown` WebGPU + live Chromium check, evidence bundle & docs update.
 - **Exit Gates:** 0 Cargo/compiler warnings on Windows MSVC; RTX 2070 SUPER 60-frame avg `5.53 ms/frame` (`180.9 equiv FPS`); live Chromium WebGPU render (`0` console errors, `0` failed requests, `F1` Studio docked with zero overlap).
 
+## Phase 4 Milestones (M15-M16: CC0 `gitlink` Assets & GitHub Pages WebGPU Portal)
+
+### M15 — CC0 Ultra-High-Res PBR & Rigging `gitlink` Pipeline [IN PROGRESS]
+
+- **Scope:** `third_party/` pinned `CC0-1.0` Git submodules (`gitlink` mode `160000`), `third_party/cc0-manifest.toml`, `scripts/init-cc0-assets.{ps1,sh}`, `pp-assets` (`PPSK` v1 skeleton + `PPAN` v1 animation codecs + `evaluate_skin_matrices`), `tools/pp-cook` (`cook_gltf_file` sandboxed external URIs, embedded GLB images, skins, animations, `cc0_gitlink_tests.rs`), `samples/pbr-showcase` (`--render-cc0-test` RTX 2070 SUPER proof).
+- **Exit Gates:** Only mode `160000` gitlinks under `third_party/`; strict CC0 allowlist blocking non-CC0 assets; deterministic cook & finite bone evaluation across all 7 CC0 targets; visually inspected `FlightHelmet` (2K PBR) and animated rigged `blocky_03_knight.glb` renders.
+
+### M16 — GitHub Pages (`jekyll-theme-modootoday`) Live WebGPU Demo & Editor [PLANNED]
+
+- **Scope:** `?mode=editor` URL query launch mode in `samples/souls-sandbox` (`web_runner`), `site/` built with `modootoday/jekyll-theme-modootoday@v2.16.0` (docs, embedded WebGPU demo & 3D Studio editor), `.github/workflows/pages.yml` (`build-wasm` -> `jekyll build` + `modootoday-check` -> `deploy-pages`), GitHub Pages enabled (`build_type: workflow`).
+- **Exit Gates:** Live Chromium WebGPU verification of `?mode=demo` and `?mode=editor`; green `ci / run` and `pages.yml` deployment on `https://modootoday.github.io/playpilot/`.
+
 ## Milestone Dependency Flow
 
-- `M0` -> `M1` -> `M2` -> `M3` -> `M4` -> `M5` -> `M6` -> `M7` -> `M8` -> `M9` -> `M10` -> `M11` -> `M12` -> `M13` -> `M14`.
+- `M0` -> `M1` -> `M2` -> `M3` -> `M4` -> `M5` -> `M6` -> `M7` -> `M8` -> `M9` -> `M10` -> `M11` -> `M12` -> `M13` -> `M14` -> `M15` -> `M16`.
 - Tier B parallel lanes may overlap strictly across disjoint Ownership Lanes inside a milestone (for example `L-render`, `L-sim`, and `L-script` during `M2`) while keeping open PRs <= 3 and serializing Hot Files through the Integrator.
 
 ## Verification

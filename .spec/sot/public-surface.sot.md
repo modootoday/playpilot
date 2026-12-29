@@ -54,6 +54,11 @@ Version 0.1.0. Normative rules for **PlayPilot**'s public open-source surface, d
 8. Security vulnerabilities are reported privately via GitHub Security Advisories (`SECURITY.md`), never in public issues.
 9. Public copy MUST NOT advertise unverified frame-rate claims, AAA parity, or comparisons against third-party engines without reproducible, committed benchmark receipts.
 
+### 5. External third-party CC0 test assets (`gitlink`)
+
+10. External third-party 3D model, texture, rigging, and animation test repositories MUST be referenced strictly as **pinned Git submodules (`gitlink`, mode `160000`, `shallow = true`)** under `third_party/<name>`. Raw binary assets from third-party repositories MUST NEVER be copied or committed directly into PlayPilot's Git history.
+11. Every external test asset consumed by automated tests or samples MUST be listed in `third_party/cc0-manifest.toml` with verified `license = "CC0-1.0"` and upstream license proof. Mixed-license repositories (such as `KhronosGroup/glTF-Sample-Assets`) MUST enforce a strict sparse-checkout and manifest allowlist rejecting non-CC0 assets (`DamagedHelmet`, `Sponza`, `BrainStem`, `Fox`, etc.).
+
 ## Why
 
 PlayPilot is designed to become public open source. Enforcing license purity, secret hygiene, and honest communication from commit one keeps the git history safe to publish at any moment.
