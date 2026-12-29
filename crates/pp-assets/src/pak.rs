@@ -144,37 +144,34 @@ impl PakWriter {
             EngineError::OutOfCapacity("pak total size exceeds addressable memory".to_owned())
         })?;
 
-        let mut out = Vec::with_capacity(total_size);
+        let mut out = crate::codec_buffer(total_size)?;
         out.resize(PAK_HEADER_SIZE, 0);
 
-        let toc_capacity = usize::try_from(toc_total).map_err(|_| {
-            EngineError::OutOfCapacity("pak TOC size exceeds addressable memory".to_owned())
-        })?;
-        let mut toc = Vec::with_capacity(toc_capacity);
-
+        for entry in self.entries.values() {
+            out.extend_from_slice(&entry.bytes);
+        }
+        let toc_start = out.len();
+        let mut data_offset = PAK_HEADER_SIZE as u64;
         for (id, entry) in &self.entries {
-            let data_offset = out.len() as u64;
             let data_len = entry.bytes.len() as u64;
             let data_checksum = fnv1a_32(&entry.bytes);
-            out.extend_from_slice(&entry.bytes);
-
             let name_bytes = entry.name.as_bytes();
             let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
                 EngineError::InvalidArgument("pak entry name exceeds u16::MAX bytes".to_owned())
             })?;
 
-            toc.extend_from_slice(&id.to_le_bytes());
-            toc.push(entry.kind.to_u8());
-            toc.push(0); // reserved flags for v1
-            toc.extend_from_slice(&name_len.to_le_bytes());
-            toc.extend_from_slice(&data_offset.to_le_bytes());
-            toc.extend_from_slice(&data_len.to_le_bytes());
-            toc.extend_from_slice(&data_checksum.to_le_bytes());
-            toc.extend_from_slice(name_bytes);
+            out.extend_from_slice(&id.to_le_bytes());
+            out.push(entry.kind.to_u8());
+            out.push(0); // reserved flags for v1
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&data_offset.to_le_bytes());
+            out.extend_from_slice(&data_len.to_le_bytes());
+            out.extend_from_slice(&data_checksum.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            data_offset += data_len;
         }
 
-        let toc_len = toc.len() as u64;
-        out.extend_from_slice(&toc);
+        let toc_len = toc_total;
 
         // Write header prefix before computing header + TOC checksum.
         out[0..4].copy_from_slice(&PAK_MAGIC);
@@ -183,7 +180,8 @@ impl PakWriter {
         out[12..20].copy_from_slice(&toc_offset.to_le_bytes());
         out[20..28].copy_from_slice(&toc_len.to_le_bytes());
 
-        let checksum = fnv1a_32_extend(fnv1a_32(&out[0..HEADER_CHECKSUM_OFFSET]), &toc);
+        let checksum =
+            fnv1a_32_extend(fnv1a_32(&out[0..HEADER_CHECKSUM_OFFSET]), &out[toc_start..]);
         out[HEADER_CHECKSUM_OFFSET..PAK_HEADER_SIZE].copy_from_slice(&checksum.to_le_bytes());
 
         Ok(out)
@@ -283,7 +281,7 @@ impl PakReader {
         let mut entries = BTreeMap::new();
         let mut cursor = 0usize;
         let mut prev_id: Option<AssetId> = None;
-        let mut payload_ranges: Vec<(u64, u64)> = Vec::with_capacity(entry_count);
+        let mut payload_ranges: Vec<(u64, u64)> = crate::codec_buffer(entry_count)?;
 
         for idx in 0..entry_count {
             let fixed_end = cursor

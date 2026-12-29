@@ -37,3 +37,19 @@ pub use tex_codec::{
     TextureAssetChunk, TexturePixelFormat, decode_texture, encode_texture, full_mip_count,
     generate_rgba8_mipmaps,
 };
+
+fn codec_buffer<T>(capacity: usize) -> pp_base::EngineResult<Vec<T>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(capacity).map_err(|_| {
+        pp_base::EngineError::OutOfCapacity("asset buffer allocation failed".into())
+    })?;
+    Ok(buffer)
+}
+
+#[test]
+fn impossible_buffer_returns_capacity_error() {
+    assert!(matches!(
+        codec_buffer::<u64>(usize::MAX),
+        Err(pp_base::EngineError::OutOfCapacity(_))
+    ));
+}

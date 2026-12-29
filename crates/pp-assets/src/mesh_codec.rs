@@ -133,7 +133,7 @@ pub fn encode_mesh(chunk: &MeshAssetChunk) -> EngineResult<Vec<u8>> {
         .map_err(|_| EngineError::OutOfCapacity("mesh index count overflows u32".to_owned()))?;
 
     let flags = if chunk.skinned { FLAG_SKINNED } else { 0 };
-    let mut out = Vec::with_capacity(total_bytes);
+    let mut out = crate::codec_buffer(total_bytes)?;
     out.extend_from_slice(&MESH_MAGIC);
     out.extend_from_slice(&MESH_VERSION.to_le_bytes());
     out.extend_from_slice(&flags.to_le_bytes());
@@ -273,7 +273,7 @@ pub fn decode_mesh(bytes: &[u8]) -> EngineResult<MeshAssetChunk> {
         .to_owned();
     offset += name_len;
 
-    let mut vertices = Vec::with_capacity(vertex_count);
+    let mut vertices = crate::codec_buffer(vertex_count)?;
     for idx in 0..vertex_count {
         let pos = [
             read_f32_le(body, offset)?,
@@ -327,7 +327,7 @@ pub fn decode_mesh(bytes: &[u8]) -> EngineResult<MeshAssetChunk> {
         offset += MESH_VERTEX_STRIDE;
     }
 
-    let mut indices = Vec::with_capacity(index_count);
+    let mut indices = crate::codec_buffer(index_count)?;
     for idx in 0..index_count {
         let index = read_u32_le(body, offset)?;
         if (index as usize) >= vertex_count {
