@@ -525,6 +525,8 @@ fn run_render_screenshot(output_path: &str) -> EngineResult<()> {
             interactor_count: 0,
         },
         draw_items: &draws,
+        skinned_draws: &[],
+        bone_matrices: &[],
         point_lights: &lights,
         particles: &particles,
         foliage_mesh: Some(grass_id),

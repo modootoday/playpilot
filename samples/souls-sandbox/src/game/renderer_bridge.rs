@@ -56,6 +56,7 @@ pub fn build_scene_frame(
         tint: [1.0, 0.92, 0.65, 1.0],
         emissive_override: Some([3.6, 2.35, 0.58]),
         casts_shadow: false,
+        material_id: 0,
     });
 
     // 4. Shimmering golden Fog Gate wall.
@@ -67,6 +68,7 @@ pub fn build_scene_frame(
             tint: [0.95, 0.82, 0.45, 0.55],
             emissive_override: Some([1.15 * fg_pulse, 0.78 * fg_pulse, 0.24 * fg_pulse]),
             casts_shadow: false,
+            material_id: 0,
         });
     }
 
@@ -79,6 +81,7 @@ pub fn build_scene_frame(
             tint: [1.0, 0.22, 0.18, 1.0],
             emissive_override: Some([4.6 * bs_pulse, 0.38 * bs_pulse, 0.24 * bs_pulse]),
             casts_shadow: false,
+            material_id: 0,
         });
     }
 
@@ -220,6 +223,7 @@ pub fn build_scene_frame(
                 arc.emissive[2] * fade,
             ]),
             casts_shadow: false,
+            material_id: 0,
         });
     }
 
@@ -241,6 +245,7 @@ pub fn build_scene_frame(
                 sw.emissive[2] * fade,
             ]),
             casts_shadow: false,
+            material_id: 0,
         });
     }
 
@@ -522,6 +527,7 @@ fn push_character(
             tint: params.tint,
             emissive_override: em_ovr,
             casts_shadow: params.casts_shadow,
+            material_id: 0,
         });
     };
 
@@ -590,6 +596,7 @@ fn push_character(
                 tint: params.tint,
                 emissive_override: params.emissive,
                 casts_shadow: params.casts_shadow,
+                material_id: 0,
             });
         }
     }

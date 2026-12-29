@@ -17,6 +17,8 @@ use wgpu::util::DeviceExt;
 use crate::atmosphere::AtmosphereParams;
 use crate::mesh::{DebugLineBatch, MeshData, PBR_VERTEX_BYTES};
 use crate::post::{ColorGradingPreset, color_grading_params};
+use crate::skinning::{SKINNED_VERTEX_BYTES, SkinnedMeshData};
+use crate::textures::{PbrTextureAtlasData, generate_pbr_texture_atlas};
 
 const SHADOW_MAP_SIZE: u32 = 2048;
 const SHADOW_CASCADE_0_HALF: f32 = 16.0; // ~32m tight frustum around camera target
@@ -24,11 +26,13 @@ const SHADOW_CASCADE_1_HALF: f32 = 62.0; // ~124m wide frustum around camera tar
 const FRAME_UNIFORM_FLOATS: usize = 244;
 const SHADOW_UNIFORM_FLOATS: usize = 36; // mat4 (16) + time_params (4) + 4*vec4 interactors (16)
 const POST_UNIFORM_FLOATS: usize = 16;
-const DRAW_INSTANCE_FLOATS: usize = 24;
+const DRAW_INSTANCE_FLOATS: usize = 28;
 const FOLIAGE_INSTANCE_FLOATS: usize = 12;
 const PARTICLE_INSTANCE_FLOATS: usize = 12;
 const MAX_POINT_LIGHTS: usize = 16;
 const MAX_INTERACTORS: usize = 4;
+const INITIAL_BONE_CAPACITY: usize = 64;
+const DEFAULT_ATLAS_SIZE: u32 = 512;
 
 const SKY_WGSL: &str = include_str!("shaders/sky.wgsl");
 const SHADOW_WGSL: &str = include_str!("shaders/shadow.wgsl");
@@ -41,6 +45,44 @@ const DEBUG_LINES_WGSL: &str = include_str!("shaders/debug_lines.wgsl");
 /// Opaque handle referencing a mesh uploaded into [`GpuSceneRenderer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GpuMeshId(pub usize);
+
+/// Opaque handle referencing a skinned mesh uploaded into [`GpuSceneRenderer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GpuSkinnedMeshId(pub usize);
+
+/// One GPU-skinned mesh draw instance referencing a slice of `bone_matrices`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkinnedDrawItem {
+    /// Handle returned by [`GpuSceneRenderer::upload_skinned_mesh`].
+    pub mesh: GpuSkinnedMeshId,
+    /// Root model-to-world transform.
+    pub model: Mat4,
+    /// Starting index inside [`SceneFrameInput::bone_matrices`].
+    pub bone_offset: u32,
+    /// Number of bones belonging to this character/rig starting at `bone_offset`.
+    pub bone_count: u32,
+    /// Optional atlas layer override (`0` keeps per-vertex material layer).
+    pub material_id: u32,
+    /// Multiplicative RGBA color tint.
+    pub color_tint: [f32; 4],
+    /// Additive linear HDR emissive boost.
+    pub emissive_boost: [f32; 3],
+}
+
+impl SkinnedDrawItem {
+    /// Convenience constructor with white tint, zero emissive boost, and per-vertex materials.
+    pub fn new(mesh: GpuSkinnedMeshId, model: Mat4) -> Self {
+        Self {
+            mesh,
+            model,
+            bone_offset: 0,
+            bone_count: crate::skinning::HUMANOID_BONE_COUNT as u32,
+            material_id: 0,
+            color_tint: [1.0, 1.0, 1.0, 1.0],
+            emissive_boost: [0.0; 3],
+        }
+    }
+}
 
 /// Perspective camera parameters for a rendered frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -106,10 +148,12 @@ pub struct SceneDrawItem {
     pub emissive_override: Option<[f32; 3]>,
     /// Whether this item casts directional shadows.
     pub casts_shadow: bool,
+    /// PBR texture atlas layer (`0..=5`, maps [`crate::textures::MaterialAtlasId`]).
+    pub material_id: u32,
 }
 
 impl SceneDrawItem {
-    /// Convenience constructor with white tint, vertex emissive, and shadow casting enabled.
+    /// Convenience constructor with white tint, vertex emissive, shadow casting, and material 0.
     pub fn new(mesh: GpuMeshId, model: Mat4) -> Self {
         Self {
             mesh,
@@ -117,7 +161,14 @@ impl SceneDrawItem {
             tint: [1.0, 1.0, 1.0, 1.0],
             emissive_override: None,
             casts_shadow: true,
+            material_id: 0,
         }
+    }
+
+    /// Builder helper selecting a PBR texture atlas layer (`0..=5`).
+    pub fn with_material(mut self, material_id: u32) -> Self {
+        self.material_id = material_id;
+        self
     }
 }
 
@@ -215,6 +266,10 @@ pub struct SceneFrameInput<'a> {
     pub lighting: SceneLightingParams,
     /// Static and dynamic PBR draw list.
     pub draw_items: &'a [SceneDrawItem],
+    /// GPU-skinned character/rig draw list.
+    pub skinned_draws: &'a [SkinnedDrawItem],
+    /// Contiguous palette of bone skinning matrices indexed by [`SkinnedDrawItem::bone_offset`].
+    pub bone_matrices: &'a [Mat4],
     /// Dynamic point lights (clamped to 16).
     pub point_lights: &'a [PointLightGpu],
     /// Billboard particles rendered after opaque geometry.
@@ -261,6 +316,18 @@ pub struct GpuSceneRenderer {
     post_uniform_buf: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
     shadow_bind_groups: [wgpu::BindGroup; 2],
+    material_bgl: wgpu::BindGroupLayout,
+    material_bind_group: wgpu::BindGroup,
+    albedo_array_view: wgpu::TextureView,
+    normal_array_view: wgpu::TextureView,
+    orm_array_view: wgpu::TextureView,
+    material_sampler: wgpu::Sampler,
+    shadow_bone_bgl: wgpu::BindGroupLayout,
+    shadow_bone_bind_group: wgpu::BindGroup,
+    bone_buffer: wgpu::Buffer,
+    bone_capacity: usize,
+    atlas_size: u32,
+    atlas_init_ms: f64,
     post_bgl: wgpu::BindGroupLayout,
     hdr_sampler: wgpu::Sampler,
 
@@ -268,8 +335,10 @@ pub struct GpuSceneRenderer {
 
     sky_pipeline: wgpu::RenderPipeline,
     shadow_static_pipeline: wgpu::RenderPipeline,
+    shadow_skinned_pipeline: wgpu::RenderPipeline,
     shadow_foliage_pipeline: wgpu::RenderPipeline,
     pbr_pipeline: wgpu::RenderPipeline,
+    skinned_pbr_pipeline: wgpu::RenderPipeline,
     foliage_pipeline: wgpu::RenderPipeline,
     particle_additive_pipeline: wgpu::RenderPipeline,
     particle_alpha_pipeline: wgpu::RenderPipeline,
@@ -279,12 +348,15 @@ pub struct GpuSceneRenderer {
     targets: RenderTargets,
 
     meshes: Vec<GpuMesh>,
+    skinned_meshes: Vec<GpuMesh>,
     foliage_instance_buf: wgpu::Buffer,
     foliage_instance_capacity: usize,
     foliage_instance_count: u32,
 
     draw_instance_buf: wgpu::Buffer,
     draw_instance_capacity: usize,
+    skinned_draw_instance_buf: wgpu::Buffer,
+    skinned_draw_instance_capacity: usize,
     particle_instance_buf: wgpu::Buffer,
     particle_instance_capacity: usize,
     debug_line_buf: wgpu::Buffer,
@@ -648,9 +720,133 @@ impl GpuSceneRenderer {
             ],
         });
 
+        let atlas_start = web_time::Instant::now();
+        let atlas_data = generate_pbr_texture_atlas(DEFAULT_ATLAS_SIZE)?;
+        let albedo_array_view = upload_texture_array_mips(
+            &device,
+            &queue,
+            "pp-pbr-albedo-array",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &atlas_data,
+            &atlas_data.albedo_mips,
+        );
+        let normal_array_view = upload_texture_array_mips(
+            &device,
+            &queue,
+            "pp-pbr-normal-array",
+            wgpu::TextureFormat::Rgba8Unorm,
+            &atlas_data,
+            &atlas_data.normal_mips,
+        );
+        let orm_array_view = upload_texture_array_mips(
+            &device,
+            &queue,
+            "pp-pbr-orm-array",
+            wgpu::TextureFormat::Rgba8Unorm,
+            &atlas_data,
+            &atlas_data.orm_mips,
+        );
+        let material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pp-material-trilinear-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let atlas_init_ms = atlas_start.elapsed().as_secs_f64() * 1000.0;
+        let atlas_size = atlas_data.size;
+
+        let bone_capacity = INITIAL_BONE_CAPACITY;
+        let bone_buffer = create_bone_buffer(&device, bone_capacity);
+
+        let material_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pp-material-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let material_bind_group = create_material_bind_group(
+            &device,
+            &material_bgl,
+            &albedo_array_view,
+            &normal_array_view,
+            &orm_array_view,
+            &material_sampler,
+            &bone_buffer,
+        );
+
+        let shadow_bone_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pp-shadow-bone-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let shadow_bone_bind_group =
+            create_shadow_bone_bind_group(&device, &shadow_bone_bgl, &bone_buffer);
+
         let main_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pp-main-pipeline-layout"),
             bind_group_layouts: &[Some(&frame_bgl)],
+            immediate_size: 0,
+        });
+        let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pp-pbr-pipeline-layout"),
+            bind_group_layouts: &[Some(&frame_bgl), Some(&material_bgl)],
             immediate_size: 0,
         });
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -658,6 +854,12 @@ impl GpuSceneRenderer {
             bind_group_layouts: &[Some(&shadow_bgl)],
             immediate_size: 0,
         });
+        let shadow_skinned_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("pp-shadow-skinned-pipeline-layout"),
+                bind_group_layouts: &[Some(&shadow_bgl), Some(&shadow_bone_bgl)],
+                immediate_size: 0,
+            });
         let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pp-post-pipeline-layout"),
             bind_group_layouts: &[Some(&post_bgl)],
@@ -666,8 +868,11 @@ impl GpuSceneRenderer {
 
         let sky_pipeline = create_sky_pipeline(&device, &main_layout);
         let shadow_static_pipeline = create_shadow_static_pipeline(&device, &shadow_layout);
+        let shadow_skinned_pipeline =
+            create_shadow_skinned_pipeline(&device, &shadow_skinned_layout);
         let shadow_foliage_pipeline = create_shadow_foliage_pipeline(&device, &shadow_layout);
-        let pbr_pipeline = create_pbr_pipeline(&device, &main_layout);
+        let pbr_pipeline = create_pbr_pipeline(&device, &pbr_layout);
+        let skinned_pbr_pipeline = create_skinned_pbr_pipeline(&device, &pbr_layout);
         let foliage_pipeline = create_foliage_pipeline(&device, &main_layout);
         let particle_additive_pipeline = create_particle_pipeline(&device, &main_layout, true);
         let particle_alpha_pipeline = create_particle_pipeline(&device, &main_layout, false);
@@ -689,6 +894,7 @@ impl GpuSceneRenderer {
         );
 
         let draw_instance_capacity = 256_usize;
+        let skinned_draw_instance_capacity = 64_usize;
         let foliage_instance_capacity = 4096_usize;
         let particle_instance_capacity = 512_usize;
         let debug_line_capacity = 1024_usize;
@@ -697,6 +903,11 @@ impl GpuSceneRenderer {
             &device,
             "pp-draw-instances",
             draw_instance_capacity * DRAW_INSTANCE_FLOATS * core::mem::size_of::<f32>(),
+        );
+        let skinned_draw_instance_buf = create_vertex_buf(
+            &device,
+            "pp-skinned-draw-instances",
+            skinned_draw_instance_capacity * DRAW_INSTANCE_FLOATS * core::mem::size_of::<f32>(),
         );
         let foliage_instance_buf = create_vertex_buf(
             &device,
@@ -728,13 +939,27 @@ impl GpuSceneRenderer {
             post_uniform_buf,
             frame_bind_group,
             shadow_bind_groups,
+            material_bgl,
+            material_bind_group,
+            albedo_array_view,
+            normal_array_view,
+            orm_array_view,
+            material_sampler,
+            shadow_bone_bgl,
+            shadow_bone_bind_group,
+            bone_buffer,
+            bone_capacity,
+            atlas_size,
+            atlas_init_ms,
             post_bgl,
             hdr_sampler,
             shadow_layer_views,
             sky_pipeline,
             shadow_static_pipeline,
+            shadow_skinned_pipeline,
             shadow_foliage_pipeline,
             pbr_pipeline,
+            skinned_pbr_pipeline,
             foliage_pipeline,
             particle_additive_pipeline,
             particle_alpha_pipeline,
@@ -742,11 +967,14 @@ impl GpuSceneRenderer {
             post_pipeline,
             targets,
             meshes: Vec::new(),
+            skinned_meshes: Vec::new(),
             foliage_instance_buf,
             foliage_instance_capacity,
             foliage_instance_count: 0,
             draw_instance_buf,
             draw_instance_capacity,
+            skinned_draw_instance_buf,
+            skinned_draw_instance_capacity,
             particle_instance_buf,
             particle_instance_capacity,
             debug_line_buf,
@@ -787,6 +1015,17 @@ impl GpuSceneRenderer {
         let gpu = upload_mesh_buffers(&self.device, mesh)?;
         let id = GpuMeshId(self.meshes.len());
         self.meshes.push(gpu);
+        Ok(id)
+    }
+
+    /// Uploads a validated [`SkinnedMeshData`] to GPU buffers and returns its handle.
+    pub fn upload_skinned_mesh(
+        &mut self,
+        mesh: &SkinnedMeshData,
+    ) -> EngineResult<GpuSkinnedMeshId> {
+        let gpu = upload_skinned_mesh_buffers(&self.device, mesh)?;
+        let id = GpuSkinnedMeshId(self.skinned_meshes.len());
+        self.skinned_meshes.push(gpu);
         Ok(id)
     }
 
@@ -1001,6 +1240,8 @@ impl GpuSceneRenderer {
             sun_dir,
         );
         self.upload_draw_instances(input.draw_items);
+        self.upload_bone_matrices(input.bone_matrices);
+        self.upload_skinned_draw_instances(input.skinned_draws);
         let (additive_range, alpha_range) = self.upload_particles(input.particles);
         let debug_vert_count = self.upload_debug_lines(input.debug_lines);
 
@@ -1039,6 +1280,23 @@ impl GpuSceneRenderer {
                     sp.set_vertex_buffer(1, self.draw_instance_buf.slice(inst_off..));
                     sp.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     sp.draw_indexed(0..mesh.index_count, 0, 0..1);
+                }
+            }
+            if !input.skinned_draws.is_empty() {
+                sp.set_pipeline(&self.shadow_skinned_pipeline);
+                sp.set_bind_group(1, &self.shadow_bone_bind_group, &[]);
+                for (idx, item) in input.skinned_draws.iter().enumerate() {
+                    if let Some(mesh) = self.skinned_meshes.get(item.mesh.0) {
+                        if mesh.index_count == 0 {
+                            continue;
+                        }
+                        let inst_off =
+                            (idx * DRAW_INSTANCE_FLOATS * core::mem::size_of::<f32>()) as u64;
+                        sp.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        sp.set_vertex_buffer(1, self.skinned_draw_instance_buf.slice(inst_off..));
+                        sp.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        sp.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    }
                 }
             }
             if cascade == 0
@@ -1086,6 +1344,7 @@ impl GpuSceneRenderer {
 
             // PBR meshes.
             rp.set_pipeline(&self.pbr_pipeline);
+            rp.set_bind_group(1, &self.material_bind_group, &[]);
             for (idx, item) in input.draw_items.iter().enumerate() {
                 if let Some(mesh) = self.meshes.get(item.mesh.0) {
                     if mesh.index_count == 0 {
@@ -1097,6 +1356,25 @@ impl GpuSceneRenderer {
                     rp.set_vertex_buffer(1, self.draw_instance_buf.slice(inst_off..));
                     rp.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     rp.draw_indexed(0..mesh.index_count, 0, 0..1);
+                }
+            }
+
+            // GPU-skinned PBR meshes.
+            if !input.skinned_draws.is_empty() {
+                rp.set_pipeline(&self.skinned_pbr_pipeline);
+                rp.set_bind_group(1, &self.material_bind_group, &[]);
+                for (idx, item) in input.skinned_draws.iter().enumerate() {
+                    if let Some(mesh) = self.skinned_meshes.get(item.mesh.0) {
+                        if mesh.index_count == 0 {
+                            continue;
+                        }
+                        let inst_off =
+                            (idx * DRAW_INSTANCE_FLOATS * core::mem::size_of::<f32>()) as u64;
+                        rp.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        rp.set_vertex_buffer(1, self.skinned_draw_instance_buf.slice(inst_off..));
+                        rp.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                        rp.draw_indexed(0..mesh.index_count, 0, 0..1);
+                    }
                 }
             }
 
@@ -1315,9 +1593,79 @@ impl GpuSceneRenderer {
                 Some(em) => raw.extend_from_slice(&[em[0], em[1], em[2], 1.0]),
                 None => raw.extend_from_slice(&[0.0, 0.0, 0.0, 0.0]),
             }
+            raw.extend_from_slice(&[item.material_id as f32, 0.0, 0.0, 0.0]);
         }
         self.queue
             .write_buffer(&self.draw_instance_buf, 0, bytemuck::cast_slice(&raw));
+    }
+
+    fn upload_bone_matrices(&mut self, mats: &[Mat4]) {
+        if mats.is_empty() {
+            return;
+        }
+        if mats.len() > self.bone_capacity {
+            let new_cap = mats.len().next_power_of_two().max(INITIAL_BONE_CAPACITY);
+            self.bone_buffer = create_bone_buffer(&self.device, new_cap);
+            self.bone_capacity = new_cap;
+            self.material_bind_group = create_material_bind_group(
+                &self.device,
+                &self.material_bgl,
+                &self.albedo_array_view,
+                &self.normal_array_view,
+                &self.orm_array_view,
+                &self.material_sampler,
+                &self.bone_buffer,
+            );
+            self.shadow_bone_bind_group = create_shadow_bone_bind_group(
+                &self.device,
+                &self.shadow_bone_bgl,
+                &self.bone_buffer,
+            );
+        }
+        let mut raw = Vec::with_capacity(mats.len() * 16);
+        for m in mats {
+            raw.extend_from_slice(&m.to_cols_array());
+        }
+        self.queue
+            .write_buffer(&self.bone_buffer, 0, bytemuck::cast_slice(&raw));
+    }
+
+    fn upload_skinned_draw_instances(&mut self, items: &[SkinnedDrawItem]) {
+        if items.is_empty() {
+            return;
+        }
+        if items.len() > self.skinned_draw_instance_capacity {
+            let new_cap = items.len().next_power_of_two().max(64);
+            self.skinned_draw_instance_buf = create_vertex_buf(
+                &self.device,
+                "pp-skinned-draw-instances",
+                new_cap * DRAW_INSTANCE_FLOATS * core::mem::size_of::<f32>(),
+            );
+            self.skinned_draw_instance_capacity = new_cap;
+        }
+        let mut raw = Vec::with_capacity(items.len() * DRAW_INSTANCE_FLOATS);
+        for item in items {
+            raw.extend_from_slice(&item.model.to_cols_array());
+            raw.extend_from_slice(&item.color_tint);
+            // w = 2.0 signals additive emissive_boost on top of vertex emissive.
+            raw.extend_from_slice(&[
+                item.emissive_boost[0],
+                item.emissive_boost[1],
+                item.emissive_boost[2],
+                2.0,
+            ]);
+            raw.extend_from_slice(&[
+                item.material_id as f32,
+                item.bone_offset as f32,
+                item.bone_count.max(1) as f32,
+                0.0,
+            ]);
+        }
+        self.queue.write_buffer(
+            &self.skinned_draw_instance_buf,
+            0,
+            bytemuck::cast_slice(&raw),
+        );
     }
 
     fn upload_particles(&mut self, particles: &[ParticleGpu]) -> ((u32, u32), (u32, u32)) {
@@ -1431,6 +1779,16 @@ impl GpuSceneRenderer {
         &self.backend_name
     }
 
+    /// Returns the base resolution of the uploaded 6-layer PBR texture atlas.
+    pub fn atlas_size(&self) -> u32 {
+        self.atlas_size
+    }
+
+    /// Returns the CPU generation + GPU upload time in milliseconds for the PBR texture atlas.
+    pub fn atlas_init_ms(&self) -> f64 {
+        self.atlas_init_ms
+    }
+
     /// Encodes and saves a packed RGBA8 image buffer as a PNG file.
     #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     pub fn save_rgba8_png(
@@ -1504,6 +1862,171 @@ fn upload_mesh_buffers(device: &wgpu::Device, mesh: &MeshData) -> EngineResult<G
         vertex_buffer,
         index_buffer,
         index_count: u32::try_from(mesh.indices.len()).unwrap_or(0),
+    })
+}
+
+fn upload_skinned_mesh_buffers(
+    device: &wgpu::Device,
+    mesh: &SkinnedMeshData,
+) -> EngineResult<GpuMesh> {
+    if !mesh.is_valid() {
+        return Err(EngineError::InvalidArgument(
+            "skinned mesh failed validity check before GPU upload".into(),
+        ));
+    }
+    let raw_words = mesh.packed_words();
+    let vbytes = if raw_words.is_empty() {
+        &[0_u8; 4][..]
+    } else {
+        bytemuck::cast_slice(&raw_words)
+    };
+    let ibytes = if mesh.indices.is_empty() {
+        &[0_u8; 4][..]
+    } else {
+        bytemuck::cast_slice(&mesh.indices)
+    };
+    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("pp-skinned-mesh-vb"),
+        contents: vbytes,
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("pp-skinned-mesh-ib"),
+        contents: ibytes,
+        usage: wgpu::BufferUsages::INDEX,
+    });
+    Ok(GpuMesh {
+        vertex_buffer,
+        index_buffer,
+        index_count: u32::try_from(mesh.indices.len()).unwrap_or(0),
+    })
+}
+
+fn upload_texture_array_mips(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    format: wgpu::TextureFormat,
+    atlas: &PbrTextureAtlasData,
+    layer_mips: &[Vec<Vec<u8>>],
+) -> wgpu::TextureView {
+    let mip_count = atlas.mip_count().max(1) as u32;
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: atlas.size,
+            height: atlas.size,
+            depth_or_array_layers: atlas.layers as u32,
+        },
+        mip_level_count: mip_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (layer, chain) in layer_mips.iter().enumerate() {
+        let mut w = atlas.size;
+        let mut h = atlas.size;
+        for (mip_idx, pixels) in chain.iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: mip_idx as u32,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+    }
+    tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some(label),
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        base_array_layer: 0,
+        array_layer_count: Some(atlas.layers as u32),
+        ..Default::default()
+    })
+}
+
+fn create_bone_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    let mut init = Vec::with_capacity(capacity * 16);
+    let id = Mat4::IDENTITY.to_cols_array();
+    for _ in 0..capacity {
+        init.extend_from_slice(&id);
+    }
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("pp-bone-matrices"),
+        contents: bytemuck::cast_slice(&init),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    })
+}
+
+fn create_material_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    albedo_view: &wgpu::TextureView,
+    normal_view: &wgpu::TextureView,
+    orm_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    bone_buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pp-material-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(albedo_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(normal_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(orm_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: bone_buffer.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn create_shadow_bone_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    bone_buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pp-shadow-bone-bg"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: bone_buffer.as_entire_binding(),
+        }],
     })
 }
 
@@ -1658,7 +2181,7 @@ fn pbr_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
 }
 
 fn draw_instance_layout() -> wgpu::VertexBufferLayout<'static> {
-    const ATTRS: [wgpu::VertexAttribute; 6] = [
+    const ATTRS: [wgpu::VertexAttribute; 7] = [
         wgpu::VertexAttribute {
             offset: 0,
             shader_location: 5,
@@ -1687,6 +2210,111 @@ fn draw_instance_layout() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexAttribute {
             offset: 80,
             shader_location: 10,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 96,
+            shader_location: 11,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+    ];
+    wgpu::VertexBufferLayout {
+        array_stride: (DRAW_INSTANCE_FLOATS * core::mem::size_of::<f32>()) as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &ATTRS,
+    }
+}
+
+fn skinned_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRS: [wgpu::VertexAttribute; 9] = [
+        wgpu::VertexAttribute {
+            offset: 0,
+            shader_location: 0,
+            format: wgpu::VertexFormat::Float32x3,
+        },
+        wgpu::VertexAttribute {
+            offset: 12,
+            shader_location: 1,
+            format: wgpu::VertexFormat::Float32x3,
+        },
+        wgpu::VertexAttribute {
+            offset: 24,
+            shader_location: 2,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 40,
+            shader_location: 3,
+            format: wgpu::VertexFormat::Float32x2,
+        },
+        wgpu::VertexAttribute {
+            offset: 48,
+            shader_location: 4,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 64,
+            shader_location: 5,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 80,
+            shader_location: 6,
+            format: wgpu::VertexFormat::Float32x3,
+        },
+        wgpu::VertexAttribute {
+            offset: 92,
+            shader_location: 7,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 108,
+            shader_location: 8,
+            format: wgpu::VertexFormat::Uint32x4,
+        },
+    ];
+    wgpu::VertexBufferLayout {
+        array_stride: SKINNED_VERTEX_BYTES as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &ATTRS,
+    }
+}
+
+fn skinned_instance_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRS: [wgpu::VertexAttribute; 7] = [
+        wgpu::VertexAttribute {
+            offset: 0,
+            shader_location: 9,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 16,
+            shader_location: 10,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 32,
+            shader_location: 11,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 48,
+            shader_location: 12,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 64,
+            shader_location: 13,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 80,
+            shader_location: 14,
+            format: wgpu::VertexFormat::Float32x4,
+        },
+        wgpu::VertexAttribute {
+            offset: 96,
+            shader_location: 15,
             format: wgpu::VertexFormat::Float32x4,
         },
     ];
@@ -1843,6 +2471,49 @@ fn create_shadow_foliage_pipeline(
     })
 }
 
+fn create_shadow_skinned_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("pp-shadow-skinned-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(SHADOW_WGSL.into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("pp-shadow-skinned-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_skinned"),
+            buffers: &[
+                Some(skinned_vertex_layout()),
+                Some(skinned_instance_layout()),
+            ],
+            compilation_options: Default::default(),
+        },
+        fragment: None,
+        primitive: wgpu::PrimitiveState {
+            cull_mode: Some(wgpu::Face::Back),
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: 4,
+                slope_scale: 2.5,
+                clamp: 0.0,
+            },
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 fn create_pbr_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -1858,6 +2529,54 @@ fn create_pbr_pipeline(
             module: &shader,
             entry_point: Some("vs_main"),
             buffers: &[Some(pbr_vertex_layout()), Some(draw_instance_layout())],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            cull_mode: Some(wgpu::Face::Back),
+            front_face: wgpu::FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_skinned_pbr_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("pp-skinned-pbr-wgsl"),
+        source: wgpu::ShaderSource::Wgsl(PBR_SCENE_WGSL.into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("pp-skinned-pbr-pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_skinned"),
+            buffers: &[
+                Some(skinned_vertex_layout()),
+                Some(skinned_instance_layout()),
+            ],
             compilation_options: Default::default(),
         },
         fragment: Some(wgpu::FragmentState {

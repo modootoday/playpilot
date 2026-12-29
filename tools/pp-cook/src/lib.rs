@@ -6,12 +6,14 @@
 #![forbid(unsafe_code)]
 
 pub mod cooker;
+pub mod gltf_cook;
 pub mod manifest;
 
 pub use cooker::{
     CookConfig, CookReport, PakInspectionEntry, VerifyReport, cook_directory, inspect_pak_file,
     verify_pak_file,
 };
+pub use gltf_cook::{cook_gltf_bytes, cook_png_bytes};
 pub use manifest::{
     AssetEntryManifest, BossManifest, CombatManifest, CookManifest, HeightfieldManifest,
     MANIFEST_SCHEMA_VERSION, WorldManifest, validate_logical_path,

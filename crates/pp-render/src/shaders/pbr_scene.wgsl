@@ -30,6 +30,17 @@ var shadow_map: texture_depth_2d_array;
 @group(0) @binding(2)
 var shadow_sampler: sampler_comparison;
 
+@group(1) @binding(0)
+var albedo_array: texture_2d_array<f32>;
+@group(1) @binding(1)
+var normal_array: texture_2d_array<f32>;
+@group(1) @binding(2)
+var orm_array: texture_2d_array<f32>;
+@group(1) @binding(3)
+var material_sampler: sampler;
+@group(1) @binding(4)
+var<storage, read> bone_matrices: array<mat4x4<f32>>;
+
 struct VsIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -42,6 +53,26 @@ struct VsIn {
     @location(8) model_3: vec4<f32>,
     @location(9) tint: vec4<f32>,
     @location(10) emissive_override: vec4<f32>,
+    @location(11) mat_params: vec4<f32>,
+};
+
+struct SkinnedVsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) color: vec4<f32>,
+    @location(5) rm_mat_ao: vec4<f32>,
+    @location(6) emissive: vec3<f32>,
+    @location(7) weights: vec4<f32>,
+    @location(8) joints: vec4<u32>,
+    @location(9) model_0: vec4<f32>,
+    @location(10) model_1: vec4<f32>,
+    @location(11) model_2: vec4<f32>,
+    @location(12) model_3: vec4<f32>,
+    @location(13) tint: vec4<f32>,
+    @location(14) emissive_boost: vec4<f32>,
+    @location(15) mat_params: vec4<f32>,
 };
 
 struct VsOut {
@@ -51,6 +82,8 @@ struct VsOut {
     @location(2) color: vec4<f32>,
     @location(3) rough_metal_ao: vec3<f32>,
     @location(4) emissive: vec3<f32>,
+    @location(5) uv_mat_kind: vec4<f32>,
+    @location(6) world_tangent: vec4<f32>,
 };
 
 @vertex
@@ -77,6 +110,69 @@ fn vs_main(in: VsIn) -> VsOut {
     } else {
         out.emissive = in.emissive_ao.xyz;
     }
+    out.uv_mat_kind = vec4<f32>(in.uv_rm.x, in.uv_rm.y, clamp(in.mat_params.x, 0.0, 5.0), 0.0);
+    out.world_tangent = vec4<f32>(1.0, 0.0, 0.0, 1.0);
+    return out;
+}
+
+@vertex
+fn vs_skinned(in: SkinnedVsIn) -> VsOut {
+    let model = mat4x4<f32>(in.model_0, in.model_1, in.model_2, in.model_3);
+    let bone_offset = u32(max(in.mat_params.y, 0.0));
+    let bone_count = max(u32(max(in.mat_params.z, 0.0)), 1u);
+    let buf_len = arrayLength(&bone_matrices);
+
+    var skin_pos = vec4<f32>(0.0);
+    var skin_nrm = vec3<f32>(0.0);
+    var skin_tan = vec3<f32>(0.0);
+    let w_sum = in.weights.x + in.weights.y + in.weights.z + in.weights.w;
+    let inv_w = select(1.0, 1.0 / w_sum, w_sum > 1e-5);
+    let norm_w = in.weights * inv_w;
+
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        let w = norm_w[i];
+        if (w <= 0.0001) {
+            continue;
+        }
+        let local_j = min(in.joints[i], bone_count - 1u);
+        let bone_idx = min(bone_offset + local_j, buf_len - 1u);
+        let bm = bone_matrices[bone_idx];
+        skin_pos = skin_pos + (bm * vec4<f32>(in.pos, 1.0)) * w;
+        let bm3 = mat3x3<f32>(bm[0].xyz, bm[1].xyz, bm[2].xyz);
+        skin_nrm = skin_nrm + (bm3 * in.normal) * w;
+        skin_tan = skin_tan + (bm3 * in.tangent.xyz) * w;
+    }
+
+    let world_p = model * skin_pos;
+    let normal_m = mat3x3<f32>(in.model_0.xyz, in.model_1.xyz, in.model_2.xyz);
+    let raw_n = normal_m * skin_nrm;
+    let n_len = length(raw_n);
+    let world_n = select(vec3<f32>(0.0, 1.0, 0.0), raw_n / n_len, n_len > 1e-5);
+    let raw_t = normal_m * skin_tan;
+    let t_len = length(raw_t);
+    let world_t = select(vec3<f32>(1.0, 0.0, 0.0), raw_t / t_len, t_len > 1e-5);
+
+    var out: VsOut;
+    out.clip_pos = frame.view_proj * world_p;
+    out.world_pos = world_p.xyz;
+    out.world_normal = world_n;
+    out.color = in.color * in.tint;
+    out.rough_metal_ao = vec3<f32>(
+        clamp(in.rm_mat_ao.x, 0.04, 1.0),
+        clamp(in.rm_mat_ao.y, 0.0, 1.0),
+        clamp(in.rm_mat_ao.w, 0.05, 1.0),
+    );
+    if (in.emissive_boost.w > 1.5) {
+        out.emissive = in.emissive + in.emissive_boost.xyz;
+    } else if (in.emissive_boost.w > 0.5) {
+        out.emissive = in.emissive_boost.xyz;
+    } else {
+        out.emissive = in.emissive;
+    }
+    let inst_mat = in.mat_params.x;
+    let mat_id = clamp(select(in.rm_mat_ao.z, inst_mat, inst_mat > 0.5), 0.0, 5.0);
+    out.uv_mat_kind = vec4<f32>(in.uv.x, in.uv.y, mat_id, 1.0);
+    out.world_tangent = vec4<f32>(world_t, in.tangent.w);
     return out;
 }
 
@@ -197,30 +293,83 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var albedo = max(in.color.rgb, vec3<f32>(0.0));
     var rough = in.rough_metal_ao.x;
-    let metal = in.rough_metal_ao.y;
-    let ao = mix(0.65, 1.0, clamp(in.rough_metal_ao.z, 0.0, 1.0));
+    var metal = in.rough_metal_ao.y;
+    var ao = mix(0.65, 1.0, clamp(in.rough_metal_ao.z, 0.0, 1.0));
     var n = base_n;
 
-    // Fast world-space procedural micro-detail on non-emissive dielectric stone, ash, and terrain.
+    // Sample mipmapped 6-layer PBR texture atlas and blend with vertex colors.
     let em_mag = dot(in.emissive, in.emissive);
+    let mat_layer = i32(clamp(round(in.uv_mat_kind.z), 0.0, 5.0));
+    let is_skinned = in.uv_mat_kind.w > 0.5;
+    // Keep default stone atlas off smooth glossy showcase props unless explicitly assigned.
+    let static_stone_gate = select(
+        (1.0 - smoothstep(0.45, 0.78, metal)) * smoothstep(0.40, 0.62, rough),
+        1.0,
+        is_skinned || mat_layer != 0,
+    );
+    let tex_mask = (1.0 - smoothstep(0.05, 0.40, em_mag)) * static_stone_gate;
+    var atlas_uv = in.uv_mat_kind.xy * 1.6;
+    if (!is_skinned) {
+        let an = abs(base_n);
+        if (an.y >= an.x && an.y >= an.z) {
+            atlas_uv = in.world_pos.xz * 0.24;
+        } else if (an.x >= an.z) {
+            atlas_uv = in.world_pos.zy * 0.24;
+        } else {
+            atlas_uv = in.world_pos.xy * 0.24;
+        }
+    }
+    let tex_albedo = textureSample(albedo_array, material_sampler, atlas_uv, mat_layer).rgb;
+    let tex_normal_enc = textureSample(normal_array, material_sampler, atlas_uv, mat_layer).rgb;
+    let tex_orm = textureSample(orm_array, material_sampler, atlas_uv, mat_layer).rgb;
+
+    if (tex_mask > 0.01) {
+        let blend_amt = select(0.32, 0.42, is_skinned) * tex_mask * (1.0 - smoothstep(55.0, 145.0, cam_dist));
+        let detail_mul = mix(vec3<f32>(1.0), tex_albedo * 1.45, blend_amt);
+        albedo = albedo * clamp(detail_mul, vec3<f32>(0.42), vec3<f32>(1.65));
+        rough = clamp(mix(rough, tex_orm.g, blend_amt * 0.65), 0.06, 0.98);
+        if (is_skinned) {
+            metal = clamp(mix(metal, tex_orm.b, 0.28 * tex_mask), 0.0, 1.0);
+        }
+        ao = ao * mix(1.0, tex_orm.r, 0.45 * blend_amt);
+
+        // Tangent-space normal perturbation for skinned meshes (and gentle axial perturbation for world meshes).
+        let ts_n = tex_normal_enc * 2.0 - vec3<f32>(1.0);
+        if (is_skinned) {
+            let t_ortho = in.world_tangent.xyz - base_n * dot(in.world_tangent.xyz, base_n);
+            let t_len = length(t_ortho);
+            let t_vec = select(vec3<f32>(1.0, 0.0, 0.0), t_ortho / t_len, t_len > 1e-4);
+            let b_vec = cross(base_n, t_vec) * in.world_tangent.w;
+            let mapped = normalize(t_vec * (ts_n.x * 0.45) + b_vec * (ts_n.y * 0.45) + base_n * max(ts_n.z, 0.25));
+            n = normalize(mix(base_n, mapped, blend_amt * 0.85));
+        } else {
+            let ref_t = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(base_n.x) > 0.85);
+            let t_vec = normalize(ref_t - base_n * dot(ref_t, base_n));
+            let b_vec = cross(base_n, t_vec);
+            let mapped = normalize(t_vec * (ts_n.x * 0.28) + b_vec * (ts_n.y * 0.28) + base_n * max(ts_n.z, 0.35));
+            n = normalize(mix(base_n, mapped, blend_amt * 0.65));
+        }
+    }
+
+    // Fast world-space procedural micro-detail on non-emissive dielectric stone, ash, and terrain.
     let detail_mask = clamp((1.0 - metal * 1.15) * (1.0 - smoothstep(0.02, 0.28, em_mag)), 0.0, 1.0)
         * (1.0 - smoothstep(42.0, 115.0, cam_dist));
-    if (detail_mask > 0.01) {
+    if (detail_mask > 0.01 && !is_skinned) {
         let p_macro = in.world_pos * 0.42;
         let p_micro = in.world_pos * 1.95;
         let n_macro = fbm3(p_macro);
         let n_micro = fbm3(p_micro);
         let combined = n_macro * 0.62 + n_micro * 0.38;
 
-        // ±18% albedo variation + subtle weathered crevice darkening & mossy undertone.
-        let al_mod = 1.0 + (combined - 0.5) * 0.36 * detail_mask;
-        let crevice = smoothstep(0.34, 0.14, n_micro) * 0.18 * detail_mask;
-        let moss_hint = smoothstep(0.54, 0.78, n_macro) * smoothstep(0.35, 0.88, base_n.y) * 0.12 * detail_mask;
+        // Subtle weathered variation + mossy undertone.
+        let al_mod = 1.0 + (combined - 0.5) * 0.26 * detail_mask;
+        let crevice = smoothstep(0.34, 0.14, n_micro) * 0.14 * detail_mask;
+        let moss_hint = smoothstep(0.54, 0.78, n_macro) * smoothstep(0.35, 0.88, base_n.y) * 0.10 * detail_mask;
         albedo = albedo * (al_mod - crevice);
         albedo = mix(albedo, albedo * vec3<f32>(0.84, 1.05, 0.76), moss_hint);
 
-        // ±0.10 weathered roughness grit.
-        rough = clamp(rough + (n_micro - 0.5) * 0.22 * detail_mask, 0.08, 0.98);
+        // Weathered roughness grit.
+        rough = clamp(rough + (n_micro - 0.5) * 0.16 * detail_mask, 0.08, 0.98);
 
         // Finite-difference world-space normal perturbation for tactile stone/earth relief.
         let eps = 0.075;
@@ -229,10 +378,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let dz = fbm3(p_micro + vec3<f32>(0.0, 0.0, eps)) - n_micro;
         let grad = vec3<f32>(dx, dy, dz) / eps;
         let tangent_grad = grad - base_n * dot(grad, base_n);
-        let bump_str = 0.14 * detail_mask * smoothstep(0.30, 0.85, rough);
-        let n_raw = base_n - tangent_grad * bump_str;
+        let bump_str = 0.11 * detail_mask * smoothstep(0.30, 0.85, rough);
+        let n_raw = n - tangent_grad * bump_str;
         let n_len = length(n_raw);
-        n = select(base_n, n_raw / n_len, n_len > 1e-4);
+        n = select(n, n_raw / n_len, n_len > 1e-4);
     }
 
     let f0 = mix(vec3<f32>(0.04), albedo, metal);
@@ -283,7 +432,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let f_env = fresnel_schlick(max(dot(n, v), 0.0), f0);
     ambient = ambient + (env_col * (0.62 + ambient_str * 1.0) + env_sun) * f_env * (smoothness * 0.78 + 0.06) * ao;
 
-    // Soft grazing rim light for silhouette separation (clamped so pillars avoid dark vertical banding).
+    // Soft grazing rim light for silhouette separation.
     let ndv_rim = clamp(dot(base_n, v), 0.08, 1.0);
     let rim = pow(clamp(1.0 - ndv_rim, 0.0, 1.0), 3.4);
     let rim_col = mix(frame.horizon_fog_start.xyz, frame.sun_color_ambient.xyz, 0.42);
