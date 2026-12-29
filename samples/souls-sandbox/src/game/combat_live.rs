@@ -10,7 +10,7 @@ use pp_anim::{
     CombatAnimPoseKind, HumanoidPose, SpringBoneChain, SpringBoneConfig, evaluate_humanoid_pose,
 };
 use pp_audio::{CpalAudioBackend, ProceduralSfxKind};
-use pp_base::{DVec3, EngineResult, FrameStats, Quat, SeededRng, Vec3};
+use pp_base::{DVec3, EngineResult, FrameStats, Mat4, Quat, SeededRng, Vec3};
 use pp_editor::{
     HotReloadKind, HotReloadMonitor, ProfilerHistory, RenderGraphInspector, RenderGraphPassView,
     StudioPanelActions, StudioPanelState,
@@ -611,15 +611,16 @@ impl AshenGameState {
 
     /// Configures the breathtaking spawn-cliff vista screenshot (`overview`).
     pub fn setup_overview_shot(&mut self) {
-        self.player_pos = Vec3::new(1.1, self.terrain.height_at(1.1, 24.4), 24.4);
+        // Frame Site of Grace clearly ahead/right of the knight as an iconic golden beacon!
+        self.player_pos = Vec3::new(-1.85, self.terrain.height_at(-1.85, 24.4), 24.4);
         self.player_yaw = yaw_facing(self.player_pos, Vec3::new(0.0, 0.0, -24.0));
         self.player_pose_kind = CombatAnimPoseKind::Idle;
         self.player_pose_t = 0.22;
         let cape_root =
-            self.player_pos + Quat::from_rotation_y(self.player_yaw) * Vec3::new(0.0, 1.44, 0.16);
+            self.player_pos + Quat::from_rotation_y(self.player_yaw) * Vec3::new(0.0, 1.38, 0.12);
         self.player_cape
             .reset(cape_root, Quat::from_rotation_y(self.player_yaw));
-        self.player_cape.config_mut().wind = Vec3::new(1.2, -0.2, 2.4);
+        self.player_cape.config_mut().wind = Vec3::new(1.0, -0.4, 1.6);
         for _ in 0..18 {
             self.player_cape.update(
                 cape_root,
@@ -639,34 +640,34 @@ impl AshenGameState {
         atm.sun_direction = Vec3::new(-0.62, 0.28, -0.73).normalize();
         atm.sun_color = Vec3::new(1.0, 0.68, 0.36);
         atm.sun_intensity = 2.65;
-        atm.fog_density = 0.0042;
+        atm.fog_density = 0.0040;
         atm.fog_color = Vec3::new(0.18, 0.16, 0.26);
         atm.ambient_intensity = 0.28;
         self.current_atm = atm;
         self.active_grading = ColorGradingPreset::ErdtreeGold;
-        self.bloom_intensity = 0.28;
+        self.bloom_intensity = 0.22;
 
-        // High cinematic vista framing Knight + Grace + causeway arches + FULL glowing Golden World Tree canopy!
-        self.camera_pos = Vec3::new(3.6, self.player_pos.y + 4.1, 30.8);
-        self.camera_target = Vec3::new(0.8, 7.0, -34.0);
+        // High cinematic vista framing Knight left, glowing Site of Grace center-right, arches & twisted Golden World Tree!
+        self.camera_pos = Vec3::new(-3.2, self.player_pos.y + 3.85, 30.8);
+        self.camera_target = Vec3::new(0.6, 6.2, -32.0);
         self.fov_y_rad = 56.0_f32.to_radians();
         self.sim_time = 3.2;
 
         // Subtle rising golden grace motes around Site of Grace.
-        for i in 0..42 {
-            let f = i as f32 / 42.0;
+        for i in 0..48 {
+            let f = i as f32 / 48.0;
             let a = f * 23.0;
-            let r = 0.12 + (i % 7) as f32 * 0.12;
+            let r = 0.10 + (i % 7) as f32 * 0.13;
             let gy = self.terrain.height_at(GRACE_POS.x, GRACE_POS.z);
             self.particles.push(SimParticle {
                 pos: Vec3::new(
                     GRACE_POS.x + a.cos() * r,
-                    gy + 0.65 + f * 3.8,
+                    gy + 0.55 + f * 3.8,
                     GRACE_POS.z + a.sin() * r,
                 ),
                 vel: Vec3::new(0.0, 0.8, 0.0),
                 size: 0.04 + (i % 4) as f32 * 0.02,
-                color: [3.2, 2.0, 0.52, 0.85],
+                color: [2.8, 1.85, 0.48, 0.82],
                 additive: true,
                 softness: 2.1,
                 rotation: a,
@@ -676,6 +677,14 @@ impl AshenGameState {
                 gravity: 0.0,
             });
         }
+        self.spawn_brazier_fire_particles(&[
+            (-3.6, 23.0),
+            (3.6, 23.0),
+            (causeway_center_x(13.5) - 3.6, 13.5),
+            (causeway_center_x(13.5) + 3.6, 13.5),
+            (causeway_center_x(4.5) - 3.8, 4.5),
+            (causeway_center_x(4.5) + 3.8, 4.5),
+        ]);
         self.sync_physics_bodies();
     }
 
@@ -722,20 +731,20 @@ impl AshenGameState {
         atm.fog_color = Vec3::new(0.18, 0.16, 0.25);
         self.current_atm = atm;
         self.active_grading = ColorGradingPreset::ErdtreeGold;
-        self.bloom_intensity = 0.28;
+        self.bloom_intensity = 0.22;
         self.sim_time = 6.8;
 
         let p_root =
-            self.player_pos + Quat::from_rotation_y(self.player_yaw) * Vec3::new(0.0, 1.44, 0.16);
-        let b_root =
-            self.boss.position + Quat::from_rotation_y(self.boss.yaw) * Vec3::new(0.0, 2.95, 0.22);
+            self.player_pos + Quat::from_rotation_y(self.player_yaw) * Vec3::new(0.0, 1.38, 0.12);
+        let b_root = self.boss.position
+            + Quat::from_rotation_y(self.boss.yaw) * Vec3::new(0.0, 1.36 * BOSS_SCALE, 0.18);
         self.player_cape
             .reset(p_root, Quat::from_rotation_y(self.player_yaw));
         self.boss
             .cape
             .reset(b_root, Quat::from_rotation_y(self.boss.yaw));
-        self.player_cape.config_mut().wind = Vec3::new(0.8, -0.2, 1.8);
-        self.boss.cape.config_mut().wind = Vec3::new(0.8, -0.3, -2.0);
+        self.player_cape.config_mut().wind = Vec3::new(0.6, -0.5, 1.4);
+        self.boss.cape.config_mut().wind = Vec3::new(0.6, -0.5, -1.5);
         for _ in 0..16 {
             self.boss.cape.update(
                 b_root,
@@ -770,6 +779,12 @@ impl AshenGameState {
                 gravity: 0.0,
             });
         }
+        self.spawn_brazier_fire_particles(&[
+            (-13.5, ARENA_CENTER.z + 11.5),
+            (13.5, ARENA_CENTER.z + 11.5),
+            (-13.5, ARENA_CENTER.z - 11.5),
+            (13.5, ARENA_CENTER.z - 11.5),
+        ]);
         self.sync_physics_bodies();
     }
 
@@ -793,16 +808,16 @@ impl AshenGameState {
         self.player_pose_t = 0.80;
         // Re-anchor both capes cleanly after repositioning for Phase 2 shot.
         let p_root =
-            self.player_pos + Quat::from_rotation_y(self.player_yaw) * Vec3::new(0.0, 1.44, 0.16);
-        let b_root =
-            self.boss.position + Quat::from_rotation_y(self.boss.yaw) * Vec3::new(0.0, 2.95, 0.22);
+            self.player_pos + Quat::from_rotation_y(self.player_yaw) * Vec3::new(0.0, 1.38, 0.12);
+        let b_root = self.boss.position
+            + Quat::from_rotation_y(self.boss.yaw) * Vec3::new(0.0, 1.36 * BOSS_SCALE, 0.18);
         self.player_cape
             .reset(p_root, Quat::from_rotation_y(self.player_yaw));
         self.boss
             .cape
             .reset(b_root, Quat::from_rotation_y(self.boss.yaw));
-        self.player_cape.config_mut().wind = Vec3::new(1.0, -0.2, 2.0);
-        self.boss.cape.config_mut().wind = Vec3::new(1.2, -0.3, -2.4);
+        self.player_cape.config_mut().wind = Vec3::new(0.8, -0.45, 1.4);
+        self.boss.cape.config_mut().wind = Vec3::new(0.9, -0.45, -1.7);
         for _ in 0..16 {
             self.boss.cape.update(
                 b_root,
@@ -822,17 +837,17 @@ impl AshenGameState {
         self.player_fighter.stamina = 68.0;
         self.flasks = 2;
 
-        // Golden-crimson storm sky transition without washing out the stone!
+        // Moody golden-crimson storm sky with dark ash floor contrast (no yellow blowout!).
         let blood = AtmosphereParams::from_mood(EnvironmentMood::Bloodmoon);
         let erd = AtmosphereParams::from_mood(EnvironmentMood::Erdtree);
-        let mut atm = interpolate_mood(&blood, &erd, 0.42);
-        atm.sun_intensity = 2.4;
-        atm.ambient_intensity = 0.28;
+        let mut atm = interpolate_mood(&blood, &erd, 0.36);
+        atm.sun_intensity = 2.15;
+        atm.ambient_intensity = 0.35;
         atm.fog_density = 0.0052;
         self.current_atm = atm;
         self.active_grading = ColorGradingPreset::BloodEclipse;
         self.phase2_sky_blend = 1.0;
-        self.bloom_intensity = 0.34;
+        self.bloom_intensity = 0.24;
 
         self.camera_pos = Vec3::new(4.8, 2.6, -10.2);
         self.camera_target = Vec3::new(0.4, 3.6, -26.0);
@@ -840,21 +855,56 @@ impl AshenGameState {
 
         self.banner = Some(ActiveBanner {
             text: "ASHEN WARDEN, KINDLED".into(),
-            color_rgba: [1.0, 0.80, 0.36, 1.0],
+            color_rgba: [1.0, 0.82, 0.42, 1.0],
             age: 0.9,
             duration: 3.4,
         });
-        self.forced_banner_alpha = Some(0.92);
+        self.forced_banner_alpha = Some(0.94);
 
-        // Rich amber radial shockwave ring (doesn't bleach floor to flat white!).
+        // Restrained glowing amber shockwave ring (dramatic without washing out floor stone!).
         self.shockwaves.push(ShockwaveVfx {
             center: self.boss.position,
             radius: 6.2,
             max_radius: 12.0,
             age: 0.35,
             duration: 0.85,
-            emissive: [3.4, 1.35, 0.22],
+            emissive: [2.1, 0.88, 0.16],
         });
+        // Layered golden-amber flames licking along the boss's raised greatsword in Phase 2!
+        let b_pose = self.eval_boss_pose();
+        let b_root_mat = Mat4::from_scale_rotation_translation(
+            Vec3::splat(BOSS_SCALE),
+            Quat::from_rotation_y(self.boss.yaw),
+            self.boss.position + b_pose.root_offset * BOSS_SCALE,
+        );
+        let weapon_mat = b_root_mat * b_pose.weapon_socket;
+        for i in 0..26 {
+            let t = i as f32 / 25.0;
+            let local = Vec3::new(
+                ((i * 11) % 7) as f32 * 0.015 - 0.045,
+                0.28 + t * 1.65,
+                ((i * 13) % 7) as f32 * 0.015 - 0.045,
+            );
+            let wp = weapon_mat.transform_point3(local);
+            let hot = i % 2 == 0;
+            self.particles.push(SimParticle {
+                pos: wp,
+                vel: Vec3::new(0.0, 0.9, 0.0),
+                size: 0.11 + (1.0 - t) * 0.09,
+                color: if hot {
+                    [3.8, 1.95, 0.35, 0.88]
+                } else {
+                    [2.6, 0.85, 0.14, 0.72]
+                },
+                additive: true,
+                softness: 1.8,
+                rotation: t * 9.0,
+                spin: 1.4,
+                age: 0.0,
+                life: 1.2,
+                gravity: 0.0,
+            });
+        }
         for i in 0..96 {
             let f = i as f32 / 96.0;
             let a = f * 41.0;
@@ -866,9 +916,9 @@ impl AshenGameState {
                 vel: Vec3::ZERO,
                 size: 0.07 + (i % 5) as f32 * 0.045,
                 color: if hot {
-                    [4.2, 2.0, 0.38, 0.86]
+                    [3.4, 1.65, 0.32, 0.84]
                 } else {
-                    [2.8, 0.90, 0.18, 0.72]
+                    [2.4, 0.78, 0.16, 0.68]
                 },
                 additive: true,
                 softness: 1.9,
@@ -1186,14 +1236,14 @@ impl AshenGameState {
         );
         self.player_cape.config_mut().wind = wind_base;
         let p_cape_root =
-            self.player_pos + Quat::from_rotation_y(self.player_yaw) * Vec3::new(0.0, 1.44, 0.16);
+            self.player_pos + Quat::from_rotation_y(self.player_yaw) * Vec3::new(0.0, 1.38, 0.12);
         self.player_cape
             .update(p_cape_root, Quat::from_rotation_y(self.player_yaw), dt, &[]);
 
         if !self.boss.defeated {
             self.boss.cape.config_mut().wind = wind_base * 1.5;
             let b_cape_root = self.boss.position
-                + Quat::from_rotation_y(self.boss.yaw) * Vec3::new(0.0, 1.44 * BOSS_SCALE, 0.22);
+                + Quat::from_rotation_y(self.boss.yaw) * Vec3::new(0.0, 1.36 * BOSS_SCALE, 0.18);
             self.boss
                 .cape
                 .update(b_cape_root, Quat::from_rotation_y(self.boss.yaw), dt, &[]);
@@ -2453,6 +2503,39 @@ impl AshenGameState {
                 life: 5.5 + self.rng.next_f32() * 3.0,
                 gravity: 0.0,
             });
+        }
+    }
+
+    fn spawn_brazier_fire_particles(&mut self, spots: &[(f32, f32)]) {
+        for &(bx, bz) in spots {
+            let by = self.terrain.height_at(bx, bz);
+            for i in 0..8_usize {
+                let f = i as f32 / 8.0;
+                let a = f * 17.0 + bx * 0.7;
+                let r = 0.06 + (1.0 - f) * 0.14;
+                let hot = i < 3;
+                self.particles.push(SimParticle {
+                    pos: Vec3::new(bx + a.cos() * r, by + 1.58 + f * 0.92, bz + a.sin() * r),
+                    vel: Vec3::new(0.0, 0.85, 0.0),
+                    size: if hot {
+                        0.16 - f * 0.06
+                    } else {
+                        0.08 + (1.0 - f) * 0.05
+                    },
+                    color: if hot {
+                        [3.8, 1.85, 0.35, 0.85]
+                    } else {
+                        [2.4, 0.82, 0.14, 0.65]
+                    },
+                    additive: true,
+                    softness: 1.9,
+                    rotation: a,
+                    spin: 0.9,
+                    age: 0.0,
+                    life: 1.4,
+                    gravity: 0.0,
+                });
+            }
         }
     }
 

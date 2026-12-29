@@ -2082,10 +2082,10 @@ fn compute_shadow_vp(center: Vec3, sun_dir: Vec3, half_extent: f32) -> Mat4 {
     let snap_x = (origin_ls.x / texel).floor() * texel - origin_ls.x;
     let snap_y = (origin_ls.y / texel).floor() * texel - origin_ls.y;
     let proj = orthographic_rh_zo(
-        -half_extent + snap_x,
-        half_extent + snap_x,
-        -half_extent + snap_y,
-        half_extent + snap_y,
+        -half_extent - snap_x,
+        half_extent - snap_x,
+        -half_extent - snap_y,
+        half_extent - snap_y,
         0.5,
         half_extent * 6.0,
     );

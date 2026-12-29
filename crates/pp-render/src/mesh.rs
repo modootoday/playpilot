@@ -809,9 +809,24 @@ pub fn build_heater_shield_mesh(
 
             let n_front = safe_normalize((p10 - p00).cross(p01 - p00), Vec3::NEG_Z).to_array();
             let is_edge = c == 0 || c == cols - 1 || r == 0 || r == rows.len() - 2;
-            let face_col = if is_edge { trim_color } else { color };
-            let rough = if is_edge { 0.32 } else { 0.48 };
-            let met = if is_edge { 0.88 } else { 0.62 };
+            let is_cross_v = (c == 2 || c == 3) && r <= 2;
+            let is_cross_h = r == 1 && (1..=4).contains(&c);
+            let is_heraldry = is_cross_v || is_cross_h;
+            let (face_col, rough, met) = if is_edge {
+                (trim_color, 0.28, 0.92)
+            } else if is_heraldry {
+                let dark_gold = [
+                    trim_color[0] * 0.92,
+                    trim_color[1] * 0.88,
+                    trim_color[2] * 0.78,
+                    1.0,
+                ];
+                (dark_gold, 0.30, 0.90)
+            } else {
+                // Solid deep-toned painted heraldic face (no washed-out sheen).
+                let rich_face = [color[0] * 0.72, color[1] * 0.68, color[2] * 0.68, 1.0];
+                (rich_face, 0.56, 0.48)
+            };
 
             m.push_quad(
                 PbrVertex::new(
@@ -848,8 +863,8 @@ pub fn build_heater_shield_mesh(
                 ),
             );
 
-            // Back plate offset slightly toward +Z.
-            let back_off = Vec3::new(0.0, 0.0, d * 0.55);
+            // Solid dark-iron back plate and beveled side thickness.
+            let back_off = Vec3::new(0.0, 0.0, d * 0.68);
             let b00 = p00 + back_off;
             let b01 = p01 + back_off;
             let b10 = p10 + back_off;
@@ -859,47 +874,174 @@ pub fn build_heater_shield_mesh(
                 PbrVertex::new(
                     b00.to_array(),
                     n_back,
-                    [0.10, 0.075, 0.055, 1.0],
-                    [0.0, 0.0, 0.82, 0.12],
+                    [0.09, 0.075, 0.065, 1.0],
+                    [0.0, 0.0, 0.78, 0.22],
                     [0.0; 3],
                     0.82,
                 ),
                 PbrVertex::new(
                     b10.to_array(),
                     n_back,
-                    [0.10, 0.075, 0.055, 1.0],
-                    [0.0, 1.0, 0.82, 0.12],
+                    [0.09, 0.075, 0.065, 1.0],
+                    [0.0, 1.0, 0.78, 0.22],
                     [0.0; 3],
                     0.82,
                 ),
                 PbrVertex::new(
                     b11.to_array(),
                     n_back,
-                    [0.10, 0.075, 0.055, 1.0],
-                    [1.0, 1.0, 0.82, 0.12],
+                    [0.09, 0.075, 0.065, 1.0],
+                    [1.0, 1.0, 0.78, 0.22],
                     [0.0; 3],
                     0.82,
                 ),
                 PbrVertex::new(
                     b01.to_array(),
                     n_back,
-                    [0.10, 0.075, 0.055, 1.0],
-                    [1.0, 0.0, 0.82, 0.12],
+                    [0.09, 0.075, 0.065, 1.0],
+                    [1.0, 0.0, 0.78, 0.22],
                     [0.0; 3],
                     0.82,
                 ),
             );
+            // Stitch beveled steel rim caps on outer edges.
+            if c == 0 {
+                m.push_quad(
+                    PbrVertex::new(
+                        p00.to_array(),
+                        [-1.0, 0.0, 0.0],
+                        trim_color,
+                        [0.0, 0.0, 0.30, 0.90],
+                        [0.0; 3],
+                        0.9,
+                    ),
+                    PbrVertex::new(
+                        b00.to_array(),
+                        [-1.0, 0.0, 0.0],
+                        trim_color,
+                        [1.0, 0.0, 0.30, 0.90],
+                        [0.0; 3],
+                        0.9,
+                    ),
+                    PbrVertex::new(
+                        b10.to_array(),
+                        [-1.0, 0.0, 0.0],
+                        trim_color,
+                        [1.0, 1.0, 0.30, 0.90],
+                        [0.0; 3],
+                        0.9,
+                    ),
+                    PbrVertex::new(
+                        p10.to_array(),
+                        [-1.0, 0.0, 0.0],
+                        trim_color,
+                        [0.0, 1.0, 0.30, 0.90],
+                        [0.0; 3],
+                        0.9,
+                    ),
+                );
+            }
+            if c == cols - 1 {
+                m.push_quad(
+                    PbrVertex::new(
+                        p01.to_array(),
+                        [1.0, 0.0, 0.0],
+                        trim_color,
+                        [0.0, 0.0, 0.30, 0.90],
+                        [0.0; 3],
+                        0.9,
+                    ),
+                    PbrVertex::new(
+                        p11.to_array(),
+                        [1.0, 0.0, 0.0],
+                        trim_color,
+                        [0.0, 1.0, 0.30, 0.90],
+                        [0.0; 3],
+                        0.9,
+                    ),
+                    PbrVertex::new(
+                        b11.to_array(),
+                        [1.0, 0.0, 0.0],
+                        trim_color,
+                        [1.0, 1.0, 0.30, 0.90],
+                        [0.0; 3],
+                        0.9,
+                    ),
+                    PbrVertex::new(
+                        b01.to_array(),
+                        [1.0, 0.0, 0.0],
+                        trim_color,
+                        [1.0, 0.0, 0.30, 0.90],
+                        [0.0; 3],
+                        0.9,
+                    ),
+                );
+            }
+            if r == 0 {
+                m.push_quad(
+                    PbrVertex::new(
+                        p00.to_array(),
+                        [0.0, 1.0, 0.0],
+                        trim_color,
+                        [0.0, 0.0, 0.30, 0.90],
+                        [0.0; 3],
+                        0.9,
+                    ),
+                    PbrVertex::new(
+                        p01.to_array(),
+                        [0.0, 1.0, 0.0],
+                        trim_color,
+                        [1.0, 0.0, 0.30, 0.90],
+                        [0.0; 3],
+                        0.9,
+                    ),
+                    PbrVertex::new(
+                        b01.to_array(),
+                        [0.0, 1.0, 0.0],
+                        trim_color,
+                        [1.0, 1.0, 0.30, 0.90],
+                        [0.0; 3],
+                        0.9,
+                    ),
+                    PbrVertex::new(
+                        b00.to_array(),
+                        [0.0, 1.0, 0.0],
+                        trim_color,
+                        [0.0, 1.0, 0.30, 0.90],
+                        [0.0; 3],
+                        0.9,
+                    ),
+                );
+            }
         }
     }
 
-    // Raised metallic boss emblem on outer face.
-    let boss = build_sphere_mesh(hw * 0.24, 6, 10, trim_color, 0.26, 0.92, [0.0; 3]);
+    // Raised sculpted steel/brass central boss emblem & top rivet flange.
+    let boss_ring = build_cylinder_mesh(
+        hw * 0.30,
+        hw * 0.24,
+        d * 0.38,
+        12,
+        [0.18, 0.19, 0.22, 1.0],
+        [0.32, 0.90],
+        [0.0; 3],
+    );
+    m.append_transformed(
+        &boss_ring,
+        Mat4::from_rotation_translation(
+            pp_base::Quat::from_rotation_x(PI * 0.5),
+            Vec3::new(0.0, hh * 0.18, -d * 0.62),
+        ),
+        None,
+        None,
+    );
+    let boss = build_sphere_mesh(hw * 0.22, 7, 12, trim_color, 0.24, 0.94, [0.0; 3]);
     m.append_transformed(
         &boss,
         Mat4::from_scale_rotation_translation(
-            Vec3::new(1.0, 1.0, 0.45),
+            Vec3::new(1.0, 1.0, 0.52),
             pp_base::Quat::IDENTITY,
-            Vec3::new(0.0, hh * 0.18, -d * 0.72),
+            Vec3::new(0.0, hh * 0.18, -d * 0.80),
         ),
         None,
         None,
@@ -1003,18 +1145,52 @@ pub fn build_gothic_pillar_mesh(radius: f32, height: f32, broken_top: bool) -> M
                 a1.sin() * r11,
             );
 
-            let n = safe_normalize(
-                (p10 - p00).cross(p01 - p00),
-                Vec3::new(a0.cos(), 0.0, a0.sin()),
-            )
-            .to_array();
-            let ao = lerp(0.76, 1.0, (a0 * 12.0).sin().abs() * 0.5 + 0.5);
-            let col = if ir == 0 { stone_moss } else { stone_mid };
+            let flute_norm = |a: f32| {
+                let rad_dir = Vec3::new(a.cos(), 0.0, a.sin());
+                let tan_dir = Vec3::new(-a.sin(), 0.0, a.cos());
+                // Gentle normal modulation eliminates harsh black-white vertical striping.
+                let slope = 0.22 * (a * 12.0).sin();
+                safe_normalize(rad_dir + tan_dir * slope, rad_dir).to_array()
+            };
+            let n0 = flute_norm(a0);
+            let n1 = flute_norm(a1);
+            let ao0 = lerp(0.84, 1.0, 0.5 - 0.5 * (a0 * 12.0).cos());
+            let ao1 = lerp(0.84, 1.0, 0.5 - 0.5 * (a1 * 12.0).cos());
+            let col0 = lerp_col4(stone_moss, stone_mid, smoothstep(0.0, 0.34, v0));
+            let col1 = lerp_col4(stone_moss, stone_mid, smoothstep(0.0, 0.34, v1));
             m.push_quad(
-                PbrVertex::new(p00.to_array(), n, col, [u0, v0, 0.84, 0.03], [0.0; 3], ao),
-                PbrVertex::new(p10.to_array(), n, col, [u0, v1, 0.84, 0.03], [0.0; 3], ao),
-                PbrVertex::new(p11.to_array(), n, col, [u1, v1, 0.84, 0.03], [0.0; 3], ao),
-                PbrVertex::new(p01.to_array(), n, col, [u1, v0, 0.84, 0.03], [0.0; 3], ao),
+                PbrVertex::new(
+                    p00.to_array(),
+                    n0,
+                    col0,
+                    [u0, v0, 0.86, 0.03],
+                    [0.0; 3],
+                    ao0,
+                ),
+                PbrVertex::new(
+                    p10.to_array(),
+                    n0,
+                    col1,
+                    [u0, v1, 0.86, 0.03],
+                    [0.0; 3],
+                    ao0,
+                ),
+                PbrVertex::new(
+                    p11.to_array(),
+                    n1,
+                    col1,
+                    [u1, v1, 0.86, 0.03],
+                    [0.0; 3],
+                    ao1,
+                ),
+                PbrVertex::new(
+                    p01.to_array(),
+                    n1,
+                    col0,
+                    [u1, v0, 0.86, 0.03],
+                    [0.0; 3],
+                    ao1,
+                ),
             );
         }
     }
@@ -1151,7 +1327,8 @@ pub fn build_ruin_arch_mesh(span: f32, height: f32, thickness: f32) -> MeshData 
     m
 }
 
-/// Builds a monumental twisted golden world-tree silhouette with buttress roots and luminous canopy.
+/// Builds a monumental twisted golden world-tree silhouette with buttress roots,
+/// forked sweeping limbs, and layered multi-angle golden frond sprays.
 pub fn build_spectral_tree_mesh(
     height: f32,
     trunk_color: [f32; 4],
@@ -1160,90 +1337,393 @@ pub fn build_spectral_tree_mesh(
     let h = height.abs().max(4.0);
     let mut m = MeshData::new();
 
-    // Sweeping buttress roots fanning out near y = 0.
-    let trunk_r = h * 0.048;
-    for i in 0..6_usize {
-        let a = i as f32 / 6.0 * TAU + 0.25;
+    // Helper for a tapered leaf-frond spray blade/cluster with rich amber outer edge & warm inner glow.
+    let push_frond_spray = |mesh: &mut MeshData,
+                            origin: Vec3,
+                            dir: Vec3,
+                            length: f32,
+                            width: f32,
+                            inner_em: [f32; 3],
+                            outer_em: [f32; 3],
+                            col_inner: [f32; 4],
+                            col_outer: [f32; 4]| {
+        let f = safe_normalize(dir, Vec3::Y);
+        let up_ref = if f.y.abs() > 0.92 { Vec3::X } else { Vec3::Y };
+        let r = safe_normalize(f.cross(up_ref), Vec3::X);
+        let u = safe_normalize(r.cross(f), Vec3::Y);
+
+        for roll in [0.0_f32, 0.65_f32] {
+            let (sr, cr) = roll.sin_cos();
+            let side = r * cr + u * sr;
+            let arch = u * cr - r * sr;
+            let p_base = origin;
+            let p_mid_l =
+                origin + f * (length * 0.44) - side * (width * 0.5) + arch * (width * 0.14);
+            let p_mid_r =
+                origin + f * (length * 0.44) + side * (width * 0.5) + arch * (width * 0.14);
+            let p_mid_c = origin + f * (length * 0.46) + arch * (width * 0.22);
+            let p_tip = origin + f * length - Vec3::Y * (length * 0.10);
+
+            let n_l = safe_normalize(arch - side * 0.35, Vec3::Y).to_array();
+            let n_r = safe_normalize(arch + side * 0.35, Vec3::Y).to_array();
+            let n_tip = safe_normalize(arch * 0.7 - Vec3::Y * 0.3, Vec3::Y).to_array();
+
+            mesh.push_tri(
+                PbrVertex::new(
+                    p_base.to_array(),
+                    n_l,
+                    col_inner,
+                    [0.5, 0.0, 0.62, 0.05],
+                    inner_em,
+                    0.92,
+                ),
+                PbrVertex::new(
+                    p_mid_c.to_array(),
+                    n_l,
+                    col_inner,
+                    [0.5, 0.5, 0.62, 0.05],
+                    inner_em,
+                    1.0,
+                ),
+                PbrVertex::new(
+                    p_mid_l.to_array(),
+                    n_l,
+                    col_outer,
+                    [0.0, 0.5, 0.72, 0.02],
+                    outer_em,
+                    0.78,
+                ),
+            );
+            mesh.push_tri(
+                PbrVertex::new(
+                    p_base.to_array(),
+                    n_r,
+                    col_inner,
+                    [0.5, 0.0, 0.62, 0.05],
+                    inner_em,
+                    0.92,
+                ),
+                PbrVertex::new(
+                    p_mid_r.to_array(),
+                    n_r,
+                    col_outer,
+                    [1.0, 0.5, 0.72, 0.02],
+                    outer_em,
+                    0.78,
+                ),
+                PbrVertex::new(
+                    p_mid_c.to_array(),
+                    n_r,
+                    col_inner,
+                    [0.5, 0.5, 0.62, 0.05],
+                    inner_em,
+                    1.0,
+                ),
+            );
+            mesh.push_tri(
+                PbrVertex::new(
+                    p_mid_l.to_array(),
+                    n_tip,
+                    col_outer,
+                    [0.0, 0.5, 0.72, 0.02],
+                    outer_em,
+                    0.74,
+                ),
+                PbrVertex::new(
+                    p_mid_c.to_array(),
+                    n_tip,
+                    col_inner,
+                    [0.5, 0.5, 0.62, 0.05],
+                    inner_em,
+                    0.96,
+                ),
+                PbrVertex::new(
+                    p_tip.to_array(),
+                    n_tip,
+                    col_outer,
+                    [0.5, 1.0, 0.76, 0.02],
+                    outer_em,
+                    0.68,
+                ),
+            );
+            mesh.push_tri(
+                PbrVertex::new(
+                    p_mid_c.to_array(),
+                    n_tip,
+                    col_inner,
+                    [0.5, 0.5, 0.62, 0.05],
+                    inner_em,
+                    0.96,
+                ),
+                PbrVertex::new(
+                    p_mid_r.to_array(),
+                    n_tip,
+                    col_outer,
+                    [1.0, 0.5, 0.72, 0.02],
+                    outer_em,
+                    0.74,
+                ),
+                PbrVertex::new(
+                    p_tip.to_array(),
+                    n_tip,
+                    col_outer,
+                    [0.5, 1.0, 0.76, 0.02],
+                    outer_em,
+                    0.68,
+                ),
+            );
+
+            let nb_l = [-n_l[0], -n_l[1], -n_l[2]];
+            let nb_r = [-n_r[0], -n_r[1], -n_r[2]];
+            let nb_t = [-n_tip[0], -n_tip[1], -n_tip[2]];
+            mesh.push_tri(
+                PbrVertex::new(
+                    p_base.to_array(),
+                    nb_l,
+                    col_inner,
+                    [0.5, 0.0, 0.62, 0.05],
+                    inner_em,
+                    0.85,
+                ),
+                PbrVertex::new(
+                    p_mid_l.to_array(),
+                    nb_l,
+                    col_outer,
+                    [0.0, 0.5, 0.72, 0.02],
+                    outer_em,
+                    0.72,
+                ),
+                PbrVertex::new(
+                    p_mid_c.to_array(),
+                    nb_l,
+                    col_inner,
+                    [0.5, 0.5, 0.62, 0.05],
+                    inner_em,
+                    0.90,
+                ),
+            );
+            mesh.push_tri(
+                PbrVertex::new(
+                    p_base.to_array(),
+                    nb_r,
+                    col_inner,
+                    [0.5, 0.0, 0.62, 0.05],
+                    inner_em,
+                    0.85,
+                ),
+                PbrVertex::new(
+                    p_mid_c.to_array(),
+                    nb_r,
+                    col_inner,
+                    [0.5, 0.5, 0.62, 0.05],
+                    inner_em,
+                    0.90,
+                ),
+                PbrVertex::new(
+                    p_mid_r.to_array(),
+                    nb_r,
+                    col_outer,
+                    [1.0, 0.5, 0.72, 0.02],
+                    outer_em,
+                    0.72,
+                ),
+            );
+            mesh.push_tri(
+                PbrVertex::new(
+                    p_mid_l.to_array(),
+                    nb_t,
+                    col_outer,
+                    [0.0, 0.5, 0.72, 0.02],
+                    outer_em,
+                    0.68,
+                ),
+                PbrVertex::new(
+                    p_tip.to_array(),
+                    nb_t,
+                    col_outer,
+                    [0.5, 1.0, 0.76, 0.02],
+                    outer_em,
+                    0.64,
+                ),
+                PbrVertex::new(
+                    p_mid_c.to_array(),
+                    nb_t,
+                    col_inner,
+                    [0.5, 0.5, 0.62, 0.05],
+                    inner_em,
+                    0.88,
+                ),
+            );
+            mesh.push_tri(
+                PbrVertex::new(
+                    p_mid_c.to_array(),
+                    nb_t,
+                    col_inner,
+                    [0.5, 0.5, 0.62, 0.05],
+                    inner_em,
+                    0.88,
+                ),
+                PbrVertex::new(
+                    p_tip.to_array(),
+                    nb_t,
+                    col_outer,
+                    [0.5, 1.0, 0.76, 0.02],
+                    outer_em,
+                    0.64,
+                ),
+                PbrVertex::new(
+                    p_mid_r.to_array(),
+                    nb_t,
+                    col_outer,
+                    [1.0, 0.5, 0.72, 0.02],
+                    outer_em,
+                    0.68,
+                ),
+            );
+        }
+    };
+
+    let trunk_r = h * 0.054;
+    let bark_dark = [
+        trunk_color[0] * 0.62,
+        trunk_color[1] * 0.54,
+        trunk_color[2] * 0.44,
+        1.0,
+    ];
+    let frond_inner = [
+        (trunk_color[0] * 0.55 + glow_color[0] * 0.52).min(0.96),
+        (trunk_color[1] * 0.48 + glow_color[1] * 0.42).min(0.84),
+        (trunk_color[2] * 0.32 + glow_color[2] * 0.16).min(0.42),
+        1.0,
+    ];
+    let frond_outer = [
+        (trunk_color[0] * 0.72 + glow_color[0] * 0.24).min(0.82),
+        (trunk_color[1] * 0.50 + glow_color[1] * 0.18).min(0.58),
+        (trunk_color[2] * 0.24 + glow_color[2] * 0.08).min(0.24),
+        1.0,
+    ];
+    let inner_em = [
+        glow_color[0] * 0.56,
+        glow_color[1] * 0.42,
+        glow_color[2] * 0.14,
+    ];
+    let outer_em = [
+        glow_color[0] * 0.22,
+        glow_color[1] * 0.14,
+        glow_color[2] * 0.04,
+    ];
+
+    // Wide sweeping buttress roots anchored firmly into the hilltop.
+    for i in 0..8_usize {
+        let a = i as f32 / 8.0 * TAU + 0.18;
         let dir = Vec3::new(a.cos(), 0.0, a.sin());
+        let root_len = h * if i % 2 == 0 { 0.34 } else { 0.25 };
         let root = build_cylinder_mesh(
-            trunk_r * 0.20,
-            trunk_r * 0.58,
-            h * 0.26,
+            trunk_r * 0.18,
+            trunk_r * 0.64,
+            root_len,
             7,
-            trunk_color,
-            [0.74, 0.12],
+            bark_dark,
+            [0.82, 0.08],
             [
-                glow_color[0] * 0.14,
-                glow_color[1] * 0.10,
-                glow_color[2] * 0.04,
+                glow_color[0] * 0.06,
+                glow_color[1] * 0.04,
+                glow_color[2] * 0.01,
             ],
         );
-        let rot = pp_base::Quat::from_rotation_y(-a) * pp_base::Quat::from_rotation_z(0.95);
-        let pos = dir * (trunk_r * 1.45) + Vec3::new(0.0, h * 0.05, 0.0);
+        let rot = pp_base::Quat::from_rotation_y(-a) * pp_base::Quat::from_rotation_z(1.02);
+        let pos = dir * (trunk_r * 1.95) + Vec3::new(0.0, h * 0.045, 0.0);
         m.append_transformed(&root, Mat4::from_rotation_translation(rot, pos), None, None);
     }
 
-    // Twisted multi-tier glowing golden trunk with richer amber contrast.
-    let tiers = 7_usize;
-    let trunk_h = h * 0.62;
+    // Twisted soaring multi-strand golden trunk (primary core + 2 helical bark ribs).
+    let tiers = 9_usize;
+    let trunk_h = h * 0.64;
     let mut cursor = Vec3::ZERO;
     for i in 0..tiers {
         let t0 = i as f32 / tiers as f32;
         let t1 = (i + 1) as f32 / tiers as f32;
-        let tier_h = trunk_h / tiers as f32 * 1.15;
-        let rb = lerp(trunk_r * 1.25, trunk_r * 0.34, t0);
-        let rt = lerp(trunk_r * 1.25, trunk_r * 0.34, t1);
-        let glow_mul = lerp(0.18, 0.62, t0 * t0);
+        let tier_h = trunk_h / tiers as f32 * 1.22;
+        let rb = lerp(trunk_r * 1.38, trunk_r * 0.32, t0.powf(0.85));
+        let rt = lerp(trunk_r * 1.38, trunk_r * 0.32, t1.powf(0.85));
+        let glow_mul = lerp(0.08, 0.42, t0 * t0);
         let seg_emissive = [
             glow_color[0] * glow_mul,
             glow_color[1] * glow_mul,
-            glow_color[2] * glow_mul,
+            glow_color[2] * glow_mul * 0.65,
         ];
-        let seg = build_cylinder_mesh(rb, rt, tier_h, 10, trunk_color, [0.56, 0.16], seg_emissive);
-        let sway_x = (t0 * 3.8).sin() * h * 0.018;
-        let sway_z = (t0 * 2.9).cos() * h * 0.014;
-        let center = cursor + Vec3::new(sway_x, tier_h * 0.45, sway_z);
-        let rot = pp_base::Quat::from_rotation_z((t0 * 4.2).cos() * 0.08)
-            * pp_base::Quat::from_rotation_x((t0 * 3.1).sin() * 0.07);
+        let seg_col = lerp_col4(bark_dark, trunk_color, t0);
+        let seg = build_cylinder_mesh(rb, rt, tier_h, 11, seg_col, [0.68, 0.12], seg_emissive);
+        let sway_x = (t0 * 4.1).sin() * h * 0.022;
+        let sway_z = (t0 * 3.0).cos() * h * 0.016;
+        let center = cursor + Vec3::new(sway_x, tier_h * 0.42, sway_z);
+        let rot = pp_base::Quat::from_rotation_z((t0 * 4.1).cos() * 0.10)
+            * pp_base::Quat::from_rotation_x((t0 * 3.0).sin() * 0.08);
         m.append_transformed(
             &seg,
             Mat4::from_rotation_translation(rot, center),
             None,
             None,
         );
-        cursor += Vec3::new(sway_x * 0.4, trunk_h / tiers as f32, sway_z * 0.4);
+
+        for strand in 0..2_usize {
+            let sa = t0 * TAU * 0.85 + strand as f32 * PI;
+            let rib_off = Vec3::new(sa.cos() * rb * 0.72, 0.0, sa.sin() * rb * 0.72);
+            let rib = build_cylinder_mesh(
+                rb * 0.34,
+                rt * 0.28,
+                tier_h * 1.08,
+                6,
+                trunk_color,
+                [0.62, 0.14],
+                [
+                    glow_color[0] * glow_mul * 1.15,
+                    glow_color[1] * glow_mul * 0.92,
+                    glow_color[2] * glow_mul * 0.45,
+                ],
+            );
+            m.append_transformed(
+                &rib,
+                Mat4::from_rotation_translation(rot, center + rib_off),
+                None,
+                None,
+            );
+        }
+
+        cursor += Vec3::new(sway_x * 0.35, trunk_h / tiers as f32, sway_z * 0.35);
     }
 
-    // Sweeping major boughs and sculptural layered luminous golden frond clusters.
-    let crown_y = trunk_h * 0.84;
-    let frond_color = [
-        (trunk_color[0] * 0.9 + glow_color[0] * 0.45).min(1.0),
-        (trunk_color[1] * 0.82 + glow_color[1] * 0.38).min(1.0),
-        (trunk_color[2] * 0.55 + glow_color[2] * 0.18).min(1.0),
-        1.0,
-    ];
-    for i in 0..10_usize {
-        let a = i as f32 / 10.0 * TAU + 0.18;
-        let elev = if i % 2 == 0 { 0.80 } else { 0.44 };
-        let bough_len = h * if i % 2 == 0 { 0.36 } else { 0.28 };
+    // Sweeping primary boughs -> forked secondary limbs -> layered golden frond sprays!
+    let crown_base = Vec3::new(cursor.x * 0.35, trunk_h * 0.76, cursor.z * 0.35);
+    let primary_count = 9_usize;
+    for i in 0..primary_count {
+        let a = i as f32 / primary_count as f32 * TAU + 0.14;
+        let elev = if i % 3 == 0 {
+            0.96
+        } else if i % 2 == 0 {
+            0.66
+        } else {
+            0.40
+        };
+        let bough_len = h * if i % 2 == 0 { 0.34 } else { 0.27 };
         let bough_em = [
-            glow_color[0] * 0.72,
-            glow_color[1] * 0.58,
-            glow_color[2] * 0.28,
+            glow_color[0] * 0.38,
+            glow_color[1] * 0.28,
+            glow_color[2] * 0.10,
         ];
         let bough = build_cylinder_mesh(
-            trunk_r * 0.26,
-            trunk_r * 0.07,
+            trunk_r * 0.28,
+            trunk_r * 0.10,
             bough_len,
             7,
             trunk_color,
-            [0.48, 0.12],
+            [0.58, 0.12],
             bough_em,
         );
         let bough_rot =
             pp_base::Quat::from_rotation_y(-a) * pp_base::Quat::from_rotation_z(-(PI * 0.5 - elev));
         let bough_dir = bough_rot * Vec3::Y;
-        let bough_start = Vec3::new(0.0, crown_y + (i % 3) as f32 * h * 0.035, 0.0);
+        let bough_start = crown_base + Vec3::new(0.0, (i % 3) as f32 * h * 0.048, 0.0);
         m.append_transformed(
             &bough,
             Mat4::from_rotation_translation(
@@ -1254,71 +1734,97 @@ pub fn build_spectral_tree_mesh(
             None,
         );
 
+        let mid_joint = bough_start + bough_dir * (bough_len * 0.62);
         let tip = bough_start + bough_dir * bough_len;
-        let canopy_em = [
-            glow_color[0] * 0.95,
-            glow_color[1] * 0.72,
-            glow_color[2] * 0.20,
-        ];
-        let frond = build_sphere_mesh(h * 0.088, 6, 9, frond_color, 0.72, 0.0, canopy_em);
-        let frond_xform = Mat4::from_scale_rotation_translation(
-            Vec3::new(1.75, 0.36, 1.35),
-            pp_base::Quat::from_rotation_y(a) * pp_base::Quat::from_rotation_z(-0.18),
-            tip,
-        );
-        m.append_transformed(&frond, frond_xform, None, None);
 
-        let inner_tip =
-            bough_start + bough_dir * (bough_len * 0.72) + Vec3::new(0.0, h * 0.035, 0.0);
-        let inner_frond = build_sphere_mesh(
-            h * 0.068,
-            5,
-            8,
-            frond_color,
-            0.68,
-            0.0,
-            [
-                glow_color[0] * 0.70,
-                glow_color[1] * 0.52,
-                glow_color[2] * 0.14,
-            ],
-        );
-        m.append_transformed(
-            &inner_frond,
-            Mat4::from_scale_rotation_translation(
-                Vec3::new(1.45, 0.34, 1.25),
-                pp_base::Quat::from_rotation_y(a + 0.5),
-                inner_tip,
-            ),
-            None,
-            None,
-        );
+        for fork_side in [-1.0_f32, 1.0_f32] {
+            let fa = a + fork_side * 0.52;
+            let fe = (elev + fork_side * 0.16).clamp(0.18, 1.12);
+            let sub_len = bough_len * 0.56;
+            let sub_rot = pp_base::Quat::from_rotation_y(-fa)
+                * pp_base::Quat::from_rotation_z(-(PI * 0.5 - fe));
+            let sub_dir = sub_rot * Vec3::Y;
+            let sub_limb = build_cylinder_mesh(
+                trunk_r * 0.12,
+                trunk_r * 0.035,
+                sub_len,
+                5,
+                trunk_color,
+                [0.58, 0.10],
+                bough_em,
+            );
+            m.append_transformed(
+                &sub_limb,
+                Mat4::from_rotation_translation(sub_rot, mid_joint + sub_dir * (sub_len * 0.48)),
+                None,
+                None,
+            );
+
+            let sub_tip = mid_joint + sub_dir * sub_len;
+            for spray in 0..4_usize {
+                let sa = fa + (spray as f32 - 1.5) * 0.58;
+                let s_dir = Vec3::new(
+                    sa.cos() * 0.90,
+                    0.24 - (spray % 2) as f32 * 0.34,
+                    sa.sin() * 0.90,
+                );
+                push_frond_spray(
+                    &mut m,
+                    sub_tip - s_dir * (h * 0.015),
+                    s_dir,
+                    h * (0.14 + (spray % 2) as f32 * 0.045),
+                    h * 0.105,
+                    inner_em,
+                    outer_em,
+                    frond_inner,
+                    frond_outer,
+                );
+            }
+        }
+
+        for spray in 0..5_usize {
+            let sa = a + (spray as f32 - 2.0) * 0.46;
+            let pitch_y = if spray == 2 {
+                0.46
+            } else {
+                0.16 - (spray % 2) as f32 * 0.28
+            };
+            let s_dir = Vec3::new(sa.cos() * 0.92, pitch_y, sa.sin() * 0.92);
+            push_frond_spray(
+                &mut m,
+                tip - s_dir * (h * 0.02),
+                s_dir,
+                h * (0.175 + u8::from(spray == 2) as f32 * 0.045),
+                h * 0.125,
+                inner_em,
+                outer_em,
+                frond_inner,
+                frond_outer,
+            );
+        }
     }
 
-    // Layered luminous upper crown peak.
-    let crown = build_sphere_mesh(
-        h * 0.12,
-        7,
-        10,
-        frond_color,
-        0.68,
-        0.0,
-        [
-            glow_color[0] * 1.15,
-            glow_color[1] * 0.88,
-            glow_color[2] * 0.26,
-        ],
-    );
-    m.append_transformed(
-        &crown,
-        Mat4::from_scale_rotation_translation(
-            Vec3::new(1.85, 0.40, 1.55),
-            pp_base::Quat::IDENTITY,
-            Vec3::new(0.0, h * 0.88, 0.0),
-        ),
-        None,
-        None,
-    );
+    // Soaring upper crown spire sprays framing an iconic golden world-tree peak.
+    let apex = crown_base + Vec3::new(0.0, h * 0.18, 0.0);
+    for i in 0..8_usize {
+        let a = i as f32 / 8.0 * TAU + 0.3;
+        let s_dir = Vec3::new(a.cos() * 0.72, 0.72, a.sin() * 0.72);
+        push_frond_spray(
+            &mut m,
+            apex,
+            s_dir,
+            h * 0.22,
+            h * 0.135,
+            [
+                glow_color[0] * 0.72,
+                glow_color[1] * 0.54,
+                glow_color[2] * 0.18,
+            ],
+            outer_em,
+            frond_inner,
+            frond_outer,
+        );
+    }
     m
 }
 

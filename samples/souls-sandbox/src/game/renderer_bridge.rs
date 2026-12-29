@@ -546,11 +546,26 @@ fn push_character(
         push_part(out, shield_mesh, pose.shield_socket, params.emissive);
     }
 
-    // Verlet cape ribbon segments flowing smoothly down behind the shoulders.
+    // Grounded Verlet cape ribbon anchored directly onto the torso shoulder/back collar.
     if let Some(chain) = cape {
         let nodes = chain.positions();
+        let collar_world = (root * pose.torso).transform_point3(Vec3::new(0.0, 0.42, 0.185));
         let back_hint = Quat::from_rotation_y(params.yaw) * Vec3::Z;
-        for (idx, pair) in nodes.windows(2).enumerate() {
+        let ground_y = params.world_pos.y + 0.08;
+        let count = nodes.len();
+        let mut anchored = Vec::with_capacity(count);
+        for (i, &n) in nodes.iter().enumerate() {
+            if i == 0 {
+                anchored.push(collar_world);
+            } else {
+                // Blend each hanging node smoothly behind the torso collar to eliminate floating gaps.
+                let delta_from_orig = n - nodes[0];
+                let mut p = collar_world + delta_from_orig;
+                p.y = p.y.max(ground_y);
+                anchored.push(p);
+            }
+        }
+        for (idx, pair) in anchored.windows(2).enumerate() {
             let a = pair[0];
             let b = pair[1];
             let mid = (a + b) * 0.5;
@@ -558,11 +573,12 @@ fn push_character(
             let len = delta.length().max(0.08);
             let dir = delta / len;
             let rot = align_neg_y(dir, back_hint);
-            let flare = 0.88 + idx as f32 * 0.11;
+            let t = idx as f32 / (count.saturating_sub(2).max(1)) as f32;
+            let flare = 0.78 + t * 0.42;
             let model = Mat4::from_scale_rotation_translation(
                 Vec3::new(
-                    flare * params.scale * 0.85,
-                    (len / 0.30).clamp(0.45, 2.2),
+                    flare * params.scale * 0.88,
+                    (len / 0.28).clamp(0.55, 2.0),
                     1.0,
                 ),
                 rot,

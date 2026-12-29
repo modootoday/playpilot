@@ -5,7 +5,7 @@ Clean-room, open-source-oriented native 3D game engine built in **Rust** with sw
 - **Homepage:** <https://playpilot.io>
 - **Repository:** <https://github.com/modootoday/playpilot>
 - **License:** Dual-licensed under [`MIT`](LICENSE-MIT) or [`Apache-2.0`](LICENSE-APACHE) (see [`LICENSE`](LICENSE))
-- **Status:** Pre-1.0 (`0.1.0`) — all 14 engine crates, `tools/pp-cook`, and both validation sandboxes are implemented and verified with **headless host tests** (`197` passed across `51` suites, zero RHI leaks; see [M6 verification evidence](.spec/evidence/20261229231000-m6-engine-verification/index.evidence.md)). Windowed GPU rendering, hardware audio output, the `v0.1.0` tag, and public visibility flip remain pending owner sign-off (`A2`).
+- **Status:** Pre-1.0 (`0.1.0`) — all 14 engine crates, `tools/pp-cook`, both validation sandboxes, the live `wgpu` renderer, and the playable **"PlayPilot: Ashen Gate"** 3D demo are implemented (`201` default tests passing across `54` suites; **`208`** unique tests with opt-in hardware features). See [M9 GPU demo & benchmark evidence](.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md) and [M6 headless evidence](.spec/evidence/20261229231000-m6-engine-verification/index.evidence.md). Human owner interactive live-window playtest, Linux/macOS CI matrix, `cargo-deny` advisory DB check, native C/C++ DLL swap proof, `v0.1.0` tag, and `public` visibility flip remain pending (`A2`).
 
 ## Architecture Overview
 
@@ -45,7 +45,46 @@ playpilot/
     └── souls-sandbox/# [implemented — headless host tests] 14-crate + pp-cook deterministic 60 Hz integration sandbox
 ```
 
-## Quickstart
+## Playable Native 3D Demo: *PlayPilot: Ashen Gate*
+
+Launch the live `1280x720` native demo (`wgpu 30.0.1` + `egui` HUD/Studio overlay + `cpal` procedural audio + Luau boss AI hot reload):
+
+```bash
+cargo run -p souls-sandbox --features native-demo --release
+```
+
+Capture offscreen showcase PNGs or run the 60-frame GPU benchmark:
+
+```bash
+cargo run -p souls-sandbox --features native-demo --release -- --render-screenshot overview.png --shot overview
+cargo run -p souls-sandbox --features native-demo --release -- --render-screenshot boss.png --shot boss
+cargo run -p souls-sandbox --features native-demo --release -- --render-screenshot phase2.png --shot phase2
+cargo run -p souls-sandbox --features native-demo --release -- --bench-frames 60 --shot boss
+```
+
+### Controls
+
+| Key / Input | Action |
+|-------------|--------|
+| `WASD` | Move |
+| `Shift` | Sprint |
+| `Space` | Dodge roll |
+| `LMB` | Light attack |
+| `RMB` / `Shift+LMB` | Heavy attack |
+| `V` / `Ctrl` | Guard / Block |
+| `C` | Parry |
+| `R` | Heal (flask) |
+| `Q` / `MMB` | Target lock-on |
+| `E` | Interact (Grace / Fog Gate) |
+| `F1` | Toggle Studio Overlay |
+| `F2` | Hot-reload Luau boss AI script |
+| `F3` | Cycle atmosphere mood |
+| `F5` | Toggle debug visualization |
+| `F6` / `F9` | Save / Load |
+| `H` | Toggle controls hint |
+| `Tab` / `Esc` | Toggle cursor grab / Close overlay or exit |
+
+## Quickstart (Verification & Headless Smoke)
 
 ```bash
 specfold check
@@ -60,8 +99,11 @@ cargo run -p souls-sandbox -- --headless-sim-smoke
 
 ## Current Scope & Verification Notes
 
-- **Verified:** Headless host builds, unit/integration/property tests, deterministic replay digests, and `.pppak`/`.ppfh` round-trips on Windows MSVC.
-- **Not yet verified / pending owner `A2` sign-off:** Windowed GPU rendering, hardware audio output, hosted cross-platform CI runs, `v0.1.0` git tag, and repository visibility flip (`private` -> `public`). No frame-rate or GPU benchmark figures are claimed yet.
+- **Verified (Windows MSVC `rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan`):**
+  - `cargo test --workspace`: `201 passed, 0 failed, 0 ignored` (`54` suites), or **`208`** unique tests with opt-in hardware features (`pp-rhi --features wgpu-backend` +1, `pp-render --features gpu-renderer` +1, `pp-io --features windowed` +5).
+  - Offscreen `1280x720` `--release` 60-frame benchmark (`--bench-frames 60 --shot boss`, 3 warmup + 60 timed frames w/ `egui` HUD, **`13,829`** grass blades): **`avg 6.18 ms/frame` (`161.8 equiv FPS`, `min 4.94 ms`, `p95 7.90 ms`, `max 10.43 ms`)**. See [M9 verification evidence](.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md).
+  - Deterministic headless simulation digests, `.pppak`/`.ppfh` round-trips, and recursive SPDX audit (`391` packages with `--all-features`, `0` disallowed).
+- **Pending / owner `A2` sign-off:** Human owner interactive live-window playtest confirmation (OS audio/mouse/window), Linux/macOS hosted CI matrix, `cargo-deny` advisory database check, native C/C++ plug-in DLL swap proof, `v0.1.0` tag, `crates.io` publish, and repository visibility flip (`private` -> `public`).
 
 ## Documentation & Community
 

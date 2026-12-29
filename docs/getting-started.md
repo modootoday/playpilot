@@ -1,6 +1,6 @@
 # Getting Started
 
-This guide covers building, testing, cooking assets, and running the headless validation sandboxes for **PlayPilot Engine** (`0.1.0`, pre-release).
+This guide covers building, testing, launching the playable **"PlayPilot: Ashen Gate"** 3D demo, cooking assets, and running the headless validation sandboxes for **PlayPilot Engine** (`0.1.0`, pre-release).
 
 ## Prerequisites
 
@@ -57,17 +57,64 @@ cargo test --workspace
 cargo doc --workspace --no-deps
 ```
 
-### Optional Hardware/Middleware Backend Checks
+### Optional Hardware / Middleware Feature Tests
 
-By default, `pp-rhi` and `pp-physics` compile with deterministic pure-Rust headless backends so CI and local tests stay fast and hardware-free. You can compile-check the optional backends explicitly:
+By default, `pp-rhi`, `pp-render`, `pp-io`, and `pp-physics` compile with deterministic pure-Rust headless backends so CI and local tests stay fast and hardware-free. Run the opt-in hardware/window tests explicitly:
 
 ```bash
-# Compile-check the wgpu GPU backend in pp-rhi
-cargo check -p pp-rhi --features wgpu-backend
+# Live headless wgpu backend lifecycle test (+1 test)
+cargo test -p pp-rhi --features wgpu-backend
+
+# Offscreen GPU scene renderer test (+1 test)
+cargo test -p pp-render --features gpu-renderer
+
+# Windowed input mapping tests (+5 tests)
+cargo test -p pp-io --features windowed
 
 # Compile-check the Rapier3D physics adapter in pp-physics
 cargo check -p pp-physics --features rapier-backend
 ```
+
+## Playable 3D Demo: *PlayPilot: Ashen Gate*
+
+Launch the interactive `1280x720` native demo (`wgpu 30.0.1`, `egui` HUD/Studio overlay, procedural `cpal` audio, and Luau boss AI hot reload):
+
+```bash
+cargo run -p souls-sandbox --features native-demo --release
+```
+
+### Screenshot & Benchmark Commands
+
+Capture offscreen `1280x720` PNG renders for any showcase camera preset (`overview`, `boss`, or `phase2`), or run the 60-frame GPU benchmark:
+
+```bash
+cargo run -p souls-sandbox --features native-demo --release -- --render-screenshot overview.png --shot overview
+cargo run -p souls-sandbox --features native-demo --release -- --render-screenshot boss.png --shot boss
+cargo run -p souls-sandbox --features native-demo --release -- --render-screenshot phase2.png --shot phase2
+cargo run -p souls-sandbox --features native-demo --release -- --bench-frames 60 --shot boss
+```
+
+### Controls
+
+| Key / Input | Action |
+|-------------|--------|
+| `WASD` | Move |
+| `Shift` | Sprint |
+| `Space` | Dodge roll |
+| `LMB` | Light attack |
+| `RMB` / `Shift+LMB` | Heavy attack |
+| `V` / `Ctrl` | Guard / Block |
+| `C` | Parry |
+| `R` | Heal (flask) |
+| `Q` / `MMB` | Target lock-on |
+| `E` | Interact (Grace / Fog Gate) |
+| `F1` | Toggle Studio Overlay |
+| `F2` | Hot-reload Luau boss AI script |
+| `F3` | Cycle atmosphere mood |
+| `F5` | Toggle debug visualization |
+| `F6` / `F9` | Save / Load |
+| `H` | Toggle controls hint |
+| `Tab` / `Esc` | Toggle cursor grab / Close overlay or exit |
 
 ## Asset Cooking CLI (`pp-cook`)
 
@@ -93,17 +140,17 @@ cargo run -p pbr-showcase -- --headless-smoke
 cargo run -p souls-sandbox -- --headless-sim-smoke
 ```
 
-### Verified M6 Receipts (Headless Host)
+### Verified M9 Receipts (Windows MSVC + RTX 2070 SUPER)
 
-On Windows MSVC (`rustc 1.99.0`, M6 hardening branch `agy/feat/m6-hardening-and-oss-docs`):
+On Windows MSVC (`rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `wgpu 30.0.1`, branch `agy/feat/m9-ashen-gate-polish-and-evidence`; see [M9 verification evidence](../.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md)):
 
-- `cargo test --workspace`: `197 passed, 0 failed, 0 ignored` across `51` test suites (headless host; no windowed GPU or hardware audio device).
-- `pbr-showcase --headless-smoke` (exit 0):
-  `pbr-showcase headless smoke ok: frames=3 passes=9 barriers=15 aliased_bytes=133511184 saved_bytes=13478400 shader_asset=101523478771238069322182629389072692382 hot_reload_ok=1 hot_reload_err=1 bindings=19 platform_ready=true entity_selected=false leaks=0`
-- `souls-sandbox --headless-sim-smoke` (exit 0, two independent runs match bit-for-bit):
-  `souls-sandbox headless-sim-smoke ok: ticks=600 digest=0x8d7bc50f71b5858c pak_entries=5 pak_crc=0x40ce0a8b parries=1 stance_breaks=2 guard_counters=1 ripostes=1 roll_evades=1 swept_hits=2 hot_reload=true phase2=true grace_rest=1 perm_flag=true save_ok=true bloodstain_frames=75 render_frames=3 leaks=0`
+- `cargo test --workspace`: `201 passed, 0 failed, 0 ignored` across `54` suites (**`208`** unique tests passing with opt-in hardware features `wgpu-backend`, `gpu-renderer`, and `windowed`).
+- `pbr-showcase --headless-smoke` (exit 0): `frames=3 passes=9 barriers=15 aliased_bytes=133511184 saved_bytes=13478400 leaks=0`.
+- `souls-sandbox --headless-sim-smoke` (exit 0, deterministic replay):
+  `ticks=600 digest=0x8d7bc50f71b5858c pak_entries=5 pak_crc=0x40ce0a8b parries=1 stance_breaks=2 guard_counters=1 ripostes=1 roll_evades=1 swept_hits=2 hot_reload=true phase2=true grace_rest=1 perm_flag=true save_ok=true bloodstain_frames=75 render_frames=3 leaks=0`
+- Offscreen `1280x720` `--release` 60-frame benchmark (`--bench-frames 60 --shot boss`, 3 warmup + 60 timed frames w/ `egui` HUD, **`13,829`** grass blades): **`avg 6.18 ms/frame` (`161.8 equiv FPS`, `min 4.94 ms`, `p95 7.90 ms`, `max 10.43 ms`)**.
 
-No frame-rate or GPU/audio hardware benchmark numbers are claimed yet; live windowed GPU rendering and hardware audio output validation remain pending release sign-off.
+Pending verification / owner `A2` items: interactive live-window playtest confirmation by human owner (OS audio/mouse/window), Linux/macOS CI matrix, `cargo-deny` advisory database check, native C/C++ plug-in DLL swap proof, `v0.1.0` tag, `crates.io` publish, and `public` visibility flip.
 
 ## Next Steps
 
