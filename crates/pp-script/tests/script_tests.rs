@@ -1,3 +1,5 @@
+#![cfg(feature = "luau")]
+
 use pp_base::{DVec3, EngineError, WorldTransform};
 use pp_ecs::{LocalTransform, World};
 use pp_script::{

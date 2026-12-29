@@ -230,10 +230,26 @@ pub struct AshenWorldAssets {
     pub foliage_system: FoliageSystem,
 }
 
+/// Default foliage scatter budget (`~6,500` final blades on `wasm32`, `~13,829` on native).
+#[cfg(target_arch = "wasm32")]
+pub const DEFAULT_GRASS_BUDGET: usize = 7_300;
+/// Default foliage scatter budget (`~6,500` final blades on `wasm32`, `~13,829` on native).
+#[cfg(not(target_arch = "wasm32"))]
+pub const DEFAULT_GRASS_BUDGET: usize = 15_500;
+
 /// Uploads terrain, ruins, cathedral, Golden World Tree, braziers, grass, and characters.
 pub fn build_and_upload_world(
     renderer: &mut GpuSceneRenderer,
     terrain: &HeightmapTerrain,
+) -> EngineResult<AshenWorldAssets> {
+    build_and_upload_world_with_grass(renderer, terrain, DEFAULT_GRASS_BUDGET)
+}
+
+/// Uploads the full scene with an explicit foliage scatter budget.
+pub fn build_and_upload_world_with_grass(
+    renderer: &mut GpuSceneRenderer,
+    terrain: &HeightmapTerrain,
+    grass_budget: usize,
 ) -> EngineResult<AshenWorldAssets> {
     let terrain_data = rebuild_terrain_mesh(terrain)?;
     let terrain_mesh = renderer.upload_mesh(&terrain_data)?;
@@ -518,12 +534,12 @@ pub fn build_and_upload_world(
         });
     }
 
-    // Scatter 15,500 lush low wind-swept dark-olive / muted-sage / golden-wheat grass blades!
+    // Scatter lush low wind-swept dark-olive / muted-sage / golden-wheat grass blades.
     let foliage_system = FoliageSystem::scatter(
         terrain,
         ScatterConfig {
             seed: 0xA54E_6A7E_0001,
-            count: 15_500,
+            count: grass_budget,
             min_radius: 1.4,
             max_radius: 64.0,
             max_slope: 0.44,

@@ -3,13 +3,15 @@
 //! and live terrain sculpting.
 
 use core::f32::consts::{PI, TAU};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
 use pp_anim::{
     CombatAnimPoseKind, HumanoidPose, SpringBoneChain, SpringBoneConfig, evaluate_humanoid_pose,
 };
-use pp_audio::{CpalAudioBackend, ProceduralSfxKind};
+use pp_audio::ProceduralSfxKind;
 use pp_base::{DVec3, EngineResult, FrameStats, Mat4, Quat, SeededRng, Vec3};
 use pp_editor::{
     HotReloadKind, HotReloadMonitor, ProfilerHistory, RenderGraphInspector, RenderGraphPassView,
@@ -23,10 +25,119 @@ use pp_render::{
     AtmosphereParams, ColorGradingPreset, EnvironmentMood, ParticleGpu, interpolate_mood,
 };
 use pp_script::{BudgetKind, LuauRuntime, ScriptBudget, ScriptId, ScriptValue};
+#[cfg(not(target_arch = "wasm32"))]
+use pp_world::MemorySaveStorage;
 use pp_world::{
     BloodstainPlayer, BloodstainRecorder, BloodstainTrace, FogGate, GraceSite, HeightmapTerrain,
-    MemorySaveStorage, SaveManager, SaveSlotId, TerrainBrush, TerrainBrushMode, WorldStateManager,
+    SaveManager, SaveSlotId, TerrainBrush, TerrainBrushMode, WorldStateManager,
 };
+
+#[cfg(target_arch = "wasm32")]
+type ActiveSaveStorage = crate::game::web_storage::WebLocalStorage;
+#[cfg(not(target_arch = "wasm32"))]
+type ActiveSaveStorage = MemorySaveStorage;
+
+/// Platform-abstracted procedural audio backend for native CPAL and browser Web Audio.
+pub enum DemoAudio {
+    /// Native OS audio output via `cpal`.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-demo"))]
+    Native(pp_audio::CpalAudioBackend),
+    /// Browser Web Audio API output unlocked on first user gesture.
+    #[cfg(all(target_arch = "wasm32", feature = "web-demo"))]
+    Web(Box<pp_audio::WebAudioBackend>),
+    /// Silent fallback used by offscreen screenshots and benchmarks.
+    None,
+}
+
+impl DemoAudio {
+    /// Creates an enabled audio backend for the active platform.
+    pub fn new_enabled() -> Self {
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native-demo"))]
+        {
+            Self::Native(pp_audio::CpalAudioBackend::new())
+        }
+        #[cfg(all(target_arch = "wasm32", feature = "web-demo"))]
+        {
+            Self::Web(Box::new(pp_audio::WebAudioBackend::new()))
+        }
+        #[cfg(not(any(
+            all(not(target_arch = "wasm32"), feature = "native-demo"),
+            all(target_arch = "wasm32", feature = "web-demo")
+        )))]
+        {
+            Self::None
+        }
+    }
+
+    /// Unlocks the browser `AudioContext` (after a user gesture) and schedules lookahead PCM.
+    pub fn unlock_and_pump(&mut self) {
+        #[cfg(all(target_arch = "wasm32", feature = "web-demo"))]
+        if let Self::Web(backend) = self {
+            backend.unlock();
+            backend.pump();
+        }
+    }
+
+    /// Schedules queued lookahead audio chunks when active.
+    pub fn pump(&mut self) {
+        #[cfg(all(target_arch = "wasm32", feature = "web-demo"))]
+        if let Self::Web(backend) = self {
+            backend.pump();
+        }
+    }
+
+    /// Triggers a procedural sound effect.
+    pub fn trigger_sfx(&mut self, kind: ProceduralSfxKind, gain: f32, pan: f32) {
+        match self {
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native-demo"))]
+            Self::Native(b) => b.trigger_sfx(kind, gain, pan),
+            #[cfg(all(target_arch = "wasm32", feature = "web-demo"))]
+            Self::Web(b) => b.trigger_sfx(kind, gain, pan),
+            Self::None => {
+                let _ = (kind, gain, pan);
+            }
+        }
+    }
+
+    /// Updates dynamic combat music tension in `[0.0, 1.0]`.
+    pub fn set_tension(&mut self, tension: f32) {
+        match self {
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native-demo"))]
+            Self::Native(b) => b.set_tension(tension),
+            #[cfg(all(target_arch = "wasm32", feature = "web-demo"))]
+            Self::Web(b) => b.set_tension(tension),
+            Self::None => {
+                let _ = tension;
+            }
+        }
+    }
+
+    /// Sets master output volume in `[0.0, 1.0]`.
+    pub fn set_master_volume(&mut self, vol: f32) {
+        match self {
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native-demo"))]
+            Self::Native(b) => b.set_master_volume(vol),
+            #[cfg(all(target_arch = "wasm32", feature = "web-demo"))]
+            Self::Web(b) => b.set_master_volume(vol),
+            Self::None => {
+                let _ = vol;
+            }
+        }
+    }
+
+    /// Mutes or unmutes audio output.
+    pub fn set_muted(&mut self, muted: bool) {
+        match self {
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native-demo"))]
+            Self::Native(b) => b.set_muted(muted),
+            #[cfg(all(target_arch = "wasm32", feature = "web-demo"))]
+            Self::Web(b) => b.set_muted(muted),
+            Self::None => {
+                let _ = muted;
+            }
+        }
+    }
+}
 
 use crate::camera::{LockOnTarget, SoulsCameraRig};
 use crate::combat::{
@@ -215,12 +326,15 @@ pub struct AshenGameState {
     pub obstacles: Vec<PillarObstacle>,
     pub physics: BuiltinPhysicsWorld,
     pub world_state: WorldStateManager,
-    pub save_manager: SaveManager<MemorySaveStorage>,
+    pub save_manager: SaveManager<ActiveSaveStorage>,
     pub luau: LuauRuntime,
     pub script_id: ScriptId,
+    #[cfg(not(target_arch = "wasm32"))]
     pub script_path: PathBuf,
+    #[cfg(target_arch = "wasm32")]
+    pub script_toggle_v2: bool,
     pub script_status: String,
-    pub audio: Option<CpalAudioBackend>,
+    pub audio: DemoAudio,
     pub rng: SeededRng,
 
     pub camera_rig: SoulsCameraRig,
@@ -413,18 +527,29 @@ impl AshenGameState {
         });
         let _ = world_state.rest_at_grace(GRACE_ID);
 
-        // Luau sandboxed boss AI loaded from disk with live F2 hot-reload support.
+        // Luau sandboxed boss AI (disk hot-reload on native, embedded v1<->v2 toggle on wasm32).
         let mut luau = LuauRuntime::new(ScriptBudget::default())?;
         let script_id = ScriptId::from(BOSS_SCRIPT_ID);
+        #[cfg(not(target_arch = "wasm32"))]
         let script_path = resolve_boss_script_path();
+        #[cfg(not(target_arch = "wasm32"))]
         let initial_src =
             fs::read_to_string(&script_path).unwrap_or_else(|_| FALLBACK_BOSS_AI.to_owned());
+        #[cfg(target_arch = "wasm32")]
+        let initial_src = BOSS_AI_V1_SRC.to_owned();
         let mut hot_reload = HotReloadMonitor::default();
-        let mut loaded_from_disk = false;
+        let mut loaded_ok = false;
         let script_status = match luau.load_script(script_id.clone(), &initial_src) {
             Ok(()) => {
-                loaded_from_disk = true;
-                format!("Loaded {}", script_path.display())
+                loaded_ok = true;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    format!("Loaded {}", script_path.display())
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    "Loaded embedded boss_ai.luau (v1 measured)".to_owned()
+                }
             }
             Err(err) => {
                 let _ = luau.load_script(script_id.clone(), FALLBACK_BOSS_AI);
@@ -432,18 +557,19 @@ impl AshenGameState {
                 format!("Fallback AI ({err})")
             }
         };
-        if loaded_from_disk {
+        if loaded_ok {
             hot_reload.record_success(BOSS_SCRIPT_ID, HotReloadKind::Script, 0);
         }
 
-        let audio = if with_audio {
-            let backend = CpalAudioBackend::new();
+        let mut audio = if with_audio {
+            let mut backend = DemoAudio::new_enabled();
             backend.set_master_volume(0.65);
             backend.set_tension(0.12);
-            Some(backend)
+            backend
         } else {
-            None
+            DemoAudio::None
         };
+        audio.set_muted(false);
 
         let camera_rig = SoulsCameraRig {
             yaw: PI, // looking north (-Z)
@@ -524,10 +650,13 @@ impl AshenGameState {
             obstacles,
             physics,
             world_state,
-            save_manager: SaveManager::new(MemorySaveStorage::default()),
+            save_manager: SaveManager::new(ActiveSaveStorage::default()),
             luau,
             script_id,
+            #[cfg(not(target_arch = "wasm32"))]
             script_path,
+            #[cfg(target_arch = "wasm32")]
+            script_toggle_v2: false,
             script_status,
             audio,
             rng,
@@ -977,9 +1106,7 @@ impl AshenGameState {
                 self.boss.blade_ignited = false;
                 self.boss.blade_glow = 0.0;
                 self.phase2_sky_blend = 0.0;
-                if let Some(a) = &self.audio {
-                    a.set_tension(0.45);
-                }
+                self.audio.set_tension(0.45);
             }
         }
         if let Some(idx) = actions.mood_changed {
@@ -988,10 +1115,8 @@ impl AshenGameState {
         self.show_debug_wireframes = self.studio.show_debug_wireframes;
         self.bloom_intensity = self.studio.bloom_intensity;
         self.exposure = self.studio.exposure;
-        if let Some(a) = &self.audio {
-            a.set_master_volume(self.studio.master_volume);
-            a.set_muted(self.studio.audio_muted);
-        }
+        self.audio.set_master_volume(self.studio.master_volume);
+        self.audio.set_muted(self.studio.audio_muted);
     }
 
     /// Main frame update: runs fixed 60 Hz simulation accumulator and updates camera/VFX.
@@ -1186,10 +1311,9 @@ impl AshenGameState {
             self.boss.engaged = true;
             self.fog_gate_traversed = true;
             self.fog_gate_active = true;
-            if let Some(a) = &self.audio {
-                a.trigger_sfx(ProceduralSfxKind::FogTraverse, 0.75, 0.0);
-                a.set_tension(0.58);
-            }
+            self.audio
+                .trigger_sfx(ProceduralSfxKind::FogTraverse, 0.75, 0.0);
+            self.audio.set_tension(0.58);
             self.banner = Some(ActiveBanner {
                 text: "ASHEN WARDEN OF THE PALE GATE".into(),
                 color_rgba: [0.94, 0.80, 0.48, 1.0],
@@ -1288,9 +1412,8 @@ impl AshenGameState {
                 if self.boss.engaged {
                     self.boss.pending_event = Some("heal".into());
                 }
-                if let Some(a) = &self.audio {
-                    a.trigger_sfx(ProceduralSfxKind::HealChime, 0.72, 0.0);
-                }
+                self.audio
+                    .trigger_sfx(ProceduralSfxKind::HealChime, 0.72, 0.0);
                 self.spawn_burst(
                     self.player_pos + Vec3::new(0.0, 1.1, 0.0),
                     24,
@@ -1311,16 +1434,14 @@ impl AshenGameState {
                 if self.boss.engaged {
                     self.boss.pending_event = Some("roll".into());
                 }
-                if let Some(a) = &self.audio {
-                    a.trigger_sfx(ProceduralSfxKind::DodgeRustle, 0.55, 0.0);
-                }
+                self.audio
+                    .trigger_sfx(ProceduralSfxKind::DodgeRustle, 0.55, 0.0);
                 self.spawn_dust_puff(self.player_pos, 10);
             } else if input.parry_pressed && self.player_fighter.start_parry() {
                 self.player_pose_kind = CombatAnimPoseKind::Parry;
                 self.player_pose_t = 0.0;
-                if let Some(a) = &self.audio {
-                    a.trigger_sfx(ProceduralSfxKind::ShieldBlock, 0.45, -0.2);
-                }
+                self.audio
+                    .trigger_sfx(ProceduralSfxKind::ShieldBlock, 0.45, -0.2);
             } else if input.heavy_attack_pressed && self.player_fighter.action == CombatAction::Idle
             {
                 if self
@@ -1331,9 +1452,8 @@ impl AshenGameState {
                     self.player_sweep.reset_swing();
                     self.player_pose_kind = CombatAnimPoseKind::HeavyCleave;
                     self.player_pose_t = 0.0;
-                    if let Some(a) = &self.audio {
-                        a.trigger_sfx(ProceduralSfxKind::HeavySwing, 0.68, 0.0);
-                    }
+                    self.audio
+                        .trigger_sfx(ProceduralSfxKind::HeavySwing, 0.68, 0.0);
                     self.spawn_slash_arc(
                         self.player_pos,
                         self.player_yaw,
@@ -1348,9 +1468,8 @@ impl AshenGameState {
                     self.player_sweep.reset_swing();
                     self.player_pose_kind = CombatAnimPoseKind::GuardCounter;
                     self.player_pose_t = 0.0;
-                    if let Some(a) = &self.audio {
-                        a.trigger_sfx(ProceduralSfxKind::HeavySwing, 0.72, 0.0);
-                    }
+                    self.audio
+                        .trigger_sfx(ProceduralSfxKind::HeavySwing, 0.72, 0.0);
                     self.spawn_slash_arc(
                         self.player_pos,
                         self.player_yaw,
@@ -1367,9 +1486,8 @@ impl AshenGameState {
                     self.player_sweep.reset_swing();
                     self.player_pose_kind = CombatAnimPoseKind::LightSlash;
                     self.player_pose_t = 0.0;
-                    if let Some(a) = &self.audio {
-                        a.trigger_sfx(ProceduralSfxKind::LightSlash, 0.60, 0.0);
-                    }
+                    self.audio
+                        .trigger_sfx(ProceduralSfxKind::LightSlash, 0.60, 0.0);
                     self.spawn_slash_arc(
                         self.player_pos,
                         self.player_yaw,
@@ -1475,9 +1593,8 @@ impl AshenGameState {
                         self.footstep_timer -= dt;
                         if self.footstep_timer <= 0.0 {
                             self.footstep_timer = if sprinting { 0.28 } else { 0.42 };
-                            if let Some(a) = &self.audio {
-                                a.trigger_sfx(ProceduralSfxKind::Footstep, 0.22, 0.0);
-                            }
+                            self.audio
+                                .trigger_sfx(ProceduralSfxKind::Footstep, 0.22, 0.0);
                         }
                     } else {
                         self.player_pose_kind = CombatAnimPoseKind::Idle;
@@ -1603,11 +1720,11 @@ impl AshenGameState {
             }
         }
         if let Some((hit_pos, stance_broken)) = sentinel_hit {
-            if let Some(a) = &self.audio {
-                a.trigger_sfx(ProceduralSfxKind::HitImpact, 0.72, 0.0);
-                if stance_broken {
-                    a.trigger_sfx(ProceduralSfxKind::StaggerBoom, 0.85, 0.0);
-                }
+            self.audio
+                .trigger_sfx(ProceduralSfxKind::HitImpact, 0.72, 0.0);
+            if stance_broken {
+                self.audio
+                    .trigger_sfx(ProceduralSfxKind::StaggerBoom, 0.85, 0.0);
             }
             self.hitstop_ticks = if stance_broken { 4 } else { 2 };
             self.shake_intensity = 0.14;
@@ -1635,17 +1752,15 @@ impl AshenGameState {
             self.hitstop_ticks = if stance_broken { 5 } else { 3 };
             self.shake_intensity = if stance_broken { 0.28 } else { 0.16 };
             self.shake_dir = (self.boss.position - self.player_pos).normalize_or(Vec3::NEG_Z);
-            if let Some(a) = &self.audio {
-                a.trigger_sfx(
-                    if stance_broken {
-                        ProceduralSfxKind::StaggerBoom
-                    } else {
-                        ProceduralSfxKind::HitImpact
-                    },
-                    0.85,
-                    0.0,
-                );
-            }
+            self.audio.trigger_sfx(
+                if stance_broken {
+                    ProceduralSfxKind::StaggerBoom
+                } else {
+                    ProceduralSfxKind::HitImpact
+                },
+                0.85,
+                0.0,
+            );
             if stance_broken {
                 self.boss.pose_kind = CombatAnimPoseKind::Staggered;
                 self.boss.current_move = None;
@@ -1661,10 +1776,9 @@ impl AshenGameState {
             self.runes = self.runes.saturating_add(18_000);
             self.camera_rig.clear_lock_on();
             self.phase2_sky_blend = 0.0;
-            if let Some(a) = &self.audio {
-                a.trigger_sfx(ProceduralSfxKind::StaggerBoom, 1.0, 0.0);
-                a.set_tension(0.08);
-            }
+            self.audio
+                .trigger_sfx(ProceduralSfxKind::StaggerBoom, 1.0, 0.0);
+            self.audio.set_tension(0.08);
             self.banner = Some(ActiveBanner {
                 text: "DEMIGOD FELLED".into(),
                 color_rgba: [1.0, 0.84, 0.42, 1.0],
@@ -1929,9 +2043,8 @@ impl AshenGameState {
                 CombatAnimPoseKind::HeavyCleave
             };
             self.boss.pose_t = 0.0;
-            if let Some(a) = &self.audio {
-                a.trigger_sfx(ProceduralSfxKind::HeavySwing, 0.72, 0.0);
-            }
+            self.audio
+                .trigger_sfx(ProceduralSfxKind::HeavySwing, 0.72, 0.0);
             return;
         }
 
@@ -1970,10 +2083,10 @@ impl AshenGameState {
                 self.hitstop_ticks = 6;
                 self.shake_intensity = 0.30;
                 self.shake_dir = (src_pos - self.player_pos).normalize_or(Vec3::NEG_Z);
-                if let Some(a) = &self.audio {
-                    a.trigger_sfx(ProceduralSfxKind::ParryChime, 0.95, 0.0);
-                    a.trigger_sfx(ProceduralSfxKind::StaggerBoom, 0.85, 0.0);
-                }
+                self.audio
+                    .trigger_sfx(ProceduralSfxKind::ParryChime, 0.95, 0.0);
+                self.audio
+                    .trigger_sfx(ProceduralSfxKind::StaggerBoom, 0.85, 0.0);
                 self.spawn_burst(
                     self.player_pos + Vec3::new(0.0, 1.3, 0.0),
                     34,
@@ -1987,9 +2100,8 @@ impl AshenGameState {
                 self.shake_intensity = if guard_broken { 0.25 } else { 0.12 };
                 self.shake_dir = (self.player_pos - src_pos).normalize_or(Vec3::Z);
                 self.player_hp_delay_timer = 0.45;
-                if let Some(a) = &self.audio {
-                    a.trigger_sfx(ProceduralSfxKind::ShieldBlock, 0.88, 0.0);
-                }
+                self.audio
+                    .trigger_sfx(ProceduralSfxKind::ShieldBlock, 0.88, 0.0);
                 self.spawn_burst(
                     self.player_pos + Vec3::new(0.0, 1.25, 0.0),
                     14,
@@ -2004,9 +2116,8 @@ impl AshenGameState {
                 self.shake_dir = (self.player_pos - src_pos).normalize_or(Vec3::Z);
                 self.player_flash_timer = 0.22;
                 self.player_hp_delay_timer = 0.45;
-                if let Some(a) = &self.audio {
-                    a.trigger_sfx(ProceduralSfxKind::HitImpact, 0.90, 0.0);
-                }
+                self.audio
+                    .trigger_sfx(ProceduralSfxKind::HitImpact, 0.90, 0.0);
                 self.spawn_burst(
                     self.player_pos + Vec3::new(0.0, 1.2, 0.0),
                     20,
@@ -2031,10 +2142,9 @@ impl AshenGameState {
         self.boss.pose_t = 0.0;
         self.shake_intensity = 0.38;
         self.shake_dir = Vec3::Y;
-        if let Some(a) = &self.audio {
-            a.trigger_sfx(ProceduralSfxKind::BossRoar, 1.0, 0.0);
-            a.set_tension(1.0);
-        }
+        self.audio
+            .trigger_sfx(ProceduralSfxKind::BossRoar, 1.0, 0.0);
+        self.audio.set_tension(1.0);
         self.banner = Some(ActiveBanner {
             text: "ASHEN WARDEN, KINDLED".into(),
             color_rgba: [1.0, 0.80, 0.36, 1.0],
@@ -2081,10 +2191,9 @@ impl AshenGameState {
             age: 0.0,
             duration: 2.8,
         });
-        if let Some(a) = &self.audio {
-            a.trigger_sfx(ProceduralSfxKind::StaggerBoom, 0.95, 0.0);
-            a.set_tension(0.05);
-        }
+        self.audio
+            .trigger_sfx(ProceduralSfxKind::StaggerBoom, 0.95, 0.0);
+        self.audio.set_tension(0.05);
     }
 
     fn respawn_at_grace(&mut self) {
@@ -2108,9 +2217,7 @@ impl AshenGameState {
         }
         self.respawn_sentinels();
         self.bloodstain_recorder.clear();
-        if let Some(a) = &self.audio {
-            a.set_tension(0.12);
-        }
+        self.audio.set_tension(0.12);
     }
 
     fn respawn_sentinels(&mut self) {
@@ -2146,9 +2253,8 @@ impl AshenGameState {
             self.flasks = self.max_flasks;
             self.rest_timer = 1.6;
             self.respawn_sentinels();
-            if let Some(a) = &self.audio {
-                a.trigger_sfx(ProceduralSfxKind::BeaconHum, 0.85, 0.0);
-            }
+            self.audio
+                .trigger_sfx(ProceduralSfxKind::BeaconHum, 0.85, 0.0);
             self.banner = Some(ActiveBanner {
                 text: "GRACE DISCOVERED".into(),
                 color_rgba: [1.0, 0.84, 0.44, 1.0],
@@ -2177,9 +2283,8 @@ impl AshenGameState {
             self.player_pos.z = FOG_GATE_POS.z - 3.2;
             self.player_pos.y = self.terrain.height_at(self.player_pos.x, self.player_pos.z);
             self.fog_gate_traversed = true;
-            if let Some(a) = &self.audio {
-                a.trigger_sfx(ProceduralSfxKind::FogTraverse, 0.80, 0.0);
-            }
+            self.audio
+                .trigger_sfx(ProceduralSfxKind::FogTraverse, 0.80, 0.0);
             return true;
         }
         // 4. Touch Bloodstain ghost replay + retrieve lost Runes!
@@ -2189,9 +2294,8 @@ impl AshenGameState {
                 let mut gp = BloodstainPlayer::new(bs.trace);
                 gp.set_looping(false);
                 self.ghost_player = Some(gp);
-                if let Some(a) = &self.audio {
-                    a.trigger_sfx(ProceduralSfxKind::HealChime, 0.55, 0.0);
-                }
+                self.audio
+                    .trigger_sfx(ProceduralSfxKind::HealChime, 0.55, 0.0);
                 self.banner = Some(ActiveBanner {
                     text: "RUNES RETRIEVED".into(),
                     color_rgba: [1.0, 0.82, 0.42, 1.0],
@@ -2206,9 +2310,26 @@ impl AshenGameState {
     }
 
     pub fn hot_reload_boss_script(&mut self) {
-        let src = match fs::read_to_string(&self.script_path) {
-            Ok(s) => s,
-            Err(_) => FALLBACK_BOSS_AI.to_owned(),
+        #[cfg(not(target_arch = "wasm32"))]
+        let (src, label) = {
+            let s = fs::read_to_string(&self.script_path)
+                .unwrap_or_else(|_| FALLBACK_BOSS_AI.to_owned());
+            (s, format!("Reloaded OK @ frame {}", self.frame_index))
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (src, label) = {
+            self.script_toggle_v2 = !self.script_toggle_v2;
+            if self.script_toggle_v2 {
+                (
+                    BOSS_AI_V2_SRC.to_owned(),
+                    format!("Reloaded v2 (aggressive) @ frame {}", self.frame_index),
+                )
+            } else {
+                (
+                    BOSS_AI_V1_SRC.to_owned(),
+                    format!("Reloaded v1 (measured) @ frame {}", self.frame_index),
+                )
+            }
         };
         match self.luau.reload_script(&self.script_id, &src) {
             Ok(()) => {
@@ -2217,7 +2338,7 @@ impl AshenGameState {
                     HotReloadKind::Script,
                     self.frame_index,
                 );
-                self.script_status = format!("Reloaded OK @ frame {}", self.frame_index);
+                self.script_status = label;
                 self.studio.script_status = self.script_status.clone();
             }
             Err(err) => {
@@ -2726,6 +2847,7 @@ fn make_cape_chain(
     SpringBoneChain::new(rest, cfg)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_boss_script_path() -> PathBuf {
     let direct = PathBuf::from("samples/souls-sandbox/scripts/boss_ai.luau");
     if direct.exists() {
@@ -2737,6 +2859,64 @@ fn resolve_boss_script_path() -> PathBuf {
     }
     direct
 }
+
+#[cfg(target_arch = "wasm32")]
+const BOSS_AI_V1_SRC: &str = include_str!("../../scripts/boss_ai.luau");
+
+#[cfg(target_arch = "wasm32")]
+const BOSS_AI_V2_SRC: &str = r#"--!strict
+-- PlayPilot Souls Sandbox Boss AI (v2: Aggressive Warden)
+local REVISION: number = 2
+local PHASE_TWO_THRESHOLD: number = 0.60
+
+local phase: number = 1
+local last_event: string = "none"
+local hold_ticks: number = 0
+local last_intent: string = "idle"
+
+local function format_state(intent: string, delay: number, react: string): string
+	return string.format(
+		"rev=%d;style=aggressive;phase=%d;intent=%s;hold_ticks=%d;react=%s",
+		REVISION,
+		phase,
+		intent,
+		delay,
+		react
+	)
+end
+
+local function decide(distance: number, hp_ratio: number, event_name: string?): string
+	if hp_ratio <= PHASE_TWO_THRESHOLD and phase < 2 then
+		phase = 2
+		host.emit_event("boss_phase_change", 2)
+		host.log("info", "boss entered phase 2 (aggressive)")
+	end
+	if event_name == "heal" then
+		last_event = "heal"
+		hold_ticks = 12
+		last_intent = "punish_lunge"
+		return format_state(last_intent, hold_ticks, "heal_punish")
+	elseif event_name == "roll" then
+		last_event = "roll"
+		hold_ticks = 20
+		last_intent = "roll_catch_hold"
+		return format_state(last_intent, hold_ticks, "roll_catch")
+	end
+	if distance <= 3.5 then
+		last_intent = "delayed_double_cleave"
+		hold_ticks = 22
+	elseif distance <= 7.8 then
+		last_intent = "sweeping_thrust"
+		hold_ticks = 18
+	else
+		last_intent = "closing_leap"
+		hold_ticks = 14
+	end
+	return format_state(last_intent, hold_ticks, last_event)
+end
+
+return { decide = decide }
+"#;
 
 fn parse_kv<'a>(state: &'a str, key: &str) -> Option<&'a str> {
     for part in state.split(';') {

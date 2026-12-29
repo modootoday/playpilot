@@ -11,10 +11,20 @@ description = "PlayPilot multi-bus spatial DSP audio mixer, reverb zones, and he
 [features]
 default = []
 native-audio = ["dep:cpal"]
+web-audio = ["dep:wasm-bindgen", "dep:web-sys", "dep:js-sys"]
 
 [dependencies]
 pp-base = { path = "../pp-base" }
 cpal = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true, features = [
+    "AudioContext",
+    "AudioDestinationNode",
+    "AudioBuffer",
+    "AudioBufferSourceNode",
+    "Window",
+] }
 
 [lints]
 workspace = true

@@ -11,6 +11,7 @@ description = "Swappable low-level GPU RHI abstraction and C-ABI descriptors for
 [features]
 default = []
 wgpu-backend = ["dep:wgpu", "dep:pollster"]
+webgpu = ["dep:wgpu", "wgpu/webgpu", "wgpu/fragile-send-sync-non-atomic-wasm"]
 
 [dependencies]
 pp-base = { path = "../pp-base" }

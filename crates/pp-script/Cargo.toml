@@ -8,10 +8,14 @@ homepage.workspace = true
 authors.workspace = true
 description = "PlayPilot sandboxed Luau scripting VM with budgets, quarantine, and hot reload"
 
+[features]
+default = ["luau"]
+luau = ["dep:mlua"]
+
 [dependencies]
 pp-base = { path = "../pp-base" }
 pp-ecs = { path = "../pp-ecs" }
-mlua.workspace = true
+mlua = { workspace = true, optional = true }
 
 [lints]
 workspace = true
