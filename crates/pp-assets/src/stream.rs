@@ -191,11 +191,29 @@ impl StreamingLoader {
             },
         );
         self.queue.push(HeapItem { priority, seq, id });
+        self.compact_queue();
+    }
+
+    fn compact_queue(&mut self) {
+        // Rebuild from live requests to discard duplicate priorities as well as cancellations.
+        if self.queue.len() > self.pending.len().saturating_mul(2).saturating_add(64) {
+            self.queue = self
+                .pending
+                .iter()
+                .map(|(&id, p)| HeapItem {
+                    priority: p.priority,
+                    seq: p.seq,
+                    id,
+                })
+                .collect();
+        }
     }
 
     /// Cancels a pending load request. Returns `true` if `id` was queued.
     pub fn cancel(&mut self, id: AssetId) -> bool {
-        self.pending.remove(&id).is_some()
+        let removed = self.pending.remove(&id).is_some();
+        self.compact_queue();
+        removed
     }
 
     /// Executes up to `max_count` pending load requests using `fetcher`.
@@ -247,6 +265,7 @@ impl StreamingLoader {
             }
         }
 
+        self.compact_queue();
         report.evicted = self.evict_to_budget();
         report
     }
@@ -504,5 +523,23 @@ mod tests {
         assert_eq!(report.loaded, vec![tex]);
         assert_eq!(loader.generation(tex), Some(1));
         assert_eq!(loader.budget().size_of(tex), Some(128));
+    }
+
+    #[test]
+    fn pending_churn_is_bounded_and_preserves_fifo() {
+        let mut loader = StreamingLoader::new(2);
+        for i in 0..10_000 {
+            loader.enqueue(AssetId(1), i, 1);
+            loader.enqueue(AssetId(2), i, 1);
+            loader.enqueue(AssetId(3), i, 1);
+            assert!(loader.cancel(AssetId(3)));
+            assert!(loader.queue.len() <= 72);
+        }
+        assert_eq!(loader.step(3, |_| Ok(1)).loaded, [AssetId(1), AssetId(2)]);
+        for i in 3..4096 {
+            loader.enqueue(AssetId(i), 0, 1);
+            assert_eq!(loader.step(1, |_| Ok(1)).evicted, [AssetId(i - 2)]);
+            assert_eq!(loader.budget().used_bytes(), 2);
+        }
     }
 }

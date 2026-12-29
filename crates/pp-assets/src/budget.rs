@@ -17,7 +17,7 @@ struct LruNode {
 #[derive(Debug, Clone)]
 pub struct LruBudget {
     budget_bytes: u64,
-    used_bytes: u64,
+    used_bytes: u128,
     nodes: Vec<LruNode>,
     free_list: Vec<usize>,
     index: HashMap<AssetId, usize>,
@@ -51,10 +51,10 @@ impl LruBudget {
         self.budget_bytes = budget_bytes;
     }
 
-    /// Returns the sum of byte sizes of all currently tracked assets.
+    /// Returns the resident byte total, saturated at u64::MAX.
     #[inline]
     pub fn used_bytes(&self) -> u64 {
-        self.used_bytes
+        self.used_bytes.min(u128::from(u64::MAX)) as u64
     }
 
     /// Number of tracked assets.
@@ -92,9 +92,9 @@ impl LruBudget {
     pub fn register(&mut self, id: AssetId, bytes: u64) {
         if let Some(&slot) = self.index.get(&id) {
             if let Some(node) = self.nodes.get_mut(slot) {
-                self.used_bytes = self.used_bytes.saturating_sub(node.bytes);
+                self.used_bytes -= u128::from(node.bytes);
                 node.bytes = bytes;
-                self.used_bytes = self.used_bytes.saturating_add(bytes);
+                self.used_bytes += u128::from(bytes);
             }
             self.move_to_front(slot);
             return;
@@ -124,7 +124,7 @@ impl LruBudget {
         };
 
         self.index.insert(id, slot);
-        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.used_bytes += u128::from(bytes);
         self.push_front(slot);
     }
 
@@ -141,7 +141,7 @@ impl LruBudget {
     pub fn remove(&mut self, id: AssetId) -> Option<u64> {
         let slot = self.index.remove(&id)?;
         let bytes = self.unlink_and_free(slot)?;
-        self.used_bytes = self.used_bytes.saturating_sub(bytes);
+        self.used_bytes -= u128::from(bytes);
         Some(bytes)
     }
 
@@ -159,7 +159,7 @@ impl LruBudget {
         let mut evicted = Vec::new();
         let mut cursor = self.tail;
 
-        while self.used_bytes > self.budget_bytes {
+        while self.used_bytes > u128::from(self.budget_bytes) {
             let Some(slot) = cursor else {
                 break;
             };
@@ -171,7 +171,7 @@ impl LruBudget {
             if can_evict(id) {
                 self.index.remove(&id);
                 if let Some(bytes) = self.unlink_and_free(slot) {
-                    self.used_bytes = self.used_bytes.saturating_sub(bytes);
+                    self.used_bytes -= u128::from(bytes);
                 }
                 evicted.push(id);
             }
@@ -327,5 +327,14 @@ mod tests {
         assert_eq!(budget.used_bytes(), 100);
         assert!(budget.contains(pinned));
         assert!(budget.contains(newest));
+    }
+
+    #[test]
+    fn overflow_does_not_hide_resident_bytes() {
+        let mut budget = LruBudget::new(u64::MAX);
+        budget.register(AssetId(1), u64::MAX);
+        budget.register(AssetId(2), 7);
+        assert_eq!(budget.evict_to_budget(), [AssetId(1)]);
+        assert_eq!(budget.used_bytes(), 7);
     }
 }
