@@ -22,6 +22,7 @@ const STATE_VISITED: u8 = 2;
 /// Positions and rotation quaternions are stored in full IEEE 754 `f64` precision
 /// so multi-hundred-kilometer worlds round-trip without precision loss.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SceneEntityEntry {
     /// Blueprint-local entity identifier.
     pub id: u64,
@@ -90,6 +91,7 @@ impl SceneEntityEntry {
 
 /// Versioned, JSON-serializable snapshot of a scene's entity hierarchy and transforms.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SceneBlueprint {
     /// Blueprint schema version (must equal [`SCENE_BLUEPRINT_VERSION`]).
     pub version: u32,

@@ -402,12 +402,18 @@ fn csm_splits_are_monotonic_bounded_and_texel_snapped() {
         }
     }
 
-    // Invalid config rejected.
+    // Invalid config rejected (including finite near/max_far whose ratio overflows).
     let bad = CsmConfig {
         cascades: 0,
         ..config
     };
     assert!(compute_csm_splits(&bad, 1.0, 1.5, Mat4::IDENTITY, Vec3::Y).is_err());
+    let overflow_ratio = CsmConfig {
+        near: 1.0e-38,
+        max_far: 1.0e10,
+        ..config
+    };
+    assert!(compute_csm_splits(&overflow_ratio, 1.0, 1.5, Mat4::IDENTITY, Vec3::Y).is_err());
 }
 
 #[test]
@@ -447,7 +453,10 @@ fn particle_dispatch_and_color_grading_presets_are_valid() {
     assert!(BloomParams::from_preset(ColorGradingPreset::ErdtreeGold).mip_levels >= 5);
 
     assert_eq!(aces_tonemap_scalar(-1.0), 0.0);
+    assert_eq!(aces_tonemap_scalar(f32::NEG_INFINITY), 0.0);
     assert_eq!(aces_tonemap_scalar(f32::NAN), 0.0);
+    assert_eq!(aces_tonemap_scalar(f32::INFINITY), 1.0);
+    assert_eq!(aces_tonemap_scalar(1.0e25), 1.0);
     let mapped = aces_tonemap(Vec3::new(0.0, 1.0, 100.0));
     assert!(mapped.x == 0.0 && mapped.y > 0.7 && mapped.z > mapped.y && mapped.z <= 1.0);
 }

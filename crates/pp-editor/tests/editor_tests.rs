@@ -260,6 +260,18 @@ fn scene_blueprint_rejects_invalid_version_duplicates_and_cycles() {
         cycle.validate(),
         Err(EngineError::InvalidArgument(_))
     ));
+
+    // Unknown fields must be rejected on both SceneBlueprint and SceneEntityEntry.
+    let bad_bp_json = r#"{"version":1,"name":"X","entities":[],"extra":true}"#;
+    assert!(matches!(
+        SceneBlueprint::deserialize(bad_bp_json),
+        Err(EngineError::CorruptData(_))
+    ));
+    let bad_entity_json = r#"{"version":1,"name":"X","entities":[{"id":1,"name":"A","parent_id":null,"position":[0,0,0],"rotation":[0,0,0,1],"scale":[1,1,1],"bogus":42}]}"#;
+    assert!(matches!(
+        SceneBlueprint::deserialize(bad_entity_json),
+        Err(EngineError::CorruptData(_))
+    ));
 }
 
 #[test]
