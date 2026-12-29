@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use pp_base::EngineResult;
-use souls_sandbox::{SANDBOX_TICK_COUNT, run_headless_sandbox};
+use souls_sandbox_core::{SANDBOX_TICK_COUNT, run_headless_sandbox};
 
 #[test]
 fn sandbox_is_bit_deterministic_across_two_runs() -> EngineResult<()> {

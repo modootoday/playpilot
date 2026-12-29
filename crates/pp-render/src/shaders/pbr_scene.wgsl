@@ -301,6 +301,8 @@ struct TriplanarSample {
 
 fn sample_triplanar_layer(
     world_pos: vec3<f32>,
+    dpx: vec3<f32>,
+    dpy: vec3<f32>,
     base_n: vec3<f32>,
     tri_w: vec3<f32>,
     scale: f32,
@@ -310,21 +312,27 @@ fn sample_triplanar_layer(
     let uv_x = world_pos.zy * scale;
     let uv_y = world_pos.xz * scale;
     let uv_z = world_pos.xy * scale;
+    let ddx_x = dpx.zy * scale;
+    let ddy_x = dpy.zy * scale;
+    let ddx_y = dpx.xz * scale;
+    let ddy_y = dpy.xz * scale;
+    let ddx_z = dpx.xy * scale;
+    let ddy_z = dpy.xy * scale;
 
-    let ax = textureSample(albedo_array, material_sampler, uv_x, layer).rgb;
-    let ay = textureSample(albedo_array, material_sampler, uv_y, layer).rgb;
-    let az = textureSample(albedo_array, material_sampler, uv_z, layer).rgb;
+    let ax = textureSampleGrad(albedo_array, material_sampler, uv_x, layer, ddx_x, ddy_x).rgb;
+    let ay = textureSampleGrad(albedo_array, material_sampler, uv_y, layer, ddx_y, ddy_y).rgb;
+    let az = textureSampleGrad(albedo_array, material_sampler, uv_z, layer, ddx_z, ddy_z).rgb;
     let albedo = ax * tri_w.x + ay * tri_w.y + az * tri_w.z;
 
-    let ox = textureSample(orm_array, material_sampler, uv_x, layer).rgb;
-    let oy = textureSample(orm_array, material_sampler, uv_y, layer).rgb;
-    let oz = textureSample(orm_array, material_sampler, uv_z, layer).rgb;
+    let ox = textureSampleGrad(orm_array, material_sampler, uv_x, layer, ddx_x, ddy_x).rgb;
+    let oy = textureSampleGrad(orm_array, material_sampler, uv_y, layer, ddx_y, ddy_y).rgb;
+    let oz = textureSampleGrad(orm_array, material_sampler, uv_z, layer, ddx_z, ddy_z).rgb;
     let orm = ox * tri_w.x + oy * tri_w.y + oz * tri_w.z;
 
     // Whiteout-style world-space triplanar normal combination.
-    var tx = textureSample(normal_array, material_sampler, uv_x, layer).rgb * 2.0 - vec3<f32>(1.0);
-    var ty = textureSample(normal_array, material_sampler, uv_y, layer).rgb * 2.0 - vec3<f32>(1.0);
-    var tz = textureSample(normal_array, material_sampler, uv_z, layer).rgb * 2.0 - vec3<f32>(1.0);
+    var tx = textureSampleGrad(normal_array, material_sampler, uv_x, layer, ddx_x, ddy_x).rgb * 2.0 - vec3<f32>(1.0);
+    var ty = textureSampleGrad(normal_array, material_sampler, uv_y, layer, ddx_y, ddy_y).rgb * 2.0 - vec3<f32>(1.0);
+    var tz = textureSampleGrad(normal_array, material_sampler, uv_z, layer, ddx_z, ddy_z).rgb * 2.0 - vec3<f32>(1.0);
     tx = vec3<f32>(tx.xy * normal_strength, max(tx.z, 0.25));
     ty = vec3<f32>(ty.xy * normal_strength, max(ty.z, 0.25));
     tz = vec3<f32>(tz.xy * normal_strength, max(tz.z, 0.25));
@@ -345,6 +353,12 @@ fn sample_triplanar_layer(
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    // Hoist derivatives into uniform control flow for WebGPU/Tint textureSampleGrad compliance.
+    let dpx = dpdx(in.world_pos);
+    let dpy = dpdy(in.world_pos);
+    let duvx = dpdx(in.uv_mat_kind.xy);
+    let duvy = dpdy(in.uv_mat_kind.xy);
+
     let base_n = normalize(in.world_normal);
     let to_cam = frame.camera_pos_time.xyz - in.world_pos;
     let cam_dist = length(to_cam);
@@ -381,7 +395,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let tri_scale = select(0.24, 0.19, mat_layer == 1 || mat_layer == 2);
         let norm_str = select(0.0, 0.52, enable_normal_maps);
 
-        let primary = sample_triplanar_layer(in.world_pos, base_n, tri_w, tri_scale, mat_layer, norm_str);
+        let primary = sample_triplanar_layer(in.world_pos, dpx, dpy, base_n, tri_w, tri_scale, mat_layer, norm_str);
         var tri_albedo = primary.albedo;
         var tri_orm = primary.orm;
         var tri_n = primary.normal_ws;
@@ -390,10 +404,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (mat_layer == 1) {
             let cliff_blend = smoothstep(0.18, 0.42, slope);
             if (cliff_blend > 0.01) {
-                let cliff = sample_triplanar_layer(in.world_pos, base_n, tri_w, 0.17, 2, select(0.0, 0.88, enable_normal_maps));
+                let cliff = sample_triplanar_layer(in.world_pos, dpx, dpy, base_n, tri_w, 0.17, 2, select(0.0, 0.88, enable_normal_maps));
                 tri_albedo = mix(tri_albedo, cliff.albedo, cliff_blend);
                 tri_orm = mix(tri_orm, cliff.orm, cliff_blend);
-                tri_n = normalize(mix(tri_n, cliff.normal_ws, cliff_blend));
+                let tri_n_mix = mix(tri_n, cliff.normal_ws, cliff_blend);
+                let tri_n_len = length(tri_n_mix);
+                tri_n = select(base_n, tri_n_mix / max(tri_n_len, 1e-5), tri_n_len > 1e-5);
             }
         }
 
@@ -403,16 +419,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         rough = clamp(mix(rough, tri_orm.g, blend_amt * 0.72), 0.06, 0.98);
         ao = ao * mix(1.0, tri_orm.r, 0.55 * blend_amt);
         if (enable_normal_maps) {
-            n = normalize(mix(base_n, tri_n, blend_amt * 0.92));
+            let n_mix = mix(base_n, tri_n, blend_amt * 0.92);
+            let n_mix_len = length(n_mix);
+            n = select(base_n, n_mix / max(n_mix_len, 1e-5), n_mix_len > 1e-5);
         }
     } else if (tex_mask > 0.01) {
-        var atlas_uv = in.uv_mat_kind.xy * 1.6;
-        if (!is_skinned) {
-            atlas_uv = in.world_pos.xz * 0.24;
-        }
-        let tex_albedo = textureSample(albedo_array, material_sampler, atlas_uv, mat_layer).rgb;
-        let tex_normal_enc = textureSample(normal_array, material_sampler, atlas_uv, mat_layer).rgb;
-        let tex_orm = textureSample(orm_array, material_sampler, atlas_uv, mat_layer).rgb;
+        let atlas_uv = select(in.world_pos.xz * 0.24, in.uv_mat_kind.xy * 1.6, is_skinned);
+        let atlas_ddx = select(dpx.xz * 0.24, duvx * 1.6, is_skinned);
+        let atlas_ddy = select(dpy.xz * 0.24, duvy * 1.6, is_skinned);
+        let tex_albedo = textureSampleGrad(albedo_array, material_sampler, atlas_uv, mat_layer, atlas_ddx, atlas_ddy).rgb;
+        let tex_normal_enc = textureSampleGrad(normal_array, material_sampler, atlas_uv, mat_layer, atlas_ddx, atlas_ddy).rgb;
+        let tex_orm = textureSampleGrad(orm_array, material_sampler, atlas_uv, mat_layer, atlas_ddx, atlas_ddy).rgb;
 
         let blend_amt = select(0.36, 0.48, is_skinned) * tex_mask * (1.0 - smoothstep(55.0, 145.0, cam_dist));
         let detail_mul = mix(vec3<f32>(1.0), tex_albedo * 1.48, blend_amt);
@@ -431,13 +448,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let t_vec = select(vec3<f32>(1.0, 0.0, 0.0), t_ortho / t_len, t_len > 1e-4);
                 let b_vec = cross(base_n, t_vec) * in.world_tangent.w;
                 let mapped = normalize(t_vec * (ts_n.x * 0.72) + b_vec * (ts_n.y * 0.72) + base_n * max(ts_n.z, 0.22));
-                n = normalize(mix(base_n, mapped, blend_amt * 0.92));
+                let m_mix = mix(base_n, mapped, blend_amt * 0.92);
+                let m_len = length(m_mix);
+                n = select(base_n, m_mix / max(m_len, 1e-5), m_len > 1e-5);
             } else {
                 let ref_t = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(base_n.x) > 0.85);
                 let t_vec = normalize(ref_t - base_n * dot(ref_t, base_n));
                 let b_vec = cross(base_n, t_vec);
                 let mapped = normalize(t_vec * (ts_n.x * 0.42) + b_vec * (ts_n.y * 0.42) + base_n * max(ts_n.z, 0.28));
-                n = normalize(mix(base_n, mapped, blend_amt * 0.78));
+                let m_mix = mix(base_n, mapped, blend_amt * 0.78);
+                let m_len = length(m_mix);
+                n = select(base_n, m_mix / max(m_len, 1e-5), m_len > 1e-5);
             }
         }
     }
@@ -520,26 +541,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let kd_amb = (1.0 - metal * 0.78);
     var ambient = albedo * sky_amb * ambient_str * ambient_ao * kd_amb * 1.55;
 
-    // Subtle cool sky bounce fill so fluted stone columns retain sculptural detail without harsh stripes.
+    let albedo_lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+    // Oxide damping prevents low-albedo blackened steel from washing out to mirror-silver.
+    let metal_oxide_atten = mix(1.0, clamp(albedo_lum * 3.8 + 0.14, 0.14, 1.0), metal);
+
+    // Subtle cool sky bounce fill so fluted stone columns retain sculptural detail without bleaching dark metals.
     let fill_dir = normalize(vec3<f32>(0.35, 0.45, 0.82));
     let fill_ndl = max(dot(n, fill_dir), 0.0);
-    let fill_col = mix(frame.zenith_fog_density.xyz * 2.2, frame.horizon_fog_start.xyz * 1.0, 0.40);
-    ambient = ambient + eval_brdf(n, v, fill_dir, albedo, rough, metal, f0) * fill_col * ambient_str * 1.15 * fill_ndl * mix(0.35, 1.0, ssao_factor);
+    let fill_col = mix(frame.zenith_fog_density.xyz * 1.55, frame.horizon_fog_start.xyz * 0.72, 0.35);
+    ambient = ambient + eval_brdf(n, v, fill_dir, albedo, rough, metal, f0) * fill_col * ambient_str * 0.82 * fill_ndl * metal_oxide_atten * mix(0.35, 1.0, ssao_factor);
 
-    // Specular environment reflection approximation — strongly gated by smoothness to avoid floor glare.
+    // Specular environment reflection approximation — roughness- and oxide-attenuated to preserve obsidian armor.
     let r_vec = reflect(-v, n);
     let r_hemi = r_vec.y * 0.5 + 0.5;
     let smoothness = 1.0 - rough;
-    let env_col = mix(ground_lift, mix(frame.horizon_fog_start.xyz, frame.zenith_fog_density.xyz * 2.1, r_hemi), smoothstep(-0.2, 0.6, r_vec.y));
-    let env_sun = pow(max(dot(r_vec, l_sun), 0.0), mix(36.0, 5.0, rough)) * sun_rad * 0.34 * smoothness * smoothness;
-    let f_env = fresnel_schlick(max(dot(n, v), 0.0), f0);
-    ambient = ambient + (env_col * (0.62 + ambient_str * 1.0) + env_sun) * f_env * (smoothness * 0.78 + 0.06) * ao * mix(0.45, 1.0, ssao_factor);
+    let env_col = mix(ground_lift, mix(frame.horizon_fog_start.xyz * 0.76, frame.zenith_fog_density.xyz * 1.32, r_hemi), smoothstep(-0.2, 0.6, r_vec.y));
+    let env_sun = pow(max(dot(r_vec, l_sun), 0.0), mix(48.0, 8.0, rough)) * sun_rad * 0.20 * smoothness * smoothness;
+    let f_env_raw = f0 + (max(vec3<f32>(smoothness), f0) - f0) * pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 5.0);
+    let f_env = f_env_raw * mix(vec3<f32>(1.0), clamp(albedo * 3.5 + vec3<f32>(0.16), vec3<f32>(0.16), vec3<f32>(1.0)), metal);
+    ambient = ambient + (env_col * (0.42 + ambient_str * 0.66) + env_sun) * f_env * (smoothness * 0.62 + 0.04) * metal_oxide_atten * ao * mix(0.45, 1.0, ssao_factor);
 
-    // Soft grazing rim light for silhouette separation.
+    // Crisp grazing rim light tinted warm gold for obsidian-iron silhouette separation.
     let ndv_rim = clamp(dot(base_n, v), 0.08, 1.0);
-    let rim = pow(clamp(1.0 - ndv_rim, 0.0, 1.0), 3.4);
-    let rim_col = mix(frame.horizon_fog_start.xyz, frame.sun_color_ambient.xyz, 0.42);
-    let rim_light = rim_col * rim * (0.16 + 0.14 * shadow) * (0.45 + 0.55 * hemi);
+    let rim = pow(clamp(1.0 - ndv_rim, 0.0, 1.0), 3.8);
+    let rim_col = mix(frame.horizon_fog_start.xyz * 0.65, frame.sun_color_ambient.xyz, 0.68);
+    let rim_strength = mix(0.16 + 0.14 * shadow, 0.22 + 0.18 * shadow, metal);
+    let rim_light = rim_col * rim * rim_strength * (0.40 + 0.60 * hemi) * mix(1.0, clamp(albedo_lum * 3.0 + 0.45, 0.45, 1.0), metal);
 
     var color = lo + ambient + rim_light + in.emissive;
 

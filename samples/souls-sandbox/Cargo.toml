@@ -10,7 +10,7 @@ description = "Full 14-crate + pp-cook headless AAA Souls vertical slice sandbox
 publish = false
 
 [lib]
-name = "souls_sandbox"
+name = "souls_sandbox_core"
 path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 

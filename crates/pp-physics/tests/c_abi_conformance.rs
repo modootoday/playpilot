@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use core::ffi::c_void;
 use core::mem::{align_of, offset_of, size_of};
 
 use pp_base::{DVec3, EngineError, EngineResult, Quat, Vec3};
@@ -325,10 +326,46 @@ impl PhysicsBackend for MockForeignPhysicsBackend {
 
     fn raycast(
         &self,
-        _origin: DVec3,
-        _direction: Vec3,
-        _max_distance: f32,
+        origin: DVec3,
+        direction: Vec3,
+        max_distance: f32,
     ) -> EngineResult<Option<RaycastHit>> {
+        if !max_distance.is_finite() || max_distance <= 0.0 || self.counts.bodies == 0 {
+            return Ok(None);
+        }
+        let dir_len = direction.length();
+        if !dir_len.is_finite() || dir_len <= 1e-6 {
+            return Ok(None);
+        }
+        let dir = direction / dir_len;
+        let target = DVec3::new(self.last_pos[0], self.last_pos[1], self.last_pos[2]);
+        let to_target = target - origin;
+        let proj =
+            to_target.x * dir.x as f64 + to_target.y * dir.y as f64 + to_target.z * dir.z as f64;
+        if proj < 0.0 || proj > max_distance as f64 {
+            return Ok(None);
+        }
+        let closest = DVec3::new(
+            origin.x + dir.x as f64 * proj,
+            origin.y + dir.y as f64 * proj,
+            origin.z + dir.z as f64 * proj,
+        );
+        let dx = closest.x - target.x;
+        let dy = closest.y - target.y;
+        let dz = closest.z - target.z;
+        if dx * dx + dy * dy + dz * dz <= 1.0 {
+            return Ok(Some(RaycastHit {
+                body: PhysicsRawHandle {
+                    index: 1,
+                    generation: 1,
+                },
+                distance: proj as f32,
+                reserved0: 0,
+                point: [closest.x, closest.y, closest.z],
+                normal: [-dir.x, -dir.y, -dir.z],
+                reserved1: 0,
+            }));
+        }
         Ok(None)
     }
 
@@ -436,6 +473,173 @@ fn run_physics_round_trip(
     Ok(())
 }
 
+extern "C" fn stub_destroy_world(_user_data: *mut c_void) {}
+
+extern "C" fn stub_create_body(
+    _user_data: *mut c_void,
+    _desc: *const PhysicsBodyDesc,
+    _out_handle: *mut PhysicsRawHandle,
+) -> PhysicsStatus {
+    PhysicsStatus::Unsupported
+}
+
+extern "C" fn stub_destroy_body(
+    _user_data: *mut c_void,
+    _handle: PhysicsRawHandle,
+) -> PhysicsStatus {
+    PhysicsStatus::InvalidHandle
+}
+
+extern "C" fn stub_get_body_pose(
+    _user_data: *const c_void,
+    _handle: PhysicsRawHandle,
+    _out_pose: *mut PhysicsBodyPose,
+) -> PhysicsStatus {
+    PhysicsStatus::InvalidHandle
+}
+
+extern "C" fn stub_set_kinematic_target(
+    _user_data: *mut c_void,
+    _handle: PhysicsRawHandle,
+    _position: *const f64,
+    _rotation: *const f32,
+) -> PhysicsStatus {
+    PhysicsStatus::InvalidHandle
+}
+
+extern "C" fn stub_step(
+    _user_data: *mut c_void,
+    _dt: f32,
+    _out_substeps: *mut u32,
+) -> PhysicsStatus {
+    PhysicsStatus::Ok
+}
+
+extern "C" fn stub_raycast(
+    _user_data: *const c_void,
+    _origin: *const f64,
+    _direction: *const f32,
+    _max_distance: f32,
+    _out_hit: *mut RaycastHit,
+    _out_has_hit: *mut u8,
+) -> PhysicsStatus {
+    PhysicsStatus::Ok
+}
+
+extern "C" fn stub_sweep_capsule(
+    _user_data: *const c_void,
+    _start: *const f64,
+    _end: *const f64,
+    _half_height: f32,
+    _radius: f32,
+    _ignore_body: PhysicsRawHandle,
+    _out_hit: *mut SweepHit,
+    _out_has_hit: *mut u8,
+) -> PhysicsStatus {
+    PhysicsStatus::Ok
+}
+
+extern "C" fn stub_move_character(
+    _user_data: *mut c_void,
+    _handle: PhysicsRawHandle,
+    _desc: *const CharacterMoveDesc,
+    _out_result: *mut CharacterMoveResult,
+) -> PhysicsStatus {
+    PhysicsStatus::Unsupported
+}
+
+extern "C" fn stub_add_heightfield(
+    _user_data: *mut c_void,
+    _desc: *const HeightfieldDesc,
+    _heights_ptr: *const f32,
+    _heights_len: u64,
+    _out_handle: *mut PhysicsRawHandle,
+) -> PhysicsStatus {
+    PhysicsStatus::Unsupported
+}
+
+extern "C" fn stub_body_count(_user_data: *const c_void) -> u64 {
+    0
+}
+
+extern "C" fn stub_live_handle_counts(
+    _user_data: *const c_void,
+    _out_counts: *mut PhysicsHandleCounts,
+) -> PhysicsStatus {
+    PhysicsStatus::Ok
+}
+
+/// Validates complete `PhysicsCAbiVTable` slot registration via safe
+/// `extern "C" fn` shims and checks `#[repr(C)]` descriptor round-trips.
+///
+/// Direct invocation of `unsafe extern "C" fn` pointers requires `unsafe { .. }`,
+/// which is intentionally forbidden under `#![forbid(unsafe_code)]`; runtime
+/// calls stay inside safe Rust traits (`&mut dyn PhysicsBackend`), while any
+/// foreign C/C++ DLL loader lives in an isolated adapter shim.
+#[test]
+fn physics_vtable_registers_all_extern_c_slots_and_round_trips_descriptors() -> EngineResult<()> {
+    let mut table = PhysicsCAbiVTable::empty();
+    table.destroy_world = Some(stub_destroy_world);
+    table.create_body = Some(stub_create_body);
+    table.destroy_body = Some(stub_destroy_body);
+    table.get_body_pose = Some(stub_get_body_pose);
+    table.set_kinematic_target = Some(stub_set_kinematic_target);
+    table.step = Some(stub_step);
+    table.raycast = Some(stub_raycast);
+    table.sweep_capsule = Some(stub_sweep_capsule);
+    table.move_character = Some(stub_move_character);
+    table.add_heightfield = Some(stub_add_heightfield);
+    table.body_count = Some(stub_body_count);
+    table.live_handle_counts = Some(stub_live_handle_counts);
+
+    assert!(table.is_header_valid());
+    assert!(table.destroy_world.is_some());
+    assert!(table.create_body.is_some());
+    assert!(table.destroy_body.is_some());
+    assert!(table.get_body_pose.is_some());
+    assert!(table.set_kinematic_target.is_some());
+    assert!(table.step.is_some());
+    assert!(table.raycast.is_some());
+    assert!(table.sweep_capsule.is_some());
+    assert!(table.move_character.is_some());
+    assert!(table.add_heightfield.is_some());
+    assert!(table.body_count.is_some());
+    assert!(table.live_handle_counts.is_some());
+
+    // Validate `#[repr(C)]` descriptor construction, validation, and status conversion.
+    let body_desc = PhysicsBodyDesc::new(
+        BodyKind::Dynamic,
+        DVec3::new(2.0, 3.0, -4.0),
+        ColliderShapeDesc::capsule(0.6, 0.35),
+    );
+    body_desc.validate()?;
+    assert_eq!(body_desc.position_dvec3(), DVec3::new(2.0, 3.0, -4.0));
+    assert_eq!(body_desc.rotation_quat(), Quat::IDENTITY);
+    assert_eq!(body_desc.linear_velocity_vec3(), Vec3::ZERO);
+
+    let hf_desc = HeightfieldDesc::new(DVec3::new(-4.0, 0.0, -4.0), 2, 2, 8.0, 8.0);
+    hf_desc.validate(&[0.0; 4])?;
+    assert_eq!(hf_desc.origin_dvec3(), DVec3::new(-4.0, 0.0, -4.0));
+
+    let move_desc = CharacterMoveDesc::new(Vec3::new(0.5, 0.0, -0.25), 0.5, 0.35, FIXED_STEP_DT);
+    move_desc.validate()?;
+    assert_eq!(move_desc.displacement_vec3(), Vec3::new(0.5, 0.0, -0.25));
+
+    assert!(PhysicsStatus::Ok.is_ok());
+    assert!(PhysicsStatus::Ok.into_result("ok").is_ok());
+    assert!(PhysicsStatus::InvalidHandle.into_result("stale").is_err());
+    assert!(PhysicsStatus::Unsupported.into_result("jolt").is_err());
+
+    let raw = PhysicsRawHandle {
+        index: 7,
+        generation: 3,
+    };
+    let typed: BodyHandle = from_raw_handle(raw);
+    assert_eq!(to_raw_handle(typed), raw);
+    assert!(PhysicsRawHandle::INVALID.is_invalid());
+    Ok(())
+}
+
 #[test]
 fn physics_backends_are_swappable_via_trait_object() -> EngineResult<()> {
     let mut builtin = BuiltinPhysicsWorld::new();
@@ -443,5 +647,38 @@ fn physics_backends_are_swappable_via_trait_object() -> EngineResult<()> {
 
     let mut mock_jolt = MockForeignPhysicsBackend::new();
     run_physics_round_trip(&mut mock_jolt, PhysicsBackendKind::Jolt)?;
+    Ok(())
+}
+
+/// Executes the full plug-in lifecycle (`create_body` with collider -> `step`
+/// -> `raycast` hit & miss -> `destroy_body`) through `&mut dyn PhysicsBackend`
+/// using `#[repr(C)]` descriptors.
+#[test]
+fn physics_plugin_swap_executes_full_lifecycle() -> EngineResult<()> {
+    let mut mock = MockForeignPhysicsBackend::new();
+    let backend: &mut dyn PhysicsBackend = &mut mock;
+
+    let body = backend.create_body(&PhysicsBodyDesc::new(
+        BodyKind::Kinematic,
+        DVec3::new(0.0, 1.5, -5.0),
+        ColliderShapeDesc::sphere(0.75),
+    ))?;
+    assert_eq!(backend.body_count(), 1);
+    assert_eq!(backend.live_handle_counts().colliders, 1);
+
+    assert_eq!(backend.step(FIXED_STEP_DT)?, 1);
+    let hit = backend
+        .raycast(DVec3::new(0.0, 1.5, 0.0), Vec3::NEG_Z, 10.0)?
+        .ok_or_else(|| EngineError::NotFound("expected raycast hit".into()))?;
+    assert!((hit.distance - 5.0).abs() < 1e-4);
+    assert!((hit.point_dvec3().z + 5.0).abs() < 1e-4);
+    assert!(hit.normal_vec3().z > 0.99);
+
+    let miss = backend.raycast(DVec3::new(0.0, 1.5, 0.0), Vec3::X, 10.0)?;
+    assert!(miss.is_none());
+
+    backend.destroy_body(body)?;
+    assert_eq!(backend.body_count(), 0);
+    assert!(backend.live_handle_counts().is_empty());
     Ok(())
 }

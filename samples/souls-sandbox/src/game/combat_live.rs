@@ -782,9 +782,14 @@ impl AshenGameState {
         graph_inspector.update(
             0,
             vec![
-                RenderGraphPassView::new("CSM Shadow Pass (2048x2)", 1, 33_554_432, 33_554_432),
-                RenderGraphPassView::new("HDR Forward PBR + Sky", 2, 14_745_600, 14_745_600),
+                RenderGraphPassView::new("Depth Prepass", 1, 3_686_400, 3_686_400),
+                RenderGraphPassView::new("CSM Shadows (2048x2)", 1, 33_554_432, 33_554_432),
+                RenderGraphPassView::new("Half-Res SSAO + Blur", 2, 1_843_200, 921_600),
+                RenderGraphPassView::new("Sky + Clouds", 1, 7_372_800, 7_372_800),
+                RenderGraphPassView::new("HDR Forward PBR", 2, 14_745_600, 14_745_600),
                 RenderGraphPassView::new("Wind Foliage + Particles", 1, 4_194_304, 2_097_152),
+                RenderGraphPassView::new("Volumetric God-Rays", 1, 1_843_200, 921_600),
+                RenderGraphPassView::new("Weapon Slash Ribbons", 1, 524_288, 524_288),
                 RenderGraphPassView::new("Bloom + ACES Tonemap", 1, 7_372_800, 3_686_400),
                 RenderGraphPassView::new("egui Studio & HUD", 1, 1_048_576, 1_048_576),
             ],
