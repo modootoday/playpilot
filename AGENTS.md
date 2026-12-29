@@ -21,7 +21,7 @@ Build **PlayPilot** (`playpilot.io`) — a clean-room, open-source (`MIT OR Apac
 8. **Branch & PR workflow** — push only your own `<provider>/<lane>/<slug>` branch (`agy`, `claude`, or `codex`) and open a PR in the same turn (zero orphans). Max 3 open PRs, disjoint lanes, respect hot-file locks, follow Autonomy Levels `A0`/`A1`/`A2`. Owning SoT: [[sot:playpilot/agy-automated-development]]; rule `96`.
 9. **Specfold asset sync** — `.agents/` is the sole editable source; `.claude/{rules,skills,agents}` mirrors `.agents/` (`copy_of` in `spec.toml`).
 10. **Specfold loop** — before governed edits run `specfold context <path>`; before finishing run `specfold check` and `specfold guard`.
-11. **Permanent 3-provider AI isolation** — **Claude** (`claude/`), **Codex** (`codex/`), and **Antigravity** (`agy/`) own strictly disjoint files in `providers/ownership.json`; never edit foreign files without `Provider-Override: approved-by-owner` (Level `A1`). Owning SoT: [[sot:playpilot/ai-provider-isolation]]; rule `97`.
+11. **Permanent 3-provider AI isolation** — **Claude** (`claude/`), **Codex** (`codex/`), and **Antigravity** (`agy/`) own strictly disjoint files; never edit foreign files without `Provider-Override: approved-by-owner` (Level `A1`). Owning SoT: [[sot:playpilot/ai-provider-isolation]]; rule `97`.
 
 ## Progressive disclosure
 
@@ -38,7 +38,7 @@ Build **PlayPilot** (`playpilot.io`) — a clean-room, open-source (`MIT OR Apac
 | Public OSS surface, license, `deny.toml` | [[sot:playpilot/public-surface]] + rule `80-public-surface` |
 | SemVer, Pre-Release & GA release policy | [[sot:playpilot/release-and-versioning]] + rule `85-semver-and-release-policy` |
 | Branching, lanes, PR lease, A0/A1/A2, CI | [[sot:playpilot/agy-automated-development]] + rule `96-agy-parallel-governance` |
-| Permanent 3-provider isolation & entry kits | [[sot:playpilot/ai-provider-isolation]] + rule `97-ai-provider-isolation` + `providers/README.md` |
+| Permanent 3-provider isolation | [[sot:playpilot/ai-provider-isolation]] + rule `97-ai-provider-isolation` |
 | Role perspectives | `.agents/agents/` (`architect`, `rhi-render`, `core-sim`, `script-tools`, `verifier`) |
 
 ## Done means
