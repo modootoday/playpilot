@@ -2,17 +2,15 @@
 
 Thin provider entry pointer for **OpenAI Codex CLI** (Codex / GPT-5.x reasoning).
 
-Read [`AGENTS.md`](AGENTS.md) for cross-tool governance and [`.spec/sot/ai-provider-isolation.sot.md`](.spec/sot/ai-provider-isolation.sot.md) for the binding isolation contract.
+Read [`AGENTS.md`](AGENTS.md) for cross-tool governance and [`.spec/sot/ai-provider-isolation.sot.md`](.spec/sot/ai-provider-isolation.sot.md) for the binding isolation & merge-gate contract.
 
-- **Permanent role (`P-codex`):** **3D Geometry, Render Graph Compilers, Procedural Terrain/Foliage, Asset Codecs, Nav Algorithms & Adversarial Verification.**
-- **Branch prefix:** `codex/<lane>/<slug>` (never push `main`, `agy/*`, or `claude/*`).
-- **Exclusive ownership:**
-  - `crates/pp-rhi/src/{null_backend,wgpu_backend}.rs`, `crates/pp-rhi/tests/**`
-  - `crates/pp-render/src/{graph,mesh,pipeline,shader_registry}.rs`, `crates/pp-render/tests/**`
-  - `crates/pp-assets/src/{heightfield,mesh_codec,rig_codec,tex_codec}.rs`, `crates/pp-assets/tests/**`
-  - `crates/pp-world/src/{terrain,foliage,streaming}.rs`
-  - `crates/pp-nav/src/{mesh,path,crowd}.rs`, `crates/pp-nav/tests/**`
+- **Permanent role (`P-codex`):** **3D Geometry, Procedural World, Navigation, Binary Asset Codecs & Offline Cooker.**
+- **Branch & merge authority:** Branch `codex/<lane>/<slug>` off fresh `origin/main`, open PR with green `ci / run` (native + `wasm32`). **Never push to `main` and never self-merge** — leave `main` squash-merge to the **Antigravity Integrator (`P-agy`)** or owner.
+- **Exclusive crate ownership (excluding `Cargo.toml`):**
+  - `crates/pp-assets/**`
+  - `crates/pp-world/**`
+  - `crates/pp-nav/**` (excluding `crates/pp-nav/src/abi.rs`)
   - `tools/pp-cook/**`
-- **Strictly forbidden without `Provider-Override: approved-by-owner` (Level `A1`):** WGSL shaders, lighting/post lookdev, Studio visual layout, Ring 0-1 kernel, C-ABI contracts, physics/audio/script/IO, `Cargo.toml`, `.spec/`, `.agents/`, `.github/`, `scripts/`. Request a handoff from the owning provider instead.
+- **Strictly forbidden without `Provider-Override: approved-by-owner` (Level `A1`):** All other crates (`pp-base`, `pp-jobs`, `pp-ecs`, `pp-rhi`, `pp-render`, `pp-anim`, `pp-physics`, `pp-audio`, `pp-script`, `pp-io`, `pp-editor`, `samples/**`), `crates/pp-nav/src/abi.rs`, all `Cargo.toml` manifests, `spec.toml`, `.spec/`, `.agents/`, `.github/`, `scripts/`. Request a handoff from the owning provider instead.
 - **Tracked language:** English only (rule `05-english-only`). Chat with the owner in Korean.
-- **Pre-push gate:** `cargo fmt --all -- --check && cargo clippy -p pp-rhi -p pp-render -p pp-assets -p pp-world -p pp-nav -p pp-cook --all-targets -- -D warnings && cargo test -p pp-rhi -p pp-render -p pp-assets -p pp-world -p pp-nav -p pp-cook`.
+- **Pre-push gate:** `cargo fmt --all -- --check && cargo clippy -p pp-assets -p pp-world -p pp-nav -p pp-cook --all-targets -- -D warnings && cargo clippy --target wasm32-unknown-unknown -p souls-sandbox --no-default-features --features web-demo --lib -- -D warnings && cargo test -p pp-assets -p pp-world -p pp-nav -p pp-cook`.

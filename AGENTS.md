@@ -18,10 +18,10 @@ Build **PlayPilot** (`playpilot.io`) — a clean-room, open-source (`MIT OR Apac
 5. **Public surface & license** — `MIT OR Apache-2.0` dual license; permissive-only `deny.toml` (zero GPL/AGPL); zero secrets or `.spec.local/` commits; human vs agent vocabulary split. Owning SoT: [[sot:playpilot/public-surface]].
 6. **Spec-first & SemVer release order** — land `.spec/` meaning changes before code; one concern per commit; SoT `Version` != Cargo SemVer 2.0.0 release (`0.y.z`, `-alpha`/`-beta`/`-rc`, `1.0.0+` GA; Level `A2` tags/publish). Owning SoT: [[sot:playpilot/release-and-versioning]]; rules `26`, `27`, `85`, `91`.
 7. **Evidence honesty** — never label `Design`, `Stub`, or `Partial` work as `Claimed`, `Verified`, or `PASS`. Report exact commands and numeric output. Rule `28`.
-8. **Branch & PR workflow** — push only your own `<provider>/<lane>/<slug>` branch (`agy`, `claude`, or `codex`) and open a PR in the same turn (zero orphans). Max 3 open PRs, disjoint lanes, respect hot-file locks, follow Autonomy Levels `A0`/`A1`/`A2`. Owning SoT: [[sot:playpilot/agy-automated-development]]; rule `96`.
+8. **Branch, `main` protection & PR workflow** — push only `<provider>/<lane>/<slug>` (`agy`, `claude`, or `codex`), never `main`; ruleset `30811006` enforces squash-only PRs, up-to-date rebase (`strict`), and green `ci / run` (native + `wasm32`). Max 3 open PRs. Owning SoT: [[sot:playpilot/agy-automated-development]]; rule `96`.
 9. **Specfold asset sync** — `.agents/` is the sole editable source; `.claude/{rules,skills,agents}` mirrors `.agents/` (`copy_of` in `spec.toml`).
 10. **Specfold loop** — before governed edits run `specfold context <path>`; before finishing run `specfold check` and `specfold guard`.
-11. **Permanent 3-provider AI isolation** — **Claude** (`claude/`), **Codex** (`codex/`), and **Antigravity** (`agy/`) own strictly disjoint files; never edit foreign files without `Provider-Override: approved-by-owner` (Level `A1`). Owning SoT: [[sot:playpilot/ai-provider-isolation]]; rule `97`.
+11. **Crate-level 3-provider isolation & merge gate** — **Claude** (`claude/`), **Codex** (`codex/`), and **Antigravity** (`agy/`) own strictly disjoint whole crates; Claude/Codex never self-merge into `main` (Antigravity `P-agy` integrates `A0`, owner gates `A1`/`A2`). Owning SoT: [[sot:playpilot/ai-provider-isolation]]; rule `97`.
 
 ## Progressive disclosure
 
