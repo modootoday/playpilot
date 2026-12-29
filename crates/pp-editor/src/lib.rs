@@ -7,10 +7,14 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "egui-overlay")]
+pub mod egui_overlay;
 pub mod gizmo;
 pub mod panels;
 pub mod scene;
 
+#[cfg(feature = "egui-overlay")]
+pub use egui_overlay::{EguiOverlayRenderer, GameHudFrame, StudioPanelActions, StudioPanelState};
 pub use gizmo::{DEFAULT_HISTORY_CAPACITY, GizmoMode, GizmoSnap, TransformCommand, UndoRedoStack};
 pub use panels::{
     DEFAULT_HOT_RELOAD_CAPACITY, DEFAULT_PROFILER_CAPACITY, EditorDockLayout, HotReloadKind,
