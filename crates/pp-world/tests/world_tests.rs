@@ -300,7 +300,17 @@ fn foliage_respects_radius_slope_wind_and_interactor_bend() {
     assert!(bent.bend_dir[0] < -0.9);
 
     let count_before = foliage_a.len();
-    let added = foliage_a.paint_patch(&terrain, 0.0, 0.0, 3.0, 10, 0.5, 123);
+    let added = foliage_a.paint_patch(
+        &terrain,
+        pp_world::PaintPatchConfig {
+            center_x: 0.0,
+            center_z: 0.0,
+            radius: 3.0,
+            count: 10,
+            max_slope: 0.5,
+            seed: 123,
+        },
+    );
     assert_eq!(added, 10);
     assert_eq!(foliage_a.len(), count_before + 10);
 
@@ -387,6 +397,50 @@ fn save_manager_checksum_corruption_and_migrations() {
     let bad_manager = SaveManager::new(bad_storage);
     assert!(matches!(
         bad_manager.load_world(SaveSlotId::Slot2),
+        Err(EngineError::CorruptData(_))
+    ));
+    assert!(bad_manager.list_meta().is_empty());
+
+    // Tampered envelope metadata (checksum, schema_version, or wrong slot) must be rejected.
+    let original_env: pp_world::SaveEnvelope =
+        serde_json::from_slice(&original).expect("decode env");
+    let mut bad_meta_storage = MemorySaveStorage::new();
+
+    let mut wrong_checksum_env = original_env.clone();
+    wrong_checksum_env.meta.checksum = wrong_checksum_env.meta.checksum.wrapping_add(1);
+    bad_meta_storage
+        .write(
+            SaveSlotId::Slot1,
+            &serde_json::to_vec(&wrong_checksum_env).expect("encode"),
+        )
+        .expect("write");
+
+    let mut wrong_version_env = original_env.clone();
+    wrong_version_env.meta.schema_version += 1;
+    bad_meta_storage
+        .write(
+            SaveSlotId::Slot2,
+            &serde_json::to_vec(&wrong_version_env).expect("encode"),
+        )
+        .expect("write");
+
+    // Stored under Slot3 while meta.slot claims Slot1.
+    bad_meta_storage
+        .write(SaveSlotId::Slot3, &original)
+        .expect("write");
+
+    let bad_meta_mgr = SaveManager::new(bad_meta_storage);
+    assert!(bad_meta_mgr.list_meta().is_empty());
+    assert!(matches!(
+        bad_meta_mgr.load_raw(SaveSlotId::Slot1),
+        Err(EngineError::CorruptData(_))
+    ));
+    assert!(matches!(
+        bad_meta_mgr.load_raw(SaveSlotId::Slot2),
+        Err(EngineError::CorruptData(_))
+    ));
+    assert!(matches!(
+        bad_meta_mgr.load_raw(SaveSlotId::Slot3),
         Err(EngineError::CorruptData(_))
     ));
 

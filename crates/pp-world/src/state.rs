@@ -411,11 +411,17 @@ impl<S: SaveStorage> SaveManager<S> {
         })?;
 
         let computed = compute_save_checksum(envelope.schema_version, &envelope.payload_json);
-        if computed != envelope.checksum || envelope.meta.checksum != envelope.checksum {
+        if computed != envelope.checksum {
             return Err(EngineError::CorruptData(format!(
                 "save checksum mismatch for slot '{}': stored {:#010x}, computed {computed:#010x}",
                 slot.as_key(),
                 envelope.checksum
+            )));
+        }
+        if !meta_matches_envelope(slot, &envelope) {
+            return Err(EngineError::CorruptData(format!(
+                "save metadata mismatch for slot '{}'",
+                slot.as_key()
             )));
         }
 
@@ -461,10 +467,18 @@ impl<S: SaveStorage> SaveManager<S> {
             if let Ok(Some(bytes)) = self.storage.read(slot)
                 && let Ok(env) = serde_json::from_slice::<SaveEnvelope>(&bytes)
                 && compute_save_checksum(env.schema_version, &env.payload_json) == env.checksum
+                && meta_matches_envelope(slot, &env)
             {
                 out.push(env.meta);
             }
         }
         out
     }
+}
+
+#[inline]
+fn meta_matches_envelope(slot: SaveSlotId, env: &SaveEnvelope) -> bool {
+    env.meta.checksum == env.checksum
+        && env.meta.schema_version == env.schema_version
+        && env.meta.slot == slot
 }

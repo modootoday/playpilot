@@ -10,7 +10,7 @@ pub mod state;
 pub mod streaming;
 pub mod terrain;
 
-pub use foliage::{FoliageInstance, FoliageSystem, ScatterConfig};
+pub use foliage::{FoliageInstance, FoliageSystem, PaintPatchConfig, ScatterConfig};
 pub use net_trace::{
     AsyncTraceHub, BLOODSTAIN_MAX_FRAMES, BLOODSTAIN_SAMPLE_HZ, BLOODSTAIN_WINDOW_SECS,
     BloodstainFrame, BloodstainPlayer, BloodstainRecorder, BloodstainTrace, EntitySnapshot,

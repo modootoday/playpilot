@@ -48,6 +48,17 @@ impl Default for ScatterConfig {
     }
 }
 
+/// Parameters for painting a circular foliage brush patch.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PaintPatchConfig {
+    pub center_x: f32,
+    pub center_z: f32,
+    pub radius: f32,
+    pub count: usize,
+    pub max_slope: f32,
+    pub seed: u64,
+}
+
 /// Manages instanced foliage placement, ambient wind sway, and interactor bending.
 #[derive(Debug, Clone)]
 pub struct FoliageSystem {
@@ -224,44 +235,34 @@ impl FoliageSystem {
     }
 
     /// Deterministically paints additional instances inside a circular brush patch.
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint_patch(
-        &mut self,
-        terrain: &HeightmapTerrain,
-        center_x: f32,
-        center_z: f32,
-        radius: f32,
-        count: usize,
-        max_slope: f32,
-        seed: u64,
-    ) -> usize {
-        if count == 0
-            || !center_x.is_finite()
-            || !center_z.is_finite()
-            || !radius.is_finite()
-            || radius <= 0.0
-            || !max_slope.is_finite()
-            || max_slope < 0.0
+    pub fn paint_patch(&mut self, terrain: &HeightmapTerrain, config: PaintPatchConfig) -> usize {
+        if config.count == 0
+            || !config.center_x.is_finite()
+            || !config.center_z.is_finite()
+            || !config.radius.is_finite()
+            || config.radius <= 0.0
+            || !config.max_slope.is_finite()
+            || config.max_slope < 0.0
         {
             return 0;
         }
-        let mut rng = SeededRng::new(seed);
+        let mut rng = SeededRng::new(config.seed);
         let (min_x, max_x, min_z, max_z) = terrain.world_bounds();
-        let max_attempts = count.saturating_mul(16).max(16);
+        let max_attempts = config.count.saturating_mul(16).max(16);
         let mut added = 0;
 
         for _ in 0..max_attempts {
-            if added >= count {
+            if added >= config.count {
                 break;
             }
             let angle = rng.next_f32() * TAU;
-            let dist = rng.next_f32().sqrt() * radius;
-            let x = center_x + angle.cos() * dist;
-            let z = center_z + angle.sin() * dist;
+            let dist = rng.next_f32().sqrt() * config.radius;
+            let x = config.center_x + angle.cos() * dist;
+            let z = config.center_z + angle.sin() * dist;
             if x < min_x || x > max_x || z < min_z || z > max_z {
                 continue;
             }
-            if terrain.slope_at(x, z) > max_slope {
+            if terrain.slope_at(x, z) > config.max_slope {
                 continue;
             }
             let y = terrain.height_at(x, z);
