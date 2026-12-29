@@ -1,0 +1,18 @@
+[package]
+name = "pp-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "PlayPilot sandboxed Luau scripting VM with budgets, quarantine, and hot reload"
+
+[dependencies]
+pp-base = { path = "../pp-base" }
+pp-ecs = { path = "../pp-ecs" }
+pp-assets = { path = "../pp-assets" }
+mlua.workspace = true
+
+[lints]
+workspace = true
