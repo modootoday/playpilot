@@ -3,7 +3,7 @@ id: sot:playpilot/crate-architecture
 title: Crate architecture, dependency rings, and C-ABI seams
 status: active
 created: 2026-12-29T12:35:00Z
-updated: 2026-12-29T13:34:29Z
+updated: 2026-12-29T13:48:35Z
 owners: [role:engine-owner]
 tags: [architecture, crates, rings, c-abi, rhi, modularity]
 verify: manual
@@ -34,10 +34,10 @@ A crate in Ring `N` MAY depend only on crates in Rings `<= N - 1` (plus explicit
 | **1** | `pp-ecs` | Implemented (host tests; 0.1.0 pre-release) | Cache-friendly archetype ECS (SoA storage), parallel query scheduler, transform hierarchy, change detection |
 | **1** | `pp-assets` | Implemented (host tests; 0.1.0 pre-release) | GUID registry, zero-copy `.pppak` reader, async streaming loader, LRU VRAM budgeter, file-watch hot reload |
 | **2** | `pp-rhi` | Implemented (headless tests; 0.1.0 pre-release) | Low-level GPU abstraction (device, queues, bindless tables, compute, staging). Default backend: `wgpu` |
-| **2** | `pp-physics` | Planned | Physics & swept-shape query seam. Default backend: `Rapier3D`; swappable to `Jolt` via C-ABI |
-| **2** | `pp-nav` | Planned | Multi-layer 3D NavMesh, A* + funnel, crowd avoidance seam. Swappable to `Recast/Detour` via C-ABI |
-| **2** | `pp-anim` | Planned | Skeletal AnimGraph, Root Motion extraction, 2-Bone/FABRIK IK, Verlet cloth/hair, ragdoll blend |
-| **2** | `pp-audio` | Planned | Dedicated-thread spatial DSP mixer (multi-bus, HRTF, reverb zones, dynamic stems) |
+| **2** | `pp-physics` | Implemented (headless tests; 0.1.0 pre-release) | Physics & swept-shape query seam. Default backend: `Rapier3D`; swappable to `Jolt` via C-ABI |
+| **2** | `pp-nav` | Implemented (headless tests; 0.1.0 pre-release) | Multi-layer 3D NavMesh, A* + funnel, crowd avoidance seam. Swappable to `Recast/Detour` via C-ABI |
+| **2** | `pp-anim` | Implemented (headless tests; 0.1.0 pre-release) | Skeletal AnimGraph, Root Motion extraction, 2-Bone/FABRIK IK, Verlet cloth/hair, ragdoll blend |
+| **2** | `pp-audio` | Implemented (headless tests; 0.1.0 pre-release) | Dedicated-thread spatial DSP mixer (multi-bus, HRTF, reverb zones, dynamic stems) |
 | **2** | `pp-script` | Implemented (host tests; 0.1.0 pre-release) | Sandboxed **Luau** VM with gradual static typing, tick budgets, fault quarantine, and hot reload |
 | **2** | `pp-io` | Implemented (headless tests; 0.1.0 pre-release) | Windowing, input action maps/rebinding/haptics/glyphs, networking, Steamworks/platform HAL |
 | **3** | `pp-render` | Implemented (headless tests; 0.1.0 pre-release) | Automatic Render Graph (DAG), PBR (Forward+/Deferred), CSM, volumetrics, GPU compute particles, bloom/LUT |
