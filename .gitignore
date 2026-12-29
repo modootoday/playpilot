@@ -10,6 +10,11 @@ Cargo.lock
 # WebAssembly / browser build outputs
 samples/souls-sandbox/web/pkg/
 samples/souls-sandbox/web/dist/
+site/demo/pkg/
+site/_site/
+site/.jekyll-cache/
+site/.sass-cache/
+site/vendor/
 
 # Specfold local-only tier & delete backups
 .spec.local/

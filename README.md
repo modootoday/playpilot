@@ -2,10 +2,11 @@
 
 Clean-room, open-source-oriented native 3D game engine built in **Rust** with swappable **C-ABI** middleware seams and **Luau** scripting.
 
-- **Homepage:** <https://playpilot.io>
+- **Homepage & Live WebGPU Portal:** <https://modootoday.github.io/playpilot/> ([Live WebGPU Demo](https://modootoday.github.io/playpilot/demo/) | [In-Browser 3D Studio Editor](https://modootoday.github.io/playpilot/editor/))
+- **Domain:** <https://playpilot.io>
 - **Repository:** <https://github.com/modootoday/playpilot>
 - **License:** Dual-licensed under [`MIT`](LICENSE-MIT) or [`Apache-2.0`](LICENSE-APACHE) (see [`LICENSE`](LICENSE))
-- **Status:** Pre-1.0 (`0.1.0`) — all 14 engine crates, `tools/pp-cook` (including glTF 2.0 `.glb`/`.gltf` & `.png` -> `.pppak`), both validation sandboxes, the live `wgpu` PBR renderer (6-layer `512x512` atlas, 14-bone GPU skinning, half-res SSAO, twilight volumetric clouds, crepuscular god-rays, HDR weapon slash ribbons), and the playable **"PlayPilot: Ashen Gate"** 3-zone 3D demo (native **and** WebGPU + WASM SIMD128 browser target) are implemented with **0 Windows MSVC warnings**. See [M14 Phase 3 evidence](.spec/evidence/20261230020000-m14-phase3-aaa-verification/index.evidence.md), [M10 WebGPU/WASM evidence](.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md), [M9 GPU demo evidence](.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md), and [M6 headless evidence](.spec/evidence/20261229231000-m6-engine-verification/index.evidence.md). Cross-browser Safari/Firefox WebGPU QA, human owner interactive audio/pointer-lock playtest, Binaryen `>= 119` `wasm-opt` pass, Linux/macOS CI matrix, `cargo-deny` advisory DB check, native C/C++ DLL dynamic loading proof, `v0.1.0` tag, and `public` visibility flip remain pending (`A2`).
+- **Status:** Pre-1.0 (`0.1.0`, SemVer 2.0.0) — all 14 engine crates, `tools/pp-cook` (including glTF 2.0 `.glb`/`.gltf`, `.png`, `PPSK`/`PPAN` skeletal skinning & animation), pinned `CC0-1.0` `gitlink` asset verification, both validation sandboxes, the live `wgpu` PBR renderer (6-layer `512x512` atlas, arbitrary-joint GPU skinning, half-res SSAO, twilight volumetric clouds, crepuscular god-rays, HDR weapon slash ribbons), the playable **"PlayPilot: Ashen Gate"** 3-zone 3D demo (native **and** WebGPU + WASM SIMD128 browser target), and the GitHub Pages portal (`modootoday/jekyll-theme-modootoday`) with live embedded Demo and 3D Studio Editor are implemented with **0 Windows MSVC warnings**. See [M15 CC0 gitlink evidence](.spec/evidence/20261230030000-m15-cc0-gitlink-verification/index.evidence.md), [M14 Phase 3 evidence](.spec/evidence/20261230020000-m14-phase3-aaa-verification/index.evidence.md), [M10 WebGPU/WASM evidence](.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md), [M9 GPU demo evidence](.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md), and [M6 headless evidence](.spec/evidence/20261229231000-m6-engine-verification/index.evidence.md). Cross-browser Safari/Firefox WebGPU QA, human owner interactive audio/pointer-lock playtest, Binaryen `>= 119` `wasm-opt` pass, Linux/macOS CI matrix, native C/C++ DLL dynamic loading proof, and `v0.1.0` / `1.0.0` tagging remain pending (`A2`).
 
 ## Architecture Overview
 
@@ -128,10 +129,30 @@ cargo run -p souls-sandbox -- --headless-sim-smoke
 
 ## Documentation & Community
 
+- [Live WebGPU Portal (GitHub Pages)](https://modootoday.github.io/playpilot/)
+- [Live WebGPU Demo](https://modootoday.github.io/playpilot/demo/)
+- [In-Browser 3D Studio Editor](https://modootoday.github.io/playpilot/editor/)
 - [Getting Started](docs/getting-started.md)
 - [Architecture Overview](docs/architecture.md)
 - [Sandboxed Luau Scripting](docs/scripting-luau.md)
 - [Asset Cooking & Binary Formats](docs/asset-cooking.md)
 - [Contributing Guide](docs/contributing.md)
 - Community files: [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), [`SECURITY.md`](SECURITY.md)
+- Release & SemVer policy: [`.spec/sot/release-and-versioning.sot.md`](.spec/sot/release-and-versioning.sot.md)
 - Agent & maintainer governance router: [`AGENTS.md`](AGENTS.md)
+
+## CC0-1.0 Third-Party Asset Verification
+
+High-resolution PBR and rigged skeletal test assets are linked strictly as pinned `gitlink` submodules (mode `160000`) under `third_party/` (zero raw third-party binaries committed to this repository).
+
+```bash
+sh scripts/init-cc0-assets.sh
+PLAYPILOT_REQUIRE_CC0_ASSETS=1 cargo test -p pp-cook --test cc0_gitlink_tests
+```
+
+On Windows PowerShell:
+
+```powershell
+pwsh -File scripts/init-cc0-assets.ps1
+$env:PLAYPILOT_REQUIRE_CC0_ASSETS="1"; cargo test -p pp-cook --test cc0_gitlink_tests
+```
