@@ -199,9 +199,9 @@ impl PriorityQueues {
         None
     }
 
-    fn clear(&mut self) {
+    fn drain_into(&mut self, out: &mut Vec<QueuedJob>) {
         for bucket in &mut self.buckets {
-            bucket.clear();
+            out.extend(bucket.drain(..));
         }
     }
 }
@@ -278,12 +278,13 @@ impl SharedState {
     }
 
     fn push_local(&self, worker_id: usize, priority: JobPriority, job: QueuedJob) {
-        if self.shutting_down.load(Ordering::Acquire) {
-            drop(job);
-            return;
-        }
         {
             let mut local = lock_unpoisoned(&self.locals[worker_id]);
+            if self.shutting_down.load(Ordering::Acquire) {
+                drop(local);
+                drop(job);
+                return;
+            }
             local.push_back(priority, job);
             self.available_jobs.fetch_add(1, Ordering::SeqCst);
         }
@@ -345,25 +346,21 @@ impl SharedState {
     }
 
     fn clear_all_queues(&self) {
-        let mut dropped_count = 0usize;
+        let mut to_drop: Vec<QueuedJob> = Vec::new();
         {
             let mut state = lock_unpoisoned(&self.global);
-            for bucket in &state.queues.buckets {
-                dropped_count += bucket.len();
-            }
-            state.queues.clear();
+            state.queues.drain_into(&mut to_drop);
         }
         for local_mutex in &self.locals {
             let mut local = lock_unpoisoned(local_mutex);
-            for bucket in &local.buckets {
-                dropped_count += bucket.len();
-            }
-            local.clear();
+            local.drain_into(&mut to_drop);
         }
+        let dropped_count = to_drop.len();
         if dropped_count > 0 {
             self.available_jobs
                 .fetch_sub(dropped_count, Ordering::SeqCst);
         }
+        drop(to_drop);
     }
 }
 
@@ -538,6 +535,9 @@ fn shutdown_and_join(shared: &SharedState, workers: &mut Vec<JoinHandle<()>>) {
         state.shutdown = true;
         shared.cvar.notify_all();
     }
+    // Drain queued jobs before joining workers so a worker waiting on a queued
+    // child job cannot deadlock against `handle.join()`.
+    shared.clear_all_queues();
     for handle in workers.drain(..) {
         let _ = handle.join();
     }
@@ -801,6 +801,70 @@ mod tests {
         });
         follow_up.wait();
         assert!(recovered.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn shutdown_unblocks_worker_waiting_on_queued_child_job() {
+        let system_id = NEXT_SYSTEM_ID.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new(SharedState::new(system_id, 1));
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let worker_shared = Arc::clone(&shared);
+        let worker_handle = thread::Builder::new()
+            .name("pp-worker-shutdown-test".to_owned())
+            .spawn(move || worker_loop(worker_shared, 0))
+            .expect("worker thread should spawn");
+        let mut workers = vec![worker_handle];
+
+        let child_counter = JobCounter::new();
+        let child_counter_in_parent = child_counter.clone();
+        let parent_counter = JobCounter::new();
+        parent_counter.add(1);
+        let shared_in_parent = Arc::clone(&shared);
+
+        shared.push_global(
+            JobPriority::Normal,
+            QueuedJob::new(
+                move || {
+                    // Enqueue a child job that would only run if queues were not cleared.
+                    child_counter_in_parent.add(1);
+                    shared_in_parent.push_local(
+                        0,
+                        JobPriority::Normal,
+                        QueuedJob::new(|| {}, child_counter_in_parent.clone()),
+                    );
+                    let _ = started_tx.send(());
+                    let _ = proceed_rx.recv();
+                    // Simulate JobSystem::wait observing shutting_down == true and waiting.
+                    child_counter_in_parent.wait();
+                    let _ = done_tx.send(());
+                },
+                parent_counter.clone(),
+            ),
+        );
+
+        started_rx.recv().expect("parent job should start");
+        let (joined_tx, joined_rx) = mpsc::channel::<()>();
+        let shared_for_shutdown = Arc::clone(&shared);
+        let shutdown_thread = thread::spawn(move || {
+            // Release parent into child_counter.wait() right as shutdown begins.
+            let _ = proceed_tx.send(());
+            shutdown_and_join(&shared_for_shutdown, &mut workers);
+            let _ = joined_tx.send(());
+        });
+
+        joined_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown_and_join must not deadlock on worker waiting for queued child");
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker wait should unblock when child is cleared");
+        shutdown_thread.join().expect("shutdown thread panicked");
+        assert!(child_counter.is_done());
+        assert!(parent_counter.is_done());
+        assert_eq!(shared.available_jobs.load(Ordering::SeqCst), 0);
     }
 
     #[test]

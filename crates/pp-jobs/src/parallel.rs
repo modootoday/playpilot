@@ -40,7 +40,7 @@ where
     let chunk_count = len.div_ceil(effective_chunk);
     let tasks = (0..chunk_count).map(|chunk_idx| {
         let start = chunk_idx * effective_chunk;
-        let end = (start + effective_chunk).min(len);
+        let end = start.saturating_add(effective_chunk).min(len);
         let task_fn = Arc::clone(&shared_fn);
         move || task_fn(start..end)
     });

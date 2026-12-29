@@ -166,18 +166,19 @@ impl StreamingLoader {
         estimated_bytes: u64,
         force_reload: bool,
     ) {
-        let seq = if let Some(existing) = self.pending.get(&id) {
+        let (seq, merged_force_reload) = if let Some(existing) = self.pending.get(&id) {
+            let merged_force_reload = existing.force_reload || force_reload;
             if existing.priority == priority
                 && existing.estimated_bytes == estimated_bytes
-                && existing.force_reload >= force_reload
+                && existing.force_reload == merged_force_reload
             {
                 return;
             }
-            existing.seq
+            (existing.seq, merged_force_reload)
         } else {
             let seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1);
-            seq
+            (seq, force_reload)
         };
 
         self.pending.insert(
@@ -186,7 +187,7 @@ impl StreamingLoader {
                 seq,
                 priority,
                 estimated_bytes,
-                force_reload,
+                force_reload: merged_force_reload,
             },
         );
         self.queue.push(HeapItem { priority, seq, id });
@@ -474,5 +475,34 @@ mod tests {
 
         let mut noop = NoopReloadSource;
         assert!(loader.apply_hot_reload(&mut noop).expect("noop").is_empty());
+    }
+
+    #[test]
+    fn enqueue_update_preserves_pending_force_reload_flag() {
+        let mut loader = StreamingLoader::new(1024);
+        let tex = AssetId::from_path("tex/reloaded.png");
+
+        // Enqueue an asset that is not yet loaded, then mark it Modified via hot reload.
+        loader.enqueue(tex, 1, 64);
+        let mut source = MockReloadSource {
+            events: VecDeque::from([vec![HotReloadEvent::Modified {
+                id: tex,
+                logical_path: "tex/reloaded.png".to_owned(),
+            }]]),
+        };
+        let _ = loader.apply_hot_reload(&mut source).expect("poll");
+        assert!(loader.pending.get(&tex).expect("pending").force_reload);
+
+        // Reprioritizing the pending entry via `enqueue` must preserve `force_reload`.
+        loader.enqueue(tex, 10, 128);
+        let pending = loader.pending.get(&tex).expect("pending after update");
+        assert!(pending.force_reload);
+        assert_eq!(pending.priority, 10);
+        assert_eq!(pending.estimated_bytes, 128);
+
+        let report = loader.step(1, |_| Ok(128));
+        assert_eq!(report.loaded, vec![tex]);
+        assert_eq!(loader.generation(tex), Some(1));
+        assert_eq!(loader.budget().size_of(tex), Some(128));
     }
 }

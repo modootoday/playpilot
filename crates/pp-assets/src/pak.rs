@@ -256,6 +256,17 @@ impl PakReader {
             )));
         }
 
+        let min_toc_bytes = (entry_count as u64)
+            .checked_mul(TOC_ENTRY_FIXED_SIZE as u64)
+            .ok_or_else(|| {
+                EngineError::CorruptData("pak entry count overflows TOC size".to_owned())
+            })?;
+        if min_toc_bytes > toc_length {
+            return Err(EngineError::CorruptData(format!(
+                "pak entry count {entry_count} requires at least {min_toc_bytes} TOC bytes, got {toc_length}"
+            )));
+        }
+
         let mut entries = BTreeMap::new();
         let mut cursor = 0usize;
         let mut prev_id: Option<AssetId> = None;
@@ -571,6 +582,21 @@ mod tests {
         assert_eq!(reader.read_bytes(id).expect("read"), payload.as_slice());
 
         let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn pak_rejects_excessive_entry_count_without_oom() {
+        let mut bytes = vec![0u8; PAK_HEADER_SIZE];
+        bytes[0..4].copy_from_slice(&PAK_MAGIC);
+        bytes[4..8].copy_from_slice(&PAK_VERSION.to_le_bytes());
+        bytes[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[12..20].copy_from_slice(&(PAK_HEADER_SIZE as u64).to_le_bytes());
+        bytes[20..28].copy_from_slice(&0u64.to_le_bytes());
+        let checksum = fnv1a_32(&bytes[0..HEADER_CHECKSUM_OFFSET]);
+        bytes[HEADER_CHECKSUM_OFFSET..PAK_HEADER_SIZE].copy_from_slice(&checksum.to_le_bytes());
+
+        let err = PakReader::from_bytes(Arc::from(bytes)).expect_err("must reject entry count");
+        assert!(matches!(err, EngineError::CorruptData(_)));
     }
 
     proptest! {
