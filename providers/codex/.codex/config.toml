@@ -1,4 +1,0 @@
-approval_policy = "on-request"
-sandbox_mode = "workspace-write"
-model_reasoning_effort = "high"
-project_doc_fallback_filenames = ["CODEX.md", "AGENTS.md"]

@@ -86,7 +86,6 @@ paths = [
   "GEMINI.md",
   ".agents/**/*.md",
   ".claude/**/*.md",
-  "providers/**/*.md",
   "docs/**/*.md",
   "site/**/*.md",
   "README.md",

@@ -54,17 +54,6 @@ jobs:
           specfold check
           specfold guard
 
-      - name: Provider isolation check
-        env:
-          PR_HEAD_REF: ${{ github.head_ref }}
-          PR_BASE_REF: ${{ github.base_ref }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          python3 scripts/check-provider-scope.py --validate-manifest --self-test
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            python3 scripts/check-provider-scope.py --branch "$PR_HEAD_REF" --base "origin/$PR_BASE_REF" --allow-override --override-env PR_BODY
-          fi
-
       - name: Format check
         run: cargo fmt --all -- --check
 
