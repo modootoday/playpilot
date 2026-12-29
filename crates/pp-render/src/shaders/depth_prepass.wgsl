@@ -43,7 +43,7 @@ fn vs_skinned(in: SkinnedDepthVsIn) -> @builtin(position) vec4<f32> {
 
     var skin_pos = vec4<f32>(0.0);
     let w_sum = in.weights.x + in.weights.y + in.weights.z + in.weights.w;
-    let inv_w = select(1.0, 1.0 / w_sum, w_sum > 1e-5);
+    let inv_w = 1.0 / max(w_sum, 1e-5);
     let norm_w = in.weights * inv_w;
     for (var i = 0u; i < 4u; i = i + 1u) {
         let w = norm_w[i];

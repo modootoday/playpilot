@@ -100,14 +100,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let n_raw = cross(dy, dx);
     let n_len = length(n_raw);
-    let view_n = select(vec3<f32>(0.0, 0.0, 1.0), n_raw / n_len, n_len > 1e-6);
+    let view_n = n_raw / max(n_len, 1e-6);
 
     // Build rotated tangent frame from interleaved gradient noise.
     let angle = interleaved_gradient_noise(in.clip_pos.xy) * 6.2831853;
     let rvec = vec3<f32>(cos(angle), sin(angle), 0.0);
     let tangent_raw = rvec - view_n * dot(rvec, view_n);
     let t_len = length(tangent_raw);
-    let tangent = select(vec3<f32>(1.0, 0.0, 0.0), tangent_raw / t_len, t_len > 1e-5);
+    let tangent = tangent_raw / max(t_len, 1e-5);
     let bitangent = cross(view_n, tangent);
     let tbn = mat3x3<f32>(tangent, bitangent, view_n);
 

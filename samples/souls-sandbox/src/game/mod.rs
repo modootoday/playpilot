@@ -929,6 +929,9 @@ mod web_runner {
                     return;
                 }
             };
+            renderer.device().on_uncaptured_error(Arc::new(|err| {
+                web_sys::console::error_1(&format!("WebGPU uncaptured error: {err}").into());
+            }));
 
             set_status("Building Ashen Highlands scene...", false);
             let overlay =

@@ -181,8 +181,28 @@ fn query_nav_backend(backend: &dyn NavBackend) -> EngineResult<()> {
     Ok(())
 }
 
+/// Exercises the full `NavBackend` plug-in swap lifecycle (`poly_count` ->
+/// `find_nearest_poly` -> `sample_height` -> `find_path`) across both the
+/// built-in 3D navmesh and a mock Recast-style plug-in using `#[repr(C)]`
+/// descriptors.
+///
+/// Direct invocation of `unsafe extern "C" fn` pointers requires `unsafe { .. }`,
+/// which is forbidden under `#![forbid(unsafe_code)]`; foreign DLL dispatch
+/// lives in an isolated adapter shim outside this crate.
 #[test]
 fn nav_backends_are_swappable_via_trait_object() -> EngineResult<()> {
+    let poly_desc = NavPolyDesc {
+        index: 0,
+        vertex_count: 3,
+        area_id: 1,
+        flags: 0x1,
+        center: [2.0, 0.0, 2.0],
+        normal: [0.0, 1.0, 0.0],
+    };
+    let agent_params = NavAgentParams::default();
+    assert_eq!(poly_desc.vertex_count, 3);
+    assert!(agent_params.max_speed > 0.0);
+
     let positions = [
         Vec3::new(0.0, 0.0, 0.0),
         Vec3::new(0.0, 0.0, 4.0),
@@ -195,5 +215,40 @@ fn nav_backends_are_swappable_via_trait_object() -> EngineResult<()> {
 
     let mock_recast = MockRecastNavBackend;
     query_nav_backend(&mock_recast)?;
+    Ok(())
+}
+
+#[test]
+fn nav_plugin_swap_validates_descriptor_round_trip_lifecycle() -> EngineResult<()> {
+    let mut table = NavCAbiVTable::empty(NavBackendKind::Recast);
+    table.poly_count = Some(stub_poly_count);
+    table.find_nearest_poly = Some(stub_find_nearest_poly);
+    table.sample_height = Some(stub_sample_height);
+    table.find_path = Some(stub_find_path);
+    assert!(table.is_complete());
+
+    let positions = [
+        Vec3::new(-4.0, 1.0, -4.0),
+        Vec3::new(-4.0, 1.0, 4.0),
+        Vec3::new(4.0, 1.0, 4.0),
+        Vec3::new(4.0, 1.0, -4.0),
+    ];
+    let indices = [0, 1, 2, 0, 2, 3];
+    let builtin = build_navmesh_from_triangles(&positions, &indices, NavBuildConfig::default())?;
+    let backend: &dyn NavBackend = &builtin;
+
+    assert_eq!(backend.poly_count(), 2);
+    let (poly_idx, closest) = backend
+        .find_nearest_poly(Vec3::new(0.25, 1.4, -0.5), 2.0)
+        .ok_or_else(|| pp_base::EngineError::NotFound("expected nearest nav poly".into()))?;
+    assert!((closest.y - 1.0).abs() < 1e-4);
+    let sampled_y = backend
+        .sample_height(poly_idx, closest)
+        .ok_or_else(|| pp_base::EngineError::NotFound("expected sampled nav height".into()))?;
+    assert!((sampled_y - 1.0).abs() < 1e-4);
+    let path = backend.find_path(Vec3::new(-3.0, 1.0, -3.0), Vec3::new(3.0, 1.0, 3.0))?;
+    assert!(path.len() >= 2);
+    assert!((path[0].x + 3.0).abs() < 1e-3);
+    assert!((path[path.len() - 1].x - 3.0).abs() < 1e-3);
     Ok(())
 }

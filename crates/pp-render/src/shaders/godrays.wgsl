@@ -69,7 +69,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let to_sun = sun_uv - in.uv;
     let dist_uv = length(to_sun);
     let max_march = min(dist_uv, 0.78);
-    let march_dir = select(vec2<f32>(0.0), to_sun / dist_uv, dist_uv > 1e-4);
+    let march_dir = to_sun / max(dist_uv, 1e-4);
     let step_uv = march_dir * (max_march / 16.0);
 
     // Subtle per-pixel jitter eliminates radial banding with 16 taps.
