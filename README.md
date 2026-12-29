@@ -95,7 +95,7 @@ python -m http.server 8088 --bind 127.0.0.1 --directory samples\souls-sandbox\we
 
 Open `http://127.0.0.1:8088/` in a WebGPU-capable browser (Chrome/Edge 113+, Safari 26+, or Firefox Nightly with `dom.webgpu.enabled = true`).
 
-- **Bundle size (zero `.wasm` committed to git):** `souls_sandbox_bg.wasm` is `6,052,198 bytes` (`5.77 MiB`) raw / **`1,850,652 bytes` (`1.76 MiB`) gzip-9**; `souls_sandbox.js` is `103,799 bytes`.
+- **Bundle size (zero `.wasm` committed to git):** `souls_sandbox_bg.wasm` is `6,041,384 bytes` (`5.76 MiB`) raw / **`1,847,910 bytes` (`1.76 MiB`) gzip-9**; `souls_sandbox.js` is `103,799 bytes`.
 - **Single-threaded web runtime:** `pp-jobs` runs inline and `pp-audio` schedules lookahead stereo PCM via Web Audio `AudioBufferSourceNode`, so neither `SharedArrayBuffer` nor `AudioWorklet` (nor COOP/COEP isolation headers) is required.
 - **Post-link optimization note:** Binaryen `wasm-opt 117` crashes on Rust 1.99 SIMD128 (`Precompute.cpp:838`); `build-wasm.ps1` gracefully retains the fat-LTO LLVM `wasm-release` output and recommends Binaryen `>= 119` for the post-link pass.
 
