@@ -12,13 +12,17 @@ use crate::handle::{Handle, INITIAL_GENERATION, next_generation};
 #[derive(Debug, Clone)]
 pub struct FrameArena<T> {
     items: Vec<T>,
+    high_water_mark: usize,
 }
 
 impl<T> FrameArena<T> {
     /// Creates an empty frame arena.
     #[inline]
     pub const fn new() -> Self {
-        Self { items: Vec::new() }
+        Self {
+            items: Vec::new(),
+            high_water_mark: 0,
+        }
     }
 
     /// Creates an empty frame arena with pre-allocated capacity.
@@ -26,6 +30,7 @@ impl<T> FrameArena<T> {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             items: Vec::with_capacity(capacity),
+            high_water_mark: 0,
         }
     }
 
@@ -34,7 +39,19 @@ impl<T> FrameArena<T> {
     pub fn alloc(&mut self, value: T) -> usize {
         let index = self.items.len();
         self.items.push(value);
+        if self.items.len() > self.high_water_mark {
+            self.high_water_mark = self.items.len();
+        }
         index
+    }
+
+    /// Appends `T::default()` to the arena and returns its frame-local index.
+    #[inline]
+    pub fn alloc_default(&mut self) -> usize
+    where
+        T: Default,
+    {
+        self.alloc(T::default())
     }
 
     /// Clones a slice of values into the arena and returns their frame-local range.
@@ -45,7 +62,51 @@ impl<T> FrameArena<T> {
     {
         let start = self.items.len();
         self.items.extend_from_slice(values);
+        if self.items.len() > self.high_water_mark {
+            self.high_water_mark = self.items.len();
+        }
         start..self.items.len()
+    }
+
+    /// Appends values from an iterator into the arena and returns their frame-local range.
+    #[inline]
+    pub fn alloc_from_iter(&mut self, iter: impl IntoIterator<Item = T>) -> Range<usize> {
+        let start = self.items.len();
+        self.items.extend(iter);
+        if self.items.len() > self.high_water_mark {
+            self.high_water_mark = self.items.len();
+        }
+        start..self.items.len()
+    }
+
+    /// Returns a current stack-like scope marker that can later be passed to [`Self::truncate`].
+    #[inline]
+    pub const fn marker(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Rolls the arena back to `marker`, dropping newer entries while keeping capacity.
+    #[inline]
+    pub fn truncate(&mut self, marker: usize) {
+        self.items.truncate(marker);
+    }
+
+    /// Returns the peak number of elements held simultaneously since the last reset.
+    #[inline]
+    pub const fn high_water_mark(&self) -> usize {
+        self.high_water_mark
+    }
+
+    /// Resets [`Self::high_water_mark`] to the current active length.
+    #[inline]
+    pub fn reset_high_water_mark(&mut self) {
+        self.high_water_mark = self.items.len();
+    }
+
+    /// Shrinks the backing allocation down to at least `min_capacity`.
+    #[inline]
+    pub fn shrink_to(&mut self, min_capacity: usize) {
+        self.items.shrink_to(min_capacity);
     }
 
     /// Returns a shared reference to the element at `index`, if present.
@@ -125,6 +186,7 @@ pub struct Pool<T> {
     slots: Vec<PoolSlot<T>>,
     free_list: Vec<u32>,
     active_count: usize,
+    retired_count: usize,
 }
 
 impl<T> Pool<T> {
@@ -135,6 +197,7 @@ impl<T> Pool<T> {
             slots: Vec::new(),
             free_list: Vec::new(),
             active_count: 0,
+            retired_count: 0,
         }
     }
 
@@ -145,6 +208,7 @@ impl<T> Pool<T> {
             slots: Vec::with_capacity(capacity),
             free_list: Vec::with_capacity(capacity),
             active_count: 0,
+            retired_count: 0,
         }
     }
 
@@ -218,6 +282,7 @@ impl<T> Pool<T> {
             None => {
                 slot.state = PoolState::Retired;
                 slot.value = None;
+                self.retired_count += 1;
             }
         }
         self.active_count -= 1;
@@ -260,6 +325,47 @@ impl<T> Pool<T> {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.slots.capacity()
+    }
+
+    /// Returns the total number of backing slots ever allocated (active, idle, or retired).
+    #[inline]
+    pub fn total_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns the number of slots permanently retired after reaching `u32::MAX` generation.
+    #[inline]
+    pub const fn retired_count(&self) -> usize {
+        self.retired_count
+    }
+
+    /// Returns `true` if `handle` currently points to an active checked-out object.
+    #[inline]
+    pub fn is_active(&self, handle: Handle<T>) -> bool {
+        self.get(handle).is_some()
+    }
+
+    /// Pre-populates idle slots up to `target_idle` so steady-state acquisitions
+    /// avoid heap allocations. Returns the number of newly created slots.
+    pub fn reserve_idle(
+        &mut self,
+        target_idle: usize,
+        mut init: impl FnMut() -> T,
+    ) -> EngineResult<usize> {
+        let mut created = 0usize;
+        while self.free_list.len() < target_idle {
+            let index = u32::try_from(self.slots.len()).map_err(|_| {
+                EngineError::OutOfCapacity("object pool exceeded u32 index range".to_owned())
+            })?;
+            self.slots.push(PoolSlot {
+                generation: INITIAL_GENERATION,
+                state: PoolState::Idle,
+                value: Some(init()),
+            });
+            self.free_list.push(index);
+            created += 1;
+        }
+        Ok(created)
     }
 }
 
@@ -343,5 +449,50 @@ mod tests {
 
         let h_next = pool.acquire().unwrap();
         assert_ne!(h_next.index(), h.index());
+        assert_eq!(pool.retired_count(), 1);
+    }
+
+    #[test]
+    fn frame_arena_nested_marker_truncate_and_high_water_mark() {
+        let mut arena: FrameArena<u32> = FrameArena::with_capacity(4);
+        let a = arena.alloc_default();
+        assert_eq!(arena.get(a), Some(&0));
+        let mark = arena.marker();
+        let range = arena.alloc_from_iter([10, 20, 30, 40]);
+        assert_eq!(&arena.as_slice()[range], &[10, 20, 30, 40]);
+        assert_eq!(arena.high_water_mark(), 5);
+
+        arena.truncate(mark);
+        assert_eq!(arena.len(), 1);
+        assert_eq!(arena.high_water_mark(), 5);
+
+        arena.reset_high_water_mark();
+        assert_eq!(arena.high_water_mark(), 1);
+        arena.reset();
+        assert!(arena.is_empty());
+        arena.shrink_to(2);
+    }
+
+    #[test]
+    fn pool_reserve_idle_avoids_allocation_on_acquire() {
+        let mut pool: Pool<u32> = Pool::new();
+        let mut created_calls = 0u32;
+        let added = pool
+            .reserve_idle(4, || {
+                created_calls += 1;
+                created_calls
+            })
+            .unwrap();
+        assert_eq!(added, 4);
+        assert_eq!(pool.idle_count(), 4);
+        assert_eq!(pool.total_slots(), 4);
+        assert_eq!(pool.reserve_idle(2, || 99).unwrap(), 0);
+
+        let h = pool.acquire_with(|| 999).unwrap();
+        assert!(pool.is_active(h));
+        assert_eq!(pool.get(h), Some(&4));
+        assert_eq!(pool.idle_count(), 3);
+        assert!(pool.release(h));
+        assert!(!pool.is_active(h));
     }
 }

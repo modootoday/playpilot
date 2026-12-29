@@ -27,6 +27,9 @@ pub struct Handle<T> {
 }
 
 impl<T> Handle<T> {
+    /// Sentinel null handle carrying generation `0`, which is never assigned to live slots.
+    pub const NULL: Self = Self::new(0, 0);
+
     /// Creates a new handle from a slot index and generation counter.
     #[inline]
     pub const fn new(index: u32, generation: u32) -> Self {
@@ -35,6 +38,24 @@ impl<T> Handle<T> {
             generation,
             _marker: PhantomData,
         }
+    }
+
+    /// Returns `true` if this handle is a null sentinel (`generation == 0`).
+    #[inline]
+    pub const fn is_null(self) -> bool {
+        self.generation == 0
+    }
+
+    /// Packs `(generation, index)` into a stable 64-bit integer representation.
+    #[inline]
+    pub const fn to_raw(self) -> u64 {
+        ((self.generation as u64) << 32) | (self.index as u64)
+    }
+
+    /// Unpacks a handle previously encoded with [`Self::to_raw`].
+    #[inline]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self::new(raw as u32, (raw >> 32) as u32)
     }
 
     /// Returns the slot index component of this handle.
@@ -105,6 +126,7 @@ pub struct SlotMap<T> {
     slots: Vec<Slot<T>>,
     free_head: Option<u32>,
     len: usize,
+    retired_count: usize,
 }
 
 impl<T> SlotMap<T> {
@@ -115,6 +137,7 @@ impl<T> SlotMap<T> {
             slots: Vec::new(),
             free_head: None,
             len: 0,
+            retired_count: 0,
         }
     }
 
@@ -125,6 +148,7 @@ impl<T> SlotMap<T> {
             slots: Vec::with_capacity(capacity),
             free_head: None,
             len: 0,
+            retired_count: 0,
         }
     }
 
@@ -208,7 +232,10 @@ impl<T> SlotMap<T> {
                     Some(handle.index),
                 )
             }
-            None => (SlotState::Retired, self.free_head),
+            None => {
+                self.retired_count += 1;
+                (SlotState::Retired, self.free_head)
+            }
         };
 
         let previous = std::mem::replace(&mut slot.state, next_state);
@@ -245,13 +272,175 @@ impl<T> SlotMap<T> {
         self.slots.capacity()
     }
 
+    /// Returns the total number of backing slots ever allocated (live, vacant, or retired).
+    #[inline]
+    pub fn slot_len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns the number of slots permanently retired after reaching `u32::MAX` generation.
+    #[inline]
+    pub const fn retired_count(&self) -> usize {
+        self.retired_count
+    }
+
+    /// Reserves backing slot capacity for at least `additional` more entries.
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        self.slots.reserve(additional);
+    }
+
+    /// Returns disjoint mutable references to two distinct live entries.
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if both handles target the same slot index.
+    pub fn get_disjoint_mut(
+        &mut self,
+        first: Handle<T>,
+        second: Handle<T>,
+    ) -> EngineResult<(Option<&mut T>, Option<&mut T>)> {
+        if first.index == second.index {
+            return Err(EngineError::InvalidArgument(
+                "cannot mutably borrow the same slot map index twice".to_owned(),
+            ));
+        }
+
+        let idx_a = first.index as usize;
+        let idx_b = second.index as usize;
+        if idx_a >= self.slots.len() || idx_b >= self.slots.len() {
+            let (first_in_bounds, second_in_bounds) =
+                (idx_a < self.slots.len(), idx_b < self.slots.len());
+            if !first_in_bounds && !second_in_bounds {
+                return Ok((None, None));
+            }
+            if first_in_bounds {
+                return Ok((self.get_mut(first), None));
+            }
+            return Ok((None, self.get_mut(second)));
+        }
+
+        let (slot_a, slot_b) = if idx_a < idx_b {
+            let (left, right) = self.slots.split_at_mut(idx_b);
+            (left.get_mut(idx_a), right.get_mut(0))
+        } else {
+            let (left, right) = self.slots.split_at_mut(idx_a);
+            (right.get_mut(0), left.get_mut(idx_b))
+        };
+
+        let ref_a = slot_a.and_then(|slot| {
+            if slot.generation != first.generation {
+                return None;
+            }
+            match &mut slot.state {
+                SlotState::Occupied(value) => Some(value),
+                SlotState::Vacant { .. } | SlotState::Retired => None,
+            }
+        });
+        let ref_b = slot_b.and_then(|slot| {
+            if slot.generation != second.generation {
+                return None;
+            }
+            match &mut slot.state {
+                SlotState::Occupied(value) => Some(value),
+                SlotState::Vacant { .. } | SlotState::Retired => None,
+            }
+        });
+
+        Ok((ref_a, ref_b))
+    }
+
+    /// Retains only live entries for which `predicate` returns `true`.
+    ///
+    /// Removed entries advance their slot generation (or retire at `u32::MAX`)
+    /// so previously issued handles are invalidated.
+    pub fn retain(&mut self, mut predicate: impl FnMut(Handle<T>, &mut T) -> bool) {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let Ok(index) = u32::try_from(idx) else {
+                continue;
+            };
+            let keep = match &mut slot.state {
+                SlotState::Occupied(value) => predicate(Handle::new(index, slot.generation), value),
+                SlotState::Vacant { .. } | SlotState::Retired => true,
+            };
+            if !keep {
+                match next_generation(slot.generation) {
+                    Some(next_gen) => {
+                        slot.generation = next_gen;
+                        slot.state = SlotState::Vacant {
+                            next_free: self.free_head,
+                        };
+                        self.free_head = Some(index);
+                    }
+                    None => {
+                        slot.state = SlotState::Retired;
+                        self.retired_count += 1;
+                    }
+                }
+                self.len -= 1;
+            }
+        }
+    }
+
+    /// Removes and returns all live `(Handle<T>, T)` pairs, invalidating all prior handles.
+    pub fn drain(&mut self) -> Vec<(Handle<T>, T)> {
+        let mut drained = Vec::with_capacity(self.len);
+        self.free_head = None;
+        self.len = 0;
+
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let Ok(index) = u32::try_from(idx) else {
+                if !matches!(slot.state, SlotState::Retired) {
+                    slot.state = SlotState::Retired;
+                    self.retired_count += 1;
+                }
+                continue;
+            };
+
+            match &slot.state {
+                SlotState::Occupied(_) => {
+                    let handle = Handle::new(index, slot.generation);
+                    let next_state = match next_generation(slot.generation) {
+                        Some(next_gen) => {
+                            slot.generation = next_gen;
+                            let state = SlotState::Vacant {
+                                next_free: self.free_head,
+                            };
+                            self.free_head = Some(index);
+                            state
+                        }
+                        None => {
+                            self.retired_count += 1;
+                            SlotState::Retired
+                        }
+                    };
+                    if let SlotState::Occupied(value) =
+                        std::mem::replace(&mut slot.state, next_state)
+                    {
+                        drained.push((handle, value));
+                    }
+                }
+                SlotState::Vacant { .. } => {
+                    slot.state = SlotState::Vacant {
+                        next_free: self.free_head,
+                    };
+                    self.free_head = Some(index);
+                }
+                SlotState::Retired => {}
+            }
+        }
+
+        drained
+    }
+
     /// Removes all live entries and invalidates all previously issued handles.
     pub fn clear(&mut self) {
         self.free_head = None;
         self.len = 0;
         for (idx, slot) in self.slots.iter_mut().enumerate() {
             let Ok(index) = u32::try_from(idx) else {
-                slot.state = SlotState::Retired;
+                if !matches!(slot.state, SlotState::Retired) {
+                    slot.state = SlotState::Retired;
+                    self.retired_count += 1;
+                }
                 continue;
             };
             match &slot.state {
@@ -265,6 +454,7 @@ impl<T> SlotMap<T> {
                     }
                     None => {
                         slot.state = SlotState::Retired;
+                        self.retired_count += 1;
                     }
                 },
                 SlotState::Vacant { .. } => {
@@ -384,6 +574,99 @@ mod tests {
         }
         let collected: Vec<_> = map.iter().map(|(h, &v)| (h, v)).collect();
         assert_eq!(collected, vec![(a, 10), (c, 30)]);
+    }
+
+    #[test]
+    fn handle_null_and_raw_round_trip() {
+        let null_h: Handle<u32> = Handle::NULL;
+        assert!(null_h.is_null());
+        assert_eq!(null_h.to_raw(), 0);
+        assert_eq!(Handle::<u32>::from_raw(0), null_h);
+
+        let live: Handle<u32> = Handle::new(0x1234_5678, 0x9abc_def0);
+        assert!(!live.is_null());
+        let raw = live.to_raw();
+        assert_eq!(Handle::<u32>::from_raw(raw), live);
+    }
+
+    #[test]
+    fn slot_map_get_disjoint_mut_retain_and_drain() {
+        let mut map = SlotMap::new();
+        map.reserve(16);
+        assert!(map.capacity() >= 16);
+
+        let a = map.insert(10).unwrap();
+        let b = map.insert(20).unwrap();
+        let c = map.insert(30).unwrap();
+        assert_eq!(map.slot_len(), 3);
+
+        assert!(matches!(
+            map.get_disjoint_mut(a, a),
+            Err(EngineError::InvalidArgument(_))
+        ));
+        let (ra, rb) = map.get_disjoint_mut(a, b).unwrap();
+        *ra.unwrap() += 1;
+        *rb.unwrap() += 2;
+        assert_eq!(map.get(a), Some(&11));
+        assert_eq!(map.get(b), Some(&22));
+
+        let stale_b = Handle::new(b.index(), b.generation() + 1);
+        let (rc, r_stale) = map.get_disjoint_mut(c, stale_b).unwrap();
+        assert_eq!(rc, Some(&mut 30));
+        assert!(r_stale.is_none());
+
+        let oob = Handle::new(999, 1);
+        let (ra2, r_oob) = map.get_disjoint_mut(a, oob).unwrap();
+        assert_eq!(ra2, Some(&mut 11));
+        assert!(r_oob.is_none());
+
+        map.retain(|_, v| *v % 2 == 0);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(a), None);
+        assert_eq!(map.get(b), Some(&22));
+        assert_eq!(map.get(c), Some(&30));
+
+        let drained = map.drain();
+        assert_eq!(drained, vec![(b, 22), (c, 30)]);
+        assert!(map.is_empty());
+        assert_eq!(map.get(b), None);
+        assert_eq!(map.get(c), None);
+
+        let d = map.insert(99).unwrap();
+        assert_eq!(map.get(d), Some(&99));
+        assert_eq!(map.retired_count(), 0);
+    }
+
+    #[test]
+    fn slot_map_100k_churn_preserves_aba_safety() {
+        const COUNT: usize = 100_000;
+        let mut map = SlotMap::with_capacity(COUNT);
+        let mut live = Vec::with_capacity(COUNT);
+        for i in 0..COUNT {
+            live.push(map.insert(i).unwrap());
+        }
+        assert_eq!(map.len(), COUNT);
+        assert_eq!(map.slot_len(), COUNT);
+
+        // Remove every even entry and verify handles are invalidated immediately.
+        let mut stale = Vec::with_capacity(COUNT / 2);
+        for i in (0..COUNT).step_by(2) {
+            let h = live[i];
+            assert_eq!(map.remove(h), Some(i));
+            stale.push(h);
+        }
+        assert_eq!(map.len(), COUNT / 2);
+
+        // Re-insert into recycled slots and ensure old handles never alias new entries.
+        for i in 0..stale.len() {
+            let reused = map.insert(COUNT + i).unwrap();
+            assert_eq!(map.get(reused), Some(&(COUNT + i)));
+        }
+        assert_eq!(map.len(), COUNT);
+        assert_eq!(map.slot_len(), COUNT);
+        for h in stale {
+            assert_eq!(map.get(h), None);
+        }
     }
 
     #[derive(Debug, Clone)]

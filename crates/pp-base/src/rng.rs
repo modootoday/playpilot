@@ -25,6 +25,46 @@ impl RngSnapshot {
         }
         Ok(Self { state })
     }
+
+    /// Serializes the snapshot state as 32 deterministic little-endian bytes.
+    #[inline]
+    pub const fn to_le_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let mut i = 0;
+        while i < 4 {
+            let b = self.state[i].to_le_bytes();
+            let base = i * 8;
+            out[base] = b[0];
+            out[base + 1] = b[1];
+            out[base + 2] = b[2];
+            out[base + 3] = b[3];
+            out[base + 4] = b[4];
+            out[base + 5] = b[5];
+            out[base + 6] = b[6];
+            out[base + 7] = b[7];
+            i += 1;
+        }
+        out
+    }
+
+    /// Deserializes a snapshot from 32 little-endian bytes, rejecting all-zero state.
+    pub fn from_le_bytes(bytes: [u8; 32]) -> EngineResult<Self> {
+        let mut state = [0u64; 4];
+        for (i, word) in state.iter_mut().enumerate() {
+            let start = i * 8;
+            let chunk: [u8; 8] = bytes[start..start + 8]
+                .try_into()
+                .map_err(|_| EngineError::InvalidArgument("invalid RNG byte slice".to_owned()))?;
+            *word = u64::from_le_bytes(chunk);
+        }
+        Self::from_state(state)
+    }
+
+    /// Computes a deterministic 64-bit FNV-1a digest over this snapshot state.
+    #[inline]
+    pub fn digest(&self) -> u64 {
+        crate::hash::fnv1a_64(&self.to_le_bytes())
+    }
 }
 
 /// Deterministic pseudorandom number generator with snapshot and restore support.
@@ -114,6 +154,81 @@ impl SeededRng {
     pub fn restore(&mut self, snapshot: RngSnapshot) {
         self.state = snapshot.state;
     }
+
+    /// Advances the generator state by $2^{128}$ steps using the canonical Xoshiro256**
+    /// jump polynomial, yielding a non-overlapping sub-stream for parallel simulation.
+    pub fn jump(&mut self) {
+        const JUMP: [u64; 4] = [
+            0x180e_c6d3_3cfd_0aba,
+            0xd5a6_1266_f0c9_392c,
+            0xa958_2618_e03f_c9aa,
+            0x39ab_dc45_29b1_661c,
+        ];
+        let mut s = [0u64; 4];
+        for jump_word in JUMP {
+            for bit in 0..64u32 {
+                if (jump_word & (1u64 << bit)) != 0 {
+                    s[0] ^= self.state[0];
+                    s[1] ^= self.state[1];
+                    s[2] ^= self.state[2];
+                    s[3] ^= self.state[3];
+                }
+                let _ = self.next_u64();
+            }
+        }
+        self.state = s;
+    }
+
+    /// Forks a deterministic child stream starting at the current position and jumps
+    /// `self` ahead by $2^{128}$ steps so parent and child never overlap.
+    pub fn fork_stream(&mut self) -> Self {
+        let child = self.clone();
+        self.jump();
+        child
+    }
+
+    /// Generates an unbiased boolean using the highest-entropy bit.
+    #[inline]
+    pub fn next_bool(&mut self) -> bool {
+        (self.next_u64() >> 63) != 0
+    }
+
+    /// Generates a uniform `f32` in `[min, max)`.
+    ///
+    /// Returns [`EngineError::InvalidArgument`] unless both bounds are finite and `min < max`.
+    pub fn gen_range_f32(&mut self, min: f32, max: f32) -> EngineResult<f32> {
+        if !min.is_finite() || !max.is_finite() || min >= max {
+            return Err(EngineError::InvalidArgument(
+                "f32 range bounds must be finite with min < max".to_owned(),
+            ));
+        }
+        Ok(min + (max - min) * self.next_f32())
+    }
+
+    /// Generates a uniform `f64` in `[min, max)`.
+    ///
+    /// Returns [`EngineError::InvalidArgument`] unless both bounds are finite and `min < max`.
+    pub fn gen_range_f64(&mut self, min: f64, max: f64) -> EngineResult<f64> {
+        if !min.is_finite() || !max.is_finite() || min >= max {
+            return Err(EngineError::InvalidArgument(
+                "f64 range bounds must be finite with min < max".to_owned(),
+            ));
+        }
+        Ok(min + (max - min) * self.next_f64())
+    }
+
+    /// Deterministically shuffles `slice` in place using Fisher-Yates.
+    pub fn shuffle<T>(&mut self, slice: &mut [T]) {
+        let len = slice.len();
+        if len <= 1 {
+            return;
+        }
+        for i in (1..len).rev() {
+            if let Ok(j) = self.gen_range_u64((i + 1) as u64) {
+                slice.swap(i, j as usize);
+            }
+        }
+    }
 }
 
 #[inline]
@@ -196,5 +311,84 @@ mod tests {
                 prop_assert!(v < upper);
             }
         }
+    }
+
+    #[test]
+    fn snapshot_le_bytes_and_digest_round_trip() {
+        let mut rng = SeededRng::new(0xfeed_face_cafe_babe);
+        let _ = rng.next_u64();
+        let snap = rng.snapshot();
+        let bytes = snap.to_le_bytes();
+        let decoded = RngSnapshot::from_le_bytes(bytes).unwrap();
+        assert_eq!(snap, decoded);
+        assert_eq!(snap.digest(), decoded.digest());
+        assert!(matches!(
+            RngSnapshot::from_le_bytes([0u8; 32]),
+            Err(EngineError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn fork_stream_is_deterministic_and_diverges_from_parent() {
+        let mut p1 = SeededRng::new(777);
+        let mut c1 = p1.fork_stream();
+        let mut p2 = SeededRng::new(777);
+        let mut c2 = p2.fork_stream();
+
+        let p1_seq: Vec<u64> = (0..16).map(|_| p1.next_u64()).collect();
+        let c1_seq: Vec<u64> = (0..16).map(|_| c1.next_u64()).collect();
+        let p2_seq: Vec<u64> = (0..16).map(|_| p2.next_u64()).collect();
+        let c2_seq: Vec<u64> = (0..16).map(|_| c2.next_u64()).collect();
+
+        assert_eq!(p1_seq, p2_seq);
+        assert_eq!(c1_seq, c2_seq);
+        assert_ne!(p1_seq, c1_seq);
+        // Child starts at the original parent state before jump.
+        let mut baseline = SeededRng::new(777);
+        let base_seq: Vec<u64> = (0..16).map(|_| baseline.next_u64()).collect();
+        assert_eq!(c1_seq, base_seq);
+    }
+
+    #[test]
+    fn range_floats_bool_and_shuffle_are_valid_and_deterministic() {
+        let mut rng_a = SeededRng::new(12345);
+        let mut rng_b = SeededRng::new(12345);
+        assert!(matches!(
+            rng_a.gen_range_f32(5.0, 5.0),
+            Err(EngineError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            rng_a.gen_range_f32(f32::NAN, 1.0),
+            Err(EngineError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            rng_a.gen_range_f64(2.0, -1.0),
+            Err(EngineError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            rng_a.gen_range_f64(0.0, f64::INFINITY),
+            Err(EngineError::InvalidArgument(_))
+        ));
+
+        for _ in 0..256 {
+            let f = rng_a.gen_range_f32(-3.0, 7.0).unwrap();
+            let d = rng_a.gen_range_f64(10.0, 20.0).unwrap();
+            let _ = rng_a.next_bool();
+            assert!((-3.0..7.0).contains(&f));
+            assert!((10.0..20.0).contains(&d));
+            let _ = rng_b.gen_range_f32(-3.0, 7.0).unwrap();
+            let _ = rng_b.gen_range_f64(10.0, 20.0).unwrap();
+            let _ = rng_b.next_bool();
+        }
+
+        let mut items_a: Vec<u32> = (0..64).collect();
+        let mut items_b: Vec<u32> = (0..64).collect();
+        rng_a.shuffle(&mut items_a);
+        rng_b.shuffle(&mut items_b);
+        assert_eq!(items_a, items_b);
+        let original: Vec<u32> = (0..64).collect();
+        assert_ne!(items_a, original);
+        items_a.sort_unstable();
+        assert_eq!(items_a, original);
     }
 }

@@ -361,6 +361,17 @@ impl<T: Component> ComponentColumn for TypedColumn<T> {
 /// Disjoint entity and mutable component slice tuple for a two-component archetype query.
 pub type QueryPairMutParts<'a, A, B> = (&'a [EntityId], &'a mut [A], &'a mut [B]);
 
+/// Disjoint entity and mutable component slice tuple for a three-component archetype query.
+pub type QueryTripleMutParts<'a, A, B, C> = (&'a [EntityId], &'a mut [A], &'a mut [B], &'a mut [C]);
+
+/// Disjoint mutable typed column handles used for direct three-component batch pushes.
+pub(crate) type TripleColumnsMut<'a, A, B, C> = (
+    &'a mut Vec<EntityId>,
+    &'a mut TypedColumn<A>,
+    &'a mut TypedColumn<B>,
+    &'a mut TypedColumn<C>,
+);
+
 /// Dense SoA table storing all entities sharing an identical [`ComponentSet`].
 pub struct Archetype {
     id: ArchetypeId,
@@ -471,6 +482,217 @@ impl Archetype {
     pub fn column_mut<T: Component>(&mut self) -> Option<&mut TypedColumn<T>> {
         let &idx = self.column_index.get(&TypeId::of::<T>())?;
         self.columns.get_mut(idx)?.as_any_mut().downcast_mut()
+    }
+
+    /// Reserves space for at least `additional` more entities across all columns.
+    pub fn reserve(&mut self, additional: usize) {
+        self.entities.reserve(additional);
+        for column in &mut self.columns {
+            column.reserve(additional);
+        }
+    }
+
+    /// Returns disjoint mutable references to columns `A`, `B`, and `C`, plus the
+    /// archetype's entity slice, using safe `split_at_mut` borrowing.
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if any two component types match.
+    pub fn query_triple_mut_parts<A: Component, B: Component, C: Component>(
+        &mut self,
+        tick: Tick,
+    ) -> EngineResult<Option<QueryTripleMutParts<'_, A, B, C>>> {
+        let type_a = TypeId::of::<A>();
+        let type_b = TypeId::of::<B>();
+        let type_c = TypeId::of::<C>();
+        if type_a == type_b || type_a == type_c || type_b == type_c {
+            return Err(EngineError::InvalidArgument(
+                "cannot mutably query the same component type twice".to_owned(),
+            ));
+        }
+        let Some(&idx_a) = self.column_index.get(&type_a) else {
+            return Ok(None);
+        };
+        let Some(&idx_b) = self.column_index.get(&type_b) else {
+            return Ok(None);
+        };
+        let Some(&idx_c) = self.column_index.get(&type_c) else {
+            return Ok(None);
+        };
+
+        let mut order = [(idx_a, 0u8), (idx_b, 1u8), (idx_c, 2u8)];
+        order.sort_unstable_by_key(|&(idx, _)| idx);
+        let (p0, t0) = order[0];
+        let (p1, t1) = order[1];
+        let (p2, t2) = order[2];
+
+        let (slice0, rest) = self.columns.split_at_mut(p1);
+        let (slice1, slice2) = rest.split_at_mut(p2 - p1);
+        let slot0 = slice0.get_mut(p0).ok_or_else(|| {
+            EngineError::Internal("archetype column index 0 out of bounds".to_owned())
+        })?;
+        let slot1 = slice1.get_mut(0).ok_or_else(|| {
+            EngineError::Internal("archetype column index 1 out of bounds".to_owned())
+        })?;
+        let slot2 = slice2.get_mut(0).ok_or_else(|| {
+            EngineError::Internal("archetype column index 2 out of bounds".to_owned())
+        })?;
+
+        let mut raw = [None, None, None];
+        let mut slots = [Some(slot0), Some(slot1), Some(slot2)];
+        for (slot_idx, tag) in [t0, t1, t2].into_iter().enumerate() {
+            raw[tag as usize] = slots[slot_idx].take();
+        }
+
+        let col_a = raw[0]
+            .take()
+            .ok_or_else(|| EngineError::Internal("missing archetype column A".to_owned()))?
+            .as_any_mut()
+            .downcast_mut::<TypedColumn<A>>()
+            .ok_or_else(|| EngineError::Internal("archetype column A type mismatch".to_owned()))?;
+        let col_b = raw[1]
+            .take()
+            .ok_or_else(|| EngineError::Internal("missing archetype column B".to_owned()))?
+            .as_any_mut()
+            .downcast_mut::<TypedColumn<B>>()
+            .ok_or_else(|| EngineError::Internal("archetype column B type mismatch".to_owned()))?;
+        let col_c = raw[2]
+            .take()
+            .ok_or_else(|| EngineError::Internal("missing archetype column C".to_owned()))?
+            .as_any_mut()
+            .downcast_mut::<TypedColumn<C>>()
+            .ok_or_else(|| EngineError::Internal("archetype column C type mismatch".to_owned()))?;
+
+        col_a.mark_all_changed(tick);
+        col_b.mark_all_changed(tick);
+        col_c.mark_all_changed(tick);
+
+        Ok(Some((
+            &self.entities,
+            col_a.values_mut(),
+            col_b.values_mut(),
+            col_c.values_mut(),
+        )))
+    }
+
+    /// Returns disjoint mutable references to typed columns `A` and `B` for direct batch pushes.
+    pub(crate) fn columns_pair_mut<A: Component, B: Component>(
+        &mut self,
+    ) -> EngineResult<(&mut Vec<EntityId>, &mut TypedColumn<A>, &mut TypedColumn<B>)> {
+        let idx_a = self
+            .column_index
+            .get(&TypeId::of::<A>())
+            .copied()
+            .ok_or_else(|| EngineError::Internal("archetype missing column A".to_owned()))?;
+        let idx_b = self
+            .column_index
+            .get(&TypeId::of::<B>())
+            .copied()
+            .ok_or_else(|| EngineError::Internal("archetype missing column B".to_owned()))?;
+        if idx_a == idx_b {
+            return Err(EngineError::InvalidArgument(
+                "duplicate component types in archetype pair".to_owned(),
+            ));
+        }
+
+        let (col_a_dyn, col_b_dyn) = if idx_a < idx_b {
+            let (left, right) = self.columns.split_at_mut(idx_b);
+            let a = left
+                .get_mut(idx_a)
+                .ok_or_else(|| EngineError::Internal("column A out of bounds".to_owned()))?;
+            let b = right
+                .get_mut(0)
+                .ok_or_else(|| EngineError::Internal("column B out of bounds".to_owned()))?;
+            (a, b)
+        } else {
+            let (left, right) = self.columns.split_at_mut(idx_a);
+            let b = left
+                .get_mut(idx_b)
+                .ok_or_else(|| EngineError::Internal("column B out of bounds".to_owned()))?;
+            let a = right
+                .get_mut(0)
+                .ok_or_else(|| EngineError::Internal("column A out of bounds".to_owned()))?;
+            (a, b)
+        };
+
+        let col_a = col_a_dyn
+            .as_any_mut()
+            .downcast_mut::<TypedColumn<A>>()
+            .ok_or_else(|| EngineError::Internal("archetype column A type mismatch".to_owned()))?;
+        let col_b = col_b_dyn
+            .as_any_mut()
+            .downcast_mut::<TypedColumn<B>>()
+            .ok_or_else(|| EngineError::Internal("archetype column B type mismatch".to_owned()))?;
+        Ok((&mut self.entities, col_a, col_b))
+    }
+
+    /// Returns disjoint mutable references to typed columns `A`, `B`, and `C` for direct batch pushes.
+    pub(crate) fn columns_triple_mut<A: Component, B: Component, C: Component>(
+        &mut self,
+    ) -> EngineResult<TripleColumnsMut<'_, A, B, C>> {
+        let idx_a = self
+            .column_index
+            .get(&TypeId::of::<A>())
+            .copied()
+            .ok_or_else(|| EngineError::Internal("archetype missing column A".to_owned()))?;
+        let idx_b = self
+            .column_index
+            .get(&TypeId::of::<B>())
+            .copied()
+            .ok_or_else(|| EngineError::Internal("archetype missing column B".to_owned()))?;
+        let idx_c = self
+            .column_index
+            .get(&TypeId::of::<C>())
+            .copied()
+            .ok_or_else(|| EngineError::Internal("archetype missing column C".to_owned()))?;
+        if idx_a == idx_b || idx_a == idx_c || idx_b == idx_c {
+            return Err(EngineError::InvalidArgument(
+                "duplicate component types in archetype triple".to_owned(),
+            ));
+        }
+
+        let mut order = [(idx_a, 0u8), (idx_b, 1u8), (idx_c, 2u8)];
+        order.sort_unstable_by_key(|&(idx, _)| idx);
+        let (p0, t0) = order[0];
+        let (p1, t1) = order[1];
+        let (p2, t2) = order[2];
+
+        let (slice0, rest) = self.columns.split_at_mut(p1);
+        let (slice1, slice2) = rest.split_at_mut(p2 - p1);
+        let slot0 = slice0
+            .get_mut(p0)
+            .ok_or_else(|| EngineError::Internal("column 0 out of bounds".to_owned()))?;
+        let slot1 = slice1
+            .get_mut(0)
+            .ok_or_else(|| EngineError::Internal("column 1 out of bounds".to_owned()))?;
+        let slot2 = slice2
+            .get_mut(0)
+            .ok_or_else(|| EngineError::Internal("column 2 out of bounds".to_owned()))?;
+
+        let mut raw = [None, None, None];
+        let mut slots = [Some(slot0), Some(slot1), Some(slot2)];
+        for (slot_idx, tag) in [t0, t1, t2].into_iter().enumerate() {
+            raw[tag as usize] = slots[slot_idx].take();
+        }
+
+        let col_a = raw[0]
+            .take()
+            .ok_or_else(|| EngineError::Internal("missing column A".to_owned()))?
+            .as_any_mut()
+            .downcast_mut::<TypedColumn<A>>()
+            .ok_or_else(|| EngineError::Internal("column A type mismatch".to_owned()))?;
+        let col_b = raw[1]
+            .take()
+            .ok_or_else(|| EngineError::Internal("missing column B".to_owned()))?
+            .as_any_mut()
+            .downcast_mut::<TypedColumn<B>>()
+            .ok_or_else(|| EngineError::Internal("column B type mismatch".to_owned()))?;
+        let col_c = raw[2]
+            .take()
+            .ok_or_else(|| EngineError::Internal("missing column C".to_owned()))?
+            .as_any_mut()
+            .downcast_mut::<TypedColumn<C>>()
+            .ok_or_else(|| EngineError::Internal("column C type mismatch".to_owned()))?;
+
+        Ok((&mut self.entities, col_a, col_b, col_c))
     }
 
     /// Returns disjoint mutable references to columns `A` and `B`, plus the

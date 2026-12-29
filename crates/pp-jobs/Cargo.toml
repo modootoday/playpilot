@@ -11,5 +11,9 @@ publish = false
 [dependencies]
 pp-base = { path = "../pp-base" }
 
+[[bench]]
+name = "jobs_stress"
+harness = false
+
 [lints]
 workspace = true

@@ -15,5 +15,9 @@ glam.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 
+[[bench]]
+name = "ecs_100k"
+harness = false
+
 [lints]
 workspace = true

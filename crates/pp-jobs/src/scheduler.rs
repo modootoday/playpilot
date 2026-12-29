@@ -6,8 +6,9 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(target_arch = "wasm32")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,7 +32,18 @@ thread_local! {
     static CURRENT_WORKER: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
 }
 
-type JobFn = Box<dyn FnOnce() + Send + 'static>;
+pub(crate) type JobFn = Box<dyn FnOnce() + Send + 'static>;
+
+/// Runtime execution and contention metrics captured by a [`JobSystem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct JobMetrics {
+    /// Total number of jobs executed since creation or the last [`JobSystem::reset_metrics`].
+    pub jobs_executed: u64,
+    /// Total number of jobs successfully stolen from peer worker queues.
+    pub steals: u64,
+    /// Number of background worker threads configured for the scheduler.
+    pub worker_count: usize,
+}
 
 /// Scheduling priority ordered from highest (`Critical`) to lowest (`BackgroundIo`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -245,11 +257,14 @@ struct SharedState {
     global: Mutex<GlobalState>,
     cvar: Condvar,
     locals: Vec<Mutex<PriorityQueues>>,
+    steal_cursors: Vec<AtomicUsize>,
     /// Exact count of jobs currently residing across all global and local queues.
     /// Updated only while holding the corresponding queue mutex so it never underflows.
     available_jobs: AtomicUsize,
     sleeping_workers: AtomicUsize,
     shutting_down: AtomicBool,
+    jobs_executed: AtomicU64,
+    steals: AtomicU64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -258,6 +273,7 @@ impl SharedState {
         let locals = (0..worker_count)
             .map(|_| Mutex::new(PriorityQueues::new()))
             .collect();
+        let steal_cursors = (0..worker_count).map(|_| AtomicUsize::new(0)).collect();
         Self {
             system_id,
             global: Mutex::new(GlobalState {
@@ -266,9 +282,12 @@ impl SharedState {
             }),
             cvar: Condvar::new(),
             locals,
+            steal_cursors,
             available_jobs: AtomicUsize::new(0),
             sleeping_workers: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
+            jobs_executed: AtomicU64::new(0),
+            steals: AtomicU64::new(0),
         }
     }
 
@@ -347,12 +366,21 @@ impl SharedState {
         if count <= 1 {
             return None;
         }
-        for offset in 1..count {
-            let victim = (worker_id + offset) % count;
-            let mut local = lock_unpoisoned(&self.locals[victim]);
+        let start = self.steal_cursors[worker_id].load(Ordering::Relaxed);
+        for step in 0..count {
+            let victim = (start + step) % count;
+            if victim == worker_id {
+                continue;
+            }
+            // Non-blocking lock skips contended victims immediately to reduce cross-core stalls.
+            let Ok(mut local) = self.locals[victim].try_lock() else {
+                continue;
+            };
             let job = local.pop_back_at(priority);
             if job.is_some() {
                 self.available_jobs.fetch_sub(1, Ordering::SeqCst);
+                self.steals.fetch_add(1, Ordering::Relaxed);
+                self.steal_cursors[worker_id].store((victim + 1) % count, Ordering::Relaxed);
                 return job;
             }
         }
@@ -407,6 +435,34 @@ pub struct JobSystem {
     shared: Arc<SharedState>,
     #[cfg(not(target_arch = "wasm32"))]
     workers: Vec<JoinHandle<()>>,
+    #[cfg(target_arch = "wasm32")]
+    inline_jobs_executed: AtomicU64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct JobDispatcher {
+    shared: Arc<SharedState>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl JobDispatcher {
+    pub(crate) fn spawn_with_counter<F>(&self, priority: JobPriority, counter: &JobCounter, f: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        counter.add(1);
+        let job = QueuedJob::new(f, counter.clone());
+        let current_worker = CURRENT_WORKER.with(|slot| match slot.get() {
+            Some((id, worker_id)) if id == self.shared.system_id => Some(worker_id),
+            _ => None,
+        });
+        if let Some(worker_id) = current_worker {
+            self.shared.push_local(worker_id, priority, job);
+        } else {
+            self.shared.push_global(priority, job);
+        }
+    }
 }
 
 impl JobSystem {
@@ -423,7 +479,9 @@ impl JobSystem {
 
         #[cfg(target_arch = "wasm32")]
         {
-            Ok(Self {})
+            Ok(Self {
+                inline_jobs_executed: AtomicU64::new(0),
+            })
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -480,6 +538,60 @@ impl JobSystem {
         }
     }
 
+    /// Returns a snapshot of execution and work-stealing metrics for this scheduler.
+    #[inline]
+    pub fn metrics(&self) -> JobMetrics {
+        #[cfg(target_arch = "wasm32")]
+        {
+            JobMetrics {
+                jobs_executed: self.inline_jobs_executed.load(Ordering::Relaxed),
+                steals: 0,
+                worker_count: 0,
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            JobMetrics {
+                jobs_executed: self.shared.jobs_executed.load(Ordering::Relaxed),
+                steals: self.shared.steals.load(Ordering::Relaxed),
+                worker_count: self.workers.len(),
+            }
+        }
+    }
+
+    /// Resets accumulated execution and steal counters to zero.
+    #[inline]
+    pub fn reset_metrics(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.inline_jobs_executed.store(0, Ordering::Relaxed);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.shared.jobs_executed.store(0, Ordering::Relaxed);
+            self.shared.steals.store(0, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn dispatcher(&self) -> JobDispatcher {
+        JobDispatcher {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_inline_job(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.inline_jobs_executed.fetch_add(1, Ordering::Relaxed);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.shared.jobs_executed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Schedules a job with [`JobPriority::Normal`] and returns its completion counter.
     pub fn spawn<F>(&self, f: F) -> JobCounter
     where
@@ -510,12 +622,14 @@ impl JobSystem {
         {
             let _ = priority;
             job.execute();
+            self.inline_jobs_executed.fetch_add(1, Ordering::Relaxed);
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
             if self.is_inline() {
                 job.execute();
+                self.shared.jobs_executed.fetch_add(1, Ordering::Relaxed);
                 return;
             }
 
@@ -541,6 +655,7 @@ impl JobSystem {
             for task in iter {
                 counter.add(1);
                 QueuedJob::new(task, counter.clone()).execute();
+                self.inline_jobs_executed.fetch_add(1, Ordering::Relaxed);
             }
         }
 
@@ -550,6 +665,7 @@ impl JobSystem {
                 for task in iter {
                     counter.add(1);
                     QueuedJob::new(task, counter.clone()).execute();
+                    self.shared.jobs_executed.fetch_add(1, Ordering::Relaxed);
                 }
                 return;
             }
@@ -583,6 +699,7 @@ impl JobSystem {
                 }
                 if let Some(job) = self.shared.next_job(worker_id) {
                     job.execute();
+                    self.shared.jobs_executed.fetch_add(1, Ordering::Relaxed);
                 } else {
                     thread::yield_now();
                 }
@@ -636,6 +753,7 @@ fn worker_loop(shared: Arc<SharedState>, worker_id: usize) {
 
         if let Some(job) = shared.next_job(worker_id) {
             job.execute();
+            shared.jobs_executed.fetch_add(1, Ordering::Relaxed);
             continue;
         }
 
@@ -654,6 +772,7 @@ fn worker_loop(shared: Arc<SharedState>, worker_id: usize) {
                 shared.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
                 drop(guard);
                 job.execute();
+                shared.jobs_executed.fetch_add(1, Ordering::Relaxed);
                 break;
             }
 
