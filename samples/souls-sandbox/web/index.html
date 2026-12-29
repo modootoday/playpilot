@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PlayPilot: Ashen Gate</title>
+  <style>
+    :root {
+      --obsidian: #08070a;
+      --obsidian-panel: rgba(12, 10, 15, 0.92);
+      --gold-bright: #dcbc76;
+      --gold-mid: rgba(172, 138, 76, 0.85);
+      --gold-dim: rgba(112, 88, 50, 0.55);
+      --ivory: #ece2cc;
+      --ivory-muted: rgba(188, 176, 152, 0.82);
+      --crimson: #da564e;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 38%, #161218 0%, var(--obsidian) 68%, #040305 100%);
+      color: var(--ivory);
+      font-family: "Georgia", "Palatino Linotype", "Book Antiqua", serif;
+      user-select: none;
+    }
+
+    #playpilot-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      outline: none;
+      cursor: crosshair;
+      background: var(--obsidian);
+    }
+
+    .overlay {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: radial-gradient(circle at 50% 42%, rgba(20, 16, 22, 0.92) 0%, rgba(6, 5, 8, 0.98) 72%);
+      transition: opacity 0.45s ease, visibility 0.45s ease;
+      z-index: 10;
+    }
+
+    .overlay.hidden {
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    .overlay.visible {
+      opacity: 1;
+      visibility: visible;
+    }
+
+    .frame {
+      width: min(560px, 90vw);
+      padding: 36px 40px;
+      background: var(--obsidian-panel);
+      border: 1px solid var(--gold-mid);
+      box-shadow: 0 0 0 1px rgba(108, 86, 48, 0.35) inset, 0 24px 64px rgba(0, 0, 0, 0.8);
+      text-align: center;
+    }
+
+    .crest {
+      width: 14px;
+      height: 14px;
+      margin: 0 auto 16px;
+      background: var(--gold-bright);
+      transform: rotate(45deg);
+      box-shadow: 0 0 18px rgba(220, 188, 118, 0.55);
+    }
+
+    h1 {
+      font-size: clamp(22px, 3vw, 30px);
+      font-weight: 400;
+      letter-spacing: 0.22em;
+      text-transform: uppercase;
+      color: var(--gold-bright);
+      margin-bottom: 6px;
+    }
+
+    .subtitle {
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 11px;
+      letter-spacing: 0.28em;
+      text-transform: uppercase;
+      color: var(--ivory-muted);
+      margin-bottom: 24px;
+    }
+
+    .divider {
+      height: 1px;
+      background: linear-gradient(90deg, transparent, var(--gold-mid), transparent);
+      margin: 18px auto 22px;
+      width: 82%;
+    }
+
+    .spinner {
+      width: 28px;
+      height: 28px;
+      margin: 0 auto 14px;
+      border: 2px solid var(--gold-dim);
+      border-top-color: var(--gold-bright);
+      border-radius: 50%;
+      animation: spin 1.05s linear infinite;
+    }
+
+    .spinner.hidden {
+      display: none;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    #status {
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--ivory);
+      min-height: 22px;
+    }
+
+    #status[data-state="error"] {
+      color: var(--crimson);
+    }
+
+    .error-banner {
+      display: none;
+      margin-top: 20px;
+      padding: 14px 16px;
+      text-align: left;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 12px;
+      line-height: 1.55;
+      color: var(--ivory-muted);
+      border: 1px solid rgba(218, 86, 78, 0.55);
+      background: rgba(42, 16, 18, 0.55);
+    }
+
+    .error-banner.visible {
+      display: block;
+    }
+
+    .error-banner strong {
+      display: block;
+      color: var(--gold-bright);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      font-size: 11px;
+      margin-bottom: 6px;
+    }
+
+    .error-banner ul {
+      padding-left: 18px;
+      margin-top: 6px;
+    }
+
+    .hint {
+      margin-top: 22px;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      color: var(--ivory-muted);
+    }
+  </style>
+</head>
+<body>
+  <canvas id="playpilot-canvas" tabindex="0" aria-label="PlayPilot: Ashen Gate WebGPU viewport"></canvas>
+
+  <div id="loading-overlay" class="overlay visible">
+    <div class="frame">
+      <div class="crest"></div>
+      <h1>Ashen Gate</h1>
+      <div class="subtitle">PlayPilot WebGPU Engine</div>
+      <div class="divider"></div>
+      <div id="spinner" class="spinner"></div>
+      <p id="status" data-state="info">Checking WebGPU support...</p>
+
+      <div id="error-banner" class="error-banner" role="alert">
+        <strong>WebGPU Required</strong>
+        This build renders directly with hardware WebGPU and WASM SIMD128 (zero server rendering).
+        <ul>
+          <li>Chrome or Edge 113+ (Windows, macOS, ChromeOS)</li>
+          <li>Safari 26+ (macOS / iOS)</li>
+          <li>Firefox Nightly with <code>dom.webgpu.enabled</code> set to <code>true</code></li>
+        </ul>
+      </div>
+
+      <p class="hint">Click the viewport to capture the camera. Press Tab to release, F1 for Studio, F2 to hot-reload AI.</p>
+    </div>
+  </div>
+
+  <script type="module">
+    const canvas = document.getElementById("playpilot-canvas");
+    const statusEl = document.getElementById("status");
+    const spinnerEl = document.getElementById("spinner");
+    const errorBannerEl = document.getElementById("error-banner");
+
+    function showError(message) {
+      statusEl.textContent = message;
+      statusEl.dataset.state = "error";
+      spinnerEl.className = "spinner hidden";
+      errorBannerEl.className = "error-banner visible";
+    }
+
+    function syncCanvasSize() {
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const w = Math.max(1, Math.round(window.innerWidth * dpr));
+      const h = Math.max(1, Math.round(window.innerHeight * dpr));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+    }
+
+    canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+    window.addEventListener("resize", syncCanvasSize);
+    window.addEventListener("keydown", (ev) => {
+      if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Tab"].includes(ev.code)) {
+        ev.preventDefault();
+      }
+    });
+
+    async function boot() {
+      syncCanvasSize();
+      if (!("gpu" in navigator)) {
+        showError("WebGPU is not available in this browser.");
+        return;
+      }
+
+      statusEl.textContent = "Loading WebAssembly module...";
+      try {
+        const mod = await import("./pkg/souls_sandbox.js");
+        await mod.default();
+      } catch (err) {
+        const message = err && err.message ? err.message : String(err);
+        showError(`Failed to start Ashen Gate: ${message}`);
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>

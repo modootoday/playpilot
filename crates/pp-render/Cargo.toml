@@ -16,6 +16,15 @@ gpu-renderer = [
     "dep:pollster",
     "dep:bytemuck",
     "dep:png",
+    "dep:web-time",
+]
+webgpu = [
+    "dep:wgpu",
+    "dep:bytemuck",
+    "dep:web-time",
+    "pp-rhi/webgpu",
+    "wgpu/webgpu",
+    "wgpu/fragile-send-sync-non-atomic-wasm",
 ]
 
 [dependencies]
@@ -26,6 +35,7 @@ wgpu = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
+web-time = { workspace = true, optional = true }
 
 [lints]
 workspace = true

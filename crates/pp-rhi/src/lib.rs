@@ -11,7 +11,7 @@ pub mod abi;
 pub mod device;
 pub mod handles;
 pub mod null_backend;
-#[cfg(feature = "wgpu-backend")]
+#[cfg(any(feature = "wgpu-backend", feature = "webgpu"))]
 pub mod wgpu_backend;
 
 pub use abi::{
@@ -30,5 +30,5 @@ pub use handles::{
     to_raw_handle,
 };
 pub use null_backend::NullRhiBackend;
-#[cfg(feature = "wgpu-backend")]
+#[cfg(any(feature = "wgpu-backend", feature = "webgpu"))]
 pub use wgpu_backend::WgpuRhiBackend;

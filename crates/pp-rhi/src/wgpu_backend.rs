@@ -1,17 +1,20 @@
 //! Hardware GPU [`RhiDevice`] implementation backed by `wgpu`.
 //!
-//! This module is compiled exclusively behind the `wgpu-backend` Cargo feature
-//! so no `wgpu` types ever leak into the core `pp-rhi` trait or default ABI.
+//! This module is compiled exclusively behind the `wgpu-backend` or `webgpu`
+//! Cargo feature so no `wgpu` types ever leak into the core `pp-rhi` trait or
+//! default ABI.
 
 use core::marker::PhantomData;
 use std::sync::Arc;
 
 use pp_base::{EngineError, EngineResult, Handle, SlotMap};
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "wgpu-backend"))]
+use crate::abi::RhiDeviceLimits;
 use crate::abi::{
-    RhiBackendKind, RhiBufferDesc, RhiBufferUsage, RhiCapabilities, RhiCullMode, RhiDeviceLimits,
-    RhiPipelineDesc, RhiPrimitiveTopology, RhiResourceCounts, RhiShaderDesc, RhiShaderFormat,
-    RhiShaderStage, RhiTextureDesc, RhiTextureFormat, RhiTextureUsage,
+    RhiBackendKind, RhiBufferDesc, RhiBufferUsage, RhiCapabilities, RhiCullMode, RhiPipelineDesc,
+    RhiPrimitiveTopology, RhiResourceCounts, RhiShaderDesc, RhiShaderFormat, RhiShaderStage,
+    RhiTextureDesc, RhiTextureFormat, RhiTextureUsage,
 };
 use crate::device::{RhiCommand, RhiDevice, RhiIndexFormat, RhiRenderPassDesc};
 use crate::handles::{
@@ -56,6 +59,7 @@ struct ResourceTable<M, R> {
 }
 
 impl<M, R> ResourceTable<M, R> {
+    #[cfg(all(not(target_arch = "wasm32"), feature = "wgpu-backend"))]
     const fn new() -> Self {
         Self {
             inner: SlotMap::new(),
@@ -83,6 +87,36 @@ impl<M, R> ResourceTable<M, R> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct ValidationScope(wgpu::ErrorScopeGuard);
+
+#[cfg(target_arch = "wasm32")]
+struct ValidationScope;
+
+fn push_validation_scope(device: &wgpu::Device) -> ValidationScope {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ValidationScope(device.push_error_scope(wgpu::ErrorFilter::Validation))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = device;
+        ValidationScope
+    }
+}
+
+fn pop_validation_scope(scope: ValidationScope) -> Option<wgpu::Error> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        pollster::block_on(scope.0.pop())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = scope;
+        None
+    }
+}
+
 /// Live `wgpu` implementation of [`RhiDevice`].
 pub struct WgpuRhiBackend {
     _instance: Arc<wgpu::Instance>,
@@ -104,6 +138,7 @@ impl WgpuRhiBackend {
     ///
     /// Requests a high-performance hardware adapter first, then falls back to
     /// the default adapter and finally to a software/fallback adapter.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "wgpu-backend"))]
     pub fn new_headless() -> EngineResult<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
 
@@ -722,14 +757,14 @@ impl RhiDevice for WgpuRhiBackend {
         }
 
         let usage = map_buffer_usage(desc.usage);
-        let guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let guard = push_validation_scope(&self.device);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pp-rhi-buffer"),
             size: desc.size_bytes,
             usage,
             mapped_at_creation: false,
         });
-        if let Some(err) = pollster::block_on(guard.pop()) {
+        if let Some(err) = pop_validation_scope(guard) {
             buffer.destroy();
             return Err(EngineError::InvalidArgument(format!(
                 "wgpu buffer creation failed: {err}"
@@ -793,9 +828,9 @@ impl RhiDevice for WgpuRhiBackend {
                 data.len()
             )));
         }
-        let guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let guard = push_validation_scope(&self.device);
         self.queue.write_buffer(&record.buffer, offset_bytes, data);
-        if let Some(err) = pollster::block_on(guard.pop()) {
+        if let Some(err) = pop_validation_scope(guard) {
             return Err(EngineError::InvalidArgument(format!(
                 "wgpu write_buffer validation failed: {err}"
             )));
@@ -862,7 +897,7 @@ impl RhiDevice for WgpuRhiBackend {
         })?;
         let usage = map_texture_usage(desc.usage);
 
-        let guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let guard = push_validation_scope(&self.device);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("pp-rhi-texture"),
             size: wgpu::Extent3d {
@@ -878,7 +913,7 @@ impl RhiDevice for WgpuRhiBackend {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        if let Some(err) = pollster::block_on(guard.pop()) {
+        if let Some(err) = pop_validation_scope(guard) {
             texture.destroy();
             return Err(EngineError::InvalidArgument(format!(
                 "wgpu texture creation failed: {err}"
@@ -956,14 +991,14 @@ impl RhiDevice for WgpuRhiBackend {
             EngineError::InvalidArgument(format!("WGSL shader source is not valid UTF-8: {err}"))
         })?;
 
-        let guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let guard = push_validation_scope(&self.device);
         let module = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(entry_point),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             });
-        if let Some(err) = pollster::block_on(guard.pop()) {
+        if let Some(err) = pop_validation_scope(guard) {
             return Err(EngineError::InvalidArgument(format!(
                 "wgpu shader module validation failed: {err}"
             )));
@@ -1090,7 +1125,7 @@ impl RhiDevice for WgpuRhiBackend {
             None
         };
 
-        let guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let guard = push_validation_scope(&self.device);
         let pipeline = self
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1121,7 +1156,7 @@ impl RhiDevice for WgpuRhiBackend {
                 multiview_mask: None,
                 cache: None,
             });
-        if let Some(err) = pollster::block_on(guard.pop()) {
+        if let Some(err) = pop_validation_scope(guard) {
             return Err(EngineError::InvalidArgument(format!(
                 "wgpu render pipeline creation failed: {err}"
             )));
@@ -1151,7 +1186,7 @@ impl RhiDevice for WgpuRhiBackend {
             ));
         }
 
-        let guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let guard = push_validation_scope(&self.device);
         let pipeline = self
             .device
             .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1162,7 +1197,7 @@ impl RhiDevice for WgpuRhiBackend {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             });
-        if let Some(err) = pollster::block_on(guard.pop()) {
+        if let Some(err) = pop_validation_scope(guard) {
             return Err(EngineError::InvalidArgument(format!(
                 "wgpu compute pipeline creation failed: {err}"
             )));
@@ -1186,7 +1221,7 @@ impl RhiDevice for WgpuRhiBackend {
             return Ok(());
         }
 
-        let guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let guard = push_validation_scope(&self.device);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1195,13 +1230,13 @@ impl RhiDevice for WgpuRhiBackend {
 
         let record_result = self.record_commands(&mut encoder, commands);
         if let Err(err) = record_result {
-            let _ = pollster::block_on(guard.pop());
+            let _ = pop_validation_scope(guard);
             return Err(err);
         }
 
         let command_buffer = encoder.finish();
         self.queue.submit(core::iter::once(command_buffer));
-        if let Some(err) = pollster::block_on(guard.pop()) {
+        if let Some(err) = pop_validation_scope(guard) {
             return Err(EngineError::InvalidArgument(format!(
                 "wgpu command submission validation failed: {err}"
             )));
@@ -1226,6 +1261,7 @@ impl RhiDevice for WgpuRhiBackend {
     }
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "wgpu-backend"))]
 fn request_headless_adapter(instance: &wgpu::Instance) -> EngineResult<wgpu::Adapter> {
     let attempts = [
         wgpu::RequestAdapterOptions {
@@ -1262,6 +1298,7 @@ fn request_headless_adapter(instance: &wgpu::Instance) -> EngineResult<wgpu::Ada
     )))
 }
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "wgpu-backend"))]
 const fn map_backend_kind(backend: wgpu::Backend) -> RhiBackendKind {
     match backend {
         wgpu::Backend::Vulkan => RhiBackendKind::Vulkan,

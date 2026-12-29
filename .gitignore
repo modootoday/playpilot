@@ -7,6 +7,10 @@ Cargo.lock
 *.pppak
 *.ppcache
 
+# WebAssembly / browser build outputs
+samples/souls-sandbox/web/pkg/
+samples/souls-sandbox/web/dist/
+
 # Specfold local-only tier & delete backups
 .spec.local/
 .specfold/

@@ -9,6 +9,8 @@ pub mod cpal_backend;
 pub mod mixer;
 pub mod spatial;
 pub mod synth;
+#[cfg(all(target_arch = "wasm32", feature = "web-audio"))]
+pub mod web_audio;
 
 pub use backend::{
     AudioBackend, MusicStemState, NullAudioBackend, SoundHandle, SoundPlayDesc, SpatialSourceDesc,
@@ -24,3 +26,5 @@ pub use spatial::{
 pub use synth::{
     DEFAULT_SAMPLE_RATE, DEFAULT_SYNTH_SEED, MAX_SYNTH_VOICES, ProceduralSfxKind, ProceduralSynth,
 };
+#[cfg(all(target_arch = "wasm32", feature = "web-audio"))]
+pub use web_audio::WebAudioBackend;

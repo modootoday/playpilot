@@ -1,12 +1,20 @@
 //! Data-parallel loops and scoped fork-join execution helpers.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
+#[cfg(target_arch = "wasm32")]
+use std::marker::PhantomData;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Condvar, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
 
-use crate::scheduler::{JobCounter, JobPriority, JobSystem, lock_unpoisoned, wait_unpoisoned};
+use crate::scheduler::{JobCounter, JobPriority, JobSystem};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::scheduler::{lock_unpoisoned, wait_unpoisoned};
 
 /// Splits the index range `0..len` into contiguous chunks of size `chunk_size`
 /// and runs `f` across `jobs`.
@@ -49,24 +57,29 @@ where
     jobs.wait(&counter);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type ScopedTask<'env> = Box<dyn FnOnce() + Send + 'env>;
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ScopeState<'env> {
     tasks: VecDeque<ScopedTask<'env>>,
     spawned_workers: usize,
     closed: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ScopeQueue<'env> {
     state: Mutex<ScopeState<'env>>,
     cvar: Condvar,
     max_workers: usize,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct CloseGuard<'env> {
     queue: Arc<ScopeQueue<'env>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for CloseGuard<'_> {
     fn drop(&mut self) {
         let mut state = lock_unpoisoned(&self.queue.state);
@@ -76,7 +89,11 @@ impl Drop for CloseGuard<'_> {
 }
 
 enum ScopeMode<'scope, 'env> {
-    Inline,
+    Inline {
+        #[cfg(target_arch = "wasm32")]
+        _marker: PhantomData<(&'scope (), &'env ())>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
     Pooled {
         thread_scope: &'scope thread::Scope<'scope, 'env>,
         queue: Arc<ScopeQueue<'env>>,
@@ -93,7 +110,7 @@ impl<'scope, 'env> JobScope<'scope, 'env> {
     /// Returns `true` when spawned tasks execute inline on the calling thread.
     #[inline]
     pub fn is_inline(&self) -> bool {
-        matches!(self.mode, ScopeMode::Inline)
+        matches!(self.mode, ScopeMode::Inline { .. })
     }
 
     /// Schedules a task that may borrow stack references outliving the [`scoped`] call.
@@ -102,9 +119,10 @@ impl<'scope, 'env> JobScope<'scope, 'env> {
         F: FnOnce() + Send + 'env,
     {
         match &self.mode {
-            ScopeMode::Inline => {
+            ScopeMode::Inline { .. } => {
                 let _ = catch_unwind(AssertUnwindSafe(f));
             }
+            #[cfg(not(target_arch = "wasm32"))]
             ScopeMode::Pooled {
                 thread_scope,
                 queue,
@@ -129,6 +147,7 @@ impl<'scope, 'env> JobScope<'scope, 'env> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn drain_scope_queue(queue: &ScopeQueue<'_>) {
     loop {
         let next_task = {
@@ -165,43 +184,59 @@ where
 {
     if jobs.is_inline() {
         let scope = JobScope {
-            mode: ScopeMode::Inline,
+            mode: ScopeMode::Inline {
+                #[cfg(target_arch = "wasm32")]
+                _marker: PhantomData,
+            },
         };
         return f(&scope);
     }
 
-    let queue = Arc::new(ScopeQueue {
-        state: Mutex::new(ScopeState {
-            tasks: VecDeque::new(),
-            spawned_workers: 0,
-            closed: false,
-        }),
-        cvar: Condvar::new(),
-        max_workers: jobs.worker_count(),
-    });
-
-    thread::scope(|thread_scope| {
-        let _close_guard = CloseGuard {
-            queue: Arc::clone(&queue),
-        };
+    #[cfg(target_arch = "wasm32")]
+    {
         let scope = JobScope {
-            mode: ScopeMode::Pooled {
-                thread_scope,
-                queue: Arc::clone(&queue),
+            mode: ScopeMode::Inline {
+                _marker: PhantomData,
             },
         };
-        let output = f(&scope);
-        {
-            let mut state = lock_unpoisoned(&queue.state);
-            state.closed = true;
-            queue.cvar.notify_all();
-        }
-        drain_scope_queue(&queue);
-        output
-    })
+        f(&scope)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let queue = Arc::new(ScopeQueue {
+            state: Mutex::new(ScopeState {
+                tasks: VecDeque::new(),
+                spawned_workers: 0,
+                closed: false,
+            }),
+            cvar: Condvar::new(),
+            max_workers: jobs.worker_count(),
+        });
+
+        thread::scope(|thread_scope| {
+            let _close_guard = CloseGuard {
+                queue: Arc::clone(&queue),
+            };
+            let scope = JobScope {
+                mode: ScopeMode::Pooled {
+                    thread_scope,
+                    queue: Arc::clone(&queue),
+                },
+            };
+            let output = f(&scope);
+            {
+                let mut state = lock_unpoisoned(&queue.state);
+                state.closed = true;
+                queue.cvar.notify_all();
+            }
+            drain_scope_queue(&queue);
+            output
+        })
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

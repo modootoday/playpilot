@@ -1,10 +1,18 @@
 //! Multi-threaded work-stealing job scheduler with priority queues and atomic counters.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::cell::Cell;
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+#[cfg(target_arch = "wasm32")]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Condvar, Mutex, MutexGuard};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread::{self, JoinHandle};
 
 use pp_base::{EngineError, EngineResult};
@@ -14,8 +22,10 @@ const MAX_WORKERS: usize = 1024;
 
 /// Global monotonic identifier generator so nested worker context checks match
 /// only the owning [`JobSystem`] instance.
+#[cfg(not(target_arch = "wasm32"))]
 static NEXT_SYSTEM_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     /// `(system_id, worker_index)` when executing on a [`JobSystem`] worker thread.
     static CURRENT_WORKER: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
@@ -58,7 +68,9 @@ pub struct JobCounter {
 #[derive(Debug)]
 struct CounterInner {
     remaining: AtomicUsize,
+    #[cfg(not(target_arch = "wasm32"))]
     mutex: Mutex<()>,
+    #[cfg(not(target_arch = "wasm32"))]
     cvar: Condvar,
 }
 
@@ -74,7 +86,9 @@ impl JobCounter {
         Self {
             inner: Arc::new(CounterInner {
                 remaining: AtomicUsize::new(0),
+                #[cfg(not(target_arch = "wasm32"))]
                 mutex: Mutex::new(()),
+                #[cfg(not(target_arch = "wasm32"))]
                 cvar: Condvar::new(),
             }),
         }
@@ -96,13 +110,21 @@ impl JobCounter {
     ///
     /// When called from a worker thread belonging to a [`JobSystem`], prefer
     /// [`JobSystem::wait`] so the worker can execute queued jobs while waiting.
+    /// On `wasm32`, this never blocks the browser main thread and returns immediately.
     pub fn wait(&self) {
-        if self.inner.remaining.load(Ordering::Acquire) == 0 {
-            return;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.inner.remaining.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let mut guard = lock_unpoisoned(&self.inner.mutex);
+            while self.inner.remaining.load(Ordering::Acquire) != 0 {
+                guard = wait_unpoisoned(&self.inner.cvar, guard);
+            }
         }
-        let mut guard = lock_unpoisoned(&self.inner.mutex);
-        while self.inner.remaining.load(Ordering::Acquire) != 0 {
-            guard = wait_unpoisoned(&self.inner.cvar, guard);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = self.inner.remaining.load(Ordering::Acquire);
         }
     }
 
@@ -114,11 +136,14 @@ impl JobCounter {
 
     pub(crate) fn decrement(&self) {
         let prev = self.inner.remaining.fetch_sub(1, Ordering::AcqRel);
+        #[cfg(not(target_arch = "wasm32"))]
         if prev == 1 {
             // Lock briefly so a waiter that observed remaining > 0 cannot miss notify_all.
             let _guard = lock_unpoisoned(&self.inner.mutex);
             self.inner.cvar.notify_all();
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = prev;
     }
 }
 
@@ -167,10 +192,12 @@ impl QueuedJob {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct PriorityQueues {
     buckets: [VecDeque<QueuedJob>; JobPriority::COUNT],
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl PriorityQueues {
     fn new() -> Self {
         Self {
@@ -206,11 +233,13 @@ impl PriorityQueues {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct GlobalState {
     queues: PriorityQueues,
     shutdown: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct SharedState {
     system_id: u64,
     global: Mutex<GlobalState>,
@@ -223,6 +252,7 @@ struct SharedState {
     shutting_down: AtomicBool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SharedState {
     fn new(system_id: u64, worker_count: usize) -> Self {
         let locals = (0..worker_count)
@@ -373,7 +403,9 @@ impl SharedState {
 /// complete, joins all worker threads cleanly, and drops any unstarted queued
 /// jobs so attached [`JobCounter`] instances are always released.
 pub struct JobSystem {
+    #[cfg(not(target_arch = "wasm32"))]
     shared: Arc<SharedState>,
+    #[cfg(not(target_arch = "wasm32"))]
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -381,6 +413,7 @@ impl JobSystem {
     /// Creates a new job system with `worker_count` background worker threads.
     ///
     /// A `worker_count` of `0` enables inline execution on the caller thread.
+    /// On `wasm32`, this always initializes inline mode without spawning threads.
     pub fn new(worker_count: usize) -> EngineResult<Self> {
         if worker_count > MAX_WORKERS {
             return Err(EngineError::InvalidArgument(format!(
@@ -388,41 +421,63 @@ impl JobSystem {
             )));
         }
 
-        let system_id = NEXT_SYSTEM_ID.fetch_add(1, Ordering::Relaxed);
-        let shared = Arc::new(SharedState::new(system_id, worker_count));
-        let mut workers = Vec::with_capacity(worker_count);
-
-        for worker_id in 0..worker_count {
-            let worker_shared = Arc::clone(&shared);
-            let spawn_result = thread::Builder::new()
-                .name(format!("pp-worker-{worker_id}"))
-                .spawn(move || worker_loop(worker_shared, worker_id));
-
-            match spawn_result {
-                Ok(handle) => workers.push(handle),
-                Err(error) => {
-                    // Shut down and join any workers already spawned before returning.
-                    shutdown_and_join(&shared, &mut workers);
-                    return Err(EngineError::Internal(format!(
-                        "failed to spawn worker thread {worker_id}: {error}"
-                    )));
-                }
-            }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(Self {})
         }
 
-        Ok(Self { shared, workers })
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let system_id = NEXT_SYSTEM_ID.fetch_add(1, Ordering::Relaxed);
+            let shared = Arc::new(SharedState::new(system_id, worker_count));
+            let mut workers = Vec::with_capacity(worker_count);
+
+            for worker_id in 0..worker_count {
+                let worker_shared = Arc::clone(&shared);
+                let spawn_result = thread::Builder::new()
+                    .name(format!("pp-worker-{worker_id}"))
+                    .spawn(move || worker_loop(worker_shared, worker_id));
+
+                match spawn_result {
+                    Ok(handle) => workers.push(handle),
+                    Err(error) => {
+                        // Shut down and join any workers already spawned before returning.
+                        shutdown_and_join(&shared, &mut workers);
+                        return Err(EngineError::Internal(format!(
+                            "failed to spawn worker thread {worker_id}: {error}"
+                        )));
+                    }
+                }
+            }
+
+            Ok(Self { shared, workers })
+        }
     }
 
     /// Returns the number of background worker threads owned by this scheduler.
     #[inline]
     pub fn worker_count(&self) -> usize {
-        self.workers.len()
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.workers.len()
+        }
     }
 
     /// Returns `true` when this scheduler executes all work inline on the caller thread.
     #[inline]
     pub fn is_inline(&self) -> bool {
-        self.workers.is_empty()
+        #[cfg(target_arch = "wasm32")]
+        {
+            true
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.workers.is_empty()
+        }
     }
 
     /// Schedules a job with [`JobPriority::Normal`] and returns its completion counter.
@@ -451,15 +506,24 @@ impl JobSystem {
         counter.add(1);
         let job = QueuedJob::new(f, counter.clone());
 
-        if self.is_inline() {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = priority;
             job.execute();
-            return;
         }
 
-        if let Some(worker_id) = self.current_worker_id() {
-            self.shared.push_local(worker_id, priority, job);
-        } else {
-            self.shared.push_global(priority, job);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.is_inline() {
+                job.execute();
+                return;
+            }
+
+            if let Some(worker_id) = self.current_worker_id() {
+                self.shared.push_local(worker_id, priority, job);
+            } else {
+                self.shared.push_global(priority, job);
+            }
         }
     }
 
@@ -470,23 +534,36 @@ impl JobSystem {
         F: FnOnce() + Send + 'static,
     {
         let iter = tasks.into_iter();
-        if self.is_inline() {
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = priority;
             for task in iter {
                 counter.add(1);
                 QueuedJob::new(task, counter.clone()).execute();
             }
-            return;
         }
 
-        let mut queued: Vec<QueuedJob> = Vec::new();
-        for task in iter {
-            queued.push(QueuedJob::new(task, counter.clone()));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.is_inline() {
+                for task in iter {
+                    counter.add(1);
+                    QueuedJob::new(task, counter.clone()).execute();
+                }
+                return;
+            }
+
+            let mut queued: Vec<QueuedJob> = Vec::new();
+            for task in iter {
+                queued.push(QueuedJob::new(task, counter.clone()));
+            }
+            if queued.is_empty() {
+                return;
+            }
+            counter.add(queued.len());
+            self.shared.push_global_batch(priority, queued);
         }
-        if queued.is_empty() {
-            return;
-        }
-        counter.add(queued.len());
-        self.shared.push_global_batch(priority, queued);
     }
 
     /// Waits until `counter` reaches zero.
@@ -497,6 +574,7 @@ impl JobSystem {
         if counter.is_done() {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(worker_id) = self.current_worker_id() {
             while !counter.is_done() {
                 if self.shared.shutting_down.load(Ordering::Acquire) {
@@ -514,6 +592,7 @@ impl JobSystem {
         counter.wait();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn current_worker_id(&self) -> Option<usize> {
         CURRENT_WORKER.with(|slot| match slot.get() {
             Some((id, worker_id)) if id == self.shared.system_id => Some(worker_id),
@@ -522,12 +601,14 @@ impl JobSystem {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for JobSystem {
     fn drop(&mut self) {
         shutdown_and_join(&self.shared, &mut self.workers);
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn shutdown_and_join(shared: &SharedState, workers: &mut Vec<JoinHandle<()>>) {
     shared.shutting_down.store(true, Ordering::Release);
     {
@@ -544,6 +625,7 @@ fn shutdown_and_join(shared: &SharedState, workers: &mut Vec<JoinHandle<()>>) {
     shared.clear_all_queues();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn worker_loop(shared: Arc<SharedState>, worker_id: usize) {
     CURRENT_WORKER.with(|slot| slot.set(Some((shared.system_id, worker_id))));
 
@@ -588,6 +670,7 @@ fn worker_loop(shared: Arc<SharedState>, worker_id: usize) {
     CURRENT_WORKER.with(|slot| slot.set(None));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
@@ -595,6 +678,7 @@ pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn wait_unpoisoned<'a, T>(
     cvar: &Condvar,
     guard: MutexGuard<'a, T>,
@@ -605,7 +689,7 @@ pub(crate) fn wait_unpoisoned<'a, T>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::sync::mpsc;

@@ -16,6 +16,13 @@ egui-overlay = [
     "dep:egui-winit",
     "dep:wgpu",
     "dep:winit",
+    "dep:web-time",
+]
+egui-overlay-web = [
+    "egui-overlay",
+    "egui-wgpu/fragile-send-sync-non-atomic-wasm",
+    "wgpu/webgpu",
+    "wgpu/fragile-send-sync-non-atomic-wasm",
 ]
 
 [dependencies]
@@ -28,6 +35,7 @@ egui-wgpu = { workspace = true, optional = true }
 egui-winit = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
+web-time = { workspace = true, optional = true }
 
 [lints]
 workspace = true
