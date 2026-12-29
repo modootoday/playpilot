@@ -7,25 +7,115 @@ use std::process::ExitCode;
 use pp_base::{EngineError, EngineResult};
 use souls_sandbox::run_headless_sandbox;
 
-fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<()> {
-    for arg in args.into_iter().skip(1) {
-        match arg.as_str() {
-            "--headless-sim-smoke" => {}
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RunMode {
+    HeadlessSmoke,
+    #[cfg(feature = "native-demo")]
+    PlayLive,
+    #[cfg(feature = "native-demo")]
+    RenderScreenshot {
+        path: String,
+        shot: String,
+    },
+}
+
+fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
+    let items: Vec<String> = args.into_iter().collect();
+    #[cfg(feature = "native-demo")]
+    let mut mode = RunMode::PlayLive;
+    #[cfg(not(feature = "native-demo"))]
+    let mut mode = RunMode::HeadlessSmoke;
+
+    let mut i = 1_usize;
+    while i < items.len() {
+        match items[i].as_str() {
+            "--headless-sim-smoke" => {
+                mode = RunMode::HeadlessSmoke;
+            }
+            #[cfg(feature = "native-demo")]
+            "--play" => {
+                mode = RunMode::PlayLive;
+            }
+            #[cfg(feature = "native-demo")]
+            "--render-screenshot" => {
+                i += 1;
+                let path = items.get(i).ok_or_else(|| {
+                    EngineError::InvalidArgument(
+                        "--render-screenshot requires an output PNG path".into(),
+                    )
+                })?;
+                mode = RunMode::RenderScreenshot {
+                    path: path.clone(),
+                    shot: "overview".to_owned(),
+                };
+            }
+            #[cfg(feature = "native-demo")]
+            "--shot" => {
+                i += 1;
+                let shot_name = items.get(i).ok_or_else(|| {
+                    EngineError::InvalidArgument(
+                        "--shot requires a preset name (overview, boss, phase2)".into(),
+                    )
+                })?;
+                if let RunMode::RenderScreenshot { shot, .. } = &mut mode {
+                    *shot = shot_name.clone();
+                } else {
+                    return Err(EngineError::InvalidArgument(
+                        "--shot must follow --render-screenshot <path>".into(),
+                    ));
+                }
+            }
             other => {
                 return Err(EngineError::InvalidArgument(format!(
-                    "unsupported argument '{other}' (expected --headless-sim-smoke or no arguments)"
+                    "unsupported argument '{other}' (expected --headless-sim-smoke, --play, or --render-screenshot <path> [--shot overview|boss|phase2])"
                 )));
             }
         }
+        i += 1;
     }
-    Ok(())
+    Ok(mode)
 }
 
 fn main() -> ExitCode {
-    if let Err(err) = parse_mode(std::env::args()) {
-        eprintln!("souls-sandbox error: {err}");
-        return ExitCode::FAILURE;
+    let mode = match parse_mode(std::env::args()) {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("souls-sandbox error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    #[cfg(feature = "native-demo")]
+    match mode {
+        RunMode::PlayLive => {
+            return match souls_sandbox::game::run_live_demo() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("souls-sandbox error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        RunMode::RenderScreenshot { path, shot } => {
+            let parsed_shot = match souls_sandbox::game::DemoShot::parse(&shot) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("souls-sandbox error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            return match souls_sandbox::game::render_demo_screenshot(&path, parsed_shot) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("souls-sandbox error: {err}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        RunMode::HeadlessSmoke => {}
     }
+    #[cfg(not(feature = "native-demo"))]
+    let _ = mode;
 
     let first = match run_headless_sandbox() {
         Ok(report) => report,
