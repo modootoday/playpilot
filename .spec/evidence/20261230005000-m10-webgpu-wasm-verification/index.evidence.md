@@ -39,7 +39,7 @@ Generated locally under `samples/souls-sandbox/web/pkg/` (ignored by [`.gitignor
 
 | Artifact | Raw Size | Gzip-9 Size |
 |----------|----------|-------------|
-| `souls_sandbox_bg.wasm` | `6,052,198 bytes` (`5.77 MiB`) | `1,850,652 bytes` (`1.76 MiB`) |
+| `souls_sandbox_bg.wasm` | `6,041,384 bytes` (`5.76 MiB`) | `1,847,910 bytes` (`1.76 MiB`) |
 | `souls_sandbox.js` | `103,799 bytes` | — |
 
 - **Post-link optimizer disclosure:** Binaryen `wasm-opt 117` crashed on Rust 1.99 SIMD128 output (`Precompute.cpp:838`). `build-wasm.ps1` catches the non-zero exit code, removes the temporary file, gracefully retains the fat-LTO LLVM `wasm-release` output, and advises upgrading to **Binaryen >= 119** for the post-link `-O3 --enable-simd` pass.
