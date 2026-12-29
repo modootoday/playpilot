@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use pp_base::{EngineError, EngineResult};
 use pp_editor::EguiOverlayRenderer;
-use pp_io::{WindowInputState, key_code_to_name, mouse_button_to_name};
+use pp_io::WindowInputState;
 use pp_render::{GpuSceneRenderer, SceneFrameInput};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -435,7 +435,13 @@ impl ApplicationHandler for AshenApp {
                     if pressed && !key_ev.repeat {
                         match code {
                             KeyCode::Escape => {
-                                event_loop.exit();
+                                if rt.state.studio.visible {
+                                    rt.state.studio.visible = false;
+                                    rt.input_state.cursor_grabbed = true;
+                                    Self::set_cursor_grabbed(&rt.window, true);
+                                } else {
+                                    event_loop.exit();
+                                }
                                 return;
                             }
                             KeyCode::Tab => {
@@ -465,34 +471,34 @@ impl ApplicationHandler for AshenApp {
                             _ => {}
                         }
                     }
-                    if !consumed {
+                    if !consumed || !pressed {
                         rt.input_state.on_key_event(code, pressed);
                     }
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
-                if !consumed {
+                if !consumed || !pressed {
                     rt.input_state.on_mouse_button(button, pressed);
-                    if pressed {
-                        match button {
-                            winit::event::MouseButton::Left => {
-                                if rt.input_state.is_key_down("LSHIFT")
-                                    || rt.input_state.is_key_down("RSHIFT")
-                                {
-                                    rt.pending_edges.heavy_attack_pressed = true;
-                                } else {
-                                    rt.pending_edges.light_attack_pressed = true;
-                                }
-                            }
-                            winit::event::MouseButton::Right => {
+                }
+                if !consumed && pressed {
+                    match button {
+                        winit::event::MouseButton::Left => {
+                            if rt.input_state.is_key_down("LSHIFT")
+                                || rt.input_state.is_key_down("RSHIFT")
+                            {
                                 rt.pending_edges.heavy_attack_pressed = true;
+                            } else {
+                                rt.pending_edges.light_attack_pressed = true;
                             }
-                            winit::event::MouseButton::Middle => {
-                                rt.pending_edges.lock_on_pressed = true;
-                            }
-                            _ => {}
                         }
+                        winit::event::MouseButton::Right => {
+                            rt.pending_edges.heavy_attack_pressed = true;
+                        }
+                        winit::event::MouseButton::Middle => {
+                            rt.pending_edges.lock_on_pressed = true;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -505,10 +511,6 @@ impl ApplicationHandler for AshenApp {
                 rt.last_frame = now;
                 let frame_ms = (dt * 1000.0).clamp(0.1, 100.0);
                 rt.avg_frame_ms = rt.avg_frame_ms * 0.90 + frame_ms * 0.10;
-
-                // Keep helper references alive for clean key/mouse translation.
-                let _ = key_code_to_name(KeyCode::KeyW);
-                let _ = mouse_button_to_name(winit::event::MouseButton::Left);
 
                 let mut frame_input = std::mem::take(&mut rt.pending_edges);
                 let fwd =

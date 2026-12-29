@@ -419,16 +419,22 @@ impl AshenGameState {
         let script_path = resolve_boss_script_path();
         let initial_src =
             fs::read_to_string(&script_path).unwrap_or_else(|_| FALLBACK_BOSS_AI.to_owned());
+        let mut hot_reload = HotReloadMonitor::default();
+        let mut loaded_from_disk = false;
         let script_status = match luau.load_script(script_id.clone(), &initial_src) {
-            Ok(()) => format!("Loaded {}", script_path.display()),
+            Ok(()) => {
+                loaded_from_disk = true;
+                format!("Loaded {}", script_path.display())
+            }
             Err(err) => {
                 let _ = luau.load_script(script_id.clone(), FALLBACK_BOSS_AI);
+                hot_reload.record_error(BOSS_SCRIPT_ID, HotReloadKind::Script, 0, format!("{err}"));
                 format!("Fallback AI ({err})")
             }
         };
-
-        let mut hot_reload = HotReloadMonitor::default();
-        hot_reload.record_success(BOSS_SCRIPT_ID, HotReloadKind::Script, 0);
+        if loaded_from_disk {
+            hot_reload.record_success(BOSS_SCRIPT_ID, HotReloadKind::Script, 0);
+        }
 
         let audio = if with_audio {
             let backend = CpalAudioBackend::new();
@@ -1027,6 +1033,8 @@ impl AshenGameState {
             steps += 1;
             first_step = false;
         }
+        // Discard excessive backlog after slow frames so simulation catches up smoothly.
+        self.accumulator = self.accumulator.min(FIXED_STEP_DT * 2.0);
 
         // Smooth camera spring-arm update with subtle hit-shake.
         let lock_candidates = self.build_lock_on_candidates();

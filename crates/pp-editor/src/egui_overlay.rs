@@ -43,7 +43,7 @@ const STAMINA_EMERALD: Color32 = Color32::from_rgb(46, 126, 76);
 const STAMINA_EMERALD_GLOW: Color32 = Color32::from_rgba_unmultiplied_const(96, 186, 124, 204);
 
 const STANCE_IVORY_AMBER: Color32 = Color32::from_rgba_unmultiplied_const(222, 192, 124, 240);
-const FLASK_AMBER: Color32 = Color32::from_rgb(218, 152, 54);
+const CHARGE_AMBER: Color32 = Color32::from_rgb(218, 152, 54);
 const STATUS_OK: Color32 = Color32::from_rgb(112, 192, 128);
 const STATUS_ERR: Color32 = Color32::from_rgb(218, 86, 78);
 
@@ -66,10 +66,10 @@ pub struct GameHudFrame {
     pub stamina: f32,
     /// Maximum stamina value.
     pub max_stamina: f32,
-    /// Remaining healing charges.
-    pub flasks: u32,
-    /// Maximum healing charges.
-    pub max_flasks: u32,
+    /// Remaining healing or consumable charges.
+    pub consumable_charges: u32,
+    /// Maximum healing or consumable charges.
+    pub max_consumable_charges: u32,
     /// Display label for the primary currency counter.
     pub currency_label: String,
     /// Numeric currency value.
@@ -96,7 +96,7 @@ pub struct GameHudFrame {
     pub banner_alpha: f32,
     /// Optional lower-center interaction prompt text.
     pub prompt_text: Option<String>,
-    /// Optional projected 2D lock-on reticle position in logical viewport points.
+    /// Optional projected 2D lock-on reticle position in normalized viewport coordinates `[0.0..=1.0, 0.0..=1.0]`.
     pub lock_on_reticle: Option<[f32; 2]>,
     /// Whether the compact bottom-right controls hint should be displayed.
     pub show_controls_hint: bool,
@@ -389,7 +389,7 @@ impl EguiOverlayRenderer {
 
             draw_player_hud(&painter, viewport, hud);
             draw_currency_plate(&painter, viewport, hud);
-            draw_lock_on_reticle(&painter, hud);
+            draw_lock_on_reticle(&painter, viewport, hud);
             draw_boss_bar(&painter, viewport, hud);
             draw_interaction_prompt(&painter, viewport, hud);
             draw_controls_hint(&painter, viewport, hud, studio.visible);
@@ -685,25 +685,25 @@ fn draw_player_hud(painter: &Painter, viewport: Rect, hud: &GameHudFrame) {
         false,
     );
 
-    // Flask charge badge + equipment tier pill row
+    // Consumable charge badge + equipment tier pill row
     let badge_y = origin.y + 52.0;
-    let flask_rect = Rect::from_min_size(Pos2::new(origin.x, badge_y), Vec2::new(78.0, 26.0));
-    painter.rect_filled(flask_rect, CornerRadius::same(2), OBSIDIAN_BG);
+    let charge_rect = Rect::from_min_size(Pos2::new(origin.x, badge_y), Vec2::new(78.0, 26.0));
+    painter.rect_filled(charge_rect, CornerRadius::same(2), OBSIDIAN_BG);
     painter.rect_stroke(
-        flask_rect,
+        charge_rect,
         CornerRadius::same(2),
         Stroke::new(1.0, GOLD_MID),
         StrokeKind::Inside,
     );
 
-    // Tiny glowing flask icon
-    let icon_center = Pos2::new(flask_rect.left() + 14.0, flask_rect.center().y);
-    let icon_color = if hud.flasks > 0 {
-        FLASK_AMBER
+    // Tiny glowing charge icon
+    let icon_center = Pos2::new(charge_rect.left() + 14.0, charge_rect.center().y);
+    let icon_color = if hud.consumable_charges > 0 {
+        CHARGE_AMBER
     } else {
         Color32::from_rgb(86, 78, 72)
     };
-    if hud.flasks > 0 {
+    if hud.consumable_charges > 0 {
         painter.circle_filled(
             icon_center,
             8.0,
@@ -718,16 +718,20 @@ fn draw_player_hud(painter: &Painter, viewport: Rect, hud: &GameHudFrame) {
         Stroke::new(1.0, GOLD_BRIGHT),
     );
 
-    let flask_text = format!("{}/{}", hud.flasks, hud.max_flasks);
+    let charge_text = format!("{}/{}", hud.consumable_charges, hud.max_consumable_charges);
     painter.text(
-        Pos2::new(flask_rect.left() + 28.0, flask_rect.center().y),
+        Pos2::new(charge_rect.left() + 28.0, charge_rect.center().y),
         Align2::LEFT_CENTER,
-        flask_text,
+        charge_text,
         FontId::proportional(13.0),
-        if hud.flasks > 0 { IVORY } else { IVORY_MUTED },
+        if hud.consumable_charges > 0 {
+            IVORY
+        } else {
+            IVORY_MUTED
+        },
     );
 
-    let mut next_x = flask_rect.right() + 8.0;
+    let mut next_x = charge_rect.right() + 8.0;
     if !hud.equip_tier_label.is_empty() {
         let galley = painter.layout_no_wrap(
             hud.equip_tier_label.clone(),
@@ -1094,14 +1098,16 @@ fn draw_interaction_prompt(painter: &Painter, viewport: Rect, hud: &GameHudFrame
     );
 }
 
-fn draw_lock_on_reticle(painter: &Painter, hud: &GameHudFrame) {
-    let Some([x, y]) = hud.lock_on_reticle else {
+fn draw_lock_on_reticle(painter: &Painter, viewport: Rect, hud: &GameHudFrame) {
+    let Some([u, v]) = hud.lock_on_reticle else {
         return;
     };
-    if !x.is_finite() || !y.is_finite() {
+    if !u.is_finite() || !v.is_finite() {
         return;
     }
 
+    let x = viewport.left() + u.clamp(0.0, 1.0) * viewport.width();
+    let y = viewport.top() + v.clamp(0.0, 1.0) * viewport.height();
     let center = Pos2::new(x, y);
     let shadow = Stroke::new(2.2, Color32::from_rgba_unmultiplied(0, 0, 0, 145));
     let ivory_gold = Color32::from_rgba_unmultiplied(244, 224, 174, 232);
