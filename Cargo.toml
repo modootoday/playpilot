@@ -13,9 +13,11 @@ members = [
     "crates/pp-script",
     "crates/pp-io",
     "crates/pp-render",
+    "crates/pp-world",
     "crates/pp-editor",
     "tools/pp-cook",
     "samples/pbr-showcase",
+    "samples/souls-sandbox",
 ]
 
 [workspace.package]

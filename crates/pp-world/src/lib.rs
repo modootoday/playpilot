@@ -1,0 +1,26 @@
+//! Open-world streaming, floating origin management, procedural terrain with
+//! sculpting undo/redo, foliage scatter and interaction, persistent world state,
+//! checksummed save slots, and asynchronous player trace primitives.
+
+#![forbid(unsafe_code)]
+
+pub mod foliage;
+pub mod net_trace;
+pub mod state;
+pub mod streaming;
+pub mod terrain;
+
+pub use foliage::{FoliageInstance, FoliageSystem, PaintPatchConfig, ScatterConfig};
+pub use net_trace::{
+    AsyncTraceHub, BLOODSTAIN_MAX_FRAMES, BLOODSTAIN_SAMPLE_HZ, BLOODSTAIN_WINDOW_SECS,
+    BloodstainFrame, BloodstainPlayer, BloodstainRecorder, BloodstainTrace, EntitySnapshot,
+    FLOOR_MESSAGE_TEMPLATES, FLOOR_MESSAGE_WORDS, FloorMessage, NearestInteractable, SnapshotFrame,
+    SnapshotInterpolator, StateDelta, apply_delta, diff_state, format_message, lerp_angle_shortest,
+    wrap_angle_pi,
+};
+pub use state::{
+    CURRENT_SAVE_SCHEMA_VERSION, FogGate, GraceSite, MemorySaveStorage, MigrationFn, RestOutcome,
+    SaveEnvelope, SaveManager, SaveSlotId, SaveSlotMeta, SaveStorage, WorldStateManager,
+};
+pub use streaming::{ChunkCoord, ChunkState, FloatingOrigin, StreamTransitions, WorldStreamer};
+pub use terrain::{BiomeWeights, HeightmapTerrain, TerrainBrush, TerrainBrushMode, TerrainConfig};
