@@ -766,3 +766,31 @@ fn verify_rejects_corrupt_ppmesh_and_pptex_inside_valid_pak() {
         Err(EngineError::CorruptData(_))
     ));
 }
+
+#[test]
+fn gltf_fingerprint_follows_sibling_content_across_relocations() {
+    use pp_cook::gltf_cook::cook_gltf_file_with_hash;
+    let dir = TempDir::new("fingerprint");
+    let (_, mut bin) = build_test_skinned_glb_and_bin();
+    bin.truncate(36);
+    let doc = serde_json::json!({
+        "asset":{"version":"2.0"},
+        "buffers":[{"uri":"my%20mesh.bin","byteLength":36}],
+        "bufferViews":[{"buffer":0,"byteLength":36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3",
+            "min":[0,0,0],"max":[1,1,0]}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]
+    });
+    let cook = |folder: &str, data: &[u8]| {
+        let root = dir.path().join(folder);
+        write_file(&root, "my mesh.bin", data);
+        write_file(&root, "tri.gltf", doc.to_string().as_bytes());
+        cook_gltf_file_with_hash(&root.join("tri.gltf")).expect("cook fixture")
+    };
+    let original = cook("first", &bin);
+    assert_eq!(original, cook("second", &bin));
+    bin[..4].copy_from_slice(&0.25_f32.to_le_bytes());
+    let changed = cook("second", &bin);
+    assert_ne!(original.0, changed.0);
+    assert_ne!(original.1, changed.1);
+}
