@@ -91,12 +91,13 @@ cargo run -p souls-sandbox --features native-demo --release
 
 ### Screenshot & Benchmark Commands
 
-Capture offscreen `1280x720` PNG renders for any showcase camera preset (`overview`, `boss`, or `phase2`), or run the 60-frame GPU benchmark:
+Capture offscreen `1280x720` PNG renders for any showcase camera preset (`overview`, `boss`, `phase2`, or `editor`), or run the 60-frame GPU benchmark:
 
 ```bash
 cargo run -p souls-sandbox --features native-demo --release -- --render-screenshot overview.png --shot overview
 cargo run -p souls-sandbox --features native-demo --release -- --render-screenshot boss.png --shot boss
 cargo run -p souls-sandbox --features native-demo --release -- --render-screenshot phase2.png --shot phase2
+cargo run -p souls-sandbox --features native-demo --release -- --render-screenshot editor.png --shot editor
 cargo run -p souls-sandbox --features native-demo --release -- --bench-frames 60 --shot boss
 ```
 
@@ -107,17 +108,20 @@ cargo run -p souls-sandbox --features native-demo --release -- --bench-frames 60
 | `WASD` | Move |
 | `Shift` | Sprint |
 | `Space` | Dodge roll |
-| `LMB` | Light attack |
+| `1` / `2` / `3` | Swap weapon (`Longsword & Shield` / `Colossal Ash Greatsword` / `Twin Curved Daggers`) |
+| `LMB` | Light attack / Critical Riposte (on stance-broken foe) |
 | `RMB` / `Shift+LMB` | Heavy attack |
+| `F` | Weapon FP Skill |
 | `V` / `Ctrl` | Guard / Block |
 | `C` | Parry |
-| `R` | Heal (flask) |
+| `R` | Heal (flask — `3` base, `5` after Golden Seed chest) |
 | `Q` / `MMB` | Target lock-on |
-| `E` | Interact (Grace / Fog Gate) |
-| `F1` | Toggle Studio Overlay |
+| `E` | Interact (Site of Grace / Chest / Fog Gate) |
+| `F1` | Toggle PlayPilot Studio (3D picking, transform inspector, Undo/Redo, JSON blueprint, SSAO/God-Rays) |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo Studio scene edits |
 | `F2` | Hot-reload Luau boss AI script |
 | `F3` | Cycle atmosphere mood |
-| `F5` | Toggle debug visualization |
+| `F5` | Toggle NavMesh / hitbox debug visualization |
 | `F6` / `F9` | Save / Load |
 | `H` | Toggle controls hint |
 | `Tab` / `Esc` | Toggle cursor grab / Close overlay or exit |
@@ -127,16 +131,16 @@ cargo run -p souls-sandbox --features native-demo --release -- --bench-frames 60
 Build the optimized SIMD128 `wasm32-unknown-unknown` bundle (`[profile.wasm-release]`, `wasm-bindgen 0.2.130`) and serve it locally from PowerShell — **zero COOP/COEP headers required**:
 
 ```powershell
-.\samples\souls-sandbox\web\build-wasm.ps1
+.\samples\souls-sandbox\web\build-wasm.ps1 -SkipOptimize
 python -m http.server 8088 --bind 127.0.0.1 --directory samples\souls-sandbox\web
 ```
 
 Open `http://127.0.0.1:8088/` in Chrome/Edge 113+, Safari 26+, or Firefox Nightly (`dom.webgpu.enabled = true`).
 
-- **Bundle size (zero `.wasm` committed to git):** `souls_sandbox_bg.wasm` is `6,041,384 bytes` (`5.76 MiB`) raw / **`1,847,910 bytes` (`1.76 MiB`) gzip-9**; `souls_sandbox.js` is `103,799 bytes`.
+- **Bundle size (zero `.wasm` committed to git):** `souls_sandbox_bg.wasm` is `6,339,087 bytes` (`6.05 MiB`) raw / **`1,940,206 bytes` (`1.85 MiB`) gzip-9**; `souls_sandbox.js` is `106,286 bytes` (`17,332 bytes` gzip-9).
 - **Zero COOP/COEP headers:** `pp-jobs` runs inline on `wasm32` and `pp-audio` schedules lookahead stereo PCM through Web Audio `AudioBufferSourceNode`, avoiding `SharedArrayBuffer` and `AudioWorklet`.
 - **Optimizer note:** Binaryen `wasm-opt 117` crashes on Rust 1.99 SIMD128 (`Precompute.cpp:838`). `build-wasm.ps1` gracefully retains the fat-LTO LLVM `wasm-release` output and recommends Binaryen `>= 119` for the post-link pass.
-- **MSVC warning note:** Building `souls-sandbox` on Windows MSVC emits a harmless `souls_sandbox.pdb` collision warning between the `cdylib`/`rlib` and `bin` targets of the same name (exit `0`).
+- **Zero Windows MSVC warnings:** The library target is named `souls_sandbox_core` (`samples/souls-sandbox/Cargo.toml`) while keeping `[[bin]] name = "souls-sandbox"` and `--out-name souls_sandbox` for web output, eliminating PDB filename collisions.
 
 ## Asset Cooking CLI (`pp-cook`)
 
@@ -162,16 +166,17 @@ cargo run -p pbr-showcase -- --headless-smoke
 cargo run -p souls-sandbox -- --headless-sim-smoke
 ```
 
-### Verified M9 & M10 Receipts (Windows MSVC, RTX 2070 SUPER & WebGPU/WASM)
+### Phase 3 M14 Receipts (Windows MSVC, RTX 2070 SUPER & WebGPU/WASM)
 
-On Windows MSVC (`rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `wgpu 30.0.1`, plus Chromium WebView WebGPU on `wasm32-unknown-unknown`; see [M10 WebGPU/WASM evidence](../.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md) and [M9 verification evidence](../.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md)):
+On Windows MSVC (`rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `wgpu 30.0.1`, plus Chromium WebView WebGPU on `wasm32-unknown-unknown`; see [M14 Phase 3 evidence](../.spec/evidence/20261230020000-m14-phase3-aaa-verification/index.evidence.md), [M10 WebGPU/WASM evidence](../.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md), and [M9 verification evidence](../.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md)):
 
-- `cargo test --workspace` + `pp-script --no-default-features`: `205 passed, 0 failed, 0 ignored` across `59` suites (**`212`** unique tests passing with opt-in native hardware features `wgpu-backend`, `gpu-renderer`, and `windowed`).
-- `pbr-showcase --headless-smoke` (exit 0): `frames=3 passes=9 barriers=15 aliased_bytes=133511184 saved_bytes=13478400 leaks=0`.
+- `cargo build --workspace`: `0` warnings (including `0` MSVC PDB collision warnings).
+- `cargo test --workspace` + `pp-script --no-default-features`: **`228 passed, 0 failed, 0 ignored`** (`224` default + `4` `wasm_vm`), or **`237` unique tests passing** with opt-in hardware/window suites (`wgpu-backend` +1, `gpu-renderer` +3, `windowed` +5).
+- `pbr-showcase --headless-smoke` (exit 0): `leaks=0`.
 - `souls-sandbox --headless-sim-smoke` (exit 0, deterministic replay):
   `ticks=600 digest=0x8d7bc50f71b5858c pak_entries=5 pak_crc=0x40ce0a8b parries=1 stance_breaks=2 guard_counters=1 ripostes=1 roll_evades=1 swept_hits=2 hot_reload=true phase2=true grace_rest=1 perm_flag=true save_ok=true bloodstain_frames=75 render_frames=3 leaks=0`
-- Offscreen `1280x720` `--release` 60-frame native benchmark (`--bench-frames 60 --shot boss`, 3 warmup + 60 timed frames w/ `egui` HUD, **`13,829`** grass blades): **`avg 6.18 ms/frame` (`161.8 equiv FPS`, `min 4.94 ms`, `p95 7.90 ms`, `max 10.43 ms`)**.
-- Optimized WASM SIMD128 bundle (`souls_sandbox_bg.wasm`): `6,041,384 bytes` (`5.76 MiB`) raw / **`1,847,910 bytes` (`1.76 MiB`) gzip-9**; `souls_sandbox.js` `103,799 bytes` (live Chromium WebView `1280x800`, `0` console errors, `0` failed network requests).
+- Offscreen `1280x720` `--release` 60-frame native benchmark (`--bench-frames 60 --shot boss`, 3 warmup + 60 timed frames w/ `egui` HUD, **`13,829`** grass blades, 10-pass graph): **`avg 5.53 ms/frame` (`180.9 equiv FPS`, `min 4.96 ms`, `p95 6.31 ms`, `max 6.53 ms`)**.
+- Optimized WASM SIMD128 bundle (`souls_sandbox_bg.wasm`): `6,339,087 bytes` (`6.05 MiB`) raw / **`1,940,206 bytes` (`1.85 MiB`) gzip-9**; `souls_sandbox.js` `106,286 bytes` (live Chromium WebView `1280x800`, `0` console errors, `0` failed network requests, `F1` Studio docked with zero overlap).
 
 Pending verification / owner `A2` items: cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, swapchain pacing), Binaryen `>= 119` `wasm-opt` pass, Linux/macOS CI matrix, `cargo-deny` advisory database check, native C/C++ plug-in DLL swap proof, `v0.1.0` tag, `crates.io` publish, and `public` visibility flip.
 
