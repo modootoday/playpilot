@@ -1987,32 +1987,68 @@ impl AshenGameState {
             .unwrap_or(ScriptValue::Nil);
         if self.boss.attack_cooldown <= 0.0 && (dist <= 9.5 || !matches!(ev_arg, ScriptValue::Nil))
         {
-            if let Ok(ScriptValue::Str(resp)) = self.luau.call_hook(
-                &self.script_id,
-                "decide",
-                &[
-                    ScriptValue::Float(f64::from(dist)),
-                    ScriptValue::Float(f64::from(self.boss.fighter.hp_ratio())),
-                    ev_arg,
-                ],
-                BudgetKind::Event,
-            ) {
-                self.boss.ai_state_line = resp.clone();
-                self.boss.ai_intent = parse_kv(&resp, "intent")
-                    .unwrap_or("delayed_cleave")
-                    .to_owned();
-                self.boss.ai_hold_ticks = parse_kv(&resp, "hold_ticks")
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(36);
-                self.boss.ai_revision = parse_kv(&resp, "rev")
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(1);
-                self.studio.script_status = self.boss.ai_state_line.clone();
-            }
+            #[cfg(feature = "headless-cook")]
+            {
+                if let Ok(ScriptValue::Str(resp)) = self.luau.call_hook(
+                    &self.script_id,
+                    "decide",
+                    &[
+                        ScriptValue::Float(f64::from(dist)),
+                        ScriptValue::Float(f64::from(self.boss.fighter.hp_ratio())),
+                        ev_arg,
+                    ],
+                    BudgetKind::Event,
+                ) {
+                    self.boss.ai_state_line = resp.clone();
+                    self.boss.ai_intent = parse_kv(&resp, "intent")
+                        .unwrap_or("delayed_cleave")
+                        .to_owned();
+                    self.boss.ai_hold_ticks = parse_kv(&resp, "hold_ticks")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(36);
+                    self.boss.ai_revision = parse_kv(&resp, "rev")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(1);
+                    self.studio.script_status = self.boss.ai_state_line.clone();
+                }
 
-            // Drain any Luau boss_phase_change event.
-            for ev in self.luau.drain_events() {
-                if ev.name == "boss_phase_change" && self.boss.phase < 2 {
+                // Drain any Luau boss_phase_change event.
+                for ev in self.luau.drain_events() {
+                    if ev.name == "boss_phase_change" && self.boss.phase < 2 {
+                        self.trigger_boss_phase2();
+                        return;
+                    }
+                }
+            }
+            #[cfg(not(feature = "headless-cook"))]
+            {
+                let ev_name = match &ev_arg {
+                    ScriptValue::Str(s) => Some(s.as_str()),
+                    _ => None,
+                };
+                let (resp, intent, hold_ticks, rev, enter_p2) = eval_web_boss_decision(
+                    dist,
+                    self.boss.fighter.hp_ratio(),
+                    ev_name,
+                    self.boss.phase,
+                    self.script_toggle_v2,
+                );
+                let _ = self.luau.call_hook(
+                    &self.script_id,
+                    "decide",
+                    &[
+                        ScriptValue::Float(f64::from(dist)),
+                        ScriptValue::Float(f64::from(self.boss.fighter.hp_ratio())),
+                        ev_arg,
+                    ],
+                    BudgetKind::Event,
+                );
+                self.boss.ai_state_line = resp.clone();
+                self.boss.ai_intent = intent.to_owned();
+                self.boss.ai_hold_ticks = hold_ticks;
+                self.boss.ai_revision = rev;
+                self.studio.script_status = resp;
+                if enter_p2 && self.boss.phase < 2 {
                     self.trigger_boss_phase2();
                     return;
                 }
@@ -2918,6 +2954,59 @@ end
 return { decide = decide }
 "#;
 
+#[cfg(not(feature = "headless-cook"))]
+fn eval_web_boss_decision(
+    dist: f32,
+    hp_ratio: f32,
+    event_name: Option<&str>,
+    current_phase: u32,
+    aggressive_v2: bool,
+) -> (String, &'static str, u32, u32, bool) {
+    let rev = if aggressive_v2 { 2 } else { 1 };
+    let style = if aggressive_v2 {
+        "aggressive"
+    } else {
+        "measured"
+    };
+    let enter_p2 = hp_ratio <= 0.50 && current_phase < 2;
+    let phase = if aggressive_v2 || hp_ratio <= 0.50 {
+        2
+    } else {
+        current_phase
+    };
+    let (intent, hold_ticks, react) = if aggressive_v2 {
+        match event_name {
+            Some("heal") => ("sprint_impale", 8, "heal_punish"),
+            Some("roll") => ("delayed_spin_catch", 14, "roll_catch"),
+            _ if dist <= 3.5 => ("relentless_flurry", 12, "none"),
+            _ => ("gap_close_slam", 10, "none"),
+        }
+    } else {
+        match event_name {
+            Some("heal") => (
+                "punish_lunge",
+                if phase == 2 { 14 } else { 18 },
+                "heal_punish",
+            ),
+            Some("roll") => (
+                "roll_catch_hold",
+                if phase == 2 { 26 } else { 32 },
+                "roll_catch",
+            ),
+            _ if dist <= 3.2 && phase == 2 => ("delayed_double_cleave", 30, "none"),
+            _ if dist <= 3.2 => ("delayed_cleave", 36, "none"),
+            _ if dist <= 7.5 && phase == 2 => ("sweeping_thrust", 24, "none"),
+            _ if dist <= 7.5 => ("stepping_slash", 28, "none"),
+            _ => ("closing_leap", 18, "none"),
+        }
+    };
+    let line = format!(
+        "rev={rev};style={style};phase={phase};intent={intent};hold_ticks={hold_ticks};react={react}"
+    );
+    (line, intent, hold_ticks, rev, enter_p2)
+}
+
+#[cfg(feature = "headless-cook")]
 fn parse_kv<'a>(state: &'a str, key: &str) -> Option<&'a str> {
     for part in state.split(';') {
         if let Some((k, v)) = part.split_once('=')
