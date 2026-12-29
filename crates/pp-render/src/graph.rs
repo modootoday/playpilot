@@ -528,11 +528,19 @@ impl RenderGraph {
                 }
             }
 
-            // Detect direct read+write self-dependency on the same pass unless declared ReadWrite.
+            // Reject conflicting duplicate access modes on the same (pass, resource).
             for &res in &per_pass_read {
-                if per_pass_write.contains(&res) {
+                if per_pass_write.contains(&res) || per_pass_rw.contains(&res) {
                     return Err(EngineError::InvalidArgument(format!(
-                        "render graph cycle: pass '{}' both reads and writes resource {} separately",
+                        "render graph conflict: pass '{}' declares conflicting access modes for resource {}",
+                        pass.name, res.0
+                    )));
+                }
+            }
+            for &res in &per_pass_write {
+                if per_pass_rw.contains(&res) {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "render graph conflict: pass '{}' declares conflicting access modes for resource {}",
                         pass.name, res.0
                     )));
                 }
@@ -590,6 +598,13 @@ impl RenderGraph {
                         .find(|&m| m < rd)
                         .unwrap_or(mutators[0]);
                     add_edge(producer, rd);
+                    // Preserve read-before-overwrite (WAR) so a subsequent mutator cannot
+                    // clobber the resource version observed by `rd`.
+                    if let Some(next_mutator) = mutators.iter().copied().find(|&m| m > producer)
+                        && next_mutator != rd
+                    {
+                        add_edge(rd, next_mutator);
+                    }
                 }
             }
         }
@@ -779,6 +794,7 @@ fn emit_barriers(
 
     for pass in passes {
         let mut emitted_for_pass: BTreeSet<GraphResourceId> = BTreeSet::new();
+        let mut strongest_access: BTreeMap<GraphResourceId, PassAccess> = BTreeMap::new();
         for acc in pass.inputs.iter().chain(pass.outputs.iter()) {
             let res = acc.resource;
             let Some(desc) = resources.get(res.0 as usize) else {
@@ -818,7 +834,15 @@ fn emit_barriers(
                 });
             }
 
-            last_state.insert(res, (pass.kind, acc.access));
+            let merged = match strongest_access.get(&res).copied() {
+                Some(existing) if existing.is_write() && !acc.access.is_write() => existing,
+                _ => acc.access,
+            };
+            strongest_access.insert(res, merged);
+        }
+
+        for (res, access) in strongest_access {
+            last_state.insert(res, (pass.kind, access));
         }
     }
 

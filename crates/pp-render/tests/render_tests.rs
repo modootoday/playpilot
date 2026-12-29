@@ -544,3 +544,135 @@ fn aaa_frame_graph_compiles_aliases_and_executes_without_leaks() {
         .assert_no_leaks()
         .expect("zero leaked GPU allocations");
 }
+
+#[test]
+fn dag_preserves_write_after_read_ordering_across_mutators() {
+    let mut graph = RenderGraph::new();
+    let tex_r = graph
+        .create_transient_texture("R", test_color_tex(64, 64, RhiTextureFormat::Rgba16Float))
+        .expect("create R");
+    let tex_x = graph
+        .create_transient_texture("X", test_color_tex(64, 64, RhiTextureFormat::Rgba16Float))
+        .expect("create X");
+    let sink1 = graph
+        .import_external(
+            ResourceDesc::texture(
+                "Sink1",
+                test_color_tex(64, 64, RhiTextureFormat::Bgra8UnormSrgb),
+                ResourceStorage::External,
+            )
+            .expect("sink1 desc"),
+        )
+        .expect("import sink1");
+    let sink2 = graph
+        .import_external(
+            ResourceDesc::texture(
+                "Sink2",
+                test_color_tex(64, 64, RhiTextureFormat::Bgra8UnormSrgb),
+                ResourceStorage::External,
+            )
+            .expect("sink2 desc"),
+        )
+        .expect("import sink2");
+
+    // Pass 0 writes R, Pass 1 reads R and X, Pass 2 overwrites R, Pass 3 writes X.
+    // Without a WAR edge (1 -> 2), Kahn would schedule Pass 2 before Pass 1.
+    graph
+        .add_pass(
+            "WriteR0",
+            PassKind::Graphics,
+            vec![],
+            vec![PassResourceAccess::write(tex_r)],
+        )
+        .expect("add WriteR0");
+    graph
+        .add_pass(
+            "ReadRAndX",
+            PassKind::Graphics,
+            vec![
+                PassResourceAccess::read(tex_r),
+                PassResourceAccess::read(tex_x),
+            ],
+            vec![PassResourceAccess::write(sink1)],
+        )
+        .expect("add ReadRAndX");
+    graph
+        .add_pass(
+            "OverwriteR",
+            PassKind::Graphics,
+            vec![],
+            vec![
+                PassResourceAccess::write(tex_r),
+                PassResourceAccess::write(sink2),
+            ],
+        )
+        .expect("add OverwriteR");
+    graph
+        .add_pass(
+            "WriteX",
+            PassKind::Graphics,
+            vec![],
+            vec![PassResourceAccess::write(tex_x)],
+        )
+        .expect("add WriteX");
+
+    let compiled = graph.compile().expect("compile WAR DAG");
+    let pos = |name: &str| {
+        compiled
+            .passes
+            .iter()
+            .position(|p| p.name == name)
+            .expect("pass present")
+    };
+    assert!(pos("WriteR0") < pos("ReadRAndX"));
+    assert!(pos("WriteX") < pos("ReadRAndX"));
+    assert!(
+        pos("ReadRAndX") < pos("OverwriteR"),
+        "WAR violation: OverwriteR ran before ReadRAndX ({:?})",
+        compiled
+            .passes
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn dag_rejects_conflicting_read_write_access_modes_in_same_pass() {
+    type AccessCtor = fn(pp_render::GraphResourceId) -> PassResourceAccess;
+    let cases: [(AccessCtor, AccessCtor); 3] = [
+        (PassResourceAccess::read, PassResourceAccess::write),
+        (PassResourceAccess::read_write, PassResourceAccess::read),
+        (PassResourceAccess::read_write, PassResourceAccess::write),
+    ];
+    for (first, second) in cases {
+        let mut graph = RenderGraph::new();
+        let tex_r = graph
+            .create_transient_texture("R", test_color_tex(64, 64, RhiTextureFormat::Rgba16Float))
+            .expect("create R");
+        let sink = graph
+            .import_external(
+                ResourceDesc::texture(
+                    "Sink",
+                    test_color_tex(64, 64, RhiTextureFormat::Bgra8UnormSrgb),
+                    ResourceStorage::External,
+                )
+                .expect("sink desc"),
+            )
+            .expect("import sink");
+
+        graph
+            .add_pass(
+                "Conflict",
+                PassKind::Compute,
+                vec![first(tex_r)],
+                vec![second(tex_r), PassResourceAccess::write(sink)],
+            )
+            .expect("add conflict pass");
+
+        let err = graph
+            .compile()
+            .expect_err("conflicting access modes must fail");
+        assert!(matches!(err, EngineError::InvalidArgument(_)));
+    }
+}
