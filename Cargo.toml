@@ -17,3 +17,9 @@ unsafe_code = "warn"
 
 [workspace.lints.clippy]
 all = "warn"
+
+[workspace.dependencies]
+glam = "0.34.4"
+thiserror = "2.0.27"
+serde = { version = "1.0.230", features = ["derive"] }
+proptest = "1.12.0"
