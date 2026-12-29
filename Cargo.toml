@@ -5,6 +5,8 @@ members = [
     "crates/pp-jobs",
     "crates/pp-ecs",
     "crates/pp-assets",
+    "crates/pp-script",
+    "tools/pp-cook",
 ]
 
 [workspace.package]
@@ -25,4 +27,6 @@ all = "warn"
 glam = "0.34.4"
 thiserror = "2.0.27"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+mlua = { version = "=0.12.3", features = ["luau", "vendored", "send"] }
 proptest = "1.12.0"
