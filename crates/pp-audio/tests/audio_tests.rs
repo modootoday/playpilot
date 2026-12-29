@@ -1,7 +1,7 @@
 use pp_audio::{
-    AudioBackend, AudioBus, AudioListener, AudioMixer, MusicStemState, NullAudioBackend,
-    ReverbZone, SoftLimiter, SoundPlayDesc, SpatialParams, compute_spatial_gains,
-    sample_reverb_mix,
+    AudioBackend, AudioBus, AudioListener, AudioMixer, MAX_SYNTH_VOICES, MusicStemState,
+    NullAudioBackend, ProceduralSfxKind, ProceduralSynth, ReverbZone, SoftLimiter, SoundPlayDesc,
+    SpatialParams, compute_spatial_gains, sample_reverb_mix,
 };
 use pp_base::{EngineError, Vec3};
 
@@ -352,4 +352,97 @@ fn null_audio_backend_voice_lifecycle_spatial_limiter_and_teardown() {
         backend.stop(h_loop),
         Err(EngineError::NotFound(_))
     ));
+}
+
+fn rms_energy(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+    (sum_sq / samples.len() as f32).sqrt()
+}
+
+#[test]
+fn procedural_synth_renders_bounded_finite_nonzero_stereo_for_every_sfx() {
+    let sample_rate = 48_000.0;
+    let frames = 4_800; // 100 ms per SFX
+    let mut pcm = vec![0.0_f32; frames * 2];
+
+    for kind in ProceduralSfxKind::ALL {
+        let mut synth = ProceduralSynth::new(sample_rate);
+        synth.trigger_sfx(kind, 0.9, 0.25);
+        assert_eq!(synth.active_voice_count(), 1);
+        synth.render_interleaved_stereo(&mut pcm);
+
+        let mut max_abs = 0.0_f32;
+        for sample in &pcm {
+            assert!(
+                sample.is_finite(),
+                "non-finite sample rendered for {kind:?}"
+            );
+            assert!(
+                sample.abs() <= 1.0,
+                "out-of-bounds sample {sample} rendered for {kind:?}"
+            );
+            max_abs = max_abs.max(sample.abs());
+        }
+        assert!(
+            max_abs > 1e-3,
+            "expected non-zero signal for {kind:?}, got max_abs={max_abs}"
+        );
+    }
+
+    // Determinism check: identical seeds and triggers produce bit-identical PCM.
+    let mut a = ProceduralSynth::with_seed(sample_rate, 12345);
+    let mut b = ProceduralSynth::with_seed(sample_rate, 12345);
+    a.trigger_sfx(ProceduralSfxKind::BossRoar, 0.8, -0.3);
+    b.trigger_sfx(ProceduralSfxKind::BossRoar, 0.8, -0.3);
+    let mut out_a = vec![0.0_f32; 2048];
+    let mut out_b = vec![0.0_f32; 2048];
+    a.render_interleaved_stereo(&mut out_a);
+    b.render_interleaved_stereo(&mut out_b);
+    assert_eq!(out_a, out_b);
+
+    // Polyphony cap steals oldest voices cleanly without overflowing.
+    let mut poly = ProceduralSynth::new(sample_rate);
+    for _ in 0..(MAX_SYNTH_VOICES + 8) {
+        poly.trigger_sfx(ProceduralSfxKind::BeaconHum, 0.5, 0.0);
+    }
+    assert_eq!(poly.active_voice_count(), MAX_SYNTH_VOICES);
+    let mut poly_out = vec![0.0_f32; 1024];
+    poly.render_interleaved_stereo(&mut poly_out);
+    assert!(poly_out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+}
+
+#[test]
+fn procedural_synth_tension_ramp_increases_rms_and_mute_silences_output() {
+    let sample_rate = 48_000.0;
+    let frames = 48_000; // 1.0 s window covers heartbeat pulses cleanly
+    let mut buf = vec![0.0_f32; frames * 2];
+
+    let mut calm = ProceduralSynth::new(sample_rate);
+    calm.set_tension(0.0);
+    calm.render_interleaved_stereo(&mut buf);
+    assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    let rms_calm = rms_energy(&buf);
+    assert!(rms_calm > 1e-4, "expected soft drone at tension 0.0");
+
+    let mut intense = ProceduralSynth::new(sample_rate);
+    intense.set_tension(1.0);
+    // Warm up past the 80 ms tension slew.
+    let mut warmup = vec![0.0_f32; 12_000 * 2];
+    intense.render_interleaved_stereo(&mut warmup);
+    intense.render_interleaved_stereo(&mut buf);
+    assert!(buf.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    let rms_intense = rms_energy(&buf);
+    assert!(
+        rms_intense > rms_calm * 1.5,
+        "expected tension=1.0 RMS ({rms_intense}) to exceed tension=0.0 RMS ({rms_calm})"
+    );
+
+    // Muting produces exact silence even with active SFX and maximum tension.
+    intense.trigger_sfx(ProceduralSfxKind::StaggerBoom, 1.0, 0.0);
+    intense.set_muted(true);
+    intense.render_interleaved_stereo(&mut buf);
+    assert!(buf.iter().all(|s| *s == 0.0));
 }

@@ -6,6 +6,7 @@
 
 pub mod graph;
 pub mod ik;
+pub mod pose;
 pub mod root_motion;
 pub mod spring_bone;
 
@@ -16,6 +17,7 @@ pub use ik::{
     FootPlacementResult, FootPlacementSolver, LookAtConstraint, TwoBoneIkResult, solve_fabrik,
     solve_two_bone_ik,
 };
+pub use pose::{CombatAnimPoseKind, HumanoidPose, evaluate_humanoid_pose};
 pub use root_motion::{
     RootMotionCurve, RootMotionKey, RootMotionMotor, compute_foot_lock_factor,
     sample_root_motion_delta,
