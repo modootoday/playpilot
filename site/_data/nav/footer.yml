@@ -1,0 +1,18 @@
+columns:
+  - title: Engine
+    items:
+      - {title: Home, url: /}
+      - {title: WebGPU Demo, url: /demo/}
+      - {title: 3D Studio Editor, url: /editor/}
+  - title: Documentation
+    items:
+      - {title: Getting Started, url: /docs/getting-started/}
+      - {title: Architecture, url: /docs/architecture/}
+      - {title: CC0 Assets, url: /docs/cc0-assets/}
+      - {title: Release Policy, url: /docs/release-policy/}
+  - title: Community
+    items:
+      - {title: GitHub Repository, url: "https://github.com/modootoday/playpilot"}
+      - {title: Issue Tracker, url: "https://github.com/modootoday/playpilot/issues"}
+      - {title: MIT / Apache-2.0, url: "https://github.com/modootoday/playpilot/blob/main/LICENSE-MIT"}
+copyright: "PlayPilot Contributors (MIT OR Apache-2.0)"

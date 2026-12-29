@@ -1,0 +1,77 @@
+.pp-stage-shell {
+  width: 100%;
+  margin: 1rem 0 2rem;
+  border: 1px solid rgba(172, 138, 76, 0.55);
+  background: #08070a;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+
+.pp-stage-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.65rem 1rem;
+  background: #100e14;
+  border-bottom: 1px solid rgba(172, 138, 76, 0.35);
+  color: #ece2cc;
+  font-size: 0.85rem;
+}
+
+.pp-stage-title {
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-weight: 600;
+  color: #dcbc76;
+}
+
+.pp-stage-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.pp-stage-btn {
+  display: inline-block;
+  padding: 0.32rem 0.72rem;
+  border: 1px solid rgba(172, 138, 76, 0.5);
+  background: rgba(24, 20, 28, 0.85);
+  color: #ece2cc;
+  text-decoration: none;
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  line-height: 1.2;
+}
+
+.pp-stage-btn:hover,
+.pp-stage-btn:focus-visible {
+  border-color: #dcbc76;
+  background: rgba(154, 107, 31, 0.28);
+  color: #fff8e8;
+}
+
+.pp-stage-btn-active {
+  border-color: #dcbc76;
+  background: rgba(220, 188, 118, 0.18);
+  color: #f3d796;
+}
+
+.pp-stage-frame {
+  display: block;
+  width: 100%;
+  height: min(76vh, 760px);
+  min-height: 560px;
+  border: 0;
+  background: #08070a;
+}
+
+.pp-stage-note {
+  padding: 0.55rem 1rem;
+  background: #0d0b10;
+  border-top: 1px solid rgba(172, 138, 76, 0.2);
+  color: rgba(236, 226, 204, 0.78);
+  font-size: 0.8rem;
+}

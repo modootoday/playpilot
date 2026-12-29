@@ -248,10 +248,11 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
 - **Scope:** `third_party/` pinned `CC0-1.0` Git submodules (`gitlink` mode `160000`), `third_party/cc0-manifest.toml`, `scripts/init-cc0-assets.{ps1,sh}`, `pp-assets` (`PPSK` v1 skeleton + `PPAN` v1 animation codecs + `evaluate_skin_matrices`), `tools/pp-cook` (`cook_gltf_file` sandboxed external URIs, embedded GLB images, skins, animations, `cc0_gitlink_tests.rs`), `pp-render` (arbitrary-bone `upload_skinned_mesh_with_bones`), `samples/pbr-showcase` (`--render-cc0-test` RTX 2070 SUPER proof).
 - **Exit Gates:** Only mode `160000` gitlinks under `third_party/`; strict CC0 allowlist blocking non-CC0 assets; deterministic cook & finite bone evaluation across all 7 CC0 targets (`21.25s`); visually inspected `FlightHelmet` (`94,722` tris, `8.53 ms`) and 22-joint animated `blocky_03_knight.glb` (`3.19 ms`) renders.
 
-### M16 — GitHub Pages (`jekyll-theme-modootoday`) Live WebGPU Demo & Editor [PLANNED]
+### M16 — GitHub Pages (`jekyll-theme-modootoday`) Live WebGPU Demo & Editor [DONE]
 
-- **Scope:** `?mode=editor` URL query launch mode in `samples/souls-sandbox` (`web_runner`), `site/` built with `modootoday/jekyll-theme-modootoday@v2.16.0` (docs, embedded WebGPU demo & 3D Studio editor), `.github/workflows/pages.yml` (`build-wasm` -> `jekyll build` + `modootoday-check` -> `deploy-pages`), GitHub Pages enabled (`build_type: workflow`).
-- **Exit Gates:** Live Chromium WebGPU verification of `?mode=demo` and `?mode=editor`; green `ci / run` and `pages.yml` deployment on `https://modootoday.github.io/playpilot/`.
+- **Evidence:** [`.spec/evidence/20261230040000-m16-github-pages-webgpu-verification/index.evidence.md`](../evidence/20261230040000-m16-github-pages-webgpu-verification/index.evidence.md).
+- **Scope:** `?mode=editor` URL query launch mode in `samples/souls-sandbox` (`web_runner`), `site/` built with `modootoday/jekyll-theme-modootoday` (`~> 2.16`, `preset: studio`, pure GFM Markdown pages, embedded WebGPU Demo & 3D Studio Editor iframe views, standalone `site/demo/player.html`), `.github/workflows/pages.yml` (`build-wasm` -> `build-pages` w/ `modootoday-check` -> `deploy-pages`), GitHub Pages enabled (`build_type: workflow`).
+- **Exit Gates:** Live Chromium WebGPU verification of `?mode=demo` and `?mode=editor` (`0` console errors, `0` failed requests, `PLAYPILOT STUDIO` auto-opens cleanly); `specfold check/guard`, `cargo fmt`, `clippy` (host + `wasm32`), and `cargo test --workspace` green; live Pages deploy verified on `https://modootoday.github.io/playpilot/`.
 
 ## Milestone Dependency Flow
 

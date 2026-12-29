@@ -803,6 +803,17 @@ mod web_runner {
         RendererReady(EngineResult<GpuSceneRenderer>),
     }
 
+    fn web_launch_editor_mode() -> bool {
+        web_sys::window()
+            .and_then(|win| win.location().search().ok())
+            .is_some_and(|search| {
+                search
+                    .trim_start_matches('?')
+                    .split('&')
+                    .any(|pair| pair == "mode=editor")
+            })
+    }
+
     struct WebRuntime {
         window: Arc<Window>,
         renderer: GpuSceneRenderer,
@@ -968,14 +979,19 @@ mod web_runner {
                 return;
             }
             state.studio.render_adapter = renderer.adapter_name().to_owned();
-            state.setup_overview_shot();
-            state.hide_boss_bar_override = false;
-            state.prompt_text = None;
-            state.particles.clear();
-            state.camera_rig.yaw = core::f32::consts::PI;
-            state.camera_rig.pitch = -0.14;
-            state.camera_rig.desired_distance = 5.4;
-            state.camera_rig.current_distance = 5.4;
+            if web_launch_editor_mode() {
+                state.setup_editor_shot();
+                state.particles.clear();
+            } else {
+                state.setup_overview_shot();
+                state.hide_boss_bar_override = false;
+                state.prompt_text = None;
+                state.particles.clear();
+                state.camera_rig.yaw = core::f32::consts::PI;
+                state.camera_rig.pitch = -0.14;
+                state.camera_rig.desired_distance = 5.4;
+                state.camera_rig.current_distance = 5.4;
+            }
 
             let input_state = WindowInputState::new();
             set_status("Ready", false);

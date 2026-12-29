@@ -85,6 +85,7 @@ paths = [
   ".agents/**/*.md",
   ".claude/**/*.md",
   "docs/**/*.md",
+  "site/**/*.md",
   "README.md",
   "CONTRIBUTING.md",
   "SECURITY.md",

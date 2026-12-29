@@ -1,0 +1,23 @@
+{% assign pp_mode = include.section.mode | default: "demo" %}
+{% assign pp_label = include.section.label | default: "PlayPilot WebGPU Viewport" %}
+{% assign pp_player_url = "/demo/player.html?mode=" | append: pp_mode | relative_url %}
+<div class="pp-stage-shell">
+  <div class="pp-stage-bar">
+    <span class="pp-stage-title">{{ pp_label }}</span>
+    <div class="pp-stage-actions">
+      <a class="pp-stage-btn{% if pp_mode == 'demo' %} pp-stage-btn-active{% endif %}" href="{{ '/demo/' | relative_url }}">Play Demo</a>
+      <a class="pp-stage-btn{% if pp_mode == 'editor' %} pp-stage-btn-active{% endif %}" href="{{ '/editor/' | relative_url }}">3D Studio Editor</a>
+      <a class="pp-stage-btn" href="{{ pp_player_url }}" target="_blank" rel="noopener">Open Fullscreen</a>
+    </div>
+  </div>
+  <iframe
+    class="pp-stage-frame"
+    src="{{ pp_player_url }}"
+    title="{{ pp_label }}"
+    allow="fullscreen; pointer-lock"
+    allowfullscreen
+    loading="eager"></iframe>
+  <div class="pp-stage-note">
+    Runs 100% locally in your browser with WebGPU and WASM SIMD128 (zero server rendering). Requires Chrome/Edge 113+, Safari 26+, or Firefox Nightly with <code>dom.webgpu.enabled</code>.
+  </div>
+</div>

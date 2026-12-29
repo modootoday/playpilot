@@ -1,0 +1,124 @@
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "crates/**"
+      - "samples/souls-sandbox/**"
+      - "Cargo.toml"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-wasm:
+    name: build-wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable with wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-simd128
+
+      - name: Cache wasm-bindgen-cli
+        id: cache-wbg
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-0.2.130-${{ runner.os }}
+
+      - name: Install wasm-bindgen-cli 0.2.130
+        if: steps.cache-wbg.outputs.cache-hit != 'true'
+        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+
+      - name: Build WebGPU WASM SIMD128 bundle
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: |
+          cargo build --profile wasm-release --target wasm32-unknown-unknown -p souls-sandbox --no-default-features --features web-demo --lib
+          mkdir -p site/demo/pkg
+          wasm-bindgen --target web --out-dir site/demo/pkg --out-name souls_sandbox --no-typescript target/wasm32-unknown-unknown/wasm-release/souls_sandbox_core.wasm
+          ls -lh site/demo/pkg
+
+      - name: Upload WASM package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: webgpu-wasm-pkg
+          path: site/demo/pkg
+          retention-days: 1
+
+  build-pages:
+    name: build-pages
+    needs: build-wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Ruby and install gems
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+          working-directory: site
+
+      - name: Build Jekyll site
+        working-directory: site
+        env:
+          JEKYLL_ENV: production
+        run: bundle exec jekyll build
+
+      - name: Download WASM package into built site
+        uses: actions/download-artifact@v4
+        with:
+          name: webgpu-wasm-pkg
+          path: site/_site/demo/pkg
+
+      - name: Verify WASM assets exist
+        run: |
+          test -s site/_site/demo/pkg/souls_sandbox.js
+          test -s site/_site/demo/pkg/souls_sandbox_bg.wasm
+          ls -lh site/_site/demo/pkg
+
+      - name: Run modootoday-check
+        working-directory: site
+        run: bundle exec modootoday-check . _site --twins --links
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/_site
+
+  deploy:
+    name: deploy
+    needs: build-pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
