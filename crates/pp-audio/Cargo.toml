@@ -8,8 +8,13 @@ homepage.workspace = true
 authors.workspace = true
 description = "PlayPilot multi-bus spatial DSP audio mixer, reverb zones, and headless backend"
 
+[features]
+default = []
+native-audio = ["dep:cpal"]
+
 [dependencies]
 pp-base = { path = "../pp-base" }
+cpal = { workspace = true, optional = true }
 
 [lints]
 workspace = true

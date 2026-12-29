@@ -8,10 +8,24 @@ homepage.workspace = true
 authors.workspace = true
 description = "Automatic render graph DAG, atmosphere, CSM, GPU particles, color grading, and shader hot reload for PlayPilot"
 
+[features]
+default = []
+gpu-renderer = [
+    "pp-rhi/wgpu-backend",
+    "dep:wgpu",
+    "dep:pollster",
+    "dep:bytemuck",
+    "dep:png",
+]
+
 [dependencies]
 pp-base = { path = "../pp-base" }
 pp-assets = { path = "../pp-assets" }
 pp-rhi = { path = "../pp-rhi" }
+wgpu = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+bytemuck = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
 
 [lints]
 workspace = true

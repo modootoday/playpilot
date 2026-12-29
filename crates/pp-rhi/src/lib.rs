@@ -11,6 +11,8 @@ pub mod abi;
 pub mod device;
 pub mod handles;
 pub mod null_backend;
+#[cfg(feature = "wgpu-backend")]
+pub mod wgpu_backend;
 
 pub use abi::{
     RHI_C_ABI_VERSION, RhiBackendKind, RhiBufferDesc, RhiBufferUsage, RhiCAbiVTable,
@@ -28,3 +30,5 @@ pub use handles::{
     to_raw_handle,
 };
 pub use null_backend::NullRhiBackend;
+#[cfg(feature = "wgpu-backend")]
+pub use wgpu_backend::WgpuRhiBackend;

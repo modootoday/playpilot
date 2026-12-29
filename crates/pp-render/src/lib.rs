@@ -10,7 +10,10 @@
 
 pub mod atmosphere;
 pub mod csm;
+#[cfg(feature = "gpu-renderer")]
+pub mod gpu_renderer;
 pub mod graph;
+pub mod mesh;
 pub mod particles;
 pub mod pipeline;
 pub mod post;
@@ -20,10 +23,21 @@ pub use atmosphere::{
     AtmosphereParams, EnvironmentMood, VolumetricFogParams, henyey_greenstein, interpolate_mood,
 };
 pub use csm::{CsmConfig, CsmSplit, OrthoExtents, compute_csm_splits};
+#[cfg(feature = "gpu-renderer")]
+pub use gpu_renderer::{
+    FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, ParticleGpu, PointLightGpu, RenderCamera,
+    SceneDrawItem, SceneFrameInput, SceneLightingParams,
+};
 pub use graph::{
     AliasingAssignment, AliasingStats, CompiledBarrier, CompiledGraph, CompiledPass,
     GraphExecStats, GraphResourceId, PassAccess, PassKind, PassResourceAccess, RenderGraph,
     ResourceDesc, ResourceKind, ResourceLifetime, ResourceStorage, execute,
+};
+pub use mesh::{
+    DebugLineBatch, DebugLineVertex, MeshData, PBR_VERTEX_BYTES, PBR_VERTEX_FLOATS, PbrVertex,
+    build_box_mesh, build_cylinder_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
+    build_heater_shield_mesh, build_ruin_arch_mesh, build_spectral_tree_mesh, build_sphere_mesh,
+    build_tapered_blade_mesh, build_terrain_mesh,
 };
 pub use particles::{
     GpuParticleConfig, PARTICLE_STATE_STRIDE_BYTES, ParticleBufferDesc, compute_particle_dispatch,
