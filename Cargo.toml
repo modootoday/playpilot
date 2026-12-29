@@ -2,6 +2,9 @@
 resolver = "2"
 members = [
     "crates/pp-base",
+    "crates/pp-jobs",
+    "crates/pp-ecs",
+    "crates/pp-assets",
 ]
 
 [workspace.package]

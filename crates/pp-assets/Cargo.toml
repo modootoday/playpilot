@@ -1,0 +1,18 @@
+[package]
+name = "pp-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "PlayPilot asset GUIDs, binary pak/heightfield codecs, LRU budgeting, and streaming"
+
+[dependencies]
+pp-base = { path = "../pp-base" }
+serde.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
