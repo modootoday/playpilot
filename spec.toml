@@ -72,7 +72,7 @@ max_file_bytes = 12288
 [[guards]]
 name = "ai-doc-size"
 about = "CLAUDE.md and each rule file stay within 6 KiB."
-paths = ["CLAUDE.md", ".agents/rules/*.md"]
+paths = ["CLAUDE.md", "CODEX.md", "GEMINI.md", ".agents/rules/*.md"]
 max_file_bytes = 6144
 
 [[guards]]
@@ -82,8 +82,11 @@ paths = [
   ".spec/**/*.md",
   "AGENTS.md",
   "CLAUDE.md",
+  "CODEX.md",
+  "GEMINI.md",
   ".agents/**/*.md",
   ".claude/**/*.md",
+  "providers/**/*.md",
   "docs/**/*.md",
   "site/**/*.md",
   "README.md",

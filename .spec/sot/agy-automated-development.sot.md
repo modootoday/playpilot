@@ -3,7 +3,7 @@ id: sot:playpilot/agy-automated-development
 title: Automated and parallel agent development governance
 status: active
 created: 2026-12-29T12:35:00Z
-updated: 2026-12-29T12:35:00Z
+updated: 2026-12-30T00:00:00Z
 owners: [role:engine-owner]
 tags: [agy, parallel, branches, pull-requests, autonomy, ci]
 verify: manual
@@ -20,18 +20,19 @@ rel:
 
 # Automated and parallel agent development governance
 
-Version 0.1.0. Normative workflow for branch lifecycle, parallel lanes, Pull Requests, and autonomy levels in `modootoday/playpilot`.
+Version 0.2.0. Normative workflow for branch lifecycle, parallel lanes, Pull Requests, and autonomy levels in `modootoday/playpilot`.
 
 ## Rule
 
 ### 1. Branch taxonomy and zero-orphan invariant
 
-1. Every task branch follows: `agy/<lane>/<slug>` where:
+1. Every task branch follows: `<provider>/<lane>/<slug>` where:
+   - `<provider>` is one of: `agy` (Antigravity), `claude` (Claude), or `codex` (Codex) — see [[sot:playpilot/ai-provider-isolation]] for permanent file ownership boundaries.
    - `<lane>` is one of: `feat`, `fix`, `refactor`, `docs`, `test`, `verify`, `gov`, `int`, `revert`.
    - `<slug>` is lowercase ASCII kebab-case (3–48 chars).
 2. **1:1 Branch-to-PR binding:** One branch maps to one Pull Request. Delete branches on merge.
-3. **Zero-orphan rule:** Pushing an `agy/*` branch MUST be followed in the same turn by opening a Draft or Ready PR.
-4. **Push scope:** Agents push only their own `agy/<lane>/<slug>` branch — never `main`, release tags, or foreign branches.
+3. **Zero-orphan rule:** Pushing a `<provider>/*` branch MUST be followed in the same turn by opening a Draft or Ready PR.
+4. **Push scope:** Agents push only their own `<provider>/<lane>/<slug>` branch — never `main`, release tags, or foreign branches.
 5. **Linear history:** Rebase onto `origin/main` using `--force-with-lease=<branch>:<expected-sha>`. Never use plain `--force`.
 
 ### 2. Ownership lanes and hot-file locks
