@@ -135,11 +135,14 @@ impl Default for BloomParams {
 
 /// Evaluates the Narkowicz fitted ACES filmic tonemapping curve for one channel.
 ///
-/// Negative and non-finite inputs safely clamp to `0.0`.
+/// Negative values and `NaN` clamp to `0.0`; positive infinity saturates to `1.0`.
 #[inline]
 pub fn aces_tonemap_scalar(x: f32) -> f32 {
-    if !x.is_finite() || x <= 0.0 {
+    if x.is_nan() || x <= 0.0 {
         return 0.0;
+    }
+    if x.is_infinite() {
+        return 1.0;
     }
     let a = 2.51;
     let b = 0.03;
@@ -148,6 +151,9 @@ pub fn aces_tonemap_scalar(x: f32) -> f32 {
     let e = 0.14;
     let num = x * (a * x + b);
     let den = x * (c * x + d) + e;
+    if !num.is_finite() || !den.is_finite() {
+        return 1.0;
+    }
     (num / den).clamp(0.0, 1.0)
 }
 

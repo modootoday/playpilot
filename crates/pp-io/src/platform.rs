@@ -437,9 +437,9 @@ fn validate_platform_key(raw: &str, kind: &str) -> EngineResult<String> {
 
 fn validate_cloud_slot(raw: &str) -> EngineResult<String> {
     let valid = validate_platform_key(raw, "cloud save slot")?;
-    if valid.contains('/') || valid.contains('\\') || valid.contains("..") {
+    if valid.contains('/') || valid.contains('\\') || valid.contains(':') || valid.contains('.') {
         return Err(EngineError::InvalidArgument(
-            "cloud save slot must not contain path separators or traversal segments".to_owned(),
+            "cloud save slot must not contain path separators, ':', or '.'".to_owned(),
         ));
     }
     Ok(valid)
