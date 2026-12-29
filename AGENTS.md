@@ -16,7 +16,7 @@ Build **PlayPilot** (`playpilot.io`) — a clean-room, open-source (`MIT OR Apac
 3. **Acyclic rings & C-ABI seams** — Ring `0 -> 4` strictly enforced; never leak backend internals (`wgpu`, `rapier3d`, `mlua`) past seam crates. Owning SoT: [[sot:playpilot/crate-architecture]]; ADR [[adr:playpilot/20261229213500]].
 4. **Precision & determinism** — `f64` world coordinates / `f32` camera-relative render, headless 60 Hz fixed-tick sim, sandboxed Luau with tick budgets and fault quarantine. Owning SoT: [[sot:playpilot/runtime-and-scripting-invariants]].
 5. **Public surface & license** — `MIT OR Apache-2.0` dual license; permissive-only `deny.toml` (zero GPL/AGPL); zero secrets or `.spec.local/` commits; human vs agent vocabulary split. Owning SoT: [[sot:playpilot/public-surface]].
-6. **Spec-first commit order** — land `.spec/` meaning changes before code; one concern per commit; SoT `Version` != Cargo release. Rules `26`, `27`, `91`.
+6. **Spec-first & SemVer release order** — land `.spec/` meaning changes before code; one concern per commit; SoT `Version` != Cargo SemVer 2.0.0 release (`0.y.z`, `-alpha`/`-beta`/`-rc`, `1.0.0+` GA; Level `A2` tags/publish). Owning SoT: [[sot:playpilot/release-and-versioning]]; rules `26`, `27`, `85`, `91`.
 7. **Evidence honesty** — never label `Design`, `Stub`, or `Partial` work as `Claimed`, `Verified`, or `PASS`. Report exact commands and numeric output. Rule `28`.
 8. **Branch & PR workflow** — push only your own `agy/<lane>/<slug>` branch and open a PR in the same turn (zero orphans). Max 3 open PRs, disjoint lanes, respect hot-file locks, follow Autonomy Levels `A0`/`A1`/`A2`. Owning SoT: [[sot:playpilot/agy-automated-development]]; rule `96`.
 9. **Specfold asset sync** — `.agents/` is the sole editable source; `.claude/{rules,skills,agents}` mirrors `.agents/` (`copy_of` in `spec.toml`).
@@ -35,6 +35,7 @@ Build **PlayPilot** (`playpilot.io`) — a clean-room, open-source (`MIT OR Apac
 | Crate rings & C-ABI seams | [[sot:playpilot/crate-architecture]] + ADR [[adr:playpilot/20261229213500]] |
 | `f64` coords, 60 Hz sim, Luau sandbox, `.pppak` | [[sot:playpilot/runtime-and-scripting-invariants]] |
 | Public OSS surface, license, `deny.toml` | [[sot:playpilot/public-surface]] + rule `80-public-surface` |
+| SemVer, Pre-Release & GA release policy | [[sot:playpilot/release-and-versioning]] + rule `85-semver-and-release-policy` |
 | Branching, lanes, PR lease, A0/A1/A2, CI | [[sot:playpilot/agy-automated-development]] + rule `96-agy-parallel-governance` |
 | Role perspectives | `.agents/agents/` (`architect`, `rhi-render`, `core-sim`, `script-tools`, `verifier`) |
 
