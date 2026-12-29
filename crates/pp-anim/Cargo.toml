@@ -1,0 +1,18 @@
+[package]
+name = "pp-anim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "PlayPilot animation graph, root motion, IK solvers, and Verlet spring bones"
+
+[dependencies]
+pp-base = { path = "../pp-base" }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
