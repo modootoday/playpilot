@@ -1,8 +1,8 @@
 title: PlayPilot Engine
 description: Clean-room, open-source native AAA 3D game engine in Rust with a WebGPU browser demo and live 3D Studio editor.
 lang: en
-url: https://modootoday.github.io
-baseurl: /playpilot
+url: https://playpilot.io
+baseurl: ""
 theme: jekyll-theme-modootoday
 plugins: [jekyll-theme-modootoday, jekyll-relative-links, jekyll-sitemap]
 relative_links: {collections: true}
