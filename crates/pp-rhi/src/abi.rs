@@ -323,6 +323,10 @@ impl RhiTextureFormat {
         {
             return None;
         }
+        let max_mip_levels = u32::BITS - width.max(height).leading_zeros();
+        if mip_levels > max_mip_levels {
+            return None;
+        }
         let block = u64::from(self.block_extent());
         let mut total = 0u64;
         let mut w = u64::from(width);

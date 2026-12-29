@@ -416,3 +416,44 @@ fn large_buffer_beyond_shadow_cap_tracks_memory_without_oom() -> EngineResult<()
     rhi.assert_no_leaks()?;
     Ok(())
 }
+
+#[test]
+fn excessive_mip_levels_are_rejected_without_spinning() -> EngineResult<()> {
+    assert_eq!(
+        RhiTextureFormat::Rgba8Unorm.estimate_bytes(1, 1, 1, 1, 1),
+        Some(4)
+    );
+    assert!(
+        RhiTextureFormat::Rgba8Unorm
+            .estimate_bytes(1, 1, 1, 2, 1)
+            .is_none()
+    );
+    assert!(
+        RhiTextureFormat::Rgba8Unorm
+            .estimate_bytes(1, 1, 1, u32::MAX, 1)
+            .is_none()
+    );
+    assert!(
+        RhiTextureFormat::Rgba8Unorm
+            .estimate_bytes(4, 3, 1, 3, 1)
+            .is_some()
+    );
+    assert!(
+        RhiTextureFormat::Rgba8Unorm
+            .estimate_bytes(4, 3, 1, 4, 1)
+            .is_none()
+    );
+
+    let mut rhi = NullRhiBackend::new();
+    let desc = RhiTextureDesc::new_2d(
+        1,
+        1,
+        u32::MAX,
+        RhiTextureFormat::Rgba8Unorm,
+        RhiTextureUsage::SAMPLED,
+    );
+    let err = rhi.create_texture(&desc);
+    assert!(matches!(err, Err(EngineError::InvalidArgument(_))));
+    rhi.assert_no_leaks()?;
+    Ok(())
+}

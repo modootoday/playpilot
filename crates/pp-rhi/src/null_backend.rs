@@ -648,9 +648,10 @@ impl RhiDevice for NullRhiBackend {
                 "texture depth_or_layers out of device bounds".into(),
             ));
         }
-        if desc.mip_levels == 0 {
+        let max_mip_levels = u32::BITS - desc.width.max(desc.height).leading_zeros();
+        if desc.mip_levels == 0 || desc.mip_levels > max_mip_levels {
             return Err(EngineError::InvalidArgument(
-                "texture mip_levels must be non-zero".into(),
+                "texture mip_levels out of bounds for dimensions".into(),
             ));
         }
         let estimated_bytes = desc
