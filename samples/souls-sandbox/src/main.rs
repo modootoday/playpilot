@@ -87,7 +87,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
                 i += 1;
                 let shot_name = items.get(i).ok_or_else(|| {
                     EngineError::InvalidArgument(
-                        "--shot requires a preset name (overview, boss, phase2)".into(),
+                        "--shot requires a preset name (overview, boss, phase2, editor)".into(),
                     )
                 })?;
                 match &mut mode {
@@ -104,7 +104,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
             }
             other => {
                 return Err(EngineError::InvalidArgument(format!(
-                    "unsupported argument '{other}' (expected --headless-sim-smoke, --play, --render-screenshot <path> [--shot overview|boss|phase2], or --bench-frames <N> [--shot overview|boss|phase2])"
+                    "unsupported argument '{other}' (expected --headless-sim-smoke, --play, --render-screenshot <path> [--shot overview|boss|phase2|editor], or --bench-frames <N> [--shot overview|boss|phase2|editor])"
                 )));
             }
         }

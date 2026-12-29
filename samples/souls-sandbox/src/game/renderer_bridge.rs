@@ -12,6 +12,7 @@ use pp_render::{
 };
 
 use crate::game::combat_live::{AshenGameState, WeaponRibbonTrail};
+use crate::game::systems::WeaponKind;
 use crate::game::world_builder::{
     ARENA_CENTER, ARENA_RADIUS, AshenWorldAssets, BOSS_SCALE, CharacterMeshSet, FOG_GATE_POS,
     WORLD_TREE_POS,
@@ -48,8 +49,39 @@ pub fn build_scene_frame(
             .with_material(MaterialAtlasId::MossEarth as u32),
     );
 
-    // 2. Static ruins, cathedral, Golden World Tree, braziers, causeway slabs.
+    // 2. Static ruins, cathedral, Golden World Tree, braziers embers, causeway slabs, bridge parapets.
     draw_items.extend_from_slice(&assets.static_draws);
+
+    // 2b. Editable scene props (Grace pedestal, Floor Message rune, Golden Seed chest, pillars, braziers).
+    for prop in &state.editor.props {
+        draw_items.push(SceneDrawItem {
+            mesh: prop.mesh,
+            model: prop.model_matrix(),
+            tint: [1.0, 1.0, 1.0, 1.0],
+            emissive_override: prop.emissive_override,
+            casts_shadow: prop.casts_shadow,
+            material_id: prop.material_id,
+        });
+    }
+
+    // 2c. Animated hinged lid on the Zone 2 Golden Seed Chest.
+    let lid_angle = -state.chest_lid_open_t * 1.48;
+    let chest_yaw = Quat::from_rotation_y((-110.0_f32).to_radians());
+    let hinge_local = Vec3::new(0.0, 0.62, 0.44);
+    let lid_model = Mat4::from_rotation_translation(chest_yaw, assets.chest_pos)
+        * Mat4::from_rotation_translation(Quat::from_rotation_x(lid_angle), hinge_local);
+    draw_items.push(SceneDrawItem {
+        mesh: assets.chest_lid_mesh,
+        model: lid_model,
+        tint: [1.0, 1.0, 1.0, 1.0],
+        emissive_override: if !state.chest_opened {
+            Some([0.38, 0.25, 0.05])
+        } else {
+            None
+        },
+        casts_shadow: true,
+        material_id: MaterialAtlasId::FlagstoneBronze as u32,
+    });
 
     // 3. Site of Grace shimmering golden flame core.
     let grace_bob = (time * 3.1).sin() * 0.08;
@@ -122,7 +154,25 @@ pub fn build_scene_frame(
         );
     }
 
-    // 7. Player Knight + Verlet crimson-charcoal cape!
+    // 7. Player Knight with live swappable weapons ([1] Longsword+Shield, [2] Colossal Greatsword, [3] Twin Daggers)!
+    let active_player_meshes = CharacterMeshSet {
+        weapon: match state.equipped_weapon {
+            WeaponKind::LongswordShield => assets.weapon_longsword,
+            WeaponKind::ColossalGreatsword => assets.weapon_greatsword,
+            WeaponKind::TwinDaggers => assets.weapon_dagger,
+        },
+        shield: match state.equipped_weapon {
+            WeaponKind::LongswordShield => Some(assets.player_shield),
+            WeaponKind::ColossalGreatsword => None,
+            WeaponKind::TwinDaggers => Some(assets.weapon_dagger),
+        },
+        shield_material_id: if state.equipped_weapon.dual_wield() {
+            MaterialAtlasId::HammeredSteel as u32
+        } else {
+            assets.player_meshes.shield_material_id
+        },
+        ..assets.player_meshes
+    };
     let player_pose = state.eval_player_pose();
     let p_tint = if state.player_flash_timer > 0.0 {
         [1.55, 1.15, 0.95, 1.0]
@@ -138,7 +188,7 @@ pub fn build_scene_frame(
         &mut draw_items,
         &mut skinned_draws,
         &mut bone_matrices,
-        &assets.player_meshes,
+        &active_player_meshes,
         &player_pose,
         Some(&state.player_cape),
         &CharDrawParams {
@@ -147,12 +197,16 @@ pub fn build_scene_frame(
             scale: 1.0,
             tint: p_tint,
             emissive: p_em,
-            weapon_emissive: None,
+            weapon_emissive: match state.equipped_weapon {
+                WeaponKind::ColossalGreatsword => Some([0.85, 0.28, 0.08]),
+                WeaponKind::TwinDaggers => Some([0.52, 0.10, 0.22]),
+                WeaponKind::LongswordShield => None,
+            },
             casts_shadow: true,
         },
     );
 
-    // 8. Two patrolling Hollow Sentinels.
+    // 8. Two patrolling Hollow Sentinels + taller bronze-silver Pale Bridge Captain!
     for s in &state.sentinels {
         let spose = evaluate_humanoid_pose(s.pose_kind, s.pose_t, s.speed, 0.0, [0.0, 0.0]);
         let s_tint = if s.flash_timer > 0.0 {
@@ -165,20 +219,29 @@ pub fn build_scene_frame(
         } else {
             None
         };
+        let mesh_set = if s.is_captain {
+            &assets.captain_meshes
+        } else {
+            &assets.sentinel_meshes
+        };
         push_character(
             &mut draw_items,
             &mut skinned_draws,
             &mut bone_matrices,
-            &assets.sentinel_meshes,
+            mesh_set,
             &spose,
             if s.alive { Some(&s.cape) } else { None },
             &CharDrawParams {
                 world_pos: s.position,
                 yaw: s.yaw,
-                scale: 1.02,
+                scale: s.scale,
                 tint: s_tint,
                 emissive: s_em,
-                weapon_emissive: None,
+                weapon_emissive: if s.is_captain {
+                    Some([0.45, 0.32, 0.10])
+                } else {
+                    None
+                },
                 casts_shadow: s.alive,
             },
         );
@@ -388,53 +451,87 @@ pub fn build_scene_frame(
         god_ray_intensity: state.studio.god_ray_intensity,
     };
 
-    // 14. Optional F5 wireframe debug lines.
-    let debug_lines = if state.show_debug_wireframes {
+    // 14. Optional F5 wireframe debug lines (NavMesh teal-cyan, enemy paths amber, hitboxes)
+    //     + live F1 3D editor selected entity cyan/gold AABB highlight!
+    let has_selection = state.studio.visible && state.editor.selected_index.is_some();
+    let debug_lines = if state.show_debug_wireframes || has_selection {
         let mut batch = DebugLineBatch::new();
-        batch.push_capsule_wire(
-            state.player_pos,
-            state.player_pos + Vec3::new(0.0, 1.8, 0.0),
-            0.38,
-            [0.25, 0.95, 0.45, 1.0],
-        );
-        if !state.boss.defeated {
+        if state.show_debug_wireframes {
+            // Subtle teal-cyan NavMesh3D walkable triangle edges across all 3 zones.
+            for &(a, b) in &state.nav.debug_edges {
+                batch.push_line(a, b, [0.14, 0.80, 0.88, 0.40]);
+            }
             batch.push_capsule_wire(
-                state.boss.position,
-                state.boss.position + Vec3::new(0.0, 3.6, 0.0),
-                0.85,
-                [1.0, 0.32, 0.22, 1.0],
+                state.player_pos,
+                state.player_pos + Vec3::new(0.0, 1.8, 0.0),
+                0.38,
+                [0.25, 0.95, 0.45, 1.0],
             );
-        }
-        for s in &state.sentinels {
-            if s.alive {
+            if !state.boss.defeated {
                 batch.push_capsule_wire(
-                    s.position,
-                    s.position + Vec3::new(0.0, 1.8, 0.0),
-                    0.42,
-                    [1.0, 0.72, 0.25, 1.0],
+                    state.boss.position,
+                    state.boss.position + Vec3::new(0.0, 3.6, 0.0),
+                    0.85,
+                    [1.0, 0.32, 0.22, 1.0],
                 );
             }
-            // Patrol path line.
-            batch.push_line(
-                s.patrol_a + Vec3::new(0.0, 0.15, 0.0),
-                s.patrol_b + Vec3::new(0.0, 0.15, 0.0),
-                [0.45, 0.75, 1.0, 0.85],
-            );
+            for s in &state.sentinels {
+                if s.alive {
+                    batch.push_capsule_wire(
+                        s.position,
+                        s.position + Vec3::new(0.0, 1.8 * s.scale, 0.0),
+                        0.42 * s.scale,
+                        if s.is_captain {
+                            [1.0, 0.56, 0.14, 1.0]
+                        } else {
+                            [1.0, 0.78, 0.26, 1.0]
+                        },
+                    );
+                }
+                // Live NavMesh enemy path lines (amber).
+                if s.active_path.len() >= 2 {
+                    for seg in s.active_path.windows(2) {
+                        batch.push_line(
+                            seg[0] + Vec3::new(0.0, 0.22, 0.0),
+                            seg[1] + Vec3::new(0.0, 0.22, 0.0),
+                            [1.0, 0.72, 0.16, 0.96],
+                        );
+                    }
+                } else {
+                    batch.push_line(
+                        s.patrol_a + Vec3::new(0.0, 0.20, 0.0),
+                        s.patrol_b + Vec3::new(0.0, 0.20, 0.0),
+                        [1.0, 0.72, 0.16, 0.75],
+                    );
+                }
+            }
+            // Arena circle ring.
+            let segs = 32_usize;
+            for i in 0..segs {
+                let a0 = i as f32 / segs as f32 * TAU;
+                let a1 = (i + 1) as f32 / segs as f32 * TAU;
+                batch.push_line(
+                    ARENA_CENTER
+                        + Vec3::new(a0.sin() * ARENA_RADIUS, 0.18, a0.cos() * ARENA_RADIUS),
+                    ARENA_CENTER
+                        + Vec3::new(a1.sin() * ARENA_RADIUS, 0.18, a1.cos() * ARENA_RADIUS),
+                    [0.85, 0.70, 0.32, 0.85],
+                );
+            }
+            // Recent swept blade arcs.
+            for &(a, b) in &state.debug_sweep_samples {
+                batch.push_line(a, b, [1.0, 0.92, 0.30, 1.0]);
+            }
         }
-        // Arena circle ring.
-        let segs = 32_usize;
-        for i in 0..segs {
-            let a0 = i as f32 / segs as f32 * TAU;
-            let a1 = (i + 1) as f32 / segs as f32 * TAU;
-            batch.push_line(
-                ARENA_CENTER + Vec3::new(a0.sin() * ARENA_RADIUS, 0.18, a0.cos() * ARENA_RADIUS),
-                ARENA_CENTER + Vec3::new(a1.sin() * ARENA_RADIUS, 0.18, a1.cos() * ARENA_RADIUS),
-                [0.85, 0.70, 0.32, 0.85],
-            );
-        }
-        // Recent swept blade arcs.
-        for &(a, b) in &state.debug_sweep_samples {
-            batch.push_line(a, b, [1.0, 0.92, 0.30, 1.0]);
+        // Selected entity glowing cyan/gold 3D AABB wireframe!
+        if has_selection
+            && let Some(idx) = state.editor.selected_index
+            && let Some(prop) = state.editor.props.get(idx)
+        {
+            let (min, max) = prop.world_aabb();
+            let pad = Vec3::splat(0.14);
+            batch.push_aabb(min, max, [0.10, 0.98, 1.0, 1.0]);
+            batch.push_aabb(min - pad, max + pad, [1.0, 0.86, 0.24, 0.96]);
         }
         Some(batch)
     } else {
@@ -471,9 +568,9 @@ pub fn build_scene_frame(
     let show_boss_bar = !state.hide_boss_bar_override && state.boss.engaged && !state.boss.defeated;
     let controls_lines = vec![
         "WASD Move   Shift Sprint   Space Roll".into(),
-        "LMB Slash   RMB Heavy   C Parry   V Block".into(),
-        "R Flask   Q Lock-On   E Interact".into(),
-        "F1 Studio   F2 Reload AI   F3 Mood   F5 Debug".into(),
+        "1/2/3 Weapon   F Skill   LMB Slash / Riposte".into(),
+        "RMB Heavy   C Parry   V Block   R Flask   E Interact".into(),
+        "F1 Studio Editor   F2 Reload AI   F3 Mood   F5 NavMesh".into(),
     ];
 
     let hud = GameHudFrame {
