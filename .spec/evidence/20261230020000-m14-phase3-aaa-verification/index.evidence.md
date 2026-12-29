@@ -86,7 +86,7 @@ Exact workspace verification results are recorded below (updated after running t
 
 ## 5. Pending External and Owner-Only (`Level A2`) Items
 
-1. **Foreign PR #13 (`ci/datalab-jit-onboarding`) & `ci / run` ruleset:** `main` branch protection requires `ci / run`; PR #15 (M11) and PR #16 (M12-M14) remain open awaiting org CI runner onboarding and green `ci / run` (hosted Actions budget exhausted). Agents do not touch PR #13 or use `--admin`.
+1. **Public CI (`ci / run`):** Workflows run on GitHub-hosted `ubuntu-latest` (`ci / run`). PR #15 (M11) and PR #16 (M12-M14) are gated by required status check `ci / run`.
 2. **Cross-browser WebGPU QA & human playtest:** Safari 26+ and Firefox Nightly (`dom.webgpu.enabled = true`) QA plus interactive audio unlock, pointer lock, combat feel, and swapchain pacing checks.
 3. **Binaryen `>= 119` `wasm-opt` pass & `cargo-deny` advisory DB check:** Local installs pending.
 4. **Native C/C++ plug-in DLL dynamic swap proof:** Current C-ABI tests run safely inside `#![forbid(unsafe_code)]`; dynamic loading of a foreign C/C++ DLL remains unexecuted.
