@@ -7,6 +7,7 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 description = "PlayPilot offline deterministic asset cooker CLI"
+publish = false
 
 [lib]
 name = "pp_cook"

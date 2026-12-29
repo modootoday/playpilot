@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "PlayPilot foundational math, handles, arena allocators, and diagnostics"
+publish = false
 
 [dependencies]
 glam.workspace = true

@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "PlayPilot open-world streaming, floating origin, terrain, foliage, world state, saves, and async traces"
+publish = false
 
 [dependencies]
 pp-base = { path = "../pp-base" }

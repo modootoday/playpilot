@@ -7,6 +7,7 @@ repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
 description = "PlayPilot animation graph, root motion, IK solvers, and Verlet spring bones"
+publish = false
 
 [dependencies]
 pp-base = { path = "../pp-base" }
