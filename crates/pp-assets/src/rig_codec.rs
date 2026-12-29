@@ -132,13 +132,14 @@ pub fn validate_skeleton(chunk: &SkeletonAssetChunk) -> EngineResult<()> {
     }
 
     // Cycle detection across parent pointers (0 = unvisited, 1 = visiting, 2 = done).
-    let mut state = vec![0_u8; count];
+    let mut state = [0_u8; MAX_SKELETON_JOINTS];
+    let mut chain = crate::codec_buffer(count)?;
     for start in 0..count {
         if state[start] != 0 {
             continue;
         }
         let mut cur = Some(start);
-        let mut chain = Vec::new();
+        chain.clear();
         while let Some(node) = cur {
             if state[node] == 1 {
                 return Err(EngineError::InvalidArgument(format!(
@@ -153,7 +154,7 @@ pub fn validate_skeleton(chunk: &SkeletonAssetChunk) -> EngineResult<()> {
             chain.push(node);
             cur = chunk.joints[node].parent.map(usize::from);
         }
-        for node in chain {
+        for &node in &chain {
             state[node] = 2;
         }
     }
@@ -191,7 +192,15 @@ pub fn validate_animation(chunk: &AnimationClipChunk) -> EngineResult<()> {
 /// Encodes a [`SkeletonAssetChunk`] into canonical little-endian `PPSK` v1 bytes.
 pub fn encode_skeleton(chunk: &SkeletonAssetChunk) -> EngineResult<Vec<u8>> {
     validate_skeleton(chunk)?;
-    let mut out = Vec::new();
+    // Header, length-prefixed names, parent indices, 26 floats per joint and checksum.
+    let size = 24
+        + chunk.name.len()
+        + chunk
+            .joints
+            .iter()
+            .map(|j| 110 + j.name.len())
+            .sum::<usize>();
+    let mut out = crate::codec_buffer(size)?;
     out.extend_from_slice(&SKELETON_MAGIC);
     out.extend_from_slice(&SKELETON_VERSION.to_le_bytes());
     write_str(&mut out, &chunk.name)?;
@@ -247,7 +256,7 @@ pub fn decode_skeleton(bytes: &[u8]) -> EngineResult<SkeletonAssetChunk> {
             "skeleton joint count {joint_count} exceeds maximum {MAX_SKELETON_JOINTS}"
         )));
     }
-    let mut joints = Vec::with_capacity(joint_count);
+    let mut joints = crate::codec_buffer(joint_count)?;
     for _ in 0..joint_count {
         let jname = read_str(payload, &mut cur)?;
         let parent_raw = read_u16_cursor(payload, &mut cur)?;
@@ -282,7 +291,19 @@ pub fn decode_skeleton(bytes: &[u8]) -> EngineResult<SkeletonAssetChunk> {
 /// Encodes an [`AnimationClipChunk`] into canonical little-endian `PPAN` v1 bytes.
 pub fn encode_animation(chunk: &AnimationClipChunk) -> EngineResult<Vec<u8>> {
     validate_animation(chunk)?;
-    let mut out = Vec::new();
+    // Each channel has a u16 joint, three counts and time/value tuples.
+    let size = chunk
+        .channels
+        .iter()
+        .try_fold(28 + chunk.name.len(), |size, ch| {
+            let bytes = 14
+                + 16 * ch.translation_times.len()
+                + 20 * ch.rotation_times.len()
+                + 16 * ch.scale_times.len();
+            size.checked_add(bytes)
+                .ok_or_else(|| EngineError::OutOfCapacity("animation size overflow".into()))
+        })?;
+    let mut out = crate::codec_buffer(size)?;
     out.extend_from_slice(&ANIM_MAGIC);
     out.extend_from_slice(&ANIM_VERSION.to_le_bytes());
     write_str(&mut out, &chunk.name)?;
@@ -337,7 +358,7 @@ pub fn decode_animation(bytes: &[u8]) -> EngineResult<AnimationClipChunk> {
             "animation channel count {ch_count} exceeds maximum {MAX_ANIM_CHANNELS}"
         )));
     }
-    let mut channels = Vec::with_capacity(ch_count);
+    let mut channels = crate::codec_buffer(ch_count)?;
     for _ in 0..ch_count {
         let joint_index = read_u16_cursor(payload, &mut cur)?;
         let (translation_times, translations) = read_track::<3>(payload, &mut cur)?;
@@ -421,7 +442,7 @@ pub fn evaluate_skin_matrices(
         }
     }
 
-    let mut locals = Vec::with_capacity(count);
+    let mut locals = crate::codec_buffer(count)?;
     for i in 0..count {
         locals.push(Mat4::from_scale_rotation_translation(
             local_s[i], local_r[i], local_t[i],
@@ -434,7 +455,7 @@ pub fn evaluate_skin_matrices(
         resolve_global(i, &skeleton.joints, &locals, &mut globals, &mut resolved);
     }
 
-    let mut skin = Vec::with_capacity(count);
+    let mut skin = crate::codec_buffer(count)?;
     for (i, j) in skeleton.joints.iter().enumerate() {
         let ibm = Mat4::from_cols_array(&j.inverse_bind_matrix);
         skin.push(globals[i] * ibm);
@@ -666,11 +687,14 @@ fn read_track<const N: usize>(
             "keyframe count {count} exceeds maximum {MAX_ANIM_KEYFRAMES}"
         )));
     }
-    let mut times = Vec::with_capacity(count);
+    if count * (N + 1) * 4 > bytes.len().saturating_sub(*cur) {
+        return Err(EngineError::CorruptData("truncated animation track".into()));
+    }
+    let mut times = crate::codec_buffer(count)?;
     for _ in 0..count {
         times.push(read_f32_cursor(bytes, cur)?);
     }
-    let mut values = Vec::with_capacity(count);
+    let mut values = crate::codec_buffer(count)?;
     for _ in 0..count {
         values.push(read_f32_arr::<N>(bytes, cur)?);
     }
@@ -785,6 +809,27 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn animation_replays_and_rejects_corruption(
+            value in -1000.0f32..1000.0, index in 0usize..4096, bit in 0u8..8
+        ) {
+            let mut clip = sample_clip();
+            clip.channels[0].translations[0][0] = value;
+            let mut bytes = encode_animation(&clip).expect("encode");
+            let decoded = decode_animation(&bytes).expect("decode");
+            prop_assert_eq!(encode_animation(&decoded).expect("replay"), &bytes[..]);
+            let at = index % bytes.len();
+            bytes[at] ^= 1 << bit;
+            prop_assert!(decode_animation(&bytes).is_err());
+
+            // Exercise the parser past the checksum with a validly sealed short body.
+            let len = index % (bytes.len() - RIG_CHECKSUM_SIZE);
+            bytes.truncate(len);
+            let checksum = fnv1a_64(&bytes);
+            bytes.extend_from_slice(&checksum.to_le_bytes());
+            let _ = decode_animation(&bytes);
+        }
+
         #[test]
         fn proptest_skeleton_round_trip(ty in -100.0f32..100.0f32, sx in 0.1f32..5.0f32) {
             let mut skel = sample_skeleton();

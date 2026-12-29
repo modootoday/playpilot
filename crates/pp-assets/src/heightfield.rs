@@ -68,7 +68,7 @@ pub fn encode_heightfield(width: u32, depth: u32, heights: &[f32]) -> EngineResu
         .and_then(|n| n.checked_add(HEIGHTFIELD_CHECKSUM_SIZE))
         .ok_or_else(|| EngineError::OutOfCapacity("heightfield buffer size overflow".to_owned()))?;
 
-    let mut out = Vec::with_capacity(total_bytes);
+    let mut out = crate::codec_buffer(total_bytes)?;
     out.extend_from_slice(&HEIGHTFIELD_MAGIC);
     out.extend_from_slice(&HEIGHTFIELD_VERSION.to_le_bytes());
     out.extend_from_slice(&width.to_le_bytes());
@@ -147,7 +147,7 @@ pub fn decode_heightfield(bytes: &[u8]) -> EngineResult<HeightfieldChunk> {
         )));
     }
 
-    let mut heights = Vec::with_capacity(expected_count);
+    let mut heights = crate::codec_buffer(expected_count)?;
     for (idx, &chunk) in payload.as_chunks::<4>().0.iter().enumerate() {
         let value = f32::from_le_bytes(chunk);
         if !value.is_finite() {

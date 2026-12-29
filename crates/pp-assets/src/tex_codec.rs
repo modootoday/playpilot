@@ -119,8 +119,10 @@ pub fn generate_rgba8_mipmaps(
     }
 
     let mip_count = full_mip_count(width, height) as usize;
-    let mut mips = Vec::with_capacity(mip_count);
-    mips.push(base_rgba.to_vec());
+    let mut mips = crate::codec_buffer(mip_count)?;
+    let mut base = crate::codec_buffer(base_rgba.len())?;
+    base.extend_from_slice(base_rgba);
+    mips.push(base);
 
     let mut src_w = width;
     let mut src_h = height;
@@ -129,7 +131,8 @@ pub fn generate_rgba8_mipmaps(
         let dst_h = (src_h / 2).max(1);
         let prev = &mips[mips.len() - 1];
         let dst_len = expected_rgba8_len(dst_w, dst_h)?;
-        let mut next = vec![0u8; dst_len];
+        let mut next = crate::codec_buffer(dst_len)?;
+        next.resize(dst_len, 0u8);
 
         let sw = src_w as usize;
         let sh = src_h as usize;
@@ -205,7 +208,7 @@ pub fn encode_texture(chunk: &TextureAssetChunk) -> EngineResult<Vec<u8>> {
     let mip_count = u32::try_from(chunk.mips.len())
         .map_err(|_| EngineError::OutOfCapacity("texture mip count overflows u32".to_owned()))?;
 
-    let mut out = Vec::with_capacity(total_bytes);
+    let mut out = crate::codec_buffer(total_bytes)?;
     out.extend_from_slice(&TEX_MAGIC);
     out.extend_from_slice(&TEX_VERSION.to_le_bytes());
     out.extend_from_slice(&chunk.width.to_le_bytes());
@@ -274,8 +277,8 @@ pub fn decode_texture(bytes: &[u8]) -> EngineResult<TextureAssetChunk> {
     }
 
     let mut expected_body_len = TEX_HEADER_SIZE;
-    let mut expected_lengths = Vec::with_capacity(mip_count);
-    for level in 0..mip_count {
+    let mut expected_lengths = [0usize; u32::BITS as usize];
+    for (level, slot) in expected_lengths[..mip_count].iter_mut().enumerate() {
         let (mw, mh) = mip_dimensions(width, height, level);
         let mip_len =
             expected_rgba8_len(mw, mh).map_err(|e| EngineError::CorruptData(e.to_string()))?;
@@ -283,7 +286,7 @@ pub fn decode_texture(bytes: &[u8]) -> EngineResult<TextureAssetChunk> {
             .checked_add(4)
             .and_then(|n| n.checked_add(mip_len))
             .ok_or_else(|| EngineError::CorruptData("texture body size overflow".to_owned()))?;
-        expected_lengths.push(mip_len);
+        *slot = mip_len;
     }
 
     if body.len() != expected_body_len {
@@ -294,8 +297,8 @@ pub fn decode_texture(bytes: &[u8]) -> EngineResult<TextureAssetChunk> {
     }
 
     let mut offset = TEX_HEADER_SIZE;
-    let mut mips = Vec::with_capacity(mip_count);
-    for (level, expected_len) in expected_lengths.into_iter().enumerate() {
+    let mut mips = crate::codec_buffer(mip_count)?;
+    for (level, expected_len) in expected_lengths.into_iter().take(mip_count).enumerate() {
         let stored_len = read_u32_le(body, offset)? as usize;
         if stored_len != expected_len {
             return Err(EngineError::CorruptData(format!(
@@ -303,7 +306,9 @@ pub fn decode_texture(bytes: &[u8]) -> EngineResult<TextureAssetChunk> {
             )));
         }
         offset += 4;
-        mips.push(body[offset..offset + expected_len].to_vec());
+        let mut mip = crate::codec_buffer(expected_len)?;
+        mip.extend_from_slice(&body[offset..offset + expected_len]);
+        mips.push(mip);
         offset += expected_len;
     }
 
