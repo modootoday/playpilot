@@ -65,7 +65,7 @@ By default, `pp-rhi`, `pp-render`, `pp-io`, and `pp-physics` compile with determ
 # Live headless wgpu backend lifecycle test (+1 test)
 cargo test -p pp-rhi --features wgpu-backend
 
-# Offscreen GPU scene renderer test (+1 test)
+# Offscreen GPU scene renderer tests (+3 tests)
 cargo test -p pp-render --features gpu-renderer
 
 # Windowed input mapping tests (+5 tests)
