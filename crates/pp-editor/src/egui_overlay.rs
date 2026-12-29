@@ -872,15 +872,42 @@ fn draw_boss_bar(painter: &Painter, viewport: Rect, hud: &GameHudFrame) {
     let bar_y = viewport.bottom() - bottom_margin - bar_h;
     let hp_rect = Rect::from_min_size(Pos2::new(left, bar_y), Vec2::new(bar_w, bar_h));
 
-    // Spaced uppercase title with subtle drop shadow
+    // Wide soft dark translucent backing scrim behind the title and phase label for crisp legibility.
+    let scrim_rect = Rect::from_min_max(
+        Pos2::new(hp_rect.left() - 10.0, hp_rect.top() - 34.0),
+        Pos2::new(hp_rect.right() + 10.0, hp_rect.top() - 2.0),
+    );
+    painter.rect_filled(
+        scrim_rect,
+        CornerRadius::same(2),
+        Color32::from_rgba_unmultiplied(6, 5, 8, 128),
+    );
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(scrim_rect.left() - 18.0, scrim_rect.top()),
+            Pos2::new(scrim_rect.left(), scrim_rect.bottom()),
+        ),
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(6, 5, 8, 56),
+    );
+    painter.rect_filled(
+        Rect::from_min_max(
+            Pos2::new(scrim_rect.right(), scrim_rect.top()),
+            Pos2::new(scrim_rect.right() + 18.0, scrim_rect.bottom()),
+        ),
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(6, 5, 8, 56),
+    );
+
+    // Spaced uppercase title with crisp 1px drop shadow
     let title = space_uppercase(name);
-    let title_pos = Pos2::new(hp_rect.left() + 4.0, hp_rect.top() - 11.0);
+    let title_pos = Pos2::new(hp_rect.left() + 4.0, hp_rect.top() - 10.0);
     painter.text(
-        title_pos + Vec2::new(1.0, 1.5),
+        title_pos + Vec2::new(1.0, 1.0),
         Align2::LEFT_BOTTOM,
         &title,
         FontId::proportional(14.5),
-        Color32::from_rgba_unmultiplied(0, 0, 0, 210),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 238),
     );
     painter.text(
         title_pos,
@@ -971,56 +998,64 @@ fn draw_center_banner(painter: &Painter, viewport: Rect, hud: &GameHudFrame) {
     }
 
     let center_y = viewport.center().y - viewport.height() * 0.04;
-    let band_h = 104.0;
+    let band_h = 92.0;
     let band_rect = Rect::from_min_max(
         Pos2::new(viewport.left(), center_y - band_h * 0.5),
         Pos2::new(viewport.right(), center_y + band_h * 0.5),
     );
 
-    let scrim_alpha = (178.0 * alpha) as u8;
+    let scrim_alpha = (182.0 * alpha) as u8;
     painter.rect_filled(
         band_rect,
         CornerRadius::ZERO,
         Color32::from_rgba_unmultiplied(6, 5, 8, scrim_alpha),
     );
 
-    // Tapered soft edge strips top and bottom
-    let edge_h = 18.0;
-    let edge_alpha = (92.0 * alpha) as u8;
-    painter.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(viewport.left(), band_rect.top() - edge_h),
-            Pos2::new(viewport.right(), band_rect.top()),
-        ),
-        CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(6, 5, 8, edge_alpha),
-    );
-    painter.rect_filled(
-        Rect::from_min_max(
-            Pos2::new(viewport.left(), band_rect.bottom()),
-            Pos2::new(viewport.right(), band_rect.bottom() + edge_h),
-        ),
-        CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(6, 5, 8, edge_alpha),
-    );
+    // Multi-step layered fading edges top and bottom (no hard rectangle edge).
+    let steps = 5_usize;
+    let step_h = 8.0;
+    for s in 0..steps {
+        let frac = 1.0 - (s as f32 + 0.5) / steps as f32;
+        let a_step = (145.0 * frac * frac * alpha) as u8;
+        let col = Color32::from_rgba_unmultiplied(6, 5, 8, a_step);
+        let y_top = band_rect.top() - (s as f32 + 1.0) * step_h;
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(viewport.left(), y_top),
+                Pos2::new(viewport.right(), y_top + step_h),
+            ),
+            CornerRadius::ZERO,
+            col,
+        );
+        let y_bot = band_rect.bottom() + s as f32 * step_h;
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(viewport.left(), y_bot),
+                Pos2::new(viewport.right(), y_bot + step_h),
+            ),
+            CornerRadius::ZERO,
+            col,
+        );
+    }
 
-    // Faint antique-gold horizontal rules
+    // Crisp antique-gold horizontal hairline rules
     let rule_margin = viewport.width() * 0.14;
-    let rule_color = Color32::from_rgba_unmultiplied(190, 154, 88, (150.0 * alpha) as u8);
-    painter.line_segment(
-        [
-            Pos2::new(viewport.left() + rule_margin, band_rect.top() + 8.0),
-            Pos2::new(viewport.right() - rule_margin, band_rect.top() + 8.0),
-        ],
-        Stroke::new(1.0, rule_color),
-    );
-    painter.line_segment(
-        [
-            Pos2::new(viewport.left() + rule_margin, band_rect.bottom() - 8.0),
-            Pos2::new(viewport.right() - rule_margin, band_rect.bottom() - 8.0),
-        ],
-        Stroke::new(1.0, rule_color),
-    );
+    let rule_color = Color32::from_rgba_unmultiplied(212, 174, 98, (195.0 * alpha) as u8);
+    let rule_soft = Color32::from_rgba_unmultiplied(150, 120, 62, (95.0 * alpha) as u8);
+    for (ry, col, w) in [
+        (band_rect.top() + 7.0, rule_color, 1.0),
+        (band_rect.top() + 10.0, rule_soft, 0.7),
+        (band_rect.bottom() - 7.0, rule_color, 1.0),
+        (band_rect.bottom() - 10.0, rule_soft, 0.7),
+    ] {
+        painter.line_segment(
+            [
+                Pos2::new(viewport.left() + rule_margin, ry),
+                Pos2::new(viewport.right() - rule_margin, ry),
+            ],
+            Stroke::new(w, col),
+        );
+    }
 
     let r = (hud.banner_color_rgba[0].clamp(0.0, 1.0) * 255.0) as u8;
     let g = (hud.banner_color_rgba[1].clamp(0.0, 1.0) * 255.0) as u8;
@@ -1158,12 +1193,12 @@ fn draw_controls_hint(painter: &Painter, viewport: Rect, hud: &GameHudFrame, stu
     painter.rect_filled(
         rect,
         CornerRadius::same(2),
-        Color32::from_rgba_unmultiplied(10, 9, 13, 176),
+        Color32::from_rgba_unmultiplied(8, 7, 11, 214),
     );
     painter.rect_stroke(
         rect,
         CornerRadius::same(2),
-        Stroke::new(0.8, GOLD_SUBTLE),
+        Stroke::new(0.9, GOLD_DIM),
         StrokeKind::Inside,
     );
 
@@ -1172,7 +1207,7 @@ fn draw_controls_hint(painter: &Painter, viewport: Rect, hud: &GameHudFrame, stu
             rect.left() + pad_x,
             rect.top() + pad_y + idx as f32 * line_h,
         );
-        painter.text(pos, Align2::LEFT_TOP, line, font.clone(), IVORY_MUTED);
+        painter.text(pos, Align2::LEFT_TOP, line, font.clone(), IVORY_SOFT);
     }
 }
 

@@ -48,12 +48,12 @@ pub const fn color_grading_params(preset: ColorGradingPreset) -> ColorGradingPar
         },
         ColorGradingPreset::ErdtreeGold => ColorGradingParams {
             contrast: 1.12,
-            saturation: 1.08,
-            exposure: 0.20,
-            vignette_strength: 0.22,
+            saturation: 1.02,
+            exposure: 0.12,
+            vignette_strength: 0.24,
             chromatic_aberration: 0.0012,
-            shadow_tint: Vec3::new(0.92, 0.90, 0.84),
-            highlight_tint: Vec3::new(1.12, 1.03, 0.82),
+            shadow_tint: Vec3::new(0.88, 0.90, 0.96),
+            highlight_tint: Vec3::new(1.07, 1.00, 0.85),
         },
         ColorGradingPreset::AshenBleak => ColorGradingParams {
             contrast: 1.18,
@@ -65,13 +65,13 @@ pub const fn color_grading_params(preset: ColorGradingPreset) -> ColorGradingPar
             highlight_tint: Vec3::new(0.96, 0.97, 1.0),
         },
         ColorGradingPreset::BloodEclipse => ColorGradingParams {
-            contrast: 1.28,
-            saturation: 1.15,
-            exposure: -0.25,
-            vignette_strength: 0.42,
-            chromatic_aberration: 0.0035,
-            shadow_tint: Vec3::new(1.06, 0.80, 0.82),
-            highlight_tint: Vec3::new(1.18, 0.86, 0.80),
+            contrast: 1.22,
+            saturation: 1.04,
+            exposure: -0.32,
+            vignette_strength: 0.40,
+            chromatic_aberration: 0.0030,
+            shadow_tint: Vec3::new(0.90, 0.82, 0.92),
+            highlight_tint: Vec3::new(1.10, 0.88, 0.80),
         },
     }
 }
