@@ -111,8 +111,10 @@ impl LuauRuntime {
         strip_unsafe_globals(&lua).map_err(|err| map_mlua_error(err, None))?;
         lua.sandbox(true).map_err(|err| map_mlua_error(err, None))?;
 
+        let globals = lua.globals();
+        globals.set_readonly(true);
         let safe_globals = lua
-            .create_registry_value(lua.globals())
+            .create_registry_value(globals)
             .map_err(|err| map_mlua_error(err, None))?;
 
         let exec_state = Arc::new(ExecutionState::new());
@@ -247,10 +249,18 @@ impl LuauRuntime {
             )));
         }
 
-        let Some(hook_fn) = self.resolve_hook(entry, hook_name)? else {
-            return Err(EngineError::NotFound(format!(
-                "hook '{hook_name}' not found in script '{id}'"
-            )));
+        let hook_fn = match self.resolve_hook(entry, hook_name) {
+            Ok(Some(func)) => func,
+            Ok(None) => {
+                return Err(EngineError::NotFound(format!(
+                    "hook '{hook_name}' not found in script '{id}'"
+                )));
+            }
+            Err(err) => {
+                let failure: EngineResult<ScriptValue> = Err(err);
+                self.record_outcome(id, &failure);
+                return failure;
+            }
         };
 
         let result = self.execute_function(id, hook_fn, args, budget_kind);
@@ -400,6 +410,8 @@ impl LuauRuntime {
         let env = self.lua.create_table()?;
         let meta = self.lua.create_table()?;
         meta.set("__index", safe_globals)?;
+        meta.set("__metatable", "sandboxed")?;
+        meta.set_readonly(true);
         let _ = env.set_metatable(Some(meta));
 
         // Isolate `_G` to the script's own environment so globals cannot leak across scripts.
@@ -598,7 +610,7 @@ impl LuauRuntime {
                 .registry_value(exports_key)
                 .map_err(|err| map_mlua_error(err, None))?;
             if let MluaValue::Function(func) = exports
-                .get::<MluaValue>(hook_name)
+                .raw_get::<MluaValue>(hook_name)
                 .map_err(|err| map_mlua_error(err, None))?
             {
                 return Ok(Some(func));

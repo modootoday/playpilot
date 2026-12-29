@@ -226,7 +226,13 @@ fn collect_files(
     entries.sort();
 
     for path in entries {
-        let meta = fs::metadata(&path)?;
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(EngineError::InvalidArgument(format!(
+                "symlinks are not allowed in cook input directory: {}",
+                path.display()
+            )));
+        }
         if meta.is_dir() {
             collect_files(root, &path, skip_canonical, out)?;
         } else if meta.is_file() {

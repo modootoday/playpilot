@@ -107,6 +107,93 @@ fn sandbox_denies_unsafe_globals_and_os_execute() {
 }
 
 #[test]
+fn sandbox_protects_global_metatable_and_isolates_siblings() {
+    let mut vm = LuauRuntime::with_default_budget().expect("runtime should initialize");
+    let attacker = ScriptId::new("attacker");
+    let sibling = ScriptId::new("sibling");
+
+    vm.load_script(
+        attacker.clone(),
+        r#"
+        function attack(): string
+            local mt = getmetatable(_G)
+            if type(mt) == "table" then
+                return "metatable-exposed"
+            end
+            local set_ok = pcall(function()
+                setmetatable(_G, {})
+            end)
+            if set_ok then
+                return "setmetatable-allowed"
+            end
+            local mutate_math_ok = pcall(function()
+                math.abs = function(_x) return 0 end
+            end)
+            if mutate_math_ok then
+                return "math-mutated"
+            end
+            _G.only_in_attacker = 999
+            return "blocked"
+        end
+        "#,
+    )
+    .expect("attacker should load");
+
+    vm.load_script(
+        sibling.clone(),
+        r#"
+        function verify_clean(): boolean
+            return _G.only_in_attacker == nil and math.abs(-7) == 7 and poison == nil
+        end
+        "#,
+    )
+    .expect("sibling should load");
+
+    let attack_res = vm
+        .call_hook(&attacker, "attack", &[], BudgetKind::Event)
+        .expect("attack probe should complete");
+    assert_eq!(attack_res.as_str(), Some("blocked"));
+
+    let sibling_clean = vm
+        .call_hook(&sibling, "verify_clean", &[], BudgetKind::Event)
+        .expect("sibling verify should complete");
+    assert_eq!(sibling_clean.as_bool(), Some(true));
+}
+
+#[test]
+fn module_exports_index_metamethod_cannot_bypass_budget_in_resolve_hook() {
+    let mut vm = LuauRuntime::with_default_budget().expect("runtime should initialize");
+    let id = ScriptId::new("evil_exports");
+
+    vm.load_script(
+        id.clone(),
+        r#"
+        return setmetatable({}, {
+            __index = function(_self, _key)
+                while true do
+                end
+            end
+        })
+        "#,
+    )
+    .expect("script with hostile __index should load");
+
+    let err = vm
+        .call_hook(
+            &id,
+            "on_tick",
+            &[ScriptValue::Float(0.016)],
+            BudgetKind::Tick,
+        )
+        .expect_err("raw_get must not trigger __index or hang");
+    assert!(
+        matches!(err, EngineError::NotFound(_)),
+        "expected NotFound, got {err:?}"
+    );
+    assert_eq!(vm.tick_all(0.016), 0);
+}
+
+#[test]
 fn infinite_loop_aborts_with_budget_exceeded() {
     let budget = ScriptBudget {
         tick_budget_ms: 5.0,

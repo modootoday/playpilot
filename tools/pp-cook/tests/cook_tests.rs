@@ -310,6 +310,47 @@ fn schema_validation_rejects_invalid_manifests_and_dimensions() {
 }
 
 #[test]
+fn cook_rejects_symlinks_and_junctions_in_input_directory() {
+    let dir = TempDir::new("symlink_reject");
+    let src = dir.path().join("src");
+    let outside = dir.path().join("outside");
+    write_file(&src, "ok.txt", b"safe");
+    write_file(&outside, "secret.txt", b"outside-root");
+
+    let link_path = src.join("escape_link");
+    #[cfg(windows)]
+    let created = {
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                link_path.to_str().expect("utf8"),
+                outside.to_str().expect("utf8"),
+            ])
+            .status()
+            .expect("invoke mklink /J");
+        status.success()
+    };
+    #[cfg(unix)]
+    let created = std::os::unix::fs::symlink(&outside, &link_path).is_ok();
+    #[cfg(not(any(windows, unix)))]
+    let created = false;
+
+    assert!(
+        created,
+        "expected test symlink/junction creation to succeed"
+    );
+
+    let err = cook_directory(&CookConfig::new(&src, dir.path().join("out.pppak")))
+        .expect_err("cook_directory must reject symlinks/junctions");
+    assert!(
+        matches!(err, EngineError::InvalidArgument(_)),
+        "expected InvalidArgument, got {err:?}"
+    );
+}
+
+#[test]
 fn cli_smoke_test_cook_verify_inspect() {
     let dir = TempDir::new("cli");
     let src = dir.path().join("src");
