@@ -5,11 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pp_assets::{AssetId, AssetKind, PakReader, PakWriter, decode_heightfield};
+use pp_assets::{
+    AssetId, AssetKind, PakReader, PakWriter, TexturePixelFormat, decode_heightfield, decode_mesh,
+    decode_texture,
+};
 use pp_base::EngineError;
 use pp_cook::{
-    CookConfig, CookManifest, cook_directory, inspect_pak_file, validate_logical_path,
-    verify_pak_file,
+    CookConfig, CookManifest, cook_directory, cook_gltf_bytes, cook_png_bytes, inspect_pak_file,
+    validate_logical_path, verify_pak_file,
 };
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -407,4 +410,359 @@ fn cli_smoke_test_cook_verify_inspect() {
         .expect("run pp-cook bogus");
     assert!(!bad_out.status.success());
     assert!(String::from_utf8_lossy(&bad_out.stderr).contains("pp-cook error:"));
+}
+
+fn push_f32s(buf: &mut Vec<u8>, vals: &[f32]) {
+    for &v in vals {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn build_test_skinned_glb_and_bin() -> (Vec<u8>, Vec<u8>) {
+    let mut bin = Vec::new();
+
+    // 0: POSITION (3 x vec3 f32 = 36 bytes)
+    let pos_off = bin.len();
+    push_f32s(&mut bin, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    let pos_len = bin.len() - pos_off;
+
+    // 1: NORMAL (3 x vec3 f32 = 36 bytes)
+    let norm_off = bin.len();
+    push_f32s(&mut bin, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+    let norm_len = bin.len() - norm_off;
+
+    // 2: TEXCOORD_0 (3 x vec2 f32 = 24 bytes)
+    let uv_off = bin.len();
+    push_f32s(&mut bin, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+    let uv_len = bin.len() - uv_off;
+
+    // 3: JOINTS_0 (3 x u16x4 = 24 bytes)
+    let joints_off = bin.len();
+    for j in [[0u16, 1, 0, 0], [1, 2, 0, 0], [2, 3, 0, 0]] {
+        for val in j {
+            bin.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+    let joints_len = bin.len() - joints_off;
+
+    // 4: WEIGHTS_0 (3 x vec4 f32 = 48 bytes, intentionally unnormalized)
+    let weights_off = bin.len();
+    push_f32s(
+        &mut bin,
+        &[
+            3.0, 1.0, 0.0, 0.0, // sums to 4.0 -> 0.75, 0.25
+            1.0, 1.0, 0.0, 0.0, // sums to 2.0 -> 0.50, 0.50
+            2.0, 6.0, 0.0, 0.0, // sums to 8.0 -> 0.25, 0.75
+        ],
+    );
+    let weights_len = bin.len() - weights_off;
+
+    // 5: indices (3 x u16 = 6 bytes, padded to 4-byte boundary)
+    let idx_off = bin.len();
+    for idx in [0u16, 1, 2] {
+        bin.extend_from_slice(&idx.to_le_bytes());
+    }
+    let idx_len = bin.len() - idx_off;
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+
+    let json = serde_json::json!({
+        "asset": { "version": "2.0" },
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_len, "target": 34962 },
+            { "buffer": 0, "byteOffset": norm_off, "byteLength": norm_len, "target": 34962 },
+            { "buffer": 0, "byteOffset": uv_off, "byteLength": uv_len, "target": 34962 },
+            { "buffer": 0, "byteOffset": joints_off, "byteLength": joints_len, "target": 34962 },
+            { "buffer": 0, "byteOffset": weights_off, "byteLength": weights_len, "target": 34962 },
+            { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_len, "target": 34963 }
+        ],
+        "accessors": [
+            {
+                "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]
+            },
+            { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3" },
+            { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2" },
+            { "bufferView": 3, "componentType": 5123, "count": 3, "type": "VEC4" },
+            { "bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC4" },
+            { "bufferView": 5, "componentType": 5123, "count": 3, "type": "SCALAR" }
+        ],
+        "meshes": [{
+            "name": "armored_tri",
+            "primitives": [{
+                "attributes": {
+                    "POSITION": 0,
+                    "NORMAL": 1,
+                    "TEXCOORD_0": 2,
+                    "JOINTS_0": 3,
+                    "WEIGHTS_0": 4
+                },
+                "indices": 5,
+                "material": 0
+            }]
+        }],
+        "materials": [{ "name": "steel" }]
+    });
+
+    let mut json_bytes = serde_json::to_vec(&json).expect("serialize gltf json");
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut glb = Vec::with_capacity(total_len);
+    glb.extend_from_slice(b"glTF");
+    glb.extend_from_slice(&2u32.to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes()); // "JSON"
+    glb.extend_from_slice(&json_bytes);
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&0x004E4942u32.to_le_bytes()); // "BIN\0"
+    glb.extend_from_slice(&bin);
+    (glb, bin)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn encode_test_png(width: u32, height: u32, color_type: png::ColorType, data: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut buf, width, height);
+        encoder.set_color(color_type);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        writer.write_image_data(data).expect("png data");
+    }
+    buf
+}
+
+#[test]
+fn cook_glb_and_png_into_pppak_is_deterministic_and_round_trips() {
+    let dir = TempDir::new("gltf_png_cook");
+    let src = dir.path().join("src");
+
+    let (glb_bytes, raw_bin) = build_test_skinned_glb_and_bin();
+    write_file(&src, "models/knight.glb", &glb_bytes);
+
+    // Embedded base64 glTF without explicit normals (exercises auto-normals + tangents).
+    let pos_only_len = 36usize;
+    let b64_uri = format!(
+        "data:application/octet-stream;base64,{}",
+        encode_base64(&raw_bin[..pos_only_len])
+    );
+    let embedded_gltf = serde_json::json!({
+        "asset": { "version": "2.0" },
+        "buffers": [{ "uri": b64_uri, "byteLength": pos_only_len }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": 0, "byteLength": pos_only_len, "target": 34962 }
+        ],
+        "accessors": [
+            {
+                "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]
+            }
+        ],
+        "meshes": [{
+            "name": "embedded_tri",
+            "primitives": [{ "attributes": { "POSITION": 0 } }]
+        }]
+    });
+    write_file(
+        &src,
+        "models/embedded.gltf",
+        &serde_json::to_vec(&embedded_gltf).expect("serialize embedded gltf"),
+    );
+
+    // 4x4 RGBA albedo PNG (sRGB) and 2x2 RGB normal PNG (linear).
+    let mut albedo_px = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4u8 {
+        for x in 0..4u8 {
+            albedo_px.extend_from_slice(&[x * 60, y * 60, 180, 255]);
+        }
+    }
+    let albedo_png = encode_test_png(4, 4, png::ColorType::Rgba, &albedo_px);
+    write_file(&src, "textures/stone_albedo.png", &albedo_png);
+
+    let normal_px = [128u8, 128, 255].repeat(4);
+    let normal_png = encode_test_png(2, 2, png::ColorType::Rgb, &normal_px);
+    write_file(&src, "textures/stone_normal.png", &normal_png);
+
+    // Cook twice and assert exact byte-identical determinism.
+    let out_a = dir.path().join("a.pppak");
+    let out_b = dir.path().join("b.pppak");
+    let report_a = cook_directory(&CookConfig::new(&src, &out_a)).expect("cook a");
+    let report_b = cook_directory(&CookConfig::new(&src, &out_b)).expect("cook b");
+    assert_eq!(report_a, report_b);
+    assert_eq!(report_a.entry_count, 4);
+    assert_eq!(
+        fs::read(&out_a).expect("read a"),
+        fs::read(&out_b).expect("read b")
+    );
+
+    verify_pak_file(&out_a).expect("verify pak");
+
+    let reader = PakReader::open_file(&out_a).expect("open pak");
+
+    // Verify skinned .glb -> .ppmesh.
+    let knight_id = AssetId::from_path("models/knight.ppmesh");
+    assert_eq!(
+        reader.entry(knight_id).expect("knight entry").kind,
+        AssetKind::Mesh
+    );
+    let knight =
+        decode_mesh(reader.read_bytes(knight_id).expect("read knight")).expect("decode knight");
+    assert_eq!(knight.name, "armored_tri");
+    assert!(knight.skinned);
+    assert_eq!(knight.vertices.len(), 3);
+    assert_eq!(knight.indices, vec![0, 1, 2]);
+    assert_eq!(knight.vertices[0].joints, [0, 1, 0, 0]);
+    assert!((knight.vertices[0].weights[0] - 0.75).abs() < 1e-6);
+    assert!((knight.vertices[0].weights[1] - 0.25).abs() < 1e-6);
+    for v in &knight.vertices {
+        let wsum: f32 = v.weights.iter().sum();
+        assert!((wsum - 1.0).abs() < 1e-5, "weights not normalized: {wsum}");
+        let t_len = (v.tangent[0] * v.tangent[0]
+            + v.tangent[1] * v.tangent[1]
+            + v.tangent[2] * v.tangent[2])
+            .sqrt();
+        assert!(
+            (t_len - 1.0).abs() < 1e-5,
+            "tangent not unit length: {t_len}"
+        );
+        let ndt =
+            v.normal[0] * v.tangent[0] + v.normal[1] * v.tangent[1] + v.normal[2] * v.tangent[2];
+        assert!(ndt.abs() < 1e-5, "tangent not orthogonal to normal: {ndt}");
+        assert!(v.tangent[3] == 1.0 || v.tangent[3] == -1.0);
+    }
+    assert!((knight.bounds_center[0] - 0.5).abs() < 1e-5);
+    assert!((knight.bounds_center[1] - 0.5).abs() < 1e-5);
+    assert!((knight.bounds_radius - (0.5f32 * 0.5 + 0.5 * 0.5).sqrt()).abs() < 1e-5);
+
+    // Verify embedded base64 .gltf -> .ppmesh (unskinned, auto-computed normals).
+    let emb_id = AssetId::from_path("models/embedded.ppmesh");
+    let emb = decode_mesh(reader.read_bytes(emb_id).expect("read emb")).expect("decode emb");
+    assert_eq!(emb.name, "embedded_tri");
+    assert!(!emb.skinned);
+    assert!((emb.vertices[0].normal[2] - 1.0).abs() < 1e-5);
+    assert_eq!(emb.vertices[0].color, [1.0, 1.0, 1.0, 1.0]);
+
+    // Verify PNG -> .pptex (sRGB albedo + linear normal).
+    let albedo_id = AssetId::from_path("textures/stone_albedo.pptex");
+    assert_eq!(
+        reader.entry(albedo_id).expect("albedo entry").kind,
+        AssetKind::Texture
+    );
+    let albedo =
+        decode_texture(reader.read_bytes(albedo_id).expect("read albedo")).expect("decode albedo");
+    assert_eq!(albedo.width, 4);
+    assert_eq!(albedo.height, 4);
+    assert_eq!(albedo.format, TexturePixelFormat::Rgba8UnormSrgb);
+    assert_eq!(albedo.mips.len(), 3); // 4x4, 2x2, 1x1
+    assert_eq!(albedo.mips[0], albedo_px);
+    assert_eq!(albedo.mips[2].len(), 4);
+
+    let normal_id = AssetId::from_path("textures/stone_normal.pptex");
+    let normal =
+        decode_texture(reader.read_bytes(normal_id).expect("read normal")).expect("decode normal");
+    assert_eq!(normal.format, TexturePixelFormat::Rgba8Unorm);
+    assert_eq!(normal.mips.len(), 2); // 2x2, 1x1
+    assert_eq!(normal.mips[1], vec![128, 128, 255, 255]);
+}
+
+#[test]
+fn cook_png_expands_grayscale_and_grayscale_alpha_and_rejects_external_gltf_uri() {
+    let gray = encode_test_png(2, 1, png::ColorType::Grayscale, &[50, 150]);
+    let tex_gray = cook_png_bytes(&gray, false).expect("cook gray png");
+    assert_eq!(tex_gray.mips[0], vec![50, 50, 50, 255, 150, 150, 150, 255]);
+    assert_eq!(tex_gray.mips[1], vec![100, 100, 100, 255]);
+
+    let gray_a = encode_test_png(1, 2, png::ColorType::GrayscaleAlpha, &[80, 120, 160, 240]);
+    let tex_ga = cook_png_bytes(&gray_a, true).expect("cook gray+alpha png");
+    assert_eq!(tex_ga.format, TexturePixelFormat::Rgba8UnormSrgb);
+    assert_eq!(tex_ga.mips[0], vec![80, 80, 80, 120, 160, 160, 160, 240]);
+    assert_eq!(tex_ga.mips[1], vec![120, 120, 120, 180]);
+
+    let external_gltf = serde_json::json!({
+        "asset": { "version": "2.0" },
+        "buffers": [{ "uri": "../secret.bin", "byteLength": 12 }],
+        "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 12 }],
+        "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 1, "type": "VEC3" }],
+        "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+    });
+    let err = cook_gltf_bytes(
+        &serde_json::to_vec(&external_gltf).expect("json"),
+        "evil.gltf",
+    )
+    .expect_err("must reject external URI");
+    assert!(matches!(err, EngineError::InvalidArgument(_)));
+}
+
+#[test]
+fn verify_rejects_corrupt_ppmesh_and_pptex_inside_valid_pak() {
+    let dir = TempDir::new("corrupt_media");
+
+    let mut mesh_pak = PakWriter::new();
+    mesh_pak
+        .add_entry(
+            AssetId::from_path("models/bad.ppmesh"),
+            AssetKind::Mesh,
+            "models/bad.ppmesh",
+            b"NOT-A-VALID-PPMH".to_vec(),
+        )
+        .expect("add bad ppmesh");
+    let mesh_pak_path = dir.path().join("bad_mesh.pppak");
+    mesh_pak.write_to_file(&mesh_pak_path).expect("write");
+    assert!(matches!(
+        verify_pak_file(&mesh_pak_path),
+        Err(EngineError::CorruptData(_))
+    ));
+
+    let mut tex_pak = PakWriter::new();
+    tex_pak
+        .add_entry(
+            AssetId::from_path("textures/bad.pptex"),
+            AssetKind::Texture,
+            "textures/bad.pptex",
+            b"NOT-A-VALID-PPTX".to_vec(),
+        )
+        .expect("add bad pptex");
+    let tex_pak_path = dir.path().join("bad_tex.pppak");
+    tex_pak.write_to_file(&tex_pak_path).expect("write");
+    assert!(matches!(
+        verify_pak_file(&tex_pak_path),
+        Err(EngineError::CorruptData(_))
+    ));
 }

@@ -57,6 +57,7 @@ wasm-bindgen-futures = "=0.4.80"
 js-sys = "=0.3.107"
 web-sys = "=0.3.107"
 console_error_panic_hook = "=0.1.7"
+gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names", "base64"] }
 
 [profile.wasm-release]
 inherits = "release"

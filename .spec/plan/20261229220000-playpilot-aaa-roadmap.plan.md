@@ -200,9 +200,9 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
   - Recursive SPDX license audit (`cargo metadata --format-version 1 --locked --all-features` vs `deny.toml`): `391` packages (`17` ws + `374` ext), `0` disallowed, `0` missing, `0` non-`crates.io`, `0` external wildcards (`cargo-deny` advisory DB check pending local install/CI).
 - **Pending items:** Human owner interactive live-window playtest confirmation, Linux/macOS CI matrix, native C/C++ plug-in DLL swap proof, and Level A2 release actions (`v0.1.0` tag, `crates.io` publish, `Public` visibility flip).
 
-### M10 — Optimized WebGPU + WASM Target (`wasm32-unknown-unknown`) & Browser Demo [DONE — pending final PR #12 merge]
+### M10 — Optimized WebGPU + WASM Target (`wasm32-unknown-unknown`) & Browser Demo [DONE]
 
-- **Evidence:** Full receipt recorded in [`.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md`](../evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md) (branch `agy/feat/m10-webgpu-wasm-target`, pending PR #12 merge).
+- **Evidence:** PR #12 (`32a7d72`); full receipt recorded in [`.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md`](../evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md).
 - **Scope:** `[profile.wasm-release]` + SIMD128, `pp-jobs` inline WASM fallback, `pp-assets` in-memory WASM guard, `pp-script` pure-Rust `wasm_vm` fallback (`--no-default-features`), `pp-audio` `web-audio` Web Audio API scheduler, `pp-rhi`/`pp-render` `webgpu` + async `<canvas>` startup, `pp-editor` `egui-overlay-web` (`web-time`), `samples/souls-sandbox` `web-demo` (`cdylib`, `localStorage` saves, 6,500-blade web preset, `web/index.html`, `web/build-wasm.ps1`).
 - **Verified metrics (Windows MSVC `rustc 1.99.0`, `wasm32-unknown-unknown` SIMD128, `wasm-bindgen 0.2.130`, Chromium WebView WebGPU):**
   - Bundle sizes (zero `.wasm` committed to git): `souls_sandbox_bg.wasm` `6,041,384 bytes` (`5.76 MiB`) raw / `1,847,910 bytes` (`1.76 MiB`) gzip-9; `souls_sandbox.js` `103,799 bytes`. Binaryen `wasm-opt 117` crashed on Rust 1.99 SIMD128 (`Precompute.cpp:838`), so `build-wasm.ps1` gracefully retains fat-LTO LLVM `wasm-release` output and suggests Binaryen `>= 119`.
@@ -213,9 +213,31 @@ Every milestone (M0-M6) enforces these non-negotiable gates before closing:
   - Recursive SPDX license audit (`--all-features` vs `deny.toml`): `392` packages (`17` ws + `375` ext), `0` disallowed, `0` missing, `0` non-`crates.io`, `0` external wildcards (only new dep: `console_error_panic_hook 0.1.7`).
 - **Pending items:** Cross-browser Safari/Firefox WebGPU QA, human interactive audio/pointer-lock playtest, Binaryen `>= 119` `wasm-opt` pass, Linux/macOS CI matrix, `cargo-deny` advisory DB check, native C/C++ plug-in DLL swap proof, and Level A2 actions (`v0.1.0` tag, `crates.io` publish, `Public` flip).
 
+## Phase 3 Milestones (M11-M14: AAA Pipeline, Fidelity, Deep Gameplay, 3D Editor & WASM Sync)
+
+### M11 — Real Asset Pipeline (`PPMH`/`PPTX`, glTF 2.0 Cooker, 512x512 PBR Atlas & GPU Skinning) [IN PROGRESS]
+
+- **Scope:** `pp-assets` (`mesh_codec`, `tex_codec`, `generate_rgba8_mipmaps`), `tools/pp-cook` (`gltf 1.4.1` `.glb`/`.gltf` & `.png` cooking), `pp-render` (6-layer `512x512` tileable PBR texture arrays, `SkinnedMeshData`, `build_skinned_humanoid_mesh`, `vs_skinned` + bone storage buffer).
+- **Exit Gates:** Round-trip & corruption tests (`proptest`) on `PPMH`/`PPTX`; deterministic `.glb` + `.png` -> `.pppak` cook test; GPU-skinned + textured render test & `pbr-showcase` screenshot; zero SPDX violations.
+
+### M12 — Next-Gen Rendering Fidelity (Triplanar Normal Maps, SSAO, Volumetric God-Rays & Slash Ribbons) [PLANNED]
+
+- **Scope:** `pp-render` (world-space triplanar rock strata, depth prepass -> half-res SSAO + bilateral blur, animated twilight clouds + crepuscular god-rays, curved HDR weapon slash ribbons), `pp-editor` (generic toggle/sliders), `samples/souls-sandbox` (GPU-skinned knights/boss, textured world, live slash ribbons).
+- **Exit Gates:** Visual inspection of `m12_{overview,boss,phase2}.png`; RTX 2070 SUPER `1280x720` `--release` 60-frame avg `< 16.6 ms/frame` (`60+ FPS`).
+
+### M13 — Deep Gameplay, Real `Rapier3D` + `NavMesh3D`, 3-Zone Open World & `F1` 3D Scene Editor [PLANNED]
+
+- **Scope:** `pp-editor` (`screen_to_world_ray`, `ray_aabb_intersect`, inspector transform/undo/redo/blueprint UI), `samples/souls-sandbox` (`RapierPhysicsBackend`, `NavMesh3D`/`NavCrowd` routing, 3-zone world w/ *Pale Bridge Captain* & Golden Seed chest, 3 swappable weapons `[1]/[2]/[3]`, FP skills `[F]`, critical riposte, live `F1` 3D picking & `Ctrl+Z`/`Y` undo/redo, `--shot editor`).
+- **Exit Gates:** Visual inspection of `m13_{overview,boss,phase2,editor}.png`; bit-identical `--headless-sim-smoke`; `60+ FPS` target on RTX 2070 SUPER.
+
+### M14 — C-ABI Plug-In Proof, Zero-Warning MSVC, Full WebGPU/WASM Sync & Evidence Closeout [PLANNED]
+
+- **Scope:** Rename lib `souls_sandbox_core` (zero MSVC PDB collision warnings), end-to-end `extern "C"` vtable plug-in tests (`pp-physics`, `pp-nav`), full M11-M13 sync to `wasm32-unknown-unknown` WebGPU + Chromium smoke, final evidence bundle & docs update.
+- **Exit Gates:** 0 Cargo/compiler warnings on Windows MSVC; green native + `wasm32` + SPDX + Specfold gates; live Chromium WebGPU render verified.
+
 ## Milestone Dependency Flow
 
-- `M0` (Governance Lock) -> `M1` (Rings 0-1 Spine) -> `M2` (Ring 2 Seams) -> `M3` (Ring 3 Render & World) -> `M4` (Cooker & Editor) -> `M5` (Validation Sandboxes) -> `M6` (Hardening & A2 Release Gate) -> `M7` (Live GPU/Audio/Pose) -> `M8` (Playable Ashen Gate Demo) -> `M9` (Polish, Bench & Closeout) -> `M10` (WebGPU + WASM Target).
+- `M0` -> `M1` -> `M2` -> `M3` -> `M4` -> `M5` -> `M6` -> `M7` -> `M8` -> `M9` -> `M10` -> `M11` -> `M12` -> `M13` -> `M14`.
 - Tier B parallel lanes may overlap strictly across disjoint Ownership Lanes inside a milestone (for example `L-render`, `L-sim`, and `L-script` during `M2`) while keeping open PRs <= 3 and serializing Hot Files through the Integrator.
 
 ## Verification

@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pp_assets::{
-    AssetId, AssetKind, PakReader, PakWriter, decode_heightfield, normalize_logical_path,
+    AssetId, AssetKind, PakReader, PakWriter, decode_heightfield, decode_mesh, decode_texture,
+    encode_mesh, encode_texture, normalize_logical_path,
 };
 use pp_base::{EngineError, EngineResult, fnv1a_32};
 
+use crate::gltf_cook::{cook_gltf_bytes, cook_png_bytes};
 use crate::manifest::{CookManifest, validate_logical_path};
 
 /// Configuration for [`cook_directory`].
@@ -96,7 +98,8 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
 
     for (logical_path, fs_path) in source_files {
         let raw_bytes = fs::read(&fs_path)?;
-        let (cooked_path, kind, cooked_bytes) = if has_extension_ci(&logical_path, "json") {
+        let produced: Vec<(String, AssetKind, Vec<u8>)> = if has_extension_ci(&logical_path, "json")
+        {
             let manifest = CookManifest::parse_json(&raw_bytes)
                 .map_err(|err| EngineError::InvalidArgument(format!("{logical_path}: {err}")))?;
             manifests_validated += 1;
@@ -108,45 +111,91 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
                 CookManifest::Heightfield(hf) => {
                     let encoded = hf.cook_ppfh()?;
                     heightfields_cooked += 1;
-                    (
+                    vec![(
                         heightfield_output_path(&logical_path),
                         AssetKind::Heightfield,
                         encoded,
-                    )
+                    )]
                 }
                 CookManifest::World(_) | CookManifest::Combat(_) | CookManifest::Boss(_) => {
-                    (logical_path, AssetKind::Manifest, raw_bytes)
+                    vec![(logical_path, AssetKind::Manifest, raw_bytes)]
                 }
             }
         } else if has_extension_ci(&logical_path, "ppfh") {
             decode_heightfield(&raw_bytes)
                 .map_err(|err| EngineError::CorruptData(format!("{logical_path}: {err}")))?;
             heightfields_cooked += 1;
-            (logical_path, AssetKind::Heightfield, raw_bytes)
+            vec![(logical_path, AssetKind::Heightfield, raw_bytes)]
+        } else if has_extension_ci(&logical_path, "glb") || has_extension_ci(&logical_path, "gltf")
+        {
+            let chunks = cook_gltf_bytes(&raw_bytes, &logical_path)?;
+            let stem = strip_extension(&logical_path);
+            let single = chunks.len() == 1;
+            let mut out = Vec::with_capacity(chunks.len());
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                let encoded = encode_mesh(&chunk)?;
+                let out_path = if single {
+                    format!("{stem}.ppmesh")
+                } else {
+                    format!("{stem}_{idx}.ppmesh")
+                };
+                out.push((out_path, AssetKind::Mesh, encoded));
+            }
+            out
+        } else if has_extension_ci(&logical_path, "ppmesh") {
+            decode_mesh(&raw_bytes)
+                .map_err(|err| EngineError::CorruptData(format!("{logical_path}: {err}")))?;
+            vec![(logical_path, AssetKind::Mesh, raw_bytes)]
+        } else if has_extension_ci(&logical_path, "png") {
+            let srgb = infer_png_srgb(&logical_path);
+            let tex = cook_png_bytes(&raw_bytes, srgb)?;
+            let encoded = encode_texture(&tex)?;
+            let stem = strip_extension(&logical_path);
+            vec![(format!("{stem}.pptex"), AssetKind::Texture, encoded)]
+        } else if has_extension_ci(&logical_path, "pptex") {
+            decode_texture(&raw_bytes)
+                .map_err(|err| EngineError::CorruptData(format!("{logical_path}: {err}")))?;
+            vec![(logical_path, AssetKind::Texture, raw_bytes)]
         } else {
             let kind = infer_asset_kind(&logical_path);
-            (logical_path, kind, raw_bytes)
+            vec![(logical_path, kind, raw_bytes)]
         };
 
-        if !cooked_paths.insert(cooked_path.clone()) {
-            return Err(EngineError::InvalidArgument(format!(
-                "duplicate cooked logical path: '{cooked_path}'"
-            )));
-        }
+        for (cooked_path, kind, cooked_bytes) in produced {
+            if !cooked_paths.insert(cooked_path.clone()) {
+                return Err(EngineError::InvalidArgument(format!(
+                    "duplicate cooked logical path: '{cooked_path}'"
+                )));
+            }
 
-        let id = AssetId::from_path(&cooked_path);
-        writer.add_entry(id, kind, cooked_path, cooked_bytes)?;
+            let id = AssetId::from_path(&cooked_path);
+            writer.add_entry(id, kind, cooked_path, cooked_bytes)?;
+        }
     }
 
     if config.validate_references {
         for (source_manifest, target_path) in referenced_paths {
-            let alt_ppfh = if has_extension_ci(&target_path, "json") {
+            let alt_cooked = if has_extension_ci(&target_path, "json") {
                 Some(heightfield_output_path(&target_path))
+            } else if has_extension_ci(&target_path, "glb")
+                || has_extension_ci(&target_path, "gltf")
+            {
+                Some(format!("{}.ppmesh", strip_extension(&target_path)))
+            } else if has_extension_ci(&target_path, "png") {
+                Some(format!("{}.pptex", strip_extension(&target_path)))
+            } else {
+                None
+            };
+            let alt_indexed_mesh = if has_extension_ci(&target_path, "glb")
+                || has_extension_ci(&target_path, "gltf")
+            {
+                Some(format!("{}_0.ppmesh", strip_extension(&target_path)))
             } else {
                 None
             };
             let found = cooked_paths.contains(&target_path)
-                || alt_ppfh.is_some_and(|p| cooked_paths.contains(&p));
+                || alt_cooked.is_some_and(|p| cooked_paths.contains(&p))
+                || alt_indexed_mesh.is_some_and(|p| cooked_paths.contains(&p));
             if !found {
                 return Err(EngineError::NotFound(format!(
                     "manifest '{source_manifest}' references missing asset '{target_path}'"
@@ -187,6 +236,13 @@ pub fn verify_pak_file(path: &Path) -> EngineResult<VerifyReport> {
                 EngineError::CorruptData(format!("heightfield '{}': {err}", entry.name))
             })?;
             heightfields_verified += 1;
+        } else if has_extension_ci(&entry.name, "ppmesh") {
+            decode_mesh(payload)
+                .map_err(|err| EngineError::CorruptData(format!("mesh '{}': {err}", entry.name)))?;
+        } else if has_extension_ci(&entry.name, "pptex") {
+            decode_texture(payload).map_err(|err| {
+                EngineError::CorruptData(format!("texture '{}': {err}", entry.name))
+            })?;
         }
     }
 
@@ -320,13 +376,43 @@ fn heightfield_output_path(logical_path: &str) -> String {
     }
 }
 
+fn strip_extension(logical_path: &str) -> &str {
+    match logical_path.rfind('.') {
+        Some(dot) => {
+            let last_slash = logical_path.rfind('/').unwrap_or(0);
+            if dot > last_slash {
+                &logical_path[..dot]
+            } else {
+                logical_path
+            }
+        }
+        None => logical_path,
+    }
+}
+
+fn infer_png_srgb(logical_path: &str) -> bool {
+    let file_name = logical_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(logical_path)
+        .to_ascii_lowercase();
+    for linear_token in [
+        "normal", "nrm", "rough", "metal", "orm", "ao", "height", "disp", "mask",
+    ] {
+        if file_name.contains(linear_token) {
+            return false;
+        }
+    }
+    true
+}
+
 fn infer_asset_kind(logical_path: &str) -> AssetKind {
     let ext = Path::new(logical_path)
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase());
     match ext.as_deref() {
-        Some("gltf" | "glb" | "obj" | "ppms") => AssetKind::Mesh,
+        Some("gltf" | "glb" | "obj" | "ppms" | "ppmesh") => AssetKind::Mesh,
         Some("png" | "jpg" | "jpeg" | "ktx2" | "dds" | "pptex") => AssetKind::Texture,
         Some("wgsl" | "hlsl" | "glsl" | "spv") => AssetKind::Shader,
         Some("ppfh") => AssetKind::Heightfield,

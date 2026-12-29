@@ -85,7 +85,13 @@ The workspace supports compiling PlayPilot to pure `wasm32-unknown-unknown` with
 | `pp-editor` | `egui-overlay-web` | Browser-safe `egui-wgpu` overlay (`web-time::Instant`, `fragile-send-sync-non-atomic-wasm`) |
 | `samples/souls-sandbox` | `headless-cook` (default) / `web-demo` | Default enables `pp-cook` + `pp-script/luau`; `web-demo` builds browser *Ashen Gate* (`cdylib`) |
 
-### 5. Membership changes
+### 5. Phase 3 binary asset codecs & rendering extensions
+
+- **`pp-assets` (`PPMH` v1 `.ppmesh` & `PPTX` v1 `.pptex`):** Versioned, FNV-1a checksum-verified binary codecs for static/skinned meshes (positions, normals, tangents, UVs, colors, `joints[4]`, `weights[4]`) and mipmapped RGBA8 textures (`Rgba8Unorm`/`Rgba8UnormSrgb`), enforcing strict dimension/element caps against OOM panics. Shared `generate_rgba8_mipmaps` is the Single Owner for CPU box-filter mipmap chains.
+- **`tools/pp-cook` (glTF 2.0 & PNG ingestion):** Cooks `.glb`/`.gltf` into `.ppmesh` and `.png` into `.pptex` deterministically inside `.pppak` containers.
+- **`pp-render` (PBR atlas, GPU skinning & next-gen passes):** Seamless 6-layer `512x512` mipmapped procedural PBR texture arrays (Albedo, Tangent Normal, ORM), GPU skeletal skinning (`vs_skinned` + bone storage buffer), world-space triplanar rock blending, half-res Depth-buffer SSAO + bilateral blur, volumetric twilight clouds & crepuscular god-rays, and curved HDR weapon slash ribbons.
+
+### 6. Membership changes
 
 Adding, removing, or renaming a workspace crate MUST update this SoT first (Spec-first commit order) before editing root `Cargo.toml`.
 

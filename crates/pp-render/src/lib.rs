@@ -18,6 +18,8 @@ pub mod particles;
 pub mod pipeline;
 pub mod post;
 pub mod shader_registry;
+pub mod skinning;
+pub mod textures;
 
 pub use atmosphere::{
     AtmosphereParams, EnvironmentMood, VolumetricFogParams, henyey_greenstein, interpolate_mood,
@@ -25,8 +27,8 @@ pub use atmosphere::{
 pub use csm::{CsmConfig, CsmSplit, OrthoExtents, compute_csm_splits};
 #[cfg(any(feature = "gpu-renderer", feature = "webgpu"))]
 pub use gpu_renderer::{
-    FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, ParticleGpu, PointLightGpu, RenderCamera,
-    SceneDrawItem, SceneFrameInput, SceneLightingParams,
+    FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, ParticleGpu, PointLightGpu,
+    RenderCamera, SceneDrawItem, SceneFrameInput, SceneLightingParams, SkinnedDrawItem,
 };
 pub use graph::{
     AliasingAssignment, AliasingStats, CompiledBarrier, CompiledGraph, CompiledPass,
@@ -48,3 +50,10 @@ pub use post::{
     color_grading_params,
 };
 pub use shader_registry::{ShaderEntryInfo, ShaderRegistry};
+pub use skinning::{
+    HUMANOID_BONE_COUNT, HumanoidMeshConfig, SKINNED_VERTEX_BYTES, SKINNED_VERTEX_WORDS,
+    SkinnedMeshData, SkinnedVertex, build_skinned_humanoid_mesh, canonical_bind_positions,
+};
+pub use textures::{
+    MATERIAL_ATLAS_LAYERS, MaterialAtlasId, PbrTextureAtlasData, generate_pbr_texture_atlas,
+};
