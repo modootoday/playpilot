@@ -151,13 +151,18 @@ const fn flag(enabled: bool) -> f32 {
     if enabled { 1.0 } else { 0.0 }
 }
 
-fn color_attachment(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+const CLEAR: wgpu::LoadOp<wgpu::Color> = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+
+fn color_attachment(
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> Option<wgpu::RenderPassColorAttachment<'_>> {
     Some(wgpu::RenderPassColorAttachment {
         view,
         depth_slice: None,
         resolve_target: None,
         ops: wgpu::Operations {
-            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            load,
             store: wgpu::StoreOp::Store,
         },
     })
@@ -177,22 +182,32 @@ fn depth_attachment(
     })
 }
 
-/// Encodes one fullscreen triangle pass writing `target`.
+fn draw_fullscreen(
+    pass: &mut wgpu::RenderPass<'_>,
+    pipeline: &wgpu::RenderPipeline,
+    bindings: &[&wgpu::BindGroup],
+) {
+    pass.set_pipeline(pipeline);
+    for (index, group) in (0_u32..).zip(bindings) {
+        pass.set_bind_group(index, *group, &[]);
+    }
+    pass.draw(0..3, 0..1);
+}
+
+/// Encodes one fullscreen triangle pass overwriting `target`.
 fn fullscreen_pass(
     encoder: &mut wgpu::CommandEncoder,
     label: &str,
     target: &wgpu::TextureView,
     pipeline: &wgpu::RenderPipeline,
-    bindings: &wgpu::BindGroup,
+    bindings: &[&wgpu::BindGroup],
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
-        color_attachments: &[color_attachment(target)],
+        color_attachments: &[color_attachment(target, CLEAR)],
         ..Default::default()
     });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bindings, &[]);
-    pass.draw(0..3, 0..1);
+    draw_fullscreen(&mut pass, pipeline, bindings);
 }
 
 /// Instance ranges and vertex counts of this frame's transient geometry.
@@ -212,6 +227,7 @@ impl GpuSceneRenderer {
         output: &wgpu::TextureView,
     ) -> EngineResult<()> {
         let frame = FrameView::new(input, self.width as f32 / self.height as f32)?;
+        self.update_color_lut(input.lighting.color_grading);
         self.upload_uniforms(input, &frame);
         self.upload_bone_matrices(input.bone_matrices);
         self.upload_draw_instances(input.draw_items);
@@ -226,9 +242,7 @@ impl GpuSceneRenderer {
 
         let lighting = &input.lighting;
         let ssao_active = lighting.enable_ssao && lighting.ssao_strength > 0.001;
-        let godrays_active = lighting.enable_god_rays
-            && lighting.god_ray_intensity > 0.001
-            && frame.sun_screen[2] > 0.001;
+        let godrays_active = lighting.enable_god_rays && lighting.god_ray_intensity > 0.001;
 
         self.encode_shadows(encoder, input, &frame);
         self.encode_depth_prepass(encoder, input, &frame);
@@ -238,34 +252,106 @@ impl GpuSceneRenderer {
                 "pp-ssao-pass",
                 &self.targets.ssao_raw_view,
                 &self.pipelines.ssao,
-                &self.targets.depth_effect_bind_group,
+                &[&self.targets.depth_effect_bind_group],
             );
             fullscreen_pass(
                 encoder,
                 "pp-ssao-blur-pass",
                 &self.targets.ssao_view,
                 &self.pipelines.ssao_blur,
-                &self.targets.ssao_blur_bind_group,
+                &[&self.targets.ssao_blur_bind_group],
             );
         }
         if godrays_active {
-            fullscreen_pass(
+            self.encode_frame_effect(
                 encoder,
                 "pp-godrays-pass",
                 &self.targets.godrays_view,
                 &self.pipelines.godrays,
-                &self.targets.depth_effect_bind_group,
+                &self.targets.depth_input_bind_group,
             );
         }
-        self.encode_scene(encoder, input, &frame, &counts, godrays_active);
+        self.encode_frame_effect(
+            encoder,
+            "pp-clouds-pass",
+            &self.targets.clouds_view,
+            &self.pipelines.clouds,
+            &self.targets.clouds_bind_group,
+        );
+        self.encode_scene(encoder, input, &frame);
+        self.encode_effects(encoder, &counts, godrays_active);
+        self.encode_post(encoder, lighting.bloom_intensity > 0.0, output);
+        Ok(())
+    }
+
+    /// Encodes a fullscreen pass that reads the frame bindings plus one extra group.
+    fn encode_frame_effect(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        label: &str,
+        target: &wgpu::TextureView,
+        pipeline: &wgpu::RenderPipeline,
+        inputs: &wgpu::BindGroup,
+    ) {
         fullscreen_pass(
             encoder,
-            "pp-post-pass",
-            output,
-            &self.pipelines.post,
-            &self.targets.post_bind_group,
+            label,
+            target,
+            pipeline,
+            &[&self.frame_bind_group, inputs],
         );
-        Ok(())
+    }
+
+    /// Builds the bloom pyramid, then tonemaps and antialiases into `output`.
+    fn encode_post(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        bloom: bool,
+        output: &wgpu::TextureView,
+    ) {
+        let targets = &self.targets;
+        let pipelines = &self.pipelines;
+        let levels = &targets.bloom_levels;
+        if bloom {
+            fullscreen_pass(
+                encoder,
+                "pp-bloom-prefilter-pass",
+                &levels[0].view,
+                &pipelines.bloom_prefilter,
+                &[&targets.post_bind_group],
+            );
+            for pair in levels.windows(2) {
+                fullscreen_pass(
+                    encoder,
+                    "pp-bloom-downsample-pass",
+                    &pair[1].view,
+                    &pipelines.bloom_downsample,
+                    &[&pair[0].bind_group],
+                );
+            }
+            for pair in levels.windows(2).rev() {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("pp-bloom-upsample-pass"),
+                    color_attachments: &[color_attachment(&pair[0].view, wgpu::LoadOp::Load)],
+                    ..Default::default()
+                });
+                draw_fullscreen(&mut pass, &pipelines.bloom_upsample, &[&pair[1].bind_group]);
+            }
+        }
+        fullscreen_pass(
+            encoder,
+            "pp-tonemap-pass",
+            &targets.ldr_view,
+            &pipelines.tonemap,
+            &[&targets.post_bind_group, &self.grading_bind_group],
+        );
+        fullscreen_pass(
+            encoder,
+            "pp-fxaa-pass",
+            output,
+            &pipelines.fxaa,
+            &[&targets.fxaa_bind_group],
+        );
     }
 
     fn encode_shadows(
@@ -330,23 +416,22 @@ impl GpuSceneRenderer {
         encoder: &mut wgpu::CommandEncoder,
         input: &SceneFrameInput<'_>,
         frame: &FrameView,
-        counts: &EffectCounts,
-        godrays_active: bool,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pp-hdr-scene-pass"),
-            color_attachments: &[color_attachment(&self.targets.hdr_view)],
+            color_attachments: &[color_attachment(&self.targets.hdr_view, CLEAR)],
             depth_stencil_attachment: depth_attachment(
                 &self.targets.depth_view,
                 wgpu::LoadOp::Load,
             ),
             ..Default::default()
         });
-        pass.set_bind_group(0, &self.frame_bind_group, &[]);
-
         // The sky only survives where the prepass left the depth buffer cleared.
-        pass.set_pipeline(&self.pipelines.sky);
-        pass.draw(0..3, 0..1);
+        draw_fullscreen(
+            &mut pass,
+            &self.pipelines.sky,
+            &[&self.frame_bind_group, &self.targets.sky_bind_group],
+        );
 
         pass.set_bind_group(1, &self.material_bind_group, &[]);
         pass.set_pipeline(&self.pipelines.pbr_static);
@@ -357,13 +442,35 @@ impl GpuSceneRenderer {
             self.draw_skinned(&mut pass, input.skinned_draws);
         }
         self.draw_foliage(&mut pass, input, &self.pipelines.foliage);
+    }
 
+    /// Draws transparent effects over the opaque scene, sampling its depth to fade softly.
+    fn encode_effects(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        counts: &EffectCounts,
+        godrays_active: bool,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pp-effects-pass"),
+            color_attachments: &[color_attachment(&self.targets.hdr_view, wgpu::LoadOp::Load)],
+            // Leaving out depth operations makes the attachment read-only, so it can be sampled.
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.targets.depth_view,
+                depth_ops: None,
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
         if godrays_active {
-            pass.set_pipeline(&self.pipelines.godrays_composite);
-            pass.set_bind_group(0, &self.targets.godrays_composite_bind_group, &[]);
-            pass.draw(0..3, 0..1);
-            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            draw_fullscreen(
+                &mut pass,
+                &self.pipelines.godrays_composite,
+                &[&self.targets.godrays_composite_bind_group],
+            );
         }
+        pass.set_bind_group(0, &self.frame_bind_group, &[]);
+        pass.set_bind_group(1, &self.targets.depth_input_bind_group, &[]);
 
         pass.set_vertex_buffer(0, self.particle_instances.buffer.slice(..));
         if counts.alpha_particles > 0 {
@@ -487,7 +594,12 @@ impl GpuSceneRenderer {
             w.push(&[cascade.ortho_extents.world_units_per_texel]);
         }
         w.push(&[0.0]);
-        w.push(&[light_count as f32, interactor_count, 0.0, 0.0]);
+        w.push(&[
+            light_count as f32,
+            interactor_count,
+            self.settings.cloud_coverage.clamp(0.0, 1.0),
+            0.0,
+        ]);
         w.push(&[
             flag(lighting.enable_ssao),
             flag(lighting.enable_god_rays),
@@ -533,19 +645,15 @@ impl GpuSceneRenderer {
         let grading = color_grading_params(lighting.color_grading);
         let mut p = UniformWriter::<POST_UNIFORM_FLOATS>::new();
         p.push(&[
-            1.0 / self.width as f32,
-            1.0 / self.height as f32,
-            lighting.bloom_threshold,
-            lighting.bloom_intensity,
-        ]);
-        p.push(&[
-            grading.exposure.exp2(),
-            grading.contrast,
-            grading.saturation,
+            lighting.bloom_threshold.max(0.0),
+            lighting.bloom_intensity.max(0.0),
             grading.vignette_strength,
+            grading.chromatic_aberration,
+            flag(!self.output_format.is_srgb()),
+            flag(self.settings.antialiasing),
+            0.0,
+            0.0,
         ]);
-        p.vec(grading.shadow_tint, flag(!self.output_format.is_srgb()));
-        p.vec(grading.highlight_tint, 0.0);
         self.queue
             .write_buffer(&self.post_uniforms, 0, bytemuck::cast_slice(&p.finish()));
     }

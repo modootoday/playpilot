@@ -7,10 +7,10 @@ use pp_base::{Mat4, Quat, Vec3};
 use pp_render::{
     AtmosphereParams, ColorGradingPreset, EnvironmentMood, FoliageInstanceGpu, GpuSceneRenderer,
     HUMANOID_BONE_COUNT, HumanoidMeshConfig, MaterialAtlasId, ParticleGpu, PointLightGpu,
-    RenderCamera, RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams, SceneShader,
-    SkinnedDrawItem, SurfaceLobe, build_box_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
-    build_skinned_humanoid_mesh, build_spectral_tree_mesh, build_sphere_mesh, build_terrain_mesh,
-    canonical_bind_positions,
+    RenderCamera, RenderSettings, RibbonVertex, SceneDrawItem, SceneFrameInput,
+    SceneLightingParams, SceneShader, SkinnedDrawItem, SurfaceLobe, Tonemapper, atmosphere_at_time,
+    build_box_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh, build_skinned_humanoid_mesh,
+    build_spectral_tree_mesh, build_sphere_mesh, build_terrain_mesh, canonical_bind_positions,
 };
 
 #[test]
@@ -641,13 +641,13 @@ fn rejected_shader_reload_keeps_rendering_with_the_previous_pipelines() {
     let input = SceneFrameInput::default();
     let before = renderer.render_frame_to_rgba8(&input).expect("render");
 
-    let source = SceneShader::Post.builtin_source();
+    let source = SceneShader::Tonemap.builtin_source();
     let missing_entry = source.replace("fn fs_main", "fn fs_renamed");
     for broken in ["fn not wgsl", missing_entry.as_str()] {
         let err = renderer
-            .reload_shader(SceneShader::Post, broken)
+            .reload_shader(SceneShader::Tonemap, broken)
             .expect_err("broken shader must be rejected");
-        assert!(err.to_string().contains("Post"));
+        assert!(err.to_string().contains("Tonemap"));
         assert_eq!(
             renderer.render_frame_to_rgba8(&input).expect("render"),
             before
@@ -659,8 +659,50 @@ fn rejected_shader_reload_keeps_rendering_with_the_previous_pipelines() {
         missing_entry
     );
     renderer
-        .reload_shader(SceneShader::Post, &solid)
+        .reload_shader(SceneShader::Tonemap, &solid)
         .expect("valid shader is accepted");
     let after = renderer.render_frame_to_rgba8(&input).expect("render");
     assert_eq!(after[..4], [255, 0, 0, 255]);
+}
+
+#[test]
+fn render_settings_control_clouds_and_tonemapper() {
+    let mut renderer =
+        GpuSceneRenderer::new_headless(320, 180).expect("headless renderer initializes");
+    let input = SceneFrameInput {
+        camera: RenderCamera {
+            position: Vec3::new(0.0, 1.8, 0.0),
+            target: Vec3::new(0.0, 5.0, -10.0),
+            ..RenderCamera::default()
+        },
+        lighting: SceneLightingParams {
+            atmosphere: atmosphere_at_time(10.0),
+            ..SceneLightingParams::default()
+        },
+        ..SceneFrameInput::default()
+    };
+    let mut render = |settings: RenderSettings| {
+        renderer.set_settings(settings);
+        assert_eq!(renderer.settings(), settings);
+        renderer
+            .render_frame_to_rgba8(&input)
+            .expect("frame renders")
+    };
+    let clear = RenderSettings {
+        cloud_coverage: 0.0,
+        ..RenderSettings::default()
+    };
+    let baseline = render(clear);
+    assert_eq!(
+        count_diff_pixels(&baseline, &render(clear), 0),
+        0,
+        "unchanged settings must reproduce the frame exactly"
+    );
+    let cloudy = render(RenderSettings::default());
+    assert!(count_diff_pixels(&baseline, &cloudy, 12) > 5_000);
+    let agx = render(RenderSettings {
+        tonemapper: Tonemapper::AgX,
+        ..clear
+    });
+    assert!(count_diff_pixels(&baseline, &agx, 12) > 5_000);
 }

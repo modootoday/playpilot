@@ -74,3 +74,16 @@ fn sun_visibility(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
     }
     return mix(near_vis, next_vis, blend);
 }
+
+// Single-tap sun visibility for participating media, where noise averages out along the ray.
+fn sun_visibility_unfiltered(world_pos: vec3<f32>) -> f32 {
+    let view_depth = -(frame.view * vec4<f32>(world_pos, 1.0)).z;
+    let splits = frame.cascade_splits.xyz;
+    if (view_depth >= splits.z) {
+        return 1.0;
+    }
+    let cascade = select(select(2, 1, view_depth < splits.y), 0, view_depth < splits.x);
+    let lp = frame.light_vp[cascade] * vec4<f32>(world_pos, 1.0);
+    let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, cascade, clamp(lp.z - 0.001, 0.0, 1.0));
+}

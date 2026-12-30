@@ -26,7 +26,7 @@ struct FrameUniforms {
     cascade_splits: vec4<f32>,
     // xyz: world-space size of one shadow texel per cascade.
     cascade_texels: vec4<f32>,
-    // x: point light count, y: interactor count.
+    // x: point light count, y: interactor count, z: cloud coverage.
     counts: vec4<f32>,
     // x: SSAO, y: god-rays, z: normal maps, w: SSAO strength.
     feature_params: vec4<f32>,
@@ -66,4 +66,15 @@ fn sun_direction() -> vec3<f32> {
 
 fn sun_radiance() -> vec3<f32> {
     return frame.sun_color_ambient.xyz * frame.sun_dir_intensity.w;
+}
+
+// Normalized world-space ray through a screen UV.
+fn view_ray(uv: vec2<f32>) -> vec3<f32> {
+    let far = frame.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0);
+    return normalize(far.xyz / far.w - frame.camera_pos_time.xyz);
+}
+
+// View-space distance in front of the camera for a depth buffer value.
+fn linear_depth(depth: f32) -> f32 {
+    return frame.proj[3][2] / min(depth + frame.proj[2][2], -1e-6);
 }

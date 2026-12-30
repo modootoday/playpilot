@@ -20,7 +20,11 @@ use pp_base::{EngineError, EngineResult, Mat4, Vec3};
 use wgpu::BindingResource;
 use wgpu::util::DeviceExt;
 
+use crate::cloud_noise::{CLOUD_NOISE_SIZE, generate_cloud_noise};
 use crate::mesh::MeshData;
+use crate::post::{
+    COLOR_LUT_SIZE, ColorGradingPreset, Tonemapper, build_color_lut, color_grading_params,
+};
 use crate::skinning::SkinnedMeshData;
 use crate::textures::{PbrTextureAtlasData, generate_pbr_texture_atlas};
 pub use pipelines::SceneShader;
@@ -31,15 +35,15 @@ use targets::{RenderTargets, TargetInputs};
 
 pub use types::{
     FoliageInstanceGpu, GpuMeshId, GpuSkinnedMeshId, ParticleGpu, PointLightGpu, RenderCamera,
-    RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams, SkinnedDrawItem,
-    SurfaceLobe,
+    RenderSettings, RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams,
+    SkinnedDrawItem, SurfaceLobe,
 };
 
 const SHADOW_MAP_SIZE: u32 = 2048;
 const CASCADE_COUNT: usize = 3;
 const FRAME_UNIFORM_FLOATS: usize = 324;
 const SHADOW_UNIFORM_FLOATS: usize = 36;
-const POST_UNIFORM_FLOATS: usize = 16;
+const POST_UNIFORM_FLOATS: usize = 8;
 const DRAW_INSTANCE_FLOATS: usize = 28;
 const FOLIAGE_INSTANCE_FLOATS: usize = 12;
 const PARTICLE_INSTANCE_FLOATS: usize = 12;
@@ -133,6 +137,13 @@ pub struct GpuSceneRenderer {
     #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     offscreen: Option<wgpu::Texture>,
     linear_sampler: wgpu::Sampler,
+    repeat_sampler: wgpu::Sampler,
+    cloud_noise: wgpu::TextureView,
+    settings: RenderSettings,
+    /// Grading table texture and the look currently baked into it.
+    color_lut: wgpu::Texture,
+    baked_look: Option<(ColorGradingPreset, Tonemapper)>,
+    grading_bind_group: wgpu::BindGroup,
     atlas: MaterialAtlas,
 
     frame_uniforms: wgpu::Buffer,
@@ -362,6 +373,30 @@ impl GpuSceneRenderer {
             ..Default::default()
         });
 
+        let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pp-linear-repeat-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let cloud_noise = create_volume(
+            &device,
+            "pp-cloud-noise",
+            CLOUD_NOISE_SIZE,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        write_volume(&queue, &cloud_noise, &generate_cloud_noise());
+        let cloud_noise = cloud_noise.create_view(&wgpu::TextureViewDescriptor::default());
+        let color_lut = create_volume(
+            &device,
+            "pp-color-lut",
+            COLOR_LUT_SIZE,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+        );
+
         let frame_uniforms =
             create_uniform_buffer(&device, "pp-frame-uniforms", FRAME_UNIFORM_FLOATS);
         let shadow_uniforms: [wgpu::Buffer; CASCADE_COUNT] = core::array::from_fn(|_| {
@@ -409,12 +444,15 @@ impl GpuSceneRenderer {
                 frame_uniforms: &frame_uniforms,
                 post_uniforms: &post_uniforms,
                 linear_sampler: &linear_sampler,
+                cloud_noise: &cloud_noise,
+                repeat_sampler: &repeat_sampler,
             },
             width,
             height,
         );
         let material_bind_group =
             create_material_bind_group(&device, &layouts, &atlas, &bone_buffer, &targets.ssao_view);
+        let grading_bind_group = create_grading_bind_group(&device, &layouts, &targets, &color_lut);
         let vertices = |label, floats| DynamicVertexBuffer::new(&device, label, floats);
 
         Ok(Self {
@@ -440,6 +478,12 @@ impl GpuSceneRenderer {
             #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
             offscreen: None,
             linear_sampler,
+            repeat_sampler,
+            cloud_noise,
+            settings: RenderSettings::default(),
+            color_lut,
+            baked_look: None,
+            grading_bind_group,
             atlas,
             frame_uniforms,
             shadow_uniforms,
@@ -479,11 +523,35 @@ impl GpuSceneRenderer {
                 frame_uniforms: &self.frame_uniforms,
                 post_uniforms: &self.post_uniforms,
                 linear_sampler: &self.linear_sampler,
+                cloud_noise: &self.cloud_noise,
+                repeat_sampler: &self.repeat_sampler,
             },
             w,
             h,
         );
         self.rebuild_material_bind_group();
+        self.grading_bind_group =
+            create_grading_bind_group(&self.device, &self.layouts, &self.targets, &self.color_lut);
+    }
+
+    /// Returns the persistent quality and look settings.
+    pub fn settings(&self) -> RenderSettings {
+        self.settings
+    }
+
+    /// Replaces the quality and look settings starting with the next frame.
+    pub fn set_settings(&mut self, settings: RenderSettings) {
+        self.settings = settings;
+    }
+
+    /// Rebakes the color grading table when the preset or display transform changed.
+    fn update_color_lut(&mut self, preset: ColorGradingPreset) {
+        let look = (preset, self.settings.tonemapper);
+        if self.baked_look != Some(look) {
+            let table = build_color_lut(&color_grading_params(preset), look.1);
+            write_volume(&self.queue, &self.color_lut, bytemuck::cast_slice(&table));
+            self.baked_look = Some(look);
+        }
     }
 
     fn rebuild_material_bind_group(&mut self) {
@@ -851,6 +919,61 @@ impl MaterialAtlas {
             init_ms: start.elapsed().as_secs_f64() * 1000.0,
         })
     }
+}
+
+fn create_grading_bind_group(
+    device: &wgpu::Device,
+    layouts: &BindLayouts,
+    targets: &RenderTargets,
+    color_lut: &wgpu::Texture,
+) -> wgpu::BindGroup {
+    let lut_view = color_lut.create_view(&wgpu::TextureViewDescriptor::default());
+    bind_group(
+        device,
+        "pp-grading-bg",
+        &layouts.grading,
+        &[
+            BindingResource::TextureView(&targets.bloom_levels[0].view),
+            BindingResource::TextureView(&lut_view),
+        ],
+    )
+}
+
+/// Creates a cubic 3D texture with four-byte texels.
+fn create_volume(
+    device: &wgpu::Device,
+    label: &str,
+    size: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: size,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+/// Replaces the contents of a texture made by [`create_volume`].
+fn write_volume(queue: &wgpu::Queue, texture: &wgpu::Texture, texels: &[u8]) {
+    queue.write_texture(
+        texture.as_image_copy(),
+        texels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(texture.width() * 4),
+            rows_per_image: Some(texture.height()),
+        },
+        texture.size(),
+    );
 }
 
 fn create_material_bind_group(

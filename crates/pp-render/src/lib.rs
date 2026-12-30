@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod atmosphere;
+pub mod cloud_noise;
 pub mod csm;
 #[cfg(any(feature = "gpu-renderer", feature = "webgpu"))]
 pub mod gpu_renderer;
@@ -20,17 +21,19 @@ pub mod pipeline_cache;
 pub mod post;
 pub mod shader_registry;
 pub mod skinning;
+pub mod sky_model;
 pub mod textures;
 
 pub use atmosphere::{
     AtmosphereParams, EnvironmentMood, VolumetricFogParams, henyey_greenstein, interpolate_mood,
 };
+pub use cloud_noise::{CLOUD_NOISE_SIZE, generate_cloud_noise};
 pub use csm::{CsmConfig, CsmSplit, OrthoExtents, compute_csm_splits};
 #[cfg(any(feature = "gpu-renderer", feature = "webgpu"))]
 pub use gpu_renderer::{
     FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, ParticleGpu, PointLightGpu,
-    RenderCamera, RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams, SceneShader,
-    SkinnedDrawItem, SurfaceLobe,
+    RenderCamera, RenderSettings, RibbonVertex, SceneDrawItem, SceneFrameInput,
+    SceneLightingParams, SceneShader, SkinnedDrawItem, SurfaceLobe,
 };
 pub use graph::{
     AliasingAssignment, AliasingStats, BarrierHazard, CompiledBarrier, CompiledGraph, CompiledPass,
@@ -49,14 +52,16 @@ pub use particles::{
 pub use pipeline::{FrameRenderConfig, build_aaa_frame_graph};
 pub use pipeline_cache::{PipelineCache, PipelineCacheStats};
 pub use post::{
-    BloomParams, ColorGradingParams, ColorGradingPreset, aces_tonemap, aces_tonemap_scalar,
-    color_grading_params,
+    BloomParams, COLOR_LUT_MAX_EV, COLOR_LUT_MIN_EV, COLOR_LUT_SIZE, ColorGradingParams,
+    ColorGradingPreset, Tonemapper, aces_tonemap, aces_tonemap_scalar, build_color_lut,
+    color_grading_params, grade_color, tonemap,
 };
 pub use shader_registry::{ShaderEntryInfo, ShaderRegistry};
 pub use skinning::{
     HUMANOID_BONE_COUNT, HumanoidMeshConfig, SKINNED_VERTEX_BYTES, SKINNED_VERTEX_WORDS,
     SkinnedMeshData, SkinnedVertex, build_skinned_humanoid_mesh, canonical_bind_positions,
 };
+pub use sky_model::{atmosphere_at_time, sun_direction_at};
 pub use textures::{
     MATERIAL_ATLAS_LAYERS, MaterialAtlasId, PbrTextureAtlasData, generate_pbr_texture_atlas,
 };

@@ -6,7 +6,7 @@ use super::MAX_INTERACTORS;
 use crate::atmosphere::AtmosphereParams;
 use crate::csm::look_to_rh;
 use crate::mesh::DebugLineBatch;
-use crate::post::ColorGradingPreset;
+use crate::post::{ColorGradingPreset, Tonemapper};
 
 /// Opaque handle referencing a mesh uploaded into [`super::GpuSceneRenderer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -313,6 +313,27 @@ pub struct SceneFrameInput<'a> {
     pub foliage_mesh: Option<GpuMeshId>,
     /// Optional unlit 3D debug wireframe overlay.
     pub debug_lines: Option<&'a DebugLineBatch>,
+}
+
+/// Renderer-wide quality and look settings that persist between frames.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RenderSettings {
+    /// Display transform baked into the color grading table.
+    pub tonemapper: Tonemapper,
+    /// Fraction of the sky covered by raymarched clouds; zero disables the cloud pass.
+    pub cloud_coverage: f32,
+    /// Whether the final image runs edge antialiasing.
+    pub antialiasing: bool,
+}
+
+impl Default for RenderSettings {
+    fn default() -> Self {
+        Self {
+            tonemapper: Tonemapper::Aces,
+            cloud_coverage: 0.52,
+            antialiasing: true,
+        }
+    }
 }
 
 /// Shading lobe layered on top of the base metallic-roughness material.

@@ -17,6 +17,8 @@ pub(super) const HDR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 pub(super) const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 /// Ambient occlusion format holding visibility and linear view depth.
 pub(super) const SSAO_FORMAT: TextureFormat = TextureFormat::Rg16Float;
+/// Tonemapped, sRGB-encoded color read by the antialiasing pass.
+pub(super) const LDR_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
 macro_rules! wgsl {
     ($($file:literal),+ $(,)?) => {
@@ -51,12 +53,20 @@ pub enum SceneShader {
     Ribbon,
     /// Debug line overlay.
     DebugLines,
-    /// Bloom, tonemapping, and grading.
-    Post,
+    /// Raymarched volumetric clouds.
+    Clouds,
+    /// Bright color extraction for bloom.
+    BloomPrefilter,
+    /// Bloom downsample and upsample filters.
+    Bloom,
+    /// Bloom composite, tonemapping, and color grading.
+    Tonemap,
+    /// Edge antialiasing and output encoding.
+    Fxaa,
 }
 
 impl SceneShader {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 17] = [
         Self::Sky,
         Self::Shadow,
         Self::DepthPrepass,
@@ -69,7 +79,11 @@ impl SceneShader {
         Self::Particles,
         Self::Ribbon,
         Self::DebugLines,
-        Self::Post,
+        Self::Clouds,
+        Self::BloomPrefilter,
+        Self::Bloom,
+        Self::Tonemap,
+        Self::Fxaa,
     ];
 
     /// Complete WGSL source compiled into the crate, including every shared snippet.
@@ -82,7 +96,7 @@ impl SceneShader {
             Self::DepthPrepass => wgsl!("frame_common", "skin_blend", "depth_prepass"),
             Self::Ssao => wgsl!("frame_common", "fullscreen", "ssao"),
             Self::SsaoBlur => wgsl!("fullscreen", "ssao_blur"),
-            Self::GodRays => wgsl!("frame_common", "fullscreen", "godrays"),
+            Self::GodRays => wgsl!("frame_common", "fullscreen", "shadow_sampling", "godrays"),
             Self::GodRaysComposite => wgsl!("fullscreen", "godrays_composite"),
             Self::PbrScene => wgsl!(
                 "frame_common",
@@ -99,10 +113,20 @@ impl SceneShader {
                 "foliage_wind",
                 "foliage",
             ),
-            Self::Particles => wgsl!("frame_common", "particles"),
-            Self::Ribbon => wgsl!("frame_common", "ribbon"),
+            Self::Particles => wgsl!(
+                "frame_common",
+                "environment",
+                "shadow_sampling",
+                "soft_depth",
+                "particles"
+            ),
+            Self::Ribbon => wgsl!("frame_common", "soft_depth", "ribbon"),
             Self::DebugLines => wgsl!("frame_common", "debug_lines"),
-            Self::Post => wgsl!("fullscreen", "post_bloom_aces"),
+            Self::Clouds => wgsl!("frame_common", "fullscreen", "clouds"),
+            Self::BloomPrefilter => wgsl!("fullscreen", "post_params", "bloom_prefilter"),
+            Self::Bloom => wgsl!("fullscreen", "bloom"),
+            Self::Tonemap => wgsl!("fullscreen", "post_params", "tonemap"),
+            Self::Fxaa => wgsl!("fullscreen", "post_params", "fxaa"),
         }
     }
 }
@@ -171,6 +195,10 @@ const DEPTH_2D: wgpu::BindingType = texture_ty(
     wgpu::TextureSampleType::Depth,
     wgpu::TextureViewDimension::D2,
 );
+const COLOR_3D: wgpu::BindingType = texture_ty(
+    wgpu::TextureSampleType::Float { filterable: true },
+    wgpu::TextureViewDimension::D3,
+);
 const DEPTH_ARRAY: wgpu::BindingType = texture_ty(
     wgpu::TextureSampleType::Depth,
     wgpu::TextureViewDimension::D2Array,
@@ -194,8 +222,14 @@ pub(super) struct BindLayouts {
     pub(super) depth_effect: wgpu::BindGroupLayout,
     /// One filterable color texture and its sampler.
     pub(super) color_input: wgpu::BindGroupLayout,
-    /// HDR color, sampler, and grading uniforms.
+    /// Color texture, sampler, and post-processing uniforms.
     pub(super) post: wgpu::BindGroupLayout,
+    /// Scene depth sampled next to the frame bindings.
+    pub(super) depth_input: wgpu::BindGroupLayout,
+    /// Cloud noise volume, repeating sampler, and scene depth.
+    pub(super) clouds: wgpu::BindGroupLayout,
+    /// Bloom result and color grading table.
+    pub(super) grading: wgpu::BindGroupLayout,
 }
 
 impl BindLayouts {
@@ -213,8 +247,8 @@ impl BindLayouts {
                 "pp-frame-bgl",
                 &[
                     layout_entry(0, ShaderStages::VERTEX_FRAGMENT, UNIFORM),
-                    layout_entry(1, fs, DEPTH_ARRAY),
-                    layout_entry(2, fs, COMPARISON),
+                    layout_entry(1, ShaderStages::VERTEX_FRAGMENT, DEPTH_ARRAY),
+                    layout_entry(2, ShaderStages::VERTEX_FRAGMENT, COMPARISON),
                 ],
             ),
             view_uniform: create("pp-view-uniform-bgl", &[layout_entry(0, vs, UNIFORM)]),
@@ -248,6 +282,19 @@ impl BindLayouts {
                     layout_entry(1, fs, FILTERING),
                     layout_entry(2, fs, UNIFORM),
                 ],
+            ),
+            depth_input: create("pp-depth-input-bgl", &[layout_entry(0, fs, DEPTH_2D)]),
+            clouds: create(
+                "pp-clouds-bgl",
+                &[
+                    layout_entry(0, fs, COLOR_3D),
+                    layout_entry(1, fs, FILTERING),
+                    layout_entry(2, fs, DEPTH_2D),
+                ],
+            ),
+            grading: create(
+                "pp-grading-bgl",
+                &[layout_entry(0, fs, COLOR_2D), layout_entry(1, fs, COLOR_3D)],
             ),
         }
     }
@@ -401,6 +448,7 @@ struct PipelineSpec<'a> {
     label: &'a str,
     module: &'a wgpu::ShaderModule,
     vertex_entry: &'a str,
+    fragment_entry: &'a str,
     buffers: &'a [VertexLayout],
     /// Color target format and blending; `None` builds a depth-only pipeline.
     target: Option<(TextureFormat, Option<wgpu::BlendState>)>,
@@ -430,7 +478,7 @@ fn build_pipeline(
         },
         fragment: spec.target.is_some().then(|| wgpu::FragmentState {
             module: spec.module,
-            entry_point: Some("fs_main"),
+            entry_point: Some(spec.fragment_entry),
             targets: &targets,
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
@@ -471,7 +519,12 @@ pub(super) struct Pipelines {
     pub(super) particle_alpha: wgpu::RenderPipeline,
     pub(super) ribbon: wgpu::RenderPipeline,
     pub(super) debug_line: wgpu::RenderPipeline,
-    pub(super) post: wgpu::RenderPipeline,
+    pub(super) clouds: wgpu::RenderPipeline,
+    pub(super) bloom_prefilter: wgpu::RenderPipeline,
+    pub(super) bloom_downsample: wgpu::RenderPipeline,
+    pub(super) bloom_upsample: wgpu::RenderPipeline,
+    pub(super) tonemap: wgpu::RenderPipeline,
+    pub(super) fxaa: wgpu::RenderPipeline,
 }
 
 impl Pipelines {
@@ -507,13 +560,17 @@ impl Pipelines {
         let depth_effect_layout = layout("pp-depth-effect-layout", &[&layouts.depth_effect]);
         let color_input_layout = layout("pp-color-input-layout", &[&layouts.color_input]);
         let post_layout = layout("pp-post-layout", &[&layouts.post]);
+        let sky_layout = layout("pp-sky-layout", &[&layouts.frame, &layouts.color_input]);
+        let clouds_layout = layout("pp-clouds-layout", &[&layouts.frame, &layouts.clouds]);
+        let effect_layout = layout("pp-effect-layout", &[&layouts.frame, &layouts.depth_input]);
+        let tonemap_layout = layout("pp-tonemap-layout", &[&layouts.post, &layouts.grading]);
 
         let hdr = Some((HDR_FORMAT, None));
         let static_buffers = [PBR_VERTEX, DRAW_INSTANCE];
         let skinned_buffers = [SKINNED_VERTEX, SKINNED_INSTANCE];
         let foliage_buffers = [PBR_VERTEX, FOLIAGE_INSTANCE];
 
-        let fullscreen = |label, layout, module, target, depth| {
+        let fullscreen_entry = |label, layout, module, fragment_entry, target, depth| {
             build_pipeline(
                 device,
                 layout,
@@ -521,6 +578,7 @@ impl Pipelines {
                     label,
                     module,
                     vertex_entry: "vs_fullscreen",
+                    fragment_entry,
                     buffers: &[],
                     target: Some(target),
                     topology: wgpu::PrimitiveTopology::TriangleList,
@@ -528,6 +586,9 @@ impl Pipelines {
                     depth,
                 },
             )
+        };
+        let fullscreen = |label, layout, module, target, depth| {
+            fullscreen_entry(label, layout, module, "fs_main", target, depth)
         };
         let mesh = |label, layout, module, vertex_entry, buffers, target, cull_back, depth| {
             build_pipeline(
@@ -537,6 +598,7 @@ impl Pipelines {
                     label,
                     module,
                     vertex_entry,
+                    fragment_entry: "fs_main",
                     buffers,
                     target,
                     topology: wgpu::PrimitiveTopology::TriangleList,
@@ -548,11 +610,12 @@ impl Pipelines {
         let effect = |label, module, buffers, blend, topology| {
             build_pipeline(
                 device,
-                &frame_layout,
+                &effect_layout,
                 &PipelineSpec {
                     label,
                     module,
                     vertex_entry: "vs_main",
+                    fragment_entry: "fs_main",
                     buffers,
                     target: Some((HDR_FORMAT, Some(blend))),
                     topology,
@@ -566,7 +629,7 @@ impl Pipelines {
         Self {
             sky: fullscreen(
                 "pp-sky",
-                &frame_layout,
+                &sky_layout,
                 module(SceneShader::Sky),
                 (HDR_FORMAT, None),
                 Some(DEPTH_TEST),
@@ -637,7 +700,7 @@ impl Pipelines {
             ),
             godrays: fullscreen(
                 "pp-godrays",
-                &depth_effect_layout,
+                &effect_layout,
                 module(SceneShader::GodRays),
                 (HDR_FORMAT, None),
                 None,
@@ -707,10 +770,47 @@ impl Pipelines {
                 wgpu::BlendState::ALPHA_BLENDING,
                 wgpu::PrimitiveTopology::LineList,
             ),
-            post: fullscreen(
-                "pp-post",
+            clouds: fullscreen(
+                "pp-clouds",
+                &clouds_layout,
+                module(SceneShader::Clouds),
+                (HDR_FORMAT, None),
+                None,
+            ),
+            bloom_prefilter: fullscreen(
+                "pp-bloom-prefilter",
                 &post_layout,
-                module(SceneShader::Post),
+                module(SceneShader::BloomPrefilter),
+                (HDR_FORMAT, None),
+                None,
+            ),
+            bloom_downsample: fullscreen_entry(
+                "pp-bloom-downsample",
+                &color_input_layout,
+                module(SceneShader::Bloom),
+                "fs_downsample",
+                (HDR_FORMAT, None),
+                None,
+            ),
+            bloom_upsample: fullscreen_entry(
+                "pp-bloom-upsample",
+                &color_input_layout,
+                module(SceneShader::Bloom),
+                "fs_upsample",
+                (HDR_FORMAT, Some(ADDITIVE)),
+                None,
+            ),
+            tonemap: fullscreen(
+                "pp-tonemap",
+                &tonemap_layout,
+                module(SceneShader::Tonemap),
+                (LDR_FORMAT, None),
+                None,
+            ),
+            fxaa: fullscreen(
+                "pp-fxaa",
+                &post_layout,
+                module(SceneShader::Fxaa),
                 (output_format, None),
                 None,
             ),
