@@ -34,6 +34,10 @@ pub struct CookedTextureAsset {
 pub struct CookedGltfScene {
     /// Cooked static and skinned triangle mesh primitives (`PPMH` v1).
     pub meshes: Vec<MeshAssetChunk>,
+    /// Additional levels in descending detail, indexed by source primitive.
+    pub mesh_lods: Vec<Vec<MeshAssetChunk>>,
+    /// LOD counts and tangent provenance for each primitive.
+    pub mesh_info: Vec<crate::lod::MeshBuildInfo>,
     /// Cooked mipmapped PBR PNG textures (`PPTX` v1).
     pub textures: Vec<CookedTextureAsset>,
     /// Cooked skeletal hierarchies (`PPSK` v1).
@@ -49,6 +53,13 @@ pub struct CookedGltfScene {
 /// [`MeshAssetChunk`]s with normals, tangents, normalized skinning weights,
 /// and bounding spheres.
 pub fn cook_gltf_bytes(bytes: &[u8], logical_name: &str) -> EngineResult<Vec<MeshAssetChunk>> {
+    cook_primitives(bytes, logical_name).map(|(meshes, _)| meshes)
+}
+
+pub(crate) fn cook_primitives(
+    bytes: &[u8],
+    logical_name: &str,
+) -> EngineResult<(Vec<MeshAssetChunk>, Vec<bool>)> {
     let gltf = gltf::Gltf::from_slice(bytes).map_err(|err| {
         EngineError::InvalidArgument(format!("failed to parse glTF '{logical_name}': {err}"))
     })?;
@@ -74,7 +85,7 @@ pub fn cook_gltf_file_with_hash(path: &Path) -> EngineResult<(CookedGltfScene, u
         .and_then(|s| s.to_str())
         .unwrap_or("asset.gltf");
     let mut digest = append_input(
-        pp_base::fnv1a_64(b"pp-cook/gltf/1"),
+        pp_base::fnv1a_64(b"pp-cook/gltf/2"),
         logical_name.as_bytes(),
     );
     digest = append_input(digest, &raw_bytes);
@@ -95,7 +106,14 @@ pub fn cook_gltf_file_with_hash(path: &Path) -> EngineResult<(CookedGltfScene, u
 
     validate_layout(&gltf.document)?;
     let buffers = resolve_sandboxed_buffers(&gltf, &canon_base, logical_name, &mut digest)?;
-    let meshes = extract_meshes(&gltf, &buffers, logical_name)?;
+    let (meshes, generated) = extract_meshes(&gltf, &buffers, logical_name)?;
+    let mut mesh_lods = Vec::new();
+    let mut mesh_info = Vec::new();
+    for (mesh, tangents) in meshes.iter().zip(generated) {
+        let (info, levels) = crate::lod::MeshBuildInfo::build(mesh, tangents)?;
+        mesh_info.push(info);
+        mesh_lods.push(levels);
+    }
     let textures = extract_png_textures(&gltf, &buffers, &canon_base, logical_name, &mut digest)?;
     let (skeletons, node_to_joint) = extract_skeletons(&gltf, &buffers, logical_name)?;
     let (animations, animation_skins) =
@@ -104,6 +122,8 @@ pub fn cook_gltf_file_with_hash(path: &Path) -> EngineResult<(CookedGltfScene, u
     Ok((
         CookedGltfScene {
             meshes,
+            mesh_lods,
+            mesh_info,
             textures,
             skeletons,
             animations,
@@ -203,7 +223,8 @@ fn extract_meshes(
     gltf: &gltf::Gltf,
     buffers: &[Vec<u8>],
     logical_name: &str,
-) -> EngineResult<Vec<MeshAssetChunk>> {
+) -> EngineResult<(Vec<MeshAssetChunk>, Vec<bool>)> {
+    let mut generated = Vec::new();
     let mesh_count = gltf.document.meshes().len();
     let base_stem = logical_stem(logical_name);
     let mut chunks = Vec::new();
@@ -337,7 +358,9 @@ fn extract_meshes(
                 None => vec![[1.0, 1.0, 1.0, 1.0]; vertex_count],
             };
 
-            let tangents = match reader.read_tangents() {
+            let supplied = reader.read_tangents();
+            generated.push(supplied.is_none());
+            let tangents = match supplied {
                 Some(iter) => {
                     let raw: Vec<[f32; 4]> = iter.collect();
                     if raw.len() != vertex_count {
@@ -437,7 +460,7 @@ fn extract_meshes(
         )));
     }
 
-    Ok(chunks)
+    Ok((chunks, generated))
 }
 
 /// Decodes an 8-bit PNG (RGB, RGBA, Grayscale, GrayscaleAlpha, or Indexed via

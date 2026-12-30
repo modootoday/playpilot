@@ -202,7 +202,26 @@ fn cc0_gitlink_assets_cook_deterministically_and_evaluate_skin_poses() {
         let mut pak_a = PakWriter::new();
         let mut pak_b = PakWriter::new();
 
+        assert_eq!(scene.meshes.len(), scene.mesh_info.len());
+        assert_eq!(scene.meshes.len(), scene.mesh_lods.len());
+        let mut base_triangles = 0;
+        let mut reduced_triangles = 0;
         for (mi, mesh) in scene.meshes.iter().enumerate() {
+            let info = &scene.mesh_info[mi];
+            let levels = &scene.mesh_lods[mi];
+            assert_eq!(info.triangles_per_level.len(), 1 + levels.len());
+            assert_eq!(info.triangles_per_level[0], mesh.indices.len() / 3);
+            base_triangles += info.triangles_per_level[0];
+            reduced_triangles += info.triangles_per_level[levels.len()];
+            let replay = pp_cook::generate_mesh_lods(mesh).expect("replay LOD build");
+            assert_eq!(replay.len(), levels.len());
+            for (i, level) in levels.iter().enumerate() {
+                assert!(level.indices.len() / 3 < info.triangles_per_level[i]);
+                assert_eq!(level.indices.len() / 3, info.triangles_per_level[i + 1]);
+                let encoded = encode_mesh(level).expect("encode LOD");
+                assert_eq!(encoded, encode_mesh(&replay[i]).expect("replay bytes"));
+                assert_eq!(decode_mesh(&encoded).expect("decode LOD"), *level);
+            }
             assert!(!mesh.vertices.is_empty(), "{}: empty mesh {mi}", case.id);
             for v in &mesh.vertices {
                 assert!(
@@ -242,6 +261,11 @@ fn cc0_gitlink_assets_cook_deterministically_and_evaluate_skin_poses() {
             assert_eq!(decoded.height, tex.chunk.height);
         }
 
+        eprintln!(
+            "{}: {base_triangles} triangles -> {reduced_triangles}, {} clips",
+            case.id,
+            scene.animations.len()
+        );
         if case.expect_skinned {
             assert!(
                 scene.meshes.iter().any(|m| m.skinned),
