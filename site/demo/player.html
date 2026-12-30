@@ -314,6 +314,31 @@
       hudBarEl.classList.toggle("locked", locked);
     });
 
+    // Guard pointer lock requests inside embedded iframes so browsers reject cleanly
+    // without surfacing uncaught WrongDocumentError/SecurityError promise rejections.
+    if (typeof canvas.requestPointerLock === "function") {
+      const nativeRequestPointerLock = canvas.requestPointerLock.bind(canvas);
+      canvas.requestPointerLock = (options) => {
+        if (window.self !== window.top) {
+          try {
+            window.focus();
+          } catch (_) {}
+          if (document.visibilityState !== "visible") {
+            return Promise.resolve();
+          }
+        }
+        try {
+          const result = nativeRequestPointerLock(options);
+          if (result && typeof result.catch === "function") {
+            return result.catch(() => {});
+          }
+          return result;
+        } catch (_) {
+          return Promise.resolve();
+        }
+      };
+    }
+
     canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
     window.addEventListener("resize", syncCanvasSize);
     window.addEventListener("keydown", (ev) => {

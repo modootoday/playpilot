@@ -13,6 +13,8 @@ use pp_render::{
 };
 use pp_world::{FoliageSystem, HeightmapTerrain, ScatterConfig};
 
+use crate::game::cape::{CAPE_BONE_COUNT, build_skinned_cape_mesh, remove_rigid_mantle};
+
 /// Terrain grid resolution (129x129 vertices).
 pub const TERRAIN_GRID: u32 = 129;
 /// Terrain spacing in meters (128 * 2.0 = 256m x 256m).
@@ -323,7 +325,7 @@ pub struct CharacterMeshSet {
     pub bind_pose_inv: [Mat4; HUMANOID_BONE_COUNT],
     pub weapon: GpuMeshId,
     pub shield: Option<GpuMeshId>,
-    pub cape_segment: GpuMeshId,
+    pub cape_mesh: GpuSkinnedMeshId,
     pub weapon_material_id: u32,
     pub shield_material_id: u32,
     pub cape_material_id: u32,
@@ -919,7 +921,7 @@ fn upload_player_knight_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<
     let gold = [0.76, 0.54, 0.18, 1.0];
     let crimson = [0.22, 0.035, 0.042, 1.0];
 
-    let skinned_data = build_skinned_humanoid_mesh(HumanoidMeshConfig {
+    let mut skinned_data = build_skinned_humanoid_mesh(HumanoidMeshConfig {
         scale: 1.0,
         primary_color: steel,
         trim_color: gold,
@@ -928,24 +930,19 @@ fn upload_player_knight_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<
         horned_crown: false,
         heavy_armor: false,
     });
+    remove_rigid_mantle(&mut skinned_data);
     let skinned_mesh = renderer.upload_skinned_mesh(&skinned_data)?;
 
     let weapon = build_tapered_blade_mesh(1.12, 0.095, 0.032, [0.52, 0.55, 0.62, 1.0], [0.0; 3]);
     let shield = build_heater_shield_mesh(0.58, 0.80, 0.075, [0.24, 0.042, 0.048, 1.0], gold);
-    let cape_segment = build_box_mesh(
-        Vec3::new(0.24, 0.165, 0.015),
-        [0.24, 0.038, 0.044, 1.0],
-        0.92,
-        0.02,
-        [0.0; 3],
-    );
+    let cape_data = build_skinned_cape_mesh([0.24, 0.038, 0.044], [0.34, 0.18, 0.08]);
 
     Ok(CharacterMeshSet {
         skinned_mesh,
         bind_pose_inv: skinned_data.bind_pose_inv,
         weapon: renderer.upload_mesh(&weapon)?,
         shield: Some(renderer.upload_mesh(&shield)?),
-        cape_segment: renderer.upload_mesh(&cape_segment)?,
+        cape_mesh: renderer.upload_skinned_mesh_with_bones(&cape_data, CAPE_BONE_COUNT)?,
         weapon_material_id: MaterialAtlasId::HammeredSteel as u32,
         shield_material_id: MaterialAtlasId::FlagstoneBronze as u32,
         cape_material_id: MaterialAtlasId::WovenCloth as u32,
@@ -957,7 +954,7 @@ fn upload_sentinel_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<Chara
     let iron_trim = [0.09, 0.07, 0.052, 1.0];
     let tabard = [0.18, 0.14, 0.08, 1.0];
 
-    let skinned_data = build_skinned_humanoid_mesh(HumanoidMeshConfig {
+    let mut skinned_data = build_skinned_humanoid_mesh(HumanoidMeshConfig {
         scale: 1.0,
         primary_color: bronze,
         trim_color: iron_trim,
@@ -966,6 +963,7 @@ fn upload_sentinel_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<Chara
         horned_crown: false,
         heavy_armor: false,
     });
+    remove_rigid_mantle(&mut skinned_data);
     let skinned_mesh = renderer.upload_skinned_mesh(&skinned_data)?;
 
     // Halberd polearm.
@@ -993,14 +991,14 @@ fn upload_sentinel_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<Chara
         None,
     );
 
-    let cape_segment = build_box_mesh(Vec3::new(0.20, 0.14, 0.015), tabard, 0.90, 0.02, [0.0; 3]);
+    let cape_data = build_skinned_cape_mesh([0.18, 0.14, 0.08], [0.12, 0.10, 0.06]);
 
     Ok(CharacterMeshSet {
         skinned_mesh,
         bind_pose_inv: skinned_data.bind_pose_inv,
         weapon: renderer.upload_mesh(&weapon)?,
         shield: None,
-        cape_segment: renderer.upload_mesh(&cape_segment)?,
+        cape_mesh: renderer.upload_skinned_mesh_with_bones(&cape_data, CAPE_BONE_COUNT)?,
         weapon_material_id: MaterialAtlasId::HammeredSteel as u32,
         shield_material_id: MaterialAtlasId::FlagstoneBronze as u32,
         cape_material_id: MaterialAtlasId::WovenCloth as u32,
@@ -1012,7 +1010,7 @@ fn upload_boss_warden_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<Ch
     let gold = [0.85, 0.60, 0.18, 1.0];
     let crimson_ash = [0.16, 0.028, 0.032, 1.0];
 
-    let skinned_data = build_skinned_humanoid_mesh(HumanoidMeshConfig {
+    let mut skinned_data = build_skinned_humanoid_mesh(HumanoidMeshConfig {
         scale: 1.0,
         primary_color: obsidian,
         trim_color: gold,
@@ -1021,6 +1019,7 @@ fn upload_boss_warden_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<Ch
         horned_crown: true,
         heavy_armor: true,
     });
+    remove_rigid_mantle(&mut skinned_data);
     let skinned_mesh = renderer.upload_skinned_mesh(&skinned_data)?;
 
     // Colossal blackened greatsword (glows golden-amber via emissive override in windup / Phase 2!).
@@ -1031,20 +1030,14 @@ fn upload_boss_warden_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<Ch
         [0.14, 0.13, 0.15, 1.0],
         [0.14, 0.06, 0.01],
     );
-    let cape_segment = build_box_mesh(
-        Vec3::new(0.28, 0.175, 0.016),
-        crimson_ash,
-        0.92,
-        0.03,
-        [0.0; 3],
-    );
+    let cape_data = build_skinned_cape_mesh([0.16, 0.028, 0.032], [0.24, 0.10, 0.06]);
 
     Ok(CharacterMeshSet {
         skinned_mesh,
         bind_pose_inv: skinned_data.bind_pose_inv,
         weapon: renderer.upload_mesh(&weapon)?,
         shield: None,
-        cape_segment: renderer.upload_mesh(&cape_segment)?,
+        cape_mesh: renderer.upload_skinned_mesh_with_bones(&cape_data, CAPE_BONE_COUNT)?,
         weapon_material_id: MaterialAtlasId::HammeredSteel as u32,
         shield_material_id: MaterialAtlasId::FlagstoneBronze as u32,
         cape_material_id: MaterialAtlasId::WovenCloth as u32,
@@ -1556,7 +1549,7 @@ fn upload_bridge_captain_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult
     let bright_trim = [0.80, 0.72, 0.50, 1.0];
     let cloak = [0.14, 0.22, 0.28, 1.0];
 
-    let skinned_data = build_skinned_humanoid_mesh(HumanoidMeshConfig {
+    let mut skinned_data = build_skinned_humanoid_mesh(HumanoidMeshConfig {
         scale: 1.0,
         primary_color: bronze_silver,
         trim_color: bright_trim,
@@ -1565,6 +1558,7 @@ fn upload_bridge_captain_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult
         horned_crown: false,
         heavy_armor: true,
     });
+    remove_rigid_mantle(&mut skinned_data);
     let skinned_mesh = renderer.upload_skinned_mesh(&skinned_data)?;
 
     // Ornate Captain Halberd with broader bronze axe head + spear tip.
@@ -1605,14 +1599,14 @@ fn upload_bridge_captain_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult
         None,
     );
 
-    let cape_segment = build_box_mesh(Vec3::new(0.25, 0.16, 0.015), cloak, 0.90, 0.02, [0.0; 3]);
+    let cape_data = build_skinned_cape_mesh([0.14, 0.22, 0.28], [0.18, 0.12, 0.07]);
 
     Ok(CharacterMeshSet {
         skinned_mesh,
         bind_pose_inv: skinned_data.bind_pose_inv,
         weapon: renderer.upload_mesh(&weapon)?,
         shield: None,
-        cape_segment: renderer.upload_mesh(&cape_segment)?,
+        cape_mesh: renderer.upload_skinned_mesh_with_bones(&cape_data, CAPE_BONE_COUNT)?,
         weapon_material_id: MaterialAtlasId::HammeredSteel as u32,
         shield_material_id: MaterialAtlasId::FlagstoneBronze as u32,
         cape_material_id: MaterialAtlasId::WovenCloth as u32,
