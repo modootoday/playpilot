@@ -5,6 +5,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.2] - 2026-12-30
+
+Pre-release candidate (`Pre-release = true`; all 17 workspace crates remain `publish = false` pending post-soak owner `A2` approval).
+
+### Added
+- **Data-Driven Engine Runtime & AI Studio CLI (`#59`, `#65`, `#67`, `#74`, `#76`):**
+  - Added disk-backed `StudioProject` (`scaffold`, `open`, `save`, atomic batch apply), `STUDIO_BRIDGE_VERSION = 1` JSON/stdio bridge, and `playpilot` CLI (`new`, `inspect`, `apply`, `stage`, `cook`, `run`, `playtest`, `studio-stdio`, `schemas`).
+  - Built game-agnostic `ProjectRuntime` executing external project directories and cooked `.pppak` archives across ECS, `BuiltinPhysicsWorld` raycasts, `NullAudioBackend` 2D/3D spatial audio, sandboxed Luau (`ScriptBudget::headless_ci()`), `CookedScene::from_pak`, `BakedWorldLoader` streaming, and headless AAA `RenderGraph` execution on `NullRhiBackend` (`rhi_leaks == 0`).
+  - Consumed and validated `PPSB v2` `f64` node world transforms inside `ProjectRuntime::run_pak_file` (honestly reporting `0` for legacy `PPSB v1` entries without fabricating identity) and folded verified transforms into the deterministic FNV-1a `state_digest`.
+  - Extended `StudioProject::stage_for_cook` to stage `worlds/` and top-level `*.world-chunks.json` authoring tables (rejecting symlinks) and added end-to-end `StudioProject -> playpilot cook -> playpilot run` world-streaming verification.
+- **Three Dynamic C11 C-ABI Plug-In Proofs (`#60`, `#69`, `#71`):**
+  - Added opt-in `c-abi-plugin` features, canonical pointer-safe C11 headers (`_Static_assert`s), zero-warning C11 reference shared libraries, and zero-dependency `LoadLibraryW`/`dlopen` loaders across `pp-physics` (`dyn PhysicsBackend`), `pp-rhi` (`dyn RhiDevice`), and `pp-audio` (`dyn AudioBackend`, including live stereo PCM synthesis and master-mute silence verification).
+  - Default builds across all three crates retain `#![forbid(unsafe_code)]` with scoped `unsafe` FFI isolated strictly inside each `plugin.rs`.
+- **Cooked `.pppak` Pipeline, `PPSB v2` Transforms & `.ppworld` Baking (`#40`, `#43`, `#47`, `#54`, `#56`, `#61`, `#64`, `#68`, `#73`):**
+  - Added `PPMT` v1 / `PPSB` v1 & v2 binary codecs (`f64` column-major affine glTF node world transforms), `PakSceneBundle`, `PakStreamingResolver`, `BakedWorldLoader`, cancellable streaming batches, deterministic LRU churn model-checking, mesh LOD generation, and animation retargeting validation.
+  - Added authored `.world-chunks.json -> .ppworld` deterministic cooking and atomic verified `extract-world` in `tools/pp-cook`.
+- **GPU Streaming Cache, Node Instances, Sliced Uploads & Rig Playback (`#39`, `#42`, `#45`, `#49`, `#50`, `#52`, `#58`, `#62`, `#63`, `#66`, `#70`, `#72`, `#75`, `#77`):**
+  - Drove `GpuSceneRenderer` from the render graph with GPU memory release, per-draw materials, far-to-near sorted transparency, soft-edged cutout materials, and CC0 character lookdev/rig refinements.
+  - Added `GpuPakCache` with `with_upload_limit`, zero-copy borrowed textures, row-batched ORM packing, and row-sliced large-texture uploads (RTX 2070 SUPER 16 MiB sliced `sync` median `37 ms -> 17 ms`, down from `181–257 ms` unbudgeted, with pixel parity and `0` leaks).
+  - Placed cooked meshes on their `PPSB v2` glTF node world transforms and relocated `Rig::from_cooked` into `pp-anim` (linking `pp-anim -> pp-assets`, Ring `2 -> 1`).
+
+### Fixed
+- Fixed `pp-jobs` `jobs_executed` counter ordering race before releasing `JobCounter` waiters (`#53`).
+- Added `ScriptBudget::headless_ci()` to eliminate CPU-contention flakes (`#51`) and `if`-expression support in `wasm_vm` (`#46`).
+- Fixed `egui` `TexturesDelta` drop panic during offscreen captures, rendered skinned cloth capes, and guarded `Element.prototype.requestPointerLock` inside the embedded `/demo/` iframe (`#41`, `#44`, `#55`, `#57`, `0` console errors live on `playpilot.io/demo/` & `/editor/`).
+- Registered `tools/` under `crate-architecture.sot.md` governs list (`#48`).
+
+### Known Notes & Remaining `v1.0.0` GA Gates
+- All 17 workspace crates remain `publish = false` until post-soak owner approval.
+- Foreign C11 dynamic shared-library swap proofs are now verified for `pp-physics`, `pp-rhi`, and `pp-audio`; `pp-nav` plug-in swap proof remains optional post-RC2 work within Codex crate boundaries.
+- Prior to `v1.0.0` GA: `v0.1.0-rc.2` soak -> `v0.1.0`, Safari/Firefox WebGPU QA, human interactive audio/pointer-lock playtest, Binaryen `>= 119` `wasm-opt` pass, Linux/macOS hosted CI matrix, and `crates.io` publication in Ring `0 -> 4` topological order.
+
 ## [0.1.0-rc.1] - 2026-12-30
 
 Pre-release candidate (`Pre-release = true`; workspace crates remain `publish = false` pending post-soak owner `A2` approval).
