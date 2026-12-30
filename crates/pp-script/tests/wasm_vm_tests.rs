@@ -303,3 +303,14 @@ fn wasm_vm_accepts_luau_if_expressions_and_boss_ai_script() {
         Err(EngineError::InvalidArgument(_))
     ));
 }
+
+#[test]
+fn wasm_vm_accepts_headless_ci_budget_profile() {
+    let budget = ScriptBudget::headless_ci();
+    assert_eq!(budget.tick_budget_ms, 50.0);
+    assert_eq!(budget.event_budget_ms, 100.0);
+    assert_eq!(budget.init_budget_ms, 250.0);
+
+    let vm = LuauRuntime::new(budget.clone()).expect("wasm_vm should accept headless_ci budget");
+    assert_eq!(vm.budget(), &budget);
+}
