@@ -13,7 +13,7 @@ use pp_render::{
     build_spectral_tree_mesh, build_sphere_mesh, build_terrain_mesh,
 };
 
-use crate::assets::{Character, Helmet, Placement, third_party};
+use crate::assets::{Character, Helmet, MANNEQUIN, Placement, third_party};
 use crate::gallery::LumaStats;
 use crate::knight::{FrameDraws, Knight, KnightMeshes, STEP_SEC, Stance};
 
@@ -274,7 +274,6 @@ fn embers(time_sec: f32) -> Vec<ParticleGpu> {
 
 /// Rigged guard walking or standing in the ruins.
 struct Guard {
-    character: usize,
     clip: &'static str,
     /// Clip offset in seconds, so equal clips do not move in lockstep.
     offset: f32,
@@ -283,7 +282,7 @@ struct Guard {
 
 /// The CC0 models staged inside the ruins.
 struct Cast {
-    characters: Vec<Character>,
+    swordsman: Character,
     guards: Vec<Guard>,
 }
 
@@ -293,7 +292,7 @@ impl Cast {
         renderer: &mut GpuSceneRenderer,
         draws: &mut Vec<SceneDrawItem>,
     ) -> EngineResult<Option<Self>> {
-        if !third_party("cc0-rigged-characters/GLB")?.is_dir()
+        if !third_party(MANNEQUIN)?.is_file()
             || !third_party("gltf-sample-assets/Models/FlightHelmet/glTF")?.is_dir()
         {
             eprintln!("pbr-showcase: third_party assets missing, rendering without CC0 models");
@@ -301,12 +300,7 @@ impl Cast {
         }
         let helmet = Helmet::load(renderer)?;
         draws.extend(helmet.draws(HELMET_BASE, 0.10, 1.35));
-        let characters = vec![
-            Character::load(renderer, "blocky_03_knight")?,
-            Character::load(renderer, "blocky_05_wizard")?,
-        ];
-        let guard = |character, clip, offset, x: f32, z: f32, yaw| Guard {
-            character,
+        let guard = |clip, offset, x: f32, z: f32, yaw| Guard {
             clip,
             offset,
             placement: Placement {
@@ -316,10 +310,10 @@ impl Cast {
             },
         };
         Ok(Some(Self {
-            characters,
+            swordsman: Character::load_swordsman(renderer)?,
             guards: vec![
-                guard(0, "wave", 0.0, 6.5, 4.4, -0.40),
-                guard(1, "idle", 0.7, 1.2, -4.6, 0.30),
+                guard("Sword_Idle", 0.0, 6.5, 4.4, -0.40),
+                guard("Idle_Loop", 0.7, 1.2, -4.6, 0.30),
             ],
         }))
     }
@@ -327,9 +321,8 @@ impl Cast {
     fn draw(&self, time_sec: f32, frame: &mut FrameDraws) -> EngineResult<()> {
         for guard in &self.guards {
             let time = time_sec + guard.offset;
-            let character = &self.characters[guard.character];
-            let draw = character.pose(guard.clip, time, guard.placement, &mut frame.bones)?;
-            frame.skinned.push(draw);
+            self.swordsman
+                .draw(guard.clip, time, guard.placement, frame)?;
         }
         Ok(())
     }
