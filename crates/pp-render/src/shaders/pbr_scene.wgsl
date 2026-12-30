@@ -10,6 +10,8 @@ var material_sampler: sampler;
 var<storage, read> bone_matrices: array<mat4x4<f32>>;
 @group(1) @binding(5)
 var ssao_tex: texture_2d<f32>;
+@group(1) @binding(6)
+var emissive_array: texture_2d_array<f32>;
 
 const MAX_LAYER: f32 = 5.0;
 const LAYER_STONE: u32 = 0u;
@@ -270,6 +272,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var metal = clamp(in.rough_metal_ao.y, 0.0, 1.0);
     var ao = clamp(in.rough_metal_ao.z, 0.0, 1.0);
     var n = base_n;
+    var emissive = in.emissive;
 
     if (is_textured) {
         // Authored texture set: single-layer arrays addressed by mesh UVs.
@@ -279,9 +282,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         rough = clamp(rough * orm.g, 0.045, 1.0);
         metal = metal * orm.b;
         if (normal_maps) {
-            let ts = decode_normal(textureSampleGrad(normal_array, material_sampler, in.uv, 0u, duvx, duvy).rgb, 1.0);
+            var ts = decode_normal(textureSampleGrad(normal_array, material_sampler, in.uv, 0u, duvx, duvy).rgb, 1.0);
+            // Authored maps point green up the image while V grows downward.
+            ts.y = -ts.y;
             n = perturb_normal(base_n, ts, dpx, dpy, duvx, duvy);
         }
+        emissive = emissive + textureSampleGrad(emissive_array, material_sampler, in.uv, 0u, duvx, duvy).rgb;
     } else {
         // Emissive props and smooth props without an assigned layer keep their vertex material.
         let glow = smoothstep(0.05, 0.40, dot(in.emissive, in.emissive));
@@ -358,7 +364,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let view_depth = -(frame.view * vec4<f32>(in.world_pos, 1.0)).z;
         ao = ao * mix(1.0, upsample_ssao(in.clip_pos.xy, view_depth), clamp(frame.feature_params.w, 0.0, 1.0));
     }
-    color = color + shade_environment(surf, ao) + in.emissive;
+    color = color + shade_environment(surf, ao) + emissive;
     color = apply_fog(color, in.world_pos);
     return vec4<f32>(max(color, vec3<f32>(0.0)), in.color.a);
 }

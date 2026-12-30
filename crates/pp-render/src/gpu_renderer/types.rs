@@ -1,5 +1,6 @@
 //! Public scene description types consumed by the GPU renderer.
 
+use pp_assets::TextureAssetChunk;
 use pp_base::{Mat4, Vec3, Vec4};
 
 use super::MAX_INTERACTORS;
@@ -336,6 +337,26 @@ impl Default for RenderSettings {
     }
 }
 
+/// Handle returned by [`super::GpuSceneRenderer::upload_texture_set`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GpuTextureSetId(pub(super) usize);
+
+/// Authored maps of one material in glTF conventions, multiplied with per-vertex factors.
+#[derive(Debug, Clone, Copy)]
+pub struct MaterialTextures<'a> {
+    /// Base color, normally an sRGB texture.
+    pub base_color: &'a TextureAssetChunk,
+    /// Tangent-space normals with green pointing up in the image; flat when absent.
+    pub normal: Option<&'a TextureAssetChunk>,
+    /// Occlusion, roughness, and metallic in the red, green, and blue channels.
+    pub occlusion_roughness_metallic: Option<&'a TextureAssetChunk>,
+    /// Emitted light added to the vertex emission; black when absent.
+    pub emissive: Option<&'a TextureAssetChunk>,
+}
+
+/// Shader flag marking draws that use an authored texture set.
+const TEXTURED_FLAG: u32 = 4;
+
 /// Shading lobe layered on top of the base metallic-roughness material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SurfaceLobe {
@@ -358,12 +379,13 @@ const fn with_lobe_bits(material_id: u32, lobe: SurfaceLobe) -> u32 {
     (material_id & MATERIAL_LAYER_MASK) | ((lobe as u32) << MATERIAL_LOBE_SHIFT)
 }
 
-/// Splits a packed `material_id` into its clamped atlas layer and shader lobe flags.
-pub(super) fn unpack_material_id(material_id: u32) -> (f32, f32) {
+/// Splits a packed `material_id` into its clamped atlas layer and shader surface flags.
+pub(super) fn unpack_material_id(material_id: u32, textured: bool) -> (f32, f32) {
     let max_layer = crate::textures::MATERIAL_ATLAS_LAYERS as u32 - 1;
     (
         (material_id & MATERIAL_LAYER_MASK).min(max_layer) as f32,
-        ((material_id >> MATERIAL_LOBE_SHIFT) & 3) as f32,
+        (((material_id >> MATERIAL_LOBE_SHIFT) & 3) | if textured { TEXTURED_FLAG } else { 0 })
+            as f32,
     )
 }
 
@@ -391,9 +413,10 @@ mod tests {
         let a = base.with_material(4).with_lobe(SurfaceLobe::Clearcoat);
         let b = base.with_lobe(SurfaceLobe::Clearcoat).with_material(4);
         assert_eq!(a.material_id, b.material_id);
-        assert_eq!(unpack_material_id(a.material_id), (4.0, 2.0));
+        assert_eq!(unpack_material_id(a.material_id, false), (4.0, 2.0));
+        assert_eq!(unpack_material_id(a.material_id, true), (4.0, 6.0));
         assert_eq!(
-            unpack_material_id(base.with_material(99).material_id),
+            unpack_material_id(base.with_material(99).material_id, false),
             (5.0, 0.0)
         );
     }

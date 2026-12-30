@@ -372,13 +372,12 @@ impl GpuSceneRenderer {
             });
             pass.set_bind_group(0, &self.shadow_bind_groups[index], &[]);
             pass.set_pipeline(&self.pipelines.shadow_static);
-            self.draw_static(&mut pass, input.draw_items, &volume, |item| {
-                item.casts_shadow
-            });
+            let casts_shadow = |item: &SceneDrawItem| item.casts_shadow;
+            self.draw_static(&mut pass, input.draw_items, &volume, casts_shadow, false);
             if !input.skinned_draws.is_empty() {
                 pass.set_pipeline(&self.pipelines.shadow_skinned);
                 pass.set_bind_group(1, &self.bones_bind_group, &[]);
-                self.draw_skinned(&mut pass, input.skinned_draws);
+                self.draw_skinned(&mut pass, input.skinned_draws, false);
             }
             if index < FOLIAGE_CASCADES {
                 self.draw_foliage(&mut pass, input, &self.pipelines.shadow_foliage);
@@ -403,11 +402,11 @@ impl GpuSceneRenderer {
         pass.set_bind_group(0, &self.prepass_bind_group, &[]);
         pass.set_pipeline(&self.pipelines.prepass_static);
         let volume = CullVolume::new(&frame.view_proj);
-        self.draw_static(&mut pass, input.draw_items, &volume, |_| true);
+        self.draw_static(&mut pass, input.draw_items, &volume, |_| true, false);
         if !input.skinned_draws.is_empty() {
             pass.set_pipeline(&self.pipelines.prepass_skinned);
             pass.set_bind_group(1, &self.bones_bind_group, &[]);
-            self.draw_skinned(&mut pass, input.skinned_draws);
+            self.draw_skinned(&mut pass, input.skinned_draws, false);
         }
     }
 
@@ -433,14 +432,14 @@ impl GpuSceneRenderer {
             &[&self.frame_bind_group, &self.targets.sky_bind_group],
         );
 
-        pass.set_bind_group(1, &self.material_bind_group, &[]);
         pass.set_pipeline(&self.pipelines.pbr_static);
         let volume = CullVolume::new(&frame.view_proj);
-        self.draw_static(&mut pass, input.draw_items, &volume, |_| true);
+        self.draw_static(&mut pass, input.draw_items, &volume, |_| true, true);
         if !input.skinned_draws.is_empty() {
             pass.set_pipeline(&self.pipelines.pbr_skinned);
-            self.draw_skinned(&mut pass, input.skinned_draws);
+            self.draw_skinned(&mut pass, input.skinned_draws, true);
         }
+        pass.set_bind_group(1, &self.material_bind_group, &[]);
         self.draw_foliage(&mut pass, input, &self.pipelines.foliage);
     }
 
@@ -494,12 +493,15 @@ impl GpuSceneRenderer {
     }
 
     /// Draws accepted items inside `volume`, merging runs that share a mesh into instanced draws.
+    ///
+    /// `shaded` passes also bind the material of every mesh.
     fn draw_static(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         items: &[SceneDrawItem],
         volume: &CullVolume,
         accept: impl Fn(&SceneDrawItem) -> bool,
+        shaded: bool,
     ) {
         let visible = |item: &SceneDrawItem| {
             self.meshes
@@ -524,6 +526,9 @@ impl GpuSceneRenderer {
             {
                 end += 1;
             }
+            if shaded {
+                pass.set_bind_group(1, self.mesh_material(mesh), &[]);
+            }
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.index_count, 0, start as u32..end as u32);
@@ -532,12 +537,20 @@ impl GpuSceneRenderer {
     }
 
     /// Draws every skinned item; animated bounds are unknown here, so none are culled.
-    fn draw_skinned(&self, pass: &mut wgpu::RenderPass<'_>, items: &[SkinnedDrawItem]) {
+    fn draw_skinned(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        items: &[SkinnedDrawItem],
+        shaded: bool,
+    ) {
         pass.set_vertex_buffer(1, self.skinned_instances.buffer.slice(..));
         for (index, item) in (0_u32..).zip(items) {
             if let Some(mesh) = self.skinned_meshes.get(item.mesh.0)
                 && mesh.index_count > 0
             {
+                if shaded {
+                    pass.set_bind_group(1, self.mesh_material(mesh), &[]);
+                }
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.index_count, 0, index..index + 1);
@@ -667,8 +680,12 @@ impl GpuSceneRenderer {
                 .emissive_override
                 .map_or([0.0; 4], |em| [em[0], em[1], em[2], 1.0]);
             raw.extend_from_slice(&emissive);
-            let (layer, lobe) = unpack_material_id(item.material_id);
-            raw.extend_from_slice(&[layer, 0.0, 0.0, lobe]);
+            let textured = self
+                .meshes
+                .get(item.mesh.0)
+                .is_some_and(|m| m.textures.is_some());
+            let (layer, flags) = unpack_material_id(item.material_id, textured);
+            raw.extend_from_slice(&[layer, 0.0, 0.0, flags]);
         }
         self.draw_instances.upload(&self.device, &self.queue, &raw);
     }
@@ -680,12 +697,16 @@ impl GpuSceneRenderer {
             raw.extend_from_slice(&item.color_tint);
             let boost = item.emissive_boost;
             raw.extend_from_slice(&[boost[0], boost[1], boost[2], 0.0]);
-            let (layer, lobe) = unpack_material_id(item.material_id);
+            let textured = self
+                .skinned_meshes
+                .get(item.mesh.0)
+                .is_some_and(|m| m.textures.is_some());
+            let (layer, flags) = unpack_material_id(item.material_id, textured);
             raw.extend_from_slice(&[
                 layer,
                 item.bone_offset as f32,
                 item.bone_count.max(1) as f32,
-                lobe,
+                flags,
             ]);
         }
         self.skinned_instances
@@ -705,7 +726,7 @@ impl GpuSceneRenderer {
                 &self.layouts.bones,
                 &[self.bone_buffer.as_entire_binding()],
             );
-            self.rebuild_material_bind_group();
+            self.rebuild_material_bind_groups();
         }
         let raw: Vec<[f32; 16]> = mats.iter().map(Mat4::to_cols_array).collect();
         self.queue

@@ -3,6 +3,7 @@
 //! lighting, procedural sky, wind-swept foliage, HDR particles, and filmic grading.
 
 mod frame;
+mod material;
 mod pipelines;
 mod targets;
 mod types;
@@ -26,7 +27,7 @@ use crate::post::{
     COLOR_LUT_SIZE, ColorGradingPreset, Tonemapper, build_color_lut, color_grading_params,
 };
 use crate::skinning::SkinnedMeshData;
-use crate::textures::{PbrTextureAtlasData, generate_pbr_texture_atlas};
+use material::{MaterialMaps, create_material_sampler};
 pub use pipelines::SceneShader;
 use pipelines::{BindLayouts, DEPTH_FORMAT, Pipelines, ShaderSources, bind_group};
 #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
@@ -34,9 +35,9 @@ use targets::create_target;
 use targets::{RenderTargets, TargetInputs};
 
 pub use types::{
-    FoliageInstanceGpu, GpuMeshId, GpuSkinnedMeshId, ParticleGpu, PointLightGpu, RenderCamera,
-    RenderSettings, RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams,
-    SkinnedDrawItem, SurfaceLobe,
+    FoliageInstanceGpu, GpuMeshId, GpuSkinnedMeshId, GpuTextureSetId, MaterialTextures,
+    ParticleGpu, PointLightGpu, RenderCamera, RenderSettings, RibbonVertex, SceneDrawItem,
+    SceneFrameInput, SceneLightingParams, SkinnedDrawItem, SurfaceLobe,
 };
 
 const SHADOW_MAP_SIZE: u32 = 2048;
@@ -61,6 +62,14 @@ struct GpuMesh {
     /// Local-space bounding sphere used for frustum and cascade culling.
     bounds_center: Vec3,
     bounds_radius: f32,
+    /// Authored texture set replacing the procedural atlas.
+    textures: Option<GpuTextureSetId>,
+}
+
+/// Authored maps and the bind group combining them with the shared resources.
+struct TextureSet {
+    maps: MaterialMaps,
+    bind_group: wgpu::BindGroup,
 }
 
 struct SurfaceContext {
@@ -107,16 +116,6 @@ impl DynamicVertexBuffer {
     }
 }
 
-/// Atlas texture views and sampler backing the shared material bind group.
-struct MaterialAtlas {
-    albedo: wgpu::TextureView,
-    normal: wgpu::TextureView,
-    orm: wgpu::TextureView,
-    sampler: wgpu::Sampler,
-    size: u32,
-    init_ms: f64,
-}
-
 /// Hardware-accelerated `wgpu` forward PBR scene renderer.
 pub struct GpuSceneRenderer {
     device: wgpu::Device,
@@ -144,7 +143,11 @@ pub struct GpuSceneRenderer {
     color_lut: wgpu::Texture,
     baked_look: Option<(ColorGradingPreset, Tonemapper)>,
     grading_bind_group: wgpu::BindGroup,
-    atlas: MaterialAtlas,
+    atlas: MaterialMaps,
+    atlas_size: u32,
+    atlas_init_ms: f64,
+    material_sampler: wgpu::Sampler,
+    texture_sets: Vec<TextureSet>,
 
     frame_uniforms: wgpu::Buffer,
     shadow_uniforms: [wgpu::Buffer; CASCADE_COUNT],
@@ -429,7 +432,10 @@ impl GpuSceneRenderer {
             )
         });
 
-        let atlas = MaterialAtlas::new(&device, &queue)?;
+        let atlas_start = web_time::Instant::now();
+        let (atlas, atlas_size) = MaterialMaps::atlas(&device, &queue)?;
+        let atlas_init_ms = atlas_start.elapsed().as_secs_f64() * 1000.0;
+        let material_sampler = create_material_sampler(&device);
         let bone_buffer = create_bone_buffer(&device, INITIAL_BONE_CAPACITY);
         let bones_bind_group = bind_group(
             &device,
@@ -450,8 +456,13 @@ impl GpuSceneRenderer {
             width,
             height,
         );
-        let material_bind_group =
-            create_material_bind_group(&device, &layouts, &atlas, &bone_buffer, &targets.ssao_view);
+        let material_bind_group = atlas.bind(
+            &device,
+            &layouts,
+            &material_sampler,
+            &bone_buffer,
+            &targets.ssao_view,
+        );
         let grading_bind_group = create_grading_bind_group(&device, &layouts, &targets, &color_lut);
         let vertices = |label, floats| DynamicVertexBuffer::new(&device, label, floats);
 
@@ -485,6 +496,10 @@ impl GpuSceneRenderer {
             baked_look: None,
             grading_bind_group,
             atlas,
+            atlas_size,
+            atlas_init_ms,
+            material_sampler,
+            texture_sets: Vec::new(),
             frame_uniforms,
             shadow_uniforms,
             post_uniforms,
@@ -529,7 +544,7 @@ impl GpuSceneRenderer {
             w,
             h,
         );
-        self.rebuild_material_bind_group();
+        self.rebuild_material_bind_groups();
         self.grading_bind_group =
             create_grading_bind_group(&self.device, &self.layouts, &self.targets, &self.color_lut);
     }
@@ -554,14 +569,85 @@ impl GpuSceneRenderer {
         }
     }
 
-    fn rebuild_material_bind_group(&mut self) {
-        self.material_bind_group = create_material_bind_group(
+    fn bind_material(&self, maps: &MaterialMaps) -> wgpu::BindGroup {
+        maps.bind(
             &self.device,
             &self.layouts,
-            &self.atlas,
+            &self.material_sampler,
             &self.bone_buffer,
             &self.targets.ssao_view,
-        );
+        )
+    }
+
+    /// Rebinds every material after the bone buffer or the occlusion target was recreated.
+    fn rebuild_material_bind_groups(&mut self) {
+        self.material_bind_group = self.bind_material(&self.atlas);
+        let rebuilt: Vec<_> = self
+            .texture_sets
+            .iter()
+            .map(|set| self.bind_material(&set.maps))
+            .collect();
+        for (set, bind_group) in self.texture_sets.iter_mut().zip(rebuilt) {
+            set.bind_group = bind_group;
+        }
+    }
+
+    /// Uploads authored maps, such as those of a cooked glTF material, and returns their handle.
+    pub fn upload_texture_set(
+        &mut self,
+        textures: &MaterialTextures<'_>,
+    ) -> EngineResult<GpuTextureSetId> {
+        let maps = MaterialMaps::authored(&self.device, &self.queue, textures)?;
+        let bind_group = self.bind_material(&maps);
+        let id = GpuTextureSetId(self.texture_sets.len());
+        self.texture_sets.push(TextureSet { maps, bind_group });
+        Ok(id)
+    }
+
+    /// Shades a static mesh with an authored texture set, or with the atlas again for `None`.
+    ///
+    /// Maps multiply the per-vertex material and follow the mesh UVs.
+    pub fn set_mesh_textures(
+        &mut self,
+        mesh: GpuMeshId,
+        textures: Option<GpuTextureSetId>,
+    ) -> EngineResult<()> {
+        self.check_texture_set(textures)?;
+        let slot = self.meshes.get_mut(mesh.0).ok_or_else(|| {
+            EngineError::InvalidArgument(format!("unknown GpuMeshId({})", mesh.0))
+        })?;
+        slot.textures = textures;
+        Ok(())
+    }
+
+    /// Skinned counterpart of [`set_mesh_textures`](Self::set_mesh_textures).
+    pub fn set_skinned_mesh_textures(
+        &mut self,
+        mesh: GpuSkinnedMeshId,
+        textures: Option<GpuTextureSetId>,
+    ) -> EngineResult<()> {
+        self.check_texture_set(textures)?;
+        let slot = self.skinned_meshes.get_mut(mesh.0).ok_or_else(|| {
+            EngineError::InvalidArgument(format!("unknown GpuSkinnedMeshId({})", mesh.0))
+        })?;
+        slot.textures = textures;
+        Ok(())
+    }
+
+    fn check_texture_set(&self, textures: Option<GpuTextureSetId>) -> EngineResult<()> {
+        match textures {
+            Some(id) if id.0 >= self.texture_sets.len() => Err(EngineError::InvalidArgument(
+                format!("unknown GpuTextureSetId({})", id.0),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Returns the bind group shading a mesh in the scene pass.
+    fn mesh_material(&self, mesh: &GpuMesh) -> &wgpu::BindGroup {
+        mesh.textures
+            .and_then(|id| self.texture_sets.get(id.0))
+            .map_or(&self.material_bind_group, |set| &set.bind_group)
     }
 
     /// Uploads a validated [`MeshData`] to GPU buffers and returns its handle.
@@ -593,13 +679,17 @@ impl GpuSceneRenderer {
         Ok(id)
     }
 
-    /// Replaces the GPU vertex/index buffers of an existing mesh handle.
+    /// Replaces the GPU vertex/index buffers of an existing mesh handle, keeping its textures.
     pub fn replace_mesh(&mut self, id: GpuMeshId, mesh: &MeshData) -> EngineResult<()> {
         let slot = self
             .meshes
             .get_mut(id.0)
             .ok_or_else(|| EngineError::InvalidArgument(format!("unknown GpuMeshId({})", id.0)))?;
-        *slot = upload_mesh_buffers(&self.device, mesh)?;
+        let textures = slot.textures;
+        *slot = GpuMesh {
+            textures,
+            ..upload_mesh_buffers(&self.device, mesh)?
+        };
         Ok(())
     }
 
@@ -827,12 +917,12 @@ impl GpuSceneRenderer {
 
     /// Returns the base resolution of the uploaded 6-layer PBR texture atlas.
     pub fn atlas_size(&self) -> u32 {
-        self.atlas.size
+        self.atlas_size
     }
 
     /// Returns the CPU generation + GPU upload time in milliseconds for the PBR texture atlas.
     pub fn atlas_init_ms(&self) -> f64 {
-        self.atlas.init_ms
+        self.atlas_init_ms
     }
 
     /// Encodes and saves a packed RGBA8 image buffer as a PNG file.
@@ -874,50 +964,6 @@ impl GpuSceneRenderer {
             .write_image_data(rgba)
             .map_err(|err| EngineError::Io(format!("failed to write PNG pixels: {err}")))?;
         Ok(())
-    }
-}
-
-impl MaterialAtlas {
-    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> EngineResult<Self> {
-        let start = web_time::Instant::now();
-        let data = generate_pbr_texture_atlas(DEFAULT_ATLAS_SIZE)?;
-        let upload = |label: &str, format, mips: &[Vec<Vec<u8>>]| {
-            upload_texture_array_mips(device, queue, label, format, &data, mips)
-        };
-        let albedo = upload(
-            "pp-atlas-albedo",
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            &data.albedo_mips,
-        );
-        let normal = upload(
-            "pp-atlas-normal",
-            wgpu::TextureFormat::Rgba8Unorm,
-            &data.normal_mips,
-        );
-        let orm = upload(
-            "pp-atlas-orm",
-            wgpu::TextureFormat::Rgba8Unorm,
-            &data.orm_mips,
-        );
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("pp-material-sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 8,
-            ..Default::default()
-        });
-        Ok(Self {
-            albedo,
-            normal,
-            orm,
-            sampler,
-            size: data.size,
-            init_ms: start.elapsed().as_secs_f64() * 1000.0,
-        })
     }
 }
 
@@ -976,28 +1022,6 @@ fn write_volume(queue: &wgpu::Queue, texture: &wgpu::Texture, texels: &[u8]) {
     );
 }
 
-fn create_material_bind_group(
-    device: &wgpu::Device,
-    layouts: &BindLayouts,
-    atlas: &MaterialAtlas,
-    bone_buffer: &wgpu::Buffer,
-    ssao_view: &wgpu::TextureView,
-) -> wgpu::BindGroup {
-    bind_group(
-        device,
-        "pp-material-bg",
-        &layouts.material,
-        &[
-            BindingResource::TextureView(&atlas.albedo),
-            BindingResource::TextureView(&atlas.normal),
-            BindingResource::TextureView(&atlas.orm),
-            BindingResource::Sampler(&atlas.sampler),
-            bone_buffer.as_entire_binding(),
-            BindingResource::TextureView(ssao_view),
-        ],
-    )
-}
-
 /// Smallest sphere centered on the bounding box that contains every position.
 fn bounding_sphere(positions: impl Iterator<Item = [f32; 3]> + Clone) -> (Vec3, f32) {
     let mut lo = Vec3::splat(f32::MAX);
@@ -1044,6 +1068,7 @@ fn create_mesh_buffers(
         index_count: u32::try_from(indices.len()).unwrap_or(0),
         bounds_center,
         bounds_radius,
+        textures: None,
     }
 }
 
@@ -1087,69 +1112,6 @@ fn create_uniform_buffer(device: &wgpu::Device, label: &str, floats: usize) -> w
         size: (floats * core::mem::size_of::<f32>()) as u64,
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
-    })
-}
-
-fn upload_texture_array_mips(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    label: &str,
-    format: wgpu::TextureFormat,
-    atlas: &PbrTextureAtlasData,
-    layer_mips: &[Vec<Vec<u8>>],
-) -> wgpu::TextureView {
-    let mip_count = atlas.mip_count().max(1) as u32;
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width: atlas.size,
-            height: atlas.size,
-            depth_or_array_layers: atlas.layers as u32,
-        },
-        mip_level_count: mip_count,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    for (layer, chain) in layer_mips.iter().enumerate() {
-        let mut w = atlas.size;
-        let mut h = atlas.size;
-        for (mip_idx, pixels) in chain.iter().enumerate() {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: mip_idx as u32,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: layer as u32,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w * 4),
-                    rows_per_image: Some(h),
-                },
-                wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-            );
-            w = (w / 2).max(1);
-            h = (h / 2).max(1);
-        }
-    }
-    tex.create_view(&wgpu::TextureViewDescriptor {
-        label: Some(label),
-        dimension: Some(wgpu::TextureViewDimension::D2Array),
-        base_array_layer: 0,
-        array_layer_count: Some(atlas.layers as u32),
-        ..Default::default()
     })
 }
 

@@ -31,9 +31,9 @@ pub use cloud_noise::{CLOUD_NOISE_SIZE, generate_cloud_noise};
 pub use csm::{CsmConfig, CsmSplit, OrthoExtents, compute_csm_splits};
 #[cfg(any(feature = "gpu-renderer", feature = "webgpu"))]
 pub use gpu_renderer::{
-    FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, ParticleGpu, PointLightGpu,
-    RenderCamera, RenderSettings, RibbonVertex, SceneDrawItem, SceneFrameInput,
-    SceneLightingParams, SceneShader, SkinnedDrawItem, SurfaceLobe,
+    FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, GpuTextureSetId,
+    MaterialTextures, ParticleGpu, PointLightGpu, RenderCamera, RenderSettings, RibbonVertex,
+    SceneDrawItem, SceneFrameInput, SceneLightingParams, SceneShader, SkinnedDrawItem, SurfaceLobe,
 };
 pub use graph::{
     AliasingAssignment, AliasingStats, BarrierHazard, CompiledBarrier, CompiledGraph, CompiledPass,

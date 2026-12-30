@@ -5,9 +5,9 @@
 
 use pp_base::{Mat4, Quat, Vec3};
 use pp_render::{
-    AtmosphereParams, ColorGradingPreset, EnvironmentMood, FoliageInstanceGpu, GpuSceneRenderer,
-    HUMANOID_BONE_COUNT, HumanoidMeshConfig, MaterialAtlasId, ParticleGpu, PointLightGpu,
-    RenderCamera, RenderSettings, RibbonVertex, SceneDrawItem, SceneFrameInput,
+    AtmosphereParams, ColorGradingPreset, EnvironmentMood, FoliageInstanceGpu, GpuMeshId,
+    GpuSceneRenderer, HUMANOID_BONE_COUNT, HumanoidMeshConfig, MaterialAtlasId, ParticleGpu,
+    PointLightGpu, RenderCamera, RenderSettings, RibbonVertex, SceneDrawItem, SceneFrameInput,
     SceneLightingParams, SceneShader, SkinnedDrawItem, SurfaceLobe, Tonemapper, atmosphere_at_time,
     build_box_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh, build_skinned_humanoid_mesh,
     build_spectral_tree_mesh, build_sphere_mesh, build_terrain_mesh, canonical_bind_positions,
@@ -705,4 +705,96 @@ fn render_settings_control_clouds_and_tonemapper() {
         ..clear
     });
     assert!(count_diff_pixels(&baseline, &agx, 12) > 5_000);
+}
+
+#[test]
+fn authored_texture_sets_shade_only_their_mesh_and_reject_bad_input() {
+    use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+    use pp_render::MaterialTextures;
+
+    let solid = |texel: [u8; 4], format| TextureAssetChunk {
+        width: 2,
+        height: 2,
+        format,
+        mips: vec![texel.repeat(4), texel.to_vec()],
+    };
+    let green = solid([20, 200, 20, 255], TexturePixelFormat::Rgba8UnormSrgb);
+    let glow = solid([255, 0, 0, 255], TexturePixelFormat::Rgba8UnormSrgb);
+
+    let mut renderer = GpuSceneRenderer::new_headless(256, 128).expect("headless renderer");
+    let sphere = build_sphere_mesh(1.0, 24, 32, [1.0; 4], 0.8, 0.0, [0.0; 3]);
+    let plain = renderer.upload_mesh(&sphere).expect("plain sphere");
+    let textured = renderer.upload_mesh(&sphere).expect("textured sphere");
+    let draws = [
+        SceneDrawItem::new(plain, Mat4::from_translation(Vec3::new(-1.6, 0.0, 0.0))),
+        SceneDrawItem::new(textured, Mat4::from_translation(Vec3::new(1.6, 0.0, 0.0))),
+    ];
+    let input = SceneFrameInput {
+        camera: RenderCamera {
+            position: Vec3::new(0.0, 0.0, 6.0),
+            target: Vec3::ZERO,
+            fov_y_rad: 50.0_f32.to_radians(),
+            ..RenderCamera::default()
+        },
+        lighting: uniform_furnace_lighting(0.5),
+        draw_items: &draws,
+        ..SceneFrameInput::default()
+    };
+    let pixel = |rgba: &[u8], x: usize| {
+        let at = (64 * 256 + x) * 4;
+        [rgba[at], rgba[at + 1], rgba[at + 2]].map(i32::from)
+    };
+
+    let maps = |emissive| MaterialTextures {
+        base_color: &green,
+        normal: None,
+        occlusion_roughness_metallic: None,
+        emissive,
+    };
+    let set = renderer
+        .upload_texture_set(&maps(None))
+        .expect("texture set");
+    renderer
+        .set_mesh_textures(textured, Some(set))
+        .expect("known mesh");
+    let lit = renderer.render_frame_to_rgba8(&input).expect("frame");
+    let [r, g, b] = pixel(&lit, 164);
+    assert!(
+        g > r + 40 && g > b + 40,
+        "textured sphere is green: {r} {g} {b}"
+    );
+    let [r, g, b] = pixel(&lit, 92);
+    assert!(
+        (g - r).abs() < 25 && (g - b).abs() < 25,
+        "plain: {r} {g} {b}"
+    );
+
+    // Texture bindings survive the resize that recreates the shared bind group resources.
+    let glowing = renderer
+        .upload_texture_set(&maps(Some(&glow)))
+        .expect("glow set");
+    renderer
+        .set_mesh_textures(textured, Some(glowing))
+        .expect("known mesh");
+    renderer.resize(300, 128);
+    renderer.resize(256, 128);
+    let glowed = renderer.render_frame_to_rgba8(&input).expect("frame");
+    assert!(pixel(&glowed, 164)[0] > pixel(&lit, 164)[0] + 60);
+
+    let truncated = TextureAssetChunk {
+        mips: vec![vec![0; 3]],
+        ..green.clone()
+    };
+    let bad = MaterialTextures {
+        base_color: &truncated,
+        normal: None,
+        occlusion_roughness_metallic: None,
+        emissive: None,
+    };
+    assert!(renderer.upload_texture_set(&bad).is_err());
+    assert!(
+        renderer
+            .set_mesh_textures(GpuMeshId(99), Some(set))
+            .is_err()
+    );
 }

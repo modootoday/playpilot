@@ -261,6 +261,7 @@ impl BindLayouts {
                     layout_entry(3, fs, FILTERING),
                     layout_entry(4, vs, STORAGE),
                     layout_entry(5, fs, COLOR_2D),
+                    layout_entry(6, fs, COLOR_ARRAY),
                 ],
             ),
             bones: create("pp-bones-bgl", &[layout_entry(0, vs, STORAGE)]),
