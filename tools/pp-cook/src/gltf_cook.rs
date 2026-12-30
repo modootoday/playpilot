@@ -54,8 +54,11 @@ pub struct CookedGltfScene {
     pub animations: Vec<AnimationClipChunk>,
     /// Skeleton index for each animation in document order.
     pub animation_skins: Vec<usize>,
-    /// Non-skeletal, morph or non-linear channels not representable by PPAN v1.
+    /// Non-skeletal or morph channels omitted because PPAN v1 cannot represent them.
     pub unsupported_animation_channels: usize,
+    /// Varying STEP channels retained with the historical direct API linear approximation.
+    /// Strict directory cooking rejects these; constant/single-key STEP tracks are exact.
+    pub approximate_step_channels: usize,
 }
 
 /// Node-level mesh and skin associations from the source glTF.
@@ -166,7 +169,7 @@ pub(crate) fn cook_gltf_file_for_path(
         })
         .collect::<EngineResult<Vec<_>>>()?;
     let (skeletons, node_to_joint) = extract_skeletons(&gltf, &buffers, logical_name)?;
-    let (animations, animation_skins, unsupported_animation_channels) =
+    let (animations, animation_skins, unsupported_animation_channels, approximate_step_channels) =
         extract_animations(&gltf, &buffers, &node_to_joint, &skeletons, logical_name)?;
 
     Ok((
@@ -181,6 +184,7 @@ pub(crate) fn cook_gltf_file_for_path(
             animations,
             animation_skins,
             unsupported_animation_channels,
+            approximate_step_channels,
         },
         digest,
     ))
@@ -1531,22 +1535,28 @@ fn extract_animations(
     node_to_joint: &NodeJointMap,
     skeletons: &[SkeletonAssetChunk],
     logical_name: &str,
-) -> EngineResult<(Vec<AnimationClipChunk>, Vec<usize>, usize)> {
+) -> EngineResult<(Vec<AnimationClipChunk>, Vec<usize>, usize, usize)> {
     let mut skins = Vec::new();
     let mut clips = Vec::new();
     let mut unsupported_channels = 0usize;
+    let mut approximate_step_channels = 0usize;
     for anim in gltf.document.animations() {
         let mut by_joint: BTreeMap<u16, JointAnimChannel> = BTreeMap::new();
         let mut duration_sec = 0.0_f32;
         let mut target_skin = None;
 
         for channel in anim.channels() {
-            if channel.target().property() == gltf::animation::Property::MorphTargetWeights
-                || channel.sampler().interpolation() != gltf::animation::Interpolation::Linear
-            {
+            if channel.target().property() == gltf::animation::Property::MorphTargetWeights {
                 unsupported_channels += 1;
                 continue;
             }
+            let interpolation = channel.sampler().interpolation();
+            if interpolation == gltf::animation::Interpolation::CubicSpline {
+                return Err(EngineError::InvalidArgument(
+                    "cubic spline animation not representable by PPAN v1".into(),
+                ));
+            }
+            let step = interpolation == gltf::animation::Interpolation::Step;
             let target_node = channel.target().node().index();
             let Some(candidates) = node_to_joint.get(&target_node) else {
                 unsupported_channels += 1;
@@ -1598,14 +1608,23 @@ fn extract_animations(
                 ReadOutputs::Translations(iter) if entry.translation_times.is_empty() => {
                     entry.translation_times = times;
                     entry.translations = iter.collect();
+                    if step && entry.translations.windows(2).any(|keys| keys[0] != keys[1]) {
+                        approximate_step_channels += 1;
+                    }
                 }
                 ReadOutputs::Rotations(iter) if entry.rotation_times.is_empty() => {
                     entry.rotation_times = times;
                     entry.rotations = iter.into_f32().collect();
+                    if step && entry.rotations.windows(2).any(|keys| keys[0] != keys[1]) {
+                        approximate_step_channels += 1;
+                    }
                 }
                 ReadOutputs::Scales(iter) if entry.scale_times.is_empty() => {
                     entry.scale_times = times;
                     entry.scales = iter.collect();
+                    if step && entry.scales.windows(2).any(|keys| keys[0] != keys[1]) {
+                        approximate_step_channels += 1;
+                    }
                 }
                 _ => return Err(malformed()),
             }
@@ -1641,7 +1660,12 @@ fn extract_animations(
         skins.push(skin);
         clips.push(clip);
     }
-    Ok((clips, skins, unsupported_channels))
+    Ok((
+        clips,
+        skins,
+        unsupported_channels,
+        approximate_step_channels,
+    ))
 }
 
 #[cfg(test)]

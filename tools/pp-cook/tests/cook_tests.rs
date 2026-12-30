@@ -1036,17 +1036,38 @@ fn external_project_preserves_material_texture_skin_clip_and_scene_bindings() {
         clip.channels[0].translations,
         vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
     );
-    // PPAN v1 cannot preserve STEP semantics: directory cooking must fail closed.
+    // Constant STEP has exactly the same interpolation as LINEAR, including
+    // two-key snapped poses. The strict directory must accept it.
     doc["animations"][0]["samplers"][0]["interpolation"] = serde_json::json!("STEP");
     write_file(
         &second,
         "assets/model.gltf",
         &serde_json::to_vec(&doc).unwrap(),
     );
+    let mut constant_bin = bin.clone();
+    constant_bin[translation_offset + 12..translation_offset + 24].fill(0);
+    write_file(&second, "assets/model.bin", &constant_bin);
+    let exact = pp_cook::cook_gltf_file(&second.join("assets/model.gltf")).unwrap();
+    assert_eq!(exact.approximate_step_channels, 0);
+    assert_eq!(
+        exact.animations[0].channels[0].translations,
+        vec![[0.0; 3]; 2]
+    );
+    cook_directory(&CookConfig::new(&second, dir.path().join("constant.pppak"))).unwrap();
+
+    // A varying STEP track is kept by the historical direct API, but now
+    // carries an explicit approximation diagnostic; strict directory cooking
+    // cannot silently ship a package whose animation differs.
+    write_file(&second, "assets/model.bin", &bin);
+    let approximate = pp_cook::cook_gltf_file(&second.join("assets/model.gltf")).unwrap();
+    assert_eq!(approximate.approximate_step_channels, 1);
+    assert_eq!(
+        approximate.animations[0].channels[0].translations,
+        clip.channels[0].translations
+    );
     let rejected = dir.path().join("rejected.pppak");
     assert!(cook_directory(&CookConfig::new(&second, &rejected)).is_err());
     assert!(!rejected.exists());
-
     // An animated node shared by two different skin tables must not be
     // silently bound to whichever skin happened to appear first.
     doc["animations"][0]["samplers"][0]["interpolation"] = serde_json::json!("LINEAR");
