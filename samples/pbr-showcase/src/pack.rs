@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use pp_anim::{Rig, RigPlayback, RiggedSkeletonPlayer};
 use pp_assets::{
-    AssetId, AssetKind, CookedAsset, PakReader, PakSceneBundle, PakStreamingResolver, SelectedMesh,
+    AssetId, AssetKind, CookedAsset, PakReader, PakSceneBundle, PakStreamingResolver,
+    ResolverReport, SelectedMesh,
 };
 use pp_base::{EngineError, EngineResult, Mat4, Vec3};
 use pp_render::{CookedScene, GpuPakCache, GpuResourceUsage, GpuSceneRenderer, mesh_nodes};
@@ -133,6 +134,9 @@ fn cycle_scene(
 /// Distances in meters at which the coarser levels of a mesh take over.
 const LOD_DISTANCES: [f64; 8] = [4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0];
 
+/// Bytes after which a sync that spreads its uploads starts no other.
+const UPLOAD_LIMIT: u64 = 16 << 20;
+
 /// Rounds over all scenes of a pack, each seen from another distance.
 const ROUNDS: [f64; 4] = [2.0, 10.0, 2.0, 100.0];
 
@@ -146,6 +150,8 @@ struct StreamReceipt {
     /// Most GPU memory in use at once by meshes and textures.
     peak_gpu_bytes: u64,
     slowest_sync_ms: f64,
+    /// Most calls of `sync` that a visit needed until all was uploaded.
+    most_syncs: usize,
     /// Uploads left once the cache was cleared.
     leaks: usize,
     /// Pixels of the last visit to every scene, for each round.
@@ -178,6 +184,7 @@ fn view_scene(
 fn stream_scenes(
     renderer: &mut GpuSceneRenderer,
     studio: &Studio,
+    upload_limit: Option<u64>,
     open: impl Fn() -> EngineResult<PakSceneBundle>,
 ) -> EngineResult<StreamReceipt> {
     let empty = renderer.resource_usage();
@@ -196,13 +203,14 @@ fn stream_scenes(
     }
 
     let mut resolver = PakStreamingResolver::new(open()?, budget_bytes);
-    let mut cache = GpuPakCache::default();
+    let mut cache = upload_limit.map_or_else(GpuPakCache::default, GpuPakCache::with_upload_limit);
     let mut receipt = StreamReceipt {
         visits: 0,
         budget_bytes,
         evictions: 0,
         peak_gpu_bytes: 0,
         slowest_sync_ms: 0.0,
+        most_syncs: 0,
         leaks: 0,
         shots: Vec::new(),
     };
@@ -210,13 +218,23 @@ fn stream_scenes(
     for distance in ROUNDS {
         for &scene in &scenes {
             let (meshes, needs) = view_scene(resolver.bundle(), scene, distance)?;
-            let report = resolver.transition_pins(&pinned, &needs)?;
+            let mut report = resolver.transition_pins(&pinned, &needs)?;
+            let needs_count = needs.len();
             pinned = needs;
             receipt.evictions += report.evicted.len();
-            let start = Instant::now();
-            cache.sync(renderer, &resolver, &report)?;
-            let sync_ms = start.elapsed().as_secs_f64() * 1000.0;
-            receipt.slowest_sync_ms = receipt.slowest_sync_ms.max(sync_ms);
+            let mut syncs = 0;
+            while syncs == 0 || cache.deferred_count() > 0 {
+                let start = Instant::now();
+                cache.sync(renderer, &resolver, &report)?;
+                let sync_ms = start.elapsed().as_secs_f64() * 1000.0;
+                receipt.slowest_sync_ms = receipt.slowest_sync_ms.max(sync_ms);
+                report = ResolverReport::default();
+                syncs += 1;
+                if syncs > needs_count {
+                    return Err(EngineError::Internal("uploads do not finish".into()));
+                }
+            }
+            receipt.most_syncs = receipt.most_syncs.max(syncs);
             let usage = renderer.resource_usage();
             let bytes = usage.mesh_bytes + usage.texture_bytes;
             let empty_bytes = empty.mesh_bytes + empty.texture_bytes;
@@ -351,17 +369,21 @@ pub(crate) fn render_pack(path: &str, out_dir: &str) -> EngineResult<()> {
     if count == 0 {
         return Err(EngineError::NotFound(format!("'{path}' has no scene")));
     }
-    let streamed = stream_scenes(&mut renderer, &studio, || PakSceneBundle::open_file(path))?;
-    println!(
-        "pack stream ok: visits={} budget_bytes={} evictions={} peak_gpu_bytes={} slowest_sync_ms={:.1} leaks={}",
-        streamed.visits,
-        streamed.budget_bytes,
-        streamed.evictions,
-        streamed.peak_gpu_bytes,
-        streamed.slowest_sync_ms,
-        streamed.leaks,
-    );
-    leaks += streamed.leaks;
+    for limit in [None, Some(UPLOAD_LIMIT)] {
+        let open = || PakSceneBundle::open_file(path);
+        let streamed = stream_scenes(&mut renderer, &studio, limit, open)?;
+        println!(
+            "pack stream ok: upload_limit={limit:?} visits={} budget_bytes={} evictions={} peak_gpu_bytes={} slowest_sync_ms={:.1} most_syncs={} leaks={}",
+            streamed.visits,
+            streamed.budget_bytes,
+            streamed.evictions,
+            streamed.peak_gpu_bytes,
+            streamed.slowest_sync_ms,
+            streamed.most_syncs,
+            streamed.leaks,
+        );
+        leaks += streamed.leaks;
+    }
     if leaks > 0 {
         return Err(EngineError::Internal(format!("{leaks} uploads leaked")));
     }
@@ -372,7 +394,6 @@ pub(crate) fn render_pack(path: &str, out_dir: &str) -> EngineResult<()> {
 mod tests {
     use super::*;
     use crate::assets::third_party;
-    use pp_assets::ResolverReport;
     use pp_cook::{CookConfig, cook_directory};
 
     /// Cooks pinned glTF sample models the way a project directory is cooked.
@@ -445,7 +466,7 @@ mod tests {
         assert_eq!(rigs, 1);
 
         let open = || PakSceneBundle::from_bytes(Arc::clone(&bytes));
-        let streamed = stream_scenes(&mut renderer, &studio, open).expect("stream");
+        let streamed = stream_scenes(&mut renderer, &studio, None, open).expect("stream");
         eprintln!(
             "visits={} budget={} evictions={} peak={}",
             streamed.visits, streamed.budget_bytes, streamed.evictions, streamed.peak_gpu_bytes
@@ -457,9 +478,18 @@ mod tests {
         assert_eq!(streamed.shots[..2], streamed.shots[4..6]);
         assert_ne!(streamed.shots[0], streamed.shots[1]);
 
+        // A limit of one byte uploads one asset per call and ends with the same pictures.
+        let sliced = stream_scenes(&mut renderer, &studio, Some(1), open).expect("stream");
+        assert_eq!((streamed.most_syncs, sliced.leaks), (1, 0));
+        assert!(sliced.most_syncs > 1);
+        assert!(
+            sliced.shots == streamed.shots,
+            "limited uploads look different"
+        );
+
         // Assets that arrive one at a time show up once all that they need is there.
         let mut resolver = PakStreamingResolver::new(open().expect("pack"), u64::MAX);
-        let mut cache = GpuPakCache::default();
+        let mut cache = GpuPakCache::with_upload_limit(1);
         let mut wanted = Vec::new();
         let ids: Vec<_> = resolver.bundle().bindings().map(|(id, _)| id).collect();
         for scene in ids {
@@ -479,10 +509,14 @@ mod tests {
             wanted.iter().filter(drawn).count()
         };
         let mut steps = Vec::new();
-        while resolver.pending_count() > 0 {
+        while resolver.pending_count() > 0 || cache.deferred_count() > 0 {
+            let before = renderer.resource_usage();
             let report = resolver.step(1);
             cache.sync(&mut renderer, &resolver, &report).expect("sync");
             steps.push(ready(&cache));
+            // Whatever still waits for another asset must not count as deferred.
+            let idle = renderer.resource_usage() == before;
+            assert!(!idle || cache.deferred_count() == 0, "{steps:?}");
         }
         assert_eq!(
             (steps[0], steps.last()),

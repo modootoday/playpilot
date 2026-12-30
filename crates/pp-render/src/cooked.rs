@@ -4,6 +4,7 @@
 //! then only copies the result with `GpuSceneRenderer::upload_cooked_scene`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Deref;
 use std::sync::Arc;
 
 use pp_assets::{
@@ -35,28 +36,69 @@ pub enum SurfaceCoverage {
     },
 }
 
+/// Decoded texture that is shared, or borrowed from whoever keeps it in memory.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CookedMap<'a> {
+    /// Kept alive by this map.
+    Shared(Arc<TextureAssetChunk>),
+    /// Kept alive by its owner, such as a streaming resolver.
+    Borrowed(&'a TextureAssetChunk),
+}
+
+impl Deref for CookedMap<'_> {
+    type Target = TextureAssetChunk;
+
+    fn deref(&self) -> &TextureAssetChunk {
+        match self {
+            Self::Shared(texture) => texture,
+            Self::Borrowed(texture) => texture,
+        }
+    }
+}
+
+impl From<Arc<TextureAssetChunk>> for CookedMap<'_> {
+    fn from(texture: Arc<TextureAssetChunk>) -> Self {
+        Self::Shared(texture)
+    }
+}
+
+impl<'a> From<&'a TextureAssetChunk> for CookedMap<'a> {
+    fn from(texture: &'a TextureAssetChunk) -> Self {
+        Self::Borrowed(texture)
+    }
+}
+
+impl CookedMap<'_> {
+    fn into_owned(self) -> TextureAssetChunk {
+        match self {
+            Self::Shared(texture) => Arc::unwrap_or_clone(texture),
+            Self::Borrowed(texture) => texture.clone(),
+        }
+    }
+}
+
 /// Texture maps of a cooked material in the layout that the shaders sample.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CookedTextures {
+pub struct CookedTextures<'a> {
     /// Base color. Alpha holds the opacity after the factor and cutoff of the material.
-    pub base_color: Option<Arc<TextureAssetChunk>>,
+    pub base_color: Option<CookedMap<'a>>,
     /// Tangent-space normals.
-    pub normal: Option<Arc<TextureAssetChunk>>,
+    pub normal: Option<CookedMap<'a>>,
     /// Occlusion, roughness, and metallic in the red, green, and blue channels.
-    pub occlusion_roughness_metallic: Option<Arc<TextureAssetChunk>>,
+    pub occlusion_roughness_metallic: Option<CookedMap<'a>>,
     /// Emitted light.
-    pub emissive: Option<Arc<TextureAssetChunk>>,
+    pub emissive: Option<CookedMap<'a>>,
     /// How the surface covers what is behind it.
     pub coverage: SurfaceCoverage,
 }
 
-impl CookedTextures {
+impl<'a> CookedTextures<'a> {
     /// Collects the maps of `material`, whose textures `load` decodes.
     ///
     /// Returns `None` for an opaque one-sided material without textures.
     pub fn of(
         material: &MaterialAssetChunk,
-        mut load: impl FnMut(AssetId) -> EngineResult<Arc<TextureAssetChunk>>,
+        mut load: impl FnMut(AssetId) -> EngineResult<CookedMap<'a>>,
     ) -> EngineResult<Option<Self>> {
         material.validate()?;
         let mut map = |id: Option<AssetId>, format| {
@@ -113,7 +155,7 @@ impl CookedTextures {
             &self.occlusion_roughness_metallic,
             &self.emissive,
         ]
-        .map(Option::as_deref)
+        .map(|map| map.as_deref())
     }
 }
 
@@ -135,10 +177,10 @@ fn validate_mips(texture: &TextureAssetChunk) -> EngineResult<()> {
 }
 
 /// Rescales alpha so that the cutoff of the material lands on [`SOLID_ALPHA`].
-fn bake_opacity(
+fn bake_opacity<'a>(
     material: &MaterialAssetChunk,
-    base_color: Option<Arc<TextureAssetChunk>>,
-) -> Option<Arc<TextureAssetChunk>> {
+    base_color: Option<CookedMap<'a>>,
+) -> Option<CookedMap<'a>> {
     let opacity = material.base_color_factor[3];
     let scale = match material.alpha_mode {
         MaterialAlphaMode::Opaque => None,
@@ -156,69 +198,92 @@ fn bake_opacity(
             format: TexturePixelFormat::Rgba8UnormSrgb,
             mips: vec![vec![255; 4]],
         },
-        Arc::unwrap_or_clone,
+        CookedMap::into_owned,
     );
     for texels in &mut baked.mips {
         for [.., alpha] in texels.as_chunks_mut::<4>().0 {
             *alpha = scale.map_or(255, |scale| (f32::from(*alpha) * scale).round() as u8);
         }
     }
-    Some(Arc::new(baked))
+    Some(CookedMap::from(Arc::new(baked)))
 }
 
 /// Joins the separate occlusion and metallic-roughness maps of glTF into one.
-fn pack_orm(
-    occlusion: Option<Arc<TextureAssetChunk>>,
-    metallic_roughness: Option<Arc<TextureAssetChunk>>,
+fn pack_orm<'a>(
+    occlusion: Option<CookedMap<'a>>,
+    metallic_roughness: Option<CookedMap<'a>>,
     strength: f32,
-) -> Option<Arc<TextureAssetChunk>> {
+) -> Option<CookedMap<'a>> {
     if let (Some(a), Some(b)) = (&occlusion, &metallic_roughness)
-        && Arc::ptr_eq(a, b)
+        && std::ptr::eq::<TextureAssetChunk>(&**a, &**b)
         && strength == 1.0
     {
         return occlusion;
     }
-    let area = |map: &&Arc<TextureAssetChunk>| u64::from(map.width) * u64::from(map.height);
+    let area = |map: &&CookedMap<'_>| u64::from(map.width) * u64::from(map.height);
     let largest = occlusion
         .iter()
         .chain(&metallic_roughness)
         .max_by_key(area)?;
+    let shade: [u8; 256] = std::array::from_fn(|value| {
+        let shade = 255.0 - value as f32;
+        (255.0 - shade * strength).round() as u8
+    });
     let mips = (0..largest.mips.len()).map(|level| {
-        let (width, height) = mip_size(largest, level);
-        let texel = |map: &Option<Arc<TextureAssetChunk>>, x, y| {
-            map.as_deref()
-                .map_or([255; 4], |map| nearest_texel(map, (x, y), (width, height)))
-        };
-        let mut texels = Vec::with_capacity(width * height * 4);
-        for y in 0..height {
-            for x in 0..width {
-                let shade = 255.0 - f32::from(texel(&occlusion, x, y)[0]);
-                let [_, roughness, metallic, _] = texel(&metallic_roughness, x, y);
-                let occlusion = (255.0 - shade * strength).round() as u8;
-                texels.extend([occlusion, roughness, metallic, 255]);
-            }
-        }
+        let size = mip_size(largest, level);
+        let mut texels = vec![255; size.0 * size.1 * 4];
+        copy_texels(occlusion.as_deref(), size, &mut texels, |to, from| {
+            to[0] = shade[usize::from(from[0])];
+        });
+        copy_texels(
+            metallic_roughness.as_deref(),
+            size,
+            &mut texels,
+            |to, from| {
+                to[1] = from[1];
+                to[2] = from[2];
+            },
+        );
         texels
     });
-    Some(Arc::new(TextureAssetChunk {
+    let mips = mips.collect();
+    Some(CookedMap::from(Arc::new(TextureAssetChunk {
         width: largest.width,
         height: largest.height,
         format: TexturePixelFormat::Rgba8Unorm,
-        mips: mips.collect(),
-    }))
+        mips,
+    })))
 }
 
-/// Reads the texel of `map` under texel `(x, y)` of a `size` image, from the smallest level
-/// that is not coarser.
-fn nearest_texel(map: &TextureAssetChunk, (x, y): (usize, usize), size: (usize, usize)) -> [u8; 4] {
+/// Calls `copy` with every texel of a `size` image and the one of `map` under it, read from
+/// the smallest level that is not coarser.
+fn copy_texels(
+    map: Option<&TextureAssetChunk>,
+    size: (usize, usize),
+    image: &mut [u8],
+    copy: impl Fn(&mut [u8; 4], &[u8; 4]),
+) {
+    let Some(map) = map else { return };
     let fine_enough = |level: &usize| {
         let (width, height) = mip_size(map, *level);
         width >= size.0 && height >= size.1
     };
     let level = (0..map.mips.len()).rev().find(fine_enough).unwrap_or(0);
     let (width, height) = mip_size(map, level);
-    let at = (y * height / size.1) * width + x * width / size.0;
-    map.mips[level].as_chunks::<4>().0[at]
+    let source = map.mips[level].as_chunks::<4>().0;
+    let rows = image.as_chunks_mut::<4>().0.chunks_exact_mut(size.0);
+    for (y, row) in rows.enumerate() {
+        let from = &source[y * height / size.1 * width..][..width];
+        if width == size.0 {
+            for (to, from) in row.iter_mut().zip(from) {
+                copy(to, from);
+            }
+        } else {
+            for (x, to) in row.iter_mut().enumerate() {
+                copy(to, &from[x * width / size.0]);
+            }
+        }
+    }
 }
 
 /// Converts a cooked mesh whose surface comes from a material alone.
@@ -314,7 +379,7 @@ pub struct CookedScene {
     /// Materials without duplicates.
     pub materials: Vec<CookedMaterial>,
     /// Texture sets, shared by materials that differ only in their factors.
-    pub textures: Vec<CookedTextures>,
+    pub textures: Vec<CookedTextures<'static>>,
     /// Skeletons with their clips.
     pub rigs: Vec<CookedSceneRig>,
 }
@@ -438,12 +503,12 @@ impl CookedScene {
             None => {
                 let textures = CookedTextures::of(&chunk, |id| {
                     if let Some(texture) = decoded.get(&id) {
-                        return Ok(Arc::clone(texture));
+                        return Ok(CookedMap::from(Arc::clone(texture)));
                     }
                     let bytes = read(pak, id, AssetKind::Texture)?;
                     let texture = Arc::new(decode_texture(bytes)?);
                     decoded.insert(id, Arc::clone(&texture));
-                    Ok(texture)
+                    Ok(CookedMap::from(texture))
                 })?;
                 let index = textures.map(|textures| {
                     self.textures.push(textures);
@@ -481,15 +546,16 @@ mod tests {
     const LINEAR: TexturePixelFormat = TexturePixelFormat::Rgba8Unorm;
 
     /// Maps of `material` with textures looked up by their raw id.
-    fn maps_of(
+    fn maps_of<'a>(
         material: &MaterialAssetChunk,
-        images: &[TextureAssetChunk],
-    ) -> EngineResult<Option<CookedTextures>> {
-        let images: Vec<_> = images.iter().cloned().map(Arc::new).collect();
-        CookedTextures::of(material, |id| Ok(Arc::clone(&images[id.0 as usize - 1])))
+        images: &'a [TextureAssetChunk],
+    ) -> EngineResult<Option<CookedTextures<'a>>> {
+        CookedTextures::of(material, |id| {
+            Ok(CookedMap::from(&images[id.0 as usize - 1]))
+        })
     }
 
-    fn first_texel(map: &Option<Arc<TextureAssetChunk>>) -> [u8; 4] {
+    fn first_texel(map: &Option<CookedMap<'_>>) -> [u8; 4] {
         map.as_ref().expect("map").mips[0].as_chunks::<4>().0[0]
     }
 
@@ -537,12 +603,12 @@ mod tests {
         let mut loads = 0;
         let maps = CookedTextures::of(&material, |_| {
             loads += 1;
-            Ok(Arc::new(TextureAssetChunk::clone(&shared)))
+            Ok(CookedMap::from(Arc::new(TextureAssetChunk::clone(&shared))))
         });
         let maps = maps.expect("maps").expect("some");
         assert_eq!(
             (maps.occlusion_roughness_metallic, loads),
-            (Some(shared), 1)
+            (Some(CookedMap::from(shared)), 1)
         );
     }
 

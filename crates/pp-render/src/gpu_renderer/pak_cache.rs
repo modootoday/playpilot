@@ -1,7 +1,6 @@
 //! GPU side of a streamed pack: what the resolver holds in memory is mirrored on the GPU.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use pp_assets::{
     AssetId, AssetKind, CookedAsset, MaterialAssetChunk, PakStreamingResolver, ResolverReport,
@@ -9,11 +8,11 @@ use pp_assets::{
 };
 use pp_base::{EngineError, EngineResult, Mat4};
 
-use super::GpuSceneRenderer;
 use super::types::{
     GpuMeshId, GpuSkinnedMeshId, GpuTextureSetId, PbrMaterial, SceneDrawItem, SkinnedDrawItem,
 };
-use crate::cooked::{CookedTextures, texture_key};
+use super::{GpuMesh, GpuSceneRenderer};
+use crate::cooked::{CookedMap, CookedTextures, texture_key};
 
 #[derive(Debug, Clone, Copy)]
 enum CachedMesh {
@@ -37,6 +36,9 @@ struct CachedMaps {
 /// [`materials`](Self::materials), and then build the draws of the frame. Meshes and materials
 /// stay on the GPU for as long as the resolver keeps them, and the textures of a material,
 /// resident.
+///
+/// By default one call uploads everything that is ready. With an
+/// [`upload_limit`](Self::with_upload_limit) the work spreads over several calls instead.
 #[derive(Debug, Default)]
 #[must_use = "dropping a cache does not free its GPU memory; clear it instead"]
 pub struct GpuPakCache {
@@ -47,9 +49,29 @@ pub struct GpuPakCache {
     materials: Vec<PbrMaterial>,
     /// Loaded meshes and materials that still miss something they depend on.
     waiting: BTreeSet<AssetId>,
+    upload_limit: Option<u64>,
+    deferred: usize,
 }
 
 impl GpuPakCache {
+    /// Creates a cache that starts no further upload in a [`sync`](Self::sync) once it has
+    /// uploaded `bytes`.
+    ///
+    /// At least one asset is uploaded by every call that has one ready, however large it is.
+    pub fn with_upload_limit(bytes: u64) -> Self {
+        Self {
+            upload_limit: Some(bytes),
+            ..Self::default()
+        }
+    }
+
+    /// Number of meshes and materials that the last [`sync`](Self::sync) put off because of the
+    /// upload limit. While there are any, call it every frame, with an empty report if the
+    /// resolver has none. Assets that miss something the resolver evicted do not count.
+    pub fn deferred_count(&self) -> usize {
+        self.deferred
+    }
+
     /// Frees what the resolver evicted and uploads what it loaded.
     ///
     /// A material waits for its textures and a skinned mesh for its skeletons. Everything is
@@ -63,7 +85,14 @@ impl GpuPakCache {
     ) -> EngineResult<()> {
         let mut result = self.evict(renderer, resolver);
         self.waiting.extend(&report.loaded);
+        self.deferred = 0;
+        let mut bytes = 0;
         for id in std::mem::take(&mut self.waiting) {
+            if self.upload_limit.is_some_and(|limit| bytes >= limit) && bytes > 0 {
+                self.waiting.insert(id);
+                self.deferred += 1;
+                continue;
+            }
             let uploaded = match resolver.asset(id) {
                 Some(CookedAsset::Mesh(_)) if !self.meshes.contains_key(&id) => {
                     self.upload_mesh(renderer, resolver, id)
@@ -71,11 +100,11 @@ impl GpuPakCache {
                 Some(CookedAsset::Material(material)) if !self.has_material(id) => {
                     self.upload_material(renderer, resolver, id, material)
                 }
-                _ => Ok(true),
+                _ => Ok(Some(0)),
             };
             match uploaded {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(Some(size)) => bytes += size,
+                Ok(None) => {
                     self.waiting.insert(id);
                 }
                 Err(error) => result = result.and(Err(error)),
@@ -97,7 +126,10 @@ impl GpuPakCache {
         {
             result = result.and(renderer.release_texture_set(set));
         }
-        *self = Self::default();
+        *self = Self {
+            upload_limit: self.upload_limit,
+            ..Self::default()
+        };
         result
     }
 
@@ -178,15 +210,15 @@ impl GpuPakCache {
         result
     }
 
-    /// Returns whether everything that the mesh needs was there.
+    /// Returns the uploaded bytes, or `None` if something that the mesh needs is missing.
     fn upload_mesh(
         &mut self,
         renderer: &mut GpuSceneRenderer,
         resolver: &PakStreamingResolver,
         id: AssetId,
-    ) -> EngineResult<bool> {
+    ) -> EngineResult<Option<u64>> {
         let Some(CookedAsset::Mesh(mesh)) = resolver.asset(id) else {
-            return Ok(false);
+            return Ok(None);
         };
         let uploaded = if mesh.skinned {
             let bundle = resolver.bundle();
@@ -199,7 +231,7 @@ impl GpuPakCache {
                     continue;
                 }
                 let Some(CookedAsset::Skeleton(skeleton)) = resolver.asset(id) else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 let count = skeleton.joints.len();
                 joints = Some(joints.map_or(count, |least: usize| least.min(count)));
@@ -211,27 +243,31 @@ impl GpuPakCache {
             CachedMesh::Static(renderer.upload_cooked_mesh(mesh)?)
         };
         self.meshes.insert(id, uploaded);
-        Ok(true)
+        let mesh = match uploaded {
+            CachedMesh::Static(id) => renderer.meshes.get(id.0),
+            CachedMesh::Skinned(id) => renderer.skinned_meshes.get(id.0),
+        };
+        Ok(Some(mesh.map_or(0, GpuMesh::bytes)))
     }
 
-    /// Returns whether all textures of the material were there.
+    /// Returns the uploaded bytes, or `None` if a texture of the material is missing.
     fn upload_material(
         &mut self,
         renderer: &mut GpuSceneRenderer,
         resolver: &PakStreamingResolver,
         id: AssetId,
         material: &MaterialAssetChunk,
-    ) -> EngineResult<bool> {
+    ) -> EngineResult<Option<u64>> {
         let key = texture_key(material);
         if let Some(maps) = self.maps.iter_mut().find(|maps| maps.key == key) {
             maps.users.insert(id);
-            return Ok(true);
+            return Ok(Some(0));
         }
         if textures_of(material).any(|id| resolver.asset(id).is_none()) {
-            return Ok(false);
+            return Ok(None);
         }
         let textures = CookedTextures::of(material, |id| match resolver.asset(id) {
-            Some(CookedAsset::Texture(texture)) => Ok(Arc::new(texture.clone())),
+            Some(CookedAsset::Texture(texture)) => Ok(CookedMap::from(texture)),
             _ => Err(EngineError::CorruptData(format!("{id} is not a texture"))),
         })?;
         let set = match textures {
@@ -243,7 +279,8 @@ impl GpuPakCache {
             set,
             users: BTreeSet::from([id]),
         });
-        Ok(true)
+        let maps = set.and_then(|id| renderer.texture_sets.get(id.0));
+        Ok(Some(maps.map_or(0, |set| set.maps.bytes())))
     }
 
     fn list_materials(&mut self, resolver: &PakStreamingResolver) {
