@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pp_anim::{Rig, RigPlayback, RiggedSkeletonPlayer};
-use pp_assets::{MeshAssetChunk, TextureAssetChunk};
+use pp_assets::{MeshAssetChunk, MeshVertex, TextureAssetChunk};
 use pp_base::{EngineError, EngineResult, Mat4, Quat, Vec3};
 use pp_cook::{CookedGltfScene, cook_gltf_file};
 use pp_render::{
@@ -121,17 +121,29 @@ impl Bounds {
     pub(crate) fn of<'a>(
         meshes: impl IntoIterator<Item = &'a MeshAssetChunk>,
     ) -> EngineResult<Self> {
-        let vertices = meshes.into_iter().flat_map(|mesh| &mesh.vertices);
-        let mut points = vertices.map(|v| v.pos);
+        let rest = [Mat4::IDENTITY];
+        Self::of_placed(meshes.into_iter().map(|mesh| (mesh, &rest[..])))
+    }
+
+    /// Measures the vertices of meshes that stand on one or more nodes.
+    pub(crate) fn of_placed<'a>(
+        meshes: impl IntoIterator<Item = (&'a MeshAssetChunk, &'a [Mat4])>,
+    ) -> EngineResult<Self> {
+        let mut points = meshes.into_iter().flat_map(|(mesh, nodes)| {
+            let vertices = |node: &'a Mat4| {
+                let point = move |v: &MeshVertex| node.transform_point3(Vec3::from_array(v.pos));
+                mesh.vertices.iter().map(point)
+            };
+            nodes.iter().flat_map(vertices)
+        });
         let first = points
             .next()
-            .map(Vec3::from_array)
             .ok_or_else(|| EngineError::InvalidArgument("model has no vertices".into()))?;
         let start = Self {
             min: first,
             max: first,
         };
-        Ok(points.map(Vec3::from_array).fold(start, |b, p| Self {
+        Ok(points.fold(start, |b, p| Self {
             min: b.min.min(p),
             max: b.max.max(p),
         }))

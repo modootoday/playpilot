@@ -50,6 +50,8 @@ pub struct GpuCookedPart {
     pub mesh: GpuCookedMesh,
     /// Index into [`GpuCookedScene::materials`].
     pub material: u32,
+    /// Where to draw a rigid mesh in the space of the scene.
+    pub nodes: Vec<Mat4>,
 }
 
 /// Everything that one [`CookedScene`] occupies on the GPU.
@@ -68,20 +70,24 @@ pub struct GpuCookedScene {
 }
 
 impl GpuCookedScene {
-    /// Draws every rigid mesh at `model`, in detail `level` or the coarsest that exists.
+    /// Draws every rigid mesh on all of its nodes, with the scene at `model`, in detail `level` or the coarsest that exists.
     pub fn static_draws(
         &self,
         model: Mat4,
         first_material: u32,
         level: usize,
     ) -> impl Iterator<Item = SceneDrawItem> {
-        self.parts.iter().filter_map(move |part| {
-            let GpuCookedMesh::Static(levels) = &part.mesh else {
-                return None;
+        self.parts.iter().flat_map(move |part| {
+            let mesh = match &part.mesh {
+                GpuCookedMesh::Static(levels) => levels.get(level).or(levels.last()),
+                GpuCookedMesh::Skinned { .. } => None,
             };
-            let mesh = *levels.get(level).or(levels.last())?;
             let material = first_material.saturating_add(part.material);
-            Some(SceneDrawItem::new(mesh, model).with_pbr_material(material))
+            mesh.into_iter().flat_map(move |&mesh| {
+                part.nodes.iter().map(move |&node| {
+                    SceneDrawItem::new(mesh, model * node).with_pbr_material(material)
+                })
+            })
         })
     }
 
@@ -216,6 +222,7 @@ impl GpuSceneRenderer {
         uploaded.parts.push(GpuCookedPart {
             mesh,
             material: part.material as u32,
+            nodes: part.nodes.clone(),
         });
         result
     }
