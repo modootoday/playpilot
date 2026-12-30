@@ -68,13 +68,13 @@ impl RiggedSkeletonPlayer {
         Ok(!solved.clamped)
     }
 
-    fn joint_position(&self, joint: usize) -> Vec3 {
+    pub(crate) fn joint_position(&self, joint: usize) -> Vec3 {
         self.joint_matrices()[joint].w_axis.truncate()
     }
 }
 
 /// Shortest rotation from one direction to another; none if either has no length.
-fn arc(from: Vec3, to: Vec3) -> Quat {
+pub(crate) fn arc(from: Vec3, to: Vec3) -> Quat {
     match (from.try_normalize(), to.try_normalize()) {
         (Some(from), Some(to)) => Quat::from_rotation_arc(from, to),
         _ => Quat::IDENTITY,
