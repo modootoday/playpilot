@@ -97,6 +97,11 @@ pub struct AnimationClipChunk {
 
 /// Validates skeleton hierarchy bounds, finiteness, and acyclicity.
 pub fn validate_skeleton(chunk: &SkeletonAssetChunk) -> EngineResult<()> {
+    joint_order(chunk).map(drop)
+}
+
+// Validate and retain a parent-first ordering so deep rigs never consume call stack.
+fn joint_order(chunk: &SkeletonAssetChunk) -> EngineResult<Vec<usize>> {
     if chunk.name.len() > MAX_RIG_NAME_BYTES {
         return Err(EngineError::InvalidArgument(format!(
             "skeleton name length {} exceeds maximum {MAX_RIG_NAME_BYTES}",
@@ -133,13 +138,13 @@ pub fn validate_skeleton(chunk: &SkeletonAssetChunk) -> EngineResult<()> {
 
     // Cycle detection across parent pointers (0 = unvisited, 1 = visiting, 2 = done).
     let mut state = [0_u8; MAX_SKELETON_JOINTS];
-    let mut chain = crate::codec_buffer(count)?;
+    let mut order = crate::codec_buffer(count)?;
     for start in 0..count {
         if state[start] != 0 {
             continue;
         }
         let mut cur = Some(start);
-        chain.clear();
+        let begin = order.len();
         while let Some(node) = cur {
             if state[node] == 1 {
                 return Err(EngineError::InvalidArgument(format!(
@@ -151,14 +156,15 @@ pub fn validate_skeleton(chunk: &SkeletonAssetChunk) -> EngineResult<()> {
                 break;
             }
             state[node] = 1;
-            chain.push(node);
+            order.push(node);
             cur = chunk.joints[node].parent.map(usize::from);
         }
-        for &node in &chain {
+        order[begin..].reverse();
+        for &node in &order[begin..] {
             state[node] = 2;
         }
     }
-    Ok(())
+    Ok(order)
 }
 
 /// Validates animation clip metadata, timestamps, and finiteness.
@@ -395,27 +401,16 @@ pub fn evaluate_skin_matrices(
     clip: Option<&AnimationClipChunk>,
     time_sec: f32,
 ) -> EngineResult<Vec<Mat4>> {
-    validate_skeleton(skeleton)?;
+    let order = joint_order(skeleton)?;
     let count = skeleton.joints.len();
-    if count == 0 {
-        return Ok(Vec::new());
+    let mut pose = crate::codec_buffer(count)?;
+    for joint in &skeleton.joints {
+        pose.push((
+            Vec3::from_array(joint.local_scale),
+            safe_quat(joint.local_rotation),
+            Vec3::from_array(joint.local_translation),
+        ));
     }
-
-    let mut local_t: Vec<Vec3> = skeleton
-        .joints
-        .iter()
-        .map(|j| Vec3::from_array(j.local_translation))
-        .collect();
-    let mut local_r: Vec<Quat> = skeleton
-        .joints
-        .iter()
-        .map(|j| safe_quat(j.local_rotation))
-        .collect();
-    let mut local_s: Vec<Vec3> = skeleton
-        .joints
-        .iter()
-        .map(|j| Vec3::from_array(j.local_scale))
-        .collect();
 
     if let Some(c) = clip {
         validate_animation(c)?;
@@ -430,56 +425,38 @@ pub fn evaluate_skin_matrices(
                 continue;
             }
             if !ch.translation_times.is_empty() {
-                local_t[ji] =
+                pose[ji].2 =
                     Vec3::from_array(sample_vec(&ch.translation_times, &ch.translations, t));
             }
             if !ch.rotation_times.is_empty() {
-                local_r[ji] = sample_quat(&ch.rotation_times, &ch.rotations, t);
+                pose[ji].1 = sample_quat(&ch.rotation_times, &ch.rotations, t);
             }
             if !ch.scale_times.is_empty() {
-                local_s[ji] = Vec3::from_array(sample_vec(&ch.scale_times, &ch.scales, t));
+                pose[ji].0 = Vec3::from_array(sample_vec(&ch.scale_times, &ch.scales, t));
             }
         }
     }
 
-    let mut locals = crate::codec_buffer(count)?;
-    for i in 0..count {
-        locals.push(Mat4::from_scale_rotation_translation(
-            local_s[i], local_r[i], local_t[i],
-        ));
+    let mut matrices = crate::codec_buffer(count)?;
+    matrices.resize(count, Mat4::IDENTITY);
+    for i in order {
+        let (scale, rotation, translation) = pose[i];
+        let local = Mat4::from_scale_rotation_translation(scale, rotation, translation);
+        matrices[i] = match skeleton.joints[i].parent {
+            Some(parent) => matrices[usize::from(parent)] * local,
+            None => local,
+        };
     }
-
-    let mut globals = vec![Mat4::IDENTITY; count];
-    let mut resolved = vec![false; count];
-    for i in 0..count {
-        resolve_global(i, &skeleton.joints, &locals, &mut globals, &mut resolved);
+    // Preserve global transforms until all descendants have been evaluated.
+    for (matrix, joint) in matrices.iter_mut().zip(&skeleton.joints) {
+        *matrix *= Mat4::from_cols_array(&joint.inverse_bind_matrix);
+        if !matrix.is_finite() {
+            return Err(EngineError::InvalidArgument(
+                "non-finite composed skin transform".into(),
+            ));
+        }
     }
-
-    let mut skin = crate::codec_buffer(count)?;
-    for (i, j) in skeleton.joints.iter().enumerate() {
-        let ibm = Mat4::from_cols_array(&j.inverse_bind_matrix);
-        skin.push(globals[i] * ibm);
-    }
-    Ok(skin)
-}
-
-fn resolve_global(
-    idx: usize,
-    joints: &[SkeletonJoint],
-    locals: &[Mat4],
-    globals: &mut [Mat4],
-    resolved: &mut [bool],
-) -> Mat4 {
-    if resolved[idx] {
-        return globals[idx];
-    }
-    let val = match joints[idx].parent {
-        Some(p) => resolve_global(p as usize, joints, locals, globals, resolved) * locals[idx],
-        None => locals[idx],
-    };
-    globals[idx] = val;
-    resolved[idx] = true;
-    val
+    Ok(matrices)
 }
 
 fn safe_quat(q: [f32; 4]) -> Quat {
@@ -706,6 +683,35 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn skinning_rejects_finite_inputs_that_overflow_during_composition() {
+        let mut skeleton = sample_skeleton();
+        for joint in &mut skeleton.joints {
+            joint.local_scale = [f32::MAX; 3];
+        }
+        assert!(evaluate_skin_matrices(&skeleton, None, 0.0).is_err());
+    }
+
+    #[test]
+    fn deepest_reverse_order_rig_replays_without_recursion() -> EngineResult<()> {
+        let skeleton = SkeletonAssetChunk {
+            name: "chain".into(),
+            joints: (0..MAX_SKELETON_JOINTS)
+                .map(|i| SkeletonJoint {
+                    parent: (i + 1 < MAX_SKELETON_JOINTS).then_some((i + 1) as u16),
+                    local_translation: [1.0, 0.0, 0.0],
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        let bytes = encode_skeleton(&skeleton)?;
+        let decoded = decode_skeleton(&bytes)?;
+        let matrices = evaluate_skin_matrices(&decoded, None, 0.0)?;
+        assert_eq!(matrices[0].w_axis.x, MAX_SKELETON_JOINTS as f32);
+        assert_eq!(matrices, evaluate_skin_matrices(&skeleton, None, 0.0)?);
+        Ok(())
+    }
 
     fn sample_skeleton() -> SkeletonAssetChunk {
         SkeletonAssetChunk {
