@@ -585,3 +585,59 @@ fn humanoid_pose_weapon_arcs_and_dodge_roll_rotation() {
     assert!(rest.pelvis.w_axis.y < idle.pelvis.w_axis.y - 0.30);
     assert!(dead.pelvis.w_axis.y < rest.pelvis.w_axis.y - 0.25);
 }
+
+#[test]
+fn fabrik_bends_a_straight_chain_toward_a_nearer_target() {
+    let mut points: Vec<Vec3> = (0..4).map(|i| Vec3::new(0.0, i as f32, 0.0)).collect();
+    let target = Vec3::new(0.0, 2.0, 0.0);
+    assert!(solve_fabrik(&mut points, target, 64, 1e-3));
+    assert!(points[1].x.abs() + points[1].z.abs() > 0.2, "{points:?}");
+}
+
+#[test]
+fn walk_gait_keeps_stance_feet_flat_and_loops_seamlessly() {
+    use pp_anim::{CombatAnimPoseKind, evaluate_humanoid_pose, gait_cycles_per_second};
+    let ankles = |kind, t| evaluate_humanoid_pose(kind, t, 2.5, 0.0, [0.0; 2]).ankle_positions();
+    for kind in [CombatAnimPoseKind::Walk, CombatAnimPoseKind::Sprint] {
+        for (start, end) in ankles(kind, 0.0).into_iter().zip(ankles(kind, 0.9999)) {
+            assert!((start - end).length() < 0.01, "{kind:?} loop seam");
+        }
+        for step in 0..100 {
+            let a = ankles(kind, step as f32 * 0.01);
+            let b = ankles(kind, step as f32 * 0.01 + 0.005);
+            for (p, q) in a.into_iter().zip(b) {
+                assert!((p - q).length() < 0.06, "{kind:?} foot pops at {step}");
+            }
+        }
+    }
+    let rate = gait_cycles_per_second(CombatAnimPoseKind::Walk, 2.5);
+    let travel =
+        ankles(CombatAnimPoseKind::Walk, 0.6)[0] - ankles(CombatAnimPoseKind::Walk, 0.5)[0];
+    assert!(
+        (travel.z * rate / 0.1 - 2.5).abs() < 0.05,
+        "stance speed must match the ground"
+    );
+    // The left foot lands at a quarter cycle and carries weight for most of the next half.
+    for step in 30..80 {
+        let left = ankles(CombatAnimPoseKind::Walk, step as f32 * 0.01)[0];
+        assert!(left.y < 0.055, "stance foot lifted to {} at {step}", left.y);
+    }
+}
+
+#[test]
+fn spring_chain_streams_behind_a_moving_root_and_survives_teleports() {
+    let rest: Vec<Vec3> = (0..5)
+        .map(|i| Vec3::new(0.0, 1.4 - 0.2 * i as f32, 0.0))
+        .collect();
+    let mut chain = SpringBoneChain::new(rest, SpringBoneConfig::default()).unwrap();
+    let mut root = Vec3::new(0.0, 1.4, 0.0);
+    for _ in 0..60 {
+        root.z -= 5.0 / 60.0;
+        chain.update(root, Quat::IDENTITY, 1.0 / 60.0, &[]);
+    }
+    let trailing = chain.positions()[4].z - root.z;
+    assert!(trailing > 0.1, "cape must stream behind, got {trailing}");
+    root += Vec3::new(80.0, 0.0, 0.0);
+    chain.update(root, Quat::IDENTITY, 1.0 / 60.0, &[]);
+    assert!((chain.positions()[4] - root).length() < 0.9);
+}

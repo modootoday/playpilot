@@ -136,6 +136,7 @@ pub fn solve_fabrik(points: &mut [Vec3], target: Vec3, iterations: u32, toleranc
         return (points[last] - target).length() <= tol;
     }
 
+    bend_straight_chain(points, to_target);
     for _ in 0..iterations {
         if (points[last] - target).length() <= tol {
             return true;
@@ -323,6 +324,26 @@ impl FootPlacementSolver {
             pelvis_offset_y,
             left_foot_offset_y,
             right_foot_offset_y,
+        }
+    }
+}
+
+/// Nudges joints lying on the line to the target sideways.
+///
+/// FABRIK only moves joints along existing segments, so a straight chain aimed at a nearer
+/// target would otherwise fold back on itself instead of bending.
+fn bend_straight_chain(points: &mut [Vec3], to_target: Vec3) {
+    let root = points[0];
+    let axis = unit_or_fallback(to_target, Vec3::Y);
+    let straight = points.iter().all(|p| {
+        let offset = *p - root;
+        (offset - axis * offset.dot(axis)).length_squared() <= 1e-4 * offset.length_squared()
+    });
+    if straight {
+        let side = orthogonal_bend_direction(axis, Vec3::NEG_Z, Vec3::X);
+        let last = points.len() - 1;
+        for point in &mut points[1..last] {
+            *point += side * ((*point - root).length() * 0.1);
         }
     }
 }

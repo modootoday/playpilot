@@ -5,12 +5,12 @@
 
 use pp_base::{Mat4, Quat, Vec3};
 use pp_render::{
-    AtmosphereParams, ColorGradingPreset, EnvironmentMood, FoliageInstanceGpu, GpuSceneRenderer,
-    HUMANOID_BONE_COUNT, HumanoidMeshConfig, MaterialAtlasId, ParticleGpu, PointLightGpu,
-    RenderCamera, RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams,
-    SkinnedDrawItem, build_box_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
-    build_skinned_humanoid_mesh, build_spectral_tree_mesh, build_terrain_mesh,
-    canonical_bind_positions,
+    AtmosphereParams, ColorGradingPreset, EnvironmentMood, FoliageInstanceGpu, GpuMeshId,
+    GpuSceneRenderer, HUMANOID_BONE_COUNT, HumanoidMeshConfig, MaterialAtlasId, ParticleGpu,
+    PointLightGpu, RenderCamera, RenderSettings, RibbonVertex, SceneDrawItem, SceneFrameInput,
+    SceneLightingParams, SceneShader, SkinnedDrawItem, SurfaceLobe, Tonemapper, atmosphere_at_time,
+    build_box_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh, build_skinned_humanoid_mesh,
+    build_spectral_tree_mesh, build_sphere_mesh, build_terrain_mesh, canonical_bind_positions,
 };
 
 #[test]
@@ -517,5 +517,284 @@ fn headless_gpu_renderer_m12_ssao_godrays_normalmaps_and_ribbon() {
     assert!(
         ribbon_diff > 150,
         "weapon slash ribbon produced too little visible difference: {ribbon_diff}"
+    );
+}
+
+/// Atmosphere with equal radiance from every direction and no sun or fog.
+fn uniform_furnace_lighting(radiance: f32) -> SceneLightingParams {
+    let mut atmosphere = AtmosphereParams::from_mood(EnvironmentMood::Noon);
+    atmosphere.zenith_color = Vec3::splat(radiance);
+    atmosphere.horizon_color = Vec3::splat(radiance);
+    atmosphere.ground_color = Vec3::splat(radiance);
+    atmosphere.fog_color = Vec3::ZERO;
+    atmosphere.fog_density = 0.0;
+    atmosphere.sun_intensity = 0.0;
+    atmosphere.ambient_intensity = 1.0 / 3.0;
+    SceneLightingParams {
+        atmosphere,
+        color_grading: ColorGradingPreset::Neutral,
+        bloom_intensity: 0.0,
+        enable_ssao: false,
+        enable_god_rays: false,
+        enable_normal_maps: false,
+        ..SceneLightingParams::default()
+    }
+}
+
+fn mean_luma(rgba: &[u8], width: u32, center: (u32, u32), half: u32) -> f32 {
+    let mut sum = 0.0;
+    let mut count = 0.0;
+    for y in center.1 - half..=center.1 + half {
+        for x in center.0 - half..=center.0 + half {
+            let i = ((y * width + x) * 4) as usize;
+            sum += 0.2126 * f32::from(rgba[i])
+                + 0.7152 * f32::from(rgba[i + 1])
+                + 0.0722 * f32::from(rgba[i + 2]);
+            count += 1.0;
+        }
+    }
+    sum / count
+}
+
+#[test]
+fn white_furnace_keeps_metal_brightness_independent_of_roughness() {
+    let (w, h) = (320_u32, 160_u32);
+    let mut renderer = GpuSceneRenderer::new_headless(w, h).expect("init headless renderer");
+    let mut draws = Vec::new();
+    for (x, roughness) in [(-1.5, 0.08), (0.0, 0.5), (1.5, 1.0)] {
+        let sphere = build_sphere_mesh(0.6, 32, 48, [1.0; 4], roughness, 1.0, [0.0; 3]);
+        let id = renderer.upload_mesh(&sphere).expect("upload sphere");
+        draws.push(SceneDrawItem::new(
+            id,
+            Mat4::from_translation(Vec3::new(x, 0.0, 0.0)),
+        ));
+    }
+    let rgba = renderer
+        .render_frame_to_rgba8(&SceneFrameInput {
+            camera: RenderCamera {
+                position: Vec3::new(0.0, 0.0, 5.0),
+                target: Vec3::ZERO,
+                fov_y_rad: 0.6,
+                ..RenderCamera::default()
+            },
+            lighting: uniform_furnace_lighting(0.35),
+            draw_items: &draws,
+            ..SceneFrameInput::default()
+        })
+        .expect("render furnace");
+
+    // Each sphere center projects to a known column: 80 px of height per tan(0.3) at 5 m.
+    let px_per_m = 80.0 / (5.0 * 0.3_f32.tan());
+    let luma =
+        [-1.5_f32, 0.0, 1.5].map(|x| mean_luma(&rgba, w, ((160.0 + x * px_per_m) as u32, 80), 6));
+    eprintln!("white furnace luma smooth/mid/rough: {luma:?}");
+    let spread = luma.iter().copied().fold(f32::MIN, f32::max)
+        - luma.iter().copied().fold(f32::MAX, f32::min);
+    assert!(luma[1] > 60.0, "furnace spheres are too dark: {luma:?}");
+    assert!(
+        spread < 4.0,
+        "roughness changed reflected energy by {spread:.1} luma: {luma:?}"
+    );
+}
+
+#[test]
+fn every_surface_lobe_changes_the_shaded_result() {
+    let (w, h) = (160_u32, 160_u32);
+    let mut renderer = GpuSceneRenderer::new_headless(w, h).expect("init headless renderer");
+    let sphere = build_sphere_mesh(1.0, 32, 48, [0.6, 0.25, 0.2, 1.0], 0.0, 0.6, [0.0; 3]);
+    let id = renderer.upload_mesh(&sphere).expect("upload sphere");
+    let mut shade = |lobe| {
+        let draws = [SceneDrawItem::new(id, Mat4::IDENTITY).with_lobe(lobe)];
+        renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, 0.0, 3.4),
+                    target: Vec3::ZERO,
+                    ..RenderCamera::default()
+                },
+                lighting: SceneLightingParams {
+                    atmosphere: AtmosphereParams::from_mood(EnvironmentMood::Dawn),
+                    ..SceneLightingParams::default()
+                },
+                draw_items: &draws,
+                ..SceneFrameInput::default()
+            })
+            .expect("render lobe")
+    };
+    let standard = shade(SurfaceLobe::Standard);
+    for lobe in [
+        SurfaceLobe::Subsurface,
+        SurfaceLobe::Clearcoat,
+        SurfaceLobe::Cloth,
+    ] {
+        let diff = count_diff_pixels(&standard, &shade(lobe), 6);
+        assert!(
+            diff > 400,
+            "{lobe:?} barely differs from Standard: {diff} px"
+        );
+    }
+}
+
+#[test]
+fn rejected_shader_reload_keeps_rendering_with_the_previous_pipelines() {
+    let mut renderer = GpuSceneRenderer::new_headless(96, 64).expect("init headless renderer");
+    let input = SceneFrameInput::default();
+    let before = renderer.render_frame_to_rgba8(&input).expect("render");
+
+    let source = SceneShader::Tonemap.builtin_source();
+    let missing_entry = source.replace("fn fs_main", "fn fs_renamed");
+    for broken in ["fn not wgsl", missing_entry.as_str()] {
+        let err = renderer
+            .reload_shader(SceneShader::Tonemap, broken)
+            .expect_err("broken shader must be rejected");
+        assert!(err.to_string().contains("Tonemap"));
+        assert_eq!(
+            renderer.render_frame_to_rgba8(&input).expect("render"),
+            before
+        );
+    }
+
+    let solid = format!(
+        "{}\n@fragment fn fs_main() -> @location(0) vec4<f32> {{ return vec4<f32>(1.0, 0.0, 0.0, 1.0); }}",
+        missing_entry
+    );
+    renderer
+        .reload_shader(SceneShader::Tonemap, &solid)
+        .expect("valid shader is accepted");
+    let after = renderer.render_frame_to_rgba8(&input).expect("render");
+    assert_eq!(after[..4], [255, 0, 0, 255]);
+}
+
+#[test]
+fn render_settings_control_clouds_and_tonemapper() {
+    let mut renderer =
+        GpuSceneRenderer::new_headless(320, 180).expect("headless renderer initializes");
+    let input = SceneFrameInput {
+        camera: RenderCamera {
+            position: Vec3::new(0.0, 1.8, 0.0),
+            target: Vec3::new(0.0, 5.0, -10.0),
+            ..RenderCamera::default()
+        },
+        lighting: SceneLightingParams {
+            atmosphere: atmosphere_at_time(10.0),
+            ..SceneLightingParams::default()
+        },
+        ..SceneFrameInput::default()
+    };
+    let mut render = |settings: RenderSettings| {
+        renderer.set_settings(settings);
+        assert_eq!(renderer.settings(), settings);
+        renderer
+            .render_frame_to_rgba8(&input)
+            .expect("frame renders")
+    };
+    let clear = RenderSettings {
+        cloud_coverage: 0.0,
+        ..RenderSettings::default()
+    };
+    let baseline = render(clear);
+    assert_eq!(
+        count_diff_pixels(&baseline, &render(clear), 0),
+        0,
+        "unchanged settings must reproduce the frame exactly"
+    );
+    let cloudy = render(RenderSettings::default());
+    assert!(count_diff_pixels(&baseline, &cloudy, 12) > 5_000);
+    let agx = render(RenderSettings {
+        tonemapper: Tonemapper::AgX,
+        ..clear
+    });
+    assert!(count_diff_pixels(&baseline, &agx, 12) > 5_000);
+}
+
+#[test]
+fn authored_texture_sets_shade_only_their_mesh_and_reject_bad_input() {
+    use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+    use pp_render::MaterialTextures;
+
+    let solid = |texel: [u8; 4], format| TextureAssetChunk {
+        width: 2,
+        height: 2,
+        format,
+        mips: vec![texel.repeat(4), texel.to_vec()],
+    };
+    let green = solid([20, 200, 20, 255], TexturePixelFormat::Rgba8UnormSrgb);
+    let glow = solid([255, 0, 0, 255], TexturePixelFormat::Rgba8UnormSrgb);
+
+    let mut renderer = GpuSceneRenderer::new_headless(256, 128).expect("headless renderer");
+    let sphere = build_sphere_mesh(1.0, 24, 32, [1.0; 4], 0.8, 0.0, [0.0; 3]);
+    let plain = renderer.upload_mesh(&sphere).expect("plain sphere");
+    let textured = renderer.upload_mesh(&sphere).expect("textured sphere");
+    let draws = [
+        SceneDrawItem::new(plain, Mat4::from_translation(Vec3::new(-1.6, 0.0, 0.0))),
+        SceneDrawItem::new(textured, Mat4::from_translation(Vec3::new(1.6, 0.0, 0.0))),
+    ];
+    let input = SceneFrameInput {
+        camera: RenderCamera {
+            position: Vec3::new(0.0, 0.0, 6.0),
+            target: Vec3::ZERO,
+            fov_y_rad: 50.0_f32.to_radians(),
+            ..RenderCamera::default()
+        },
+        lighting: uniform_furnace_lighting(0.5),
+        draw_items: &draws,
+        ..SceneFrameInput::default()
+    };
+    let pixel = |rgba: &[u8], x: usize| {
+        let at = (64 * 256 + x) * 4;
+        [rgba[at], rgba[at + 1], rgba[at + 2]].map(i32::from)
+    };
+
+    let maps = |emissive| MaterialTextures {
+        base_color: &green,
+        normal: None,
+        occlusion_roughness_metallic: None,
+        emissive,
+    };
+    let set = renderer
+        .upload_texture_set(&maps(None))
+        .expect("texture set");
+    renderer
+        .set_mesh_textures(textured, Some(set))
+        .expect("known mesh");
+    let lit = renderer.render_frame_to_rgba8(&input).expect("frame");
+    let [r, g, b] = pixel(&lit, 164);
+    assert!(
+        g > r + 40 && g > b + 40,
+        "textured sphere is green: {r} {g} {b}"
+    );
+    let [r, g, b] = pixel(&lit, 92);
+    assert!(
+        (g - r).abs() < 25 && (g - b).abs() < 25,
+        "plain: {r} {g} {b}"
+    );
+
+    // Texture bindings survive the resize that recreates the shared bind group resources.
+    let glowing = renderer
+        .upload_texture_set(&maps(Some(&glow)))
+        .expect("glow set");
+    renderer
+        .set_mesh_textures(textured, Some(glowing))
+        .expect("known mesh");
+    renderer.resize(300, 128);
+    renderer.resize(256, 128);
+    let glowed = renderer.render_frame_to_rgba8(&input).expect("frame");
+    assert!(pixel(&glowed, 164)[0] > pixel(&lit, 164)[0] + 60);
+
+    let truncated = TextureAssetChunk {
+        mips: vec![vec![0; 3]],
+        ..green.clone()
+    };
+    let bad = MaterialTextures {
+        base_color: &truncated,
+        normal: None,
+        occlusion_roughness_metallic: None,
+        emissive: None,
+    };
+    assert!(renderer.upload_texture_set(&bad).is_err());
+    assert!(
+        renderer
+            .set_mesh_textures(GpuMeshId(99), Some(set))
+            .is_err()
     );
 }

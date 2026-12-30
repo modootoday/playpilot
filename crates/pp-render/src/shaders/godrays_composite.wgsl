@@ -3,27 +3,21 @@ var godrays_tex: texture_2d<f32>;
 @group(0) @binding(1)
 var godrays_sampler: sampler;
 
-struct VsOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-    var pos = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    var out: VsOut;
-    let p = pos[vid];
-    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
-    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    return out;
-}
-
+// A 13-tap diamond removes the march jitter left by the half-resolution pass.
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let scatter = textureSampleLevel(godrays_tex, godrays_sampler, in.uv, 0.0).rgb;
-    return vec4<f32>(max(scatter, vec3<f32>(0.0)), 0.0);
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let texel = 1.0 / vec2<f32>(textureDimensions(godrays_tex));
+    var sum = vec3<f32>(0.0);
+    var total = 0.0;
+    for (var y = -2; y <= 2; y = y + 1) {
+        for (var x = -2; x <= 2; x = x + 1) {
+            let ring = abs(x) + abs(y);
+            if (ring <= 2) {
+                let weight = 3.0 - f32(ring);
+                sum = sum + textureSampleLevel(godrays_tex, godrays_sampler, in.uv + vec2<f32>(f32(x), f32(y)) * texel, 0.0).rgb * weight;
+                total = total + weight;
+            }
+        }
+    }
+    return vec4<f32>(sum / total, 0.0);
 }

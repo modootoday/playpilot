@@ -413,7 +413,9 @@ impl AnimGraph {
         let alpha = if self.fading.is_empty() || active.blend_duration <= 0.0 {
             1.0
         } else {
-            (active.blend_elapsed / active.blend_duration).clamp(0.0, 1.0)
+            // Easing both ends avoids the velocity kinks of a linear crossfade.
+            let progress = (active.blend_elapsed / active.blend_duration).clamp(0.0, 1.0);
+            progress * progress * (3.0 - 2.0 * progress)
         };
 
         let mut samples = Vec::with_capacity(1 + self.fading.len());
