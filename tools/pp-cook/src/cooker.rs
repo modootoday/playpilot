@@ -2,20 +2,156 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pp_assets::{
-    AssetId, AssetKind, PakReader, PakWriter, decode_heightfield, decode_mesh, decode_texture,
-    encode_mesh, encode_texture, normalize_logical_path,
+    AnimationAssetBinding, AssetId, AssetKind, MeshAssetBinding, PakReader, PakWriter,
+    SceneAssetBindings, SceneNodeBinding, decode_animation, decode_heightfield, decode_material,
+    decode_mesh, decode_scene_bindings, decode_skeleton, decode_texture, encode_animation,
+    encode_material, encode_mesh, encode_scene_bindings, encode_skeleton, encode_texture,
+    normalize_logical_path,
 };
 use pp_base::{EngineError, EngineResult, fnv1a_32};
 
-use crate::gltf_cook::{cook_png_bytes, cook_primitives};
+use crate::gltf_cook::{cook_gltf_file_for_path, cook_png_bytes};
 use crate::lod::MeshBuildInfo;
 use crate::manifest::{CookManifest, validate_logical_path};
 
+const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_PROJECT_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_PROJECT_ENTRIES: usize = 65_536;
+
+fn validate_project_path(path: &str) -> EngineResult<()> {
+    let bad_segment = |segment: &str| {
+        let stem = segment
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        segment.is_empty()
+            || segment == "."
+            || segment.ends_with([' ', '.'])
+            || matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+            || stem
+                .strip_prefix("COM")
+                .or_else(|| stem.strip_prefix("LPT"))
+                .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+    };
+    if validate_logical_path(path)? != path
+        || path.len() > u16::MAX as usize
+        || path.contains(':')
+        || path.chars().any(char::is_control)
+        || path.split('/').any(bad_segment)
+    {
+        return Err(EngineError::InvalidArgument(
+            "invalid portable project path".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_bounded(path: &Path, limit: u64) -> EngineResult<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(EngineError::OutOfCapacity(format!(
+            "input is not a bounded regular file: {}",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(meta.len() as usize)
+        .map_err(|_| EngineError::OutOfCapacity("input allocation failed".into()))?;
+    bytes.resize(meta.len() as usize, 0);
+    file.read_exact(&mut bytes)?;
+    if file.read(&mut [0])? != 0 {
+        return Err(EngineError::Io("input grew while reading".into()));
+    }
+    Ok(bytes)
+}
+
+/// Validate the editor's v1 wire contract without introducing an editor crate
+/// dependency. The editor remains the schema owner; preserve the source bytes.
+fn validate_blueprint(bytes: &[u8]) -> EngineResult<()> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entity {
+        id: u64,
+        #[serde(rename = "name")]
+        _name: String,
+        parent_id: Option<u64>,
+        position: [f64; 3],
+        rotation: [f64; 4],
+        scale: [f32; 3],
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Envelope {
+        version: u32,
+        #[serde(rename = "name")]
+        _name: String,
+        entities: Vec<Entity>,
+    }
+    let scene: Envelope = serde_json::from_slice(bytes)
+        .map_err(|e| EngineError::InvalidArgument(format!("invalid scene blueprint: {e}")))?;
+    let invalid = || {
+        EngineError::InvalidArgument(
+            "invalid scene blueprint version, transform or hierarchy".into(),
+        )
+    };
+    if scene.version != 1 || scene.entities.len() > MAX_PROJECT_ENTRIES {
+        return Err(invalid());
+    }
+    let mut indices = BTreeMap::new();
+    for (index, entity) in scene.entities.iter().enumerate() {
+        let rotation_norm: f64 = entity.rotation.iter().map(|v| v * v).sum();
+        if indices.insert(entity.id, index).is_some()
+            || !entity.position.iter().all(|v| v.is_finite())
+            || !entity.scale.iter().all(|v| v.is_finite())
+            || !rotation_norm.is_finite()
+            || rotation_norm <= 0.0
+        {
+            return Err(invalid());
+        }
+    }
+    let parents = scene
+        .entities
+        .iter()
+        .map(|entity| {
+            entity
+                .parent_id
+                .map(|id| indices.get(&id).copied().ok_or_else(invalid))
+                .transpose()
+        })
+        .collect::<EngineResult<Vec<_>>>()?;
+    let mut state = vec![0u8; parents.len()];
+    for start in 0..parents.len() {
+        let mut cursor = Some(start);
+        let mut chain = Vec::new();
+        while let Some(index) = cursor {
+            match state[index] {
+                2 => break,
+                1 => return Err(invalid()),
+                _ => {
+                    state[index] = 1;
+                    chain.push(index);
+                    cursor = parents[index];
+                }
+            }
+        }
+        for index in chain {
+            state[index] = 2;
+        }
+    }
+    Ok(())
+}
 /// Configuration for [`cook_directory`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CookConfig {
@@ -87,10 +223,17 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
     }
 
     let output_canonical = config.output_path.canonicalize().ok();
+    if fs::symlink_metadata(&config.input_dir)?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(EngineError::InvalidArgument("symlink project root".into()));
+    }
+    let canonical_root = config.input_dir.canonicalize()?;
     let mut source_files: BTreeMap<String, PathBuf> = BTreeMap::new();
     collect_files(
-        &config.input_dir,
-        &config.input_dir,
+        &canonical_root,
+        &canonical_root,
         output_canonical.as_deref(),
         &mut source_files,
     )?;
@@ -102,11 +245,20 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
     let mut manifests_validated = 0usize;
     let mut mesh_info = BTreeMap::new();
     let mut texture_mip_counts = BTreeMap::new();
+    let mut input_total = 0u64;
+    let mut output_total = 32u64;
 
     for (logical_path, fs_path) in source_files {
-        let raw_bytes = fs::read(&fs_path)?;
-        let produced: Vec<(String, AssetKind, Vec<u8>)> = if has_extension_ci(&logical_path, "json")
+        let raw_bytes = read_bounded(
+            &fs_path,
+            MAX_SOURCE_BYTES.min(MAX_PROJECT_BYTES - input_total),
+        )?;
+        input_total += raw_bytes.len() as u64;
+        let produced: Vec<(String, AssetKind, Vec<u8>)> = if logical_path == "scene.blueprint.json"
         {
+            validate_blueprint(&raw_bytes)?;
+            vec![(logical_path, AssetKind::Scene, raw_bytes)]
+        } else if has_extension_ci(&logical_path, "json") {
             let manifest = CookManifest::parse_json(&raw_bytes)
                 .map_err(|err| EngineError::InvalidArgument(format!("{logical_path}: {err}")))?;
             manifests_validated += 1;
@@ -135,26 +287,106 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
             vec![(logical_path, AssetKind::Heightfield, raw_bytes)]
         } else if has_extension_ci(&logical_path, "glb") || has_extension_ci(&logical_path, "gltf")
         {
-            let (chunks, generated) = cook_primitives(&raw_bytes, &logical_path)?;
+            let (scene, _) = cook_gltf_file_for_path(&fs_path, &logical_path)?;
+            if scene.unsupported_animation_channels != 0 || scene.approximate_step_channels != 0 {
+                return Err(EngineError::InvalidArgument(format!(
+                    "{logical_path}: {} unsupported non-skeletal/morph channels, {} non-exact STEP channels",
+                    scene.unsupported_animation_channels, scene.approximate_step_channels
+                )));
+            }
             let stem = strip_extension(&logical_path);
-            let single = chunks.len() == 1;
-            let mut out = Vec::with_capacity(chunks.len());
-            for (idx, (chunk, tangents)) in chunks.into_iter().zip(generated).enumerate() {
-                let encoded = encode_mesh(&chunk)?;
+            let single = scene.meshes.len() == 1;
+            let mut out = Vec::new();
+            let mut bindings = SceneAssetBindings::default();
+            let material_path = |i: usize| format!("{logical_path}.material{i}.ppmat");
+            for (idx, material) in scene.materials.iter().enumerate() {
+                out.push((
+                    material_path(idx),
+                    AssetKind::Material,
+                    encode_material(material)?,
+                ));
+            }
+            for texture in &scene.textures {
+                texture_mip_counts.insert(texture.logical_path.clone(), texture.chunk.mips.len());
+                out.push((
+                    texture.logical_path.clone(),
+                    AssetKind::Texture,
+                    encode_texture(&texture.chunk)?,
+                ));
+            }
+            for (idx, ((chunk, levels), info)) in scene
+                .meshes
+                .iter()
+                .zip(&scene.mesh_lods)
+                .zip(&scene.mesh_info)
+                .enumerate()
+            {
                 let out_path = if single {
                     format!("{stem}.ppmesh")
                 } else {
                     format!("{stem}_{idx}.ppmesh")
                 };
-                let (info, levels) = MeshBuildInfo::build(&chunk, tangents)?;
-                mesh_info.insert(out_path.clone(), info);
+                let mut lods = Vec::new();
+                mesh_info.insert(out_path.clone(), info.clone());
                 for (i, level) in levels.iter().enumerate() {
                     let path = format!("{}.lod{}.ppmesh", strip_extension(&out_path), i + 1);
+                    lods.push(AssetId::from_path(&path));
                     out.push((path, AssetKind::Mesh, encode_mesh(level)?));
                 }
-                out.push((out_path, AssetKind::Mesh, encoded));
+                bindings.meshes.push(MeshAssetBinding {
+                    mesh: AssetId::from_path(&out_path),
+                    material: AssetId::from_path(&material_path(chunk.material_index as usize)),
+                    lods,
+                });
+                out.push((out_path, AssetKind::Mesh, encode_mesh(chunk)?));
             }
+            for (idx, skeleton) in scene.skeletons.iter().enumerate() {
+                let path = format!("{logical_path}.skin{idx}.ppsk");
+                bindings.skeletons.push(AssetId::from_path(&path));
+                out.push((path, AssetKind::Skeleton, encode_skeleton(skeleton)?));
+            }
+            for node in &scene.nodes {
+                bindings.nodes.push(SceneNodeBinding {
+                    node_index: node.node_index,
+                    meshes: node
+                        .mesh_indices
+                        .iter()
+                        .map(|&i| bindings.meshes[i].mesh)
+                        .collect(),
+                    skeleton: node.skin_index.map(|i| bindings.skeletons[i]),
+                });
+            }
+            for (idx, (clip, &skin)) in scene
+                .animations
+                .iter()
+                .zip(&scene.animation_skins)
+                .enumerate()
+            {
+                let path = format!("{logical_path}.clip{idx}.ppan");
+                bindings.animations.push(AnimationAssetBinding {
+                    clip: AssetId::from_path(&path),
+                    skeleton: bindings.skeletons[skin],
+                });
+                out.push((path, AssetKind::Animation, encode_animation(clip)?));
+            }
+            out.push((
+                format!("{logical_path}.ppbindings"),
+                AssetKind::Scene,
+                encode_scene_bindings(&bindings)?,
+            ));
             out
+        } else if has_extension_ci(&logical_path, "ppmat") {
+            decode_material(&raw_bytes)?;
+            vec![(logical_path, AssetKind::Material, raw_bytes)]
+        } else if has_extension_ci(&logical_path, "ppbindings") {
+            decode_scene_bindings(&raw_bytes)?;
+            vec![(logical_path, AssetKind::Scene, raw_bytes)]
+        } else if has_extension_ci(&logical_path, "ppsk") {
+            decode_skeleton(&raw_bytes)?;
+            vec![(logical_path, AssetKind::Skeleton, raw_bytes)]
+        } else if has_extension_ci(&logical_path, "ppan") {
+            decode_animation(&raw_bytes)?;
+            vec![(logical_path, AssetKind::Animation, raw_bytes)]
         } else if has_extension_ci(&logical_path, "ppmesh") {
             decode_mesh(&raw_bytes)
                 .map_err(|err| EngineError::CorruptData(format!("{logical_path}: {err}")))?;
@@ -183,6 +415,16 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
                 )));
             }
 
+            validate_project_path(&cooked_path)?;
+            if writer.entry_count() >= MAX_PROJECT_ENTRIES {
+                return Err(EngineError::OutOfCapacity(
+                    "cooked project entry limit".into(),
+                ));
+            }
+            output_total = output_total
+                .checked_add(cooked_bytes.len() as u64 + cooked_path.len() as u64 + 40)
+                .filter(|&n| n <= MAX_PROJECT_BYTES)
+                .ok_or_else(|| EngineError::OutOfCapacity("cooked project exceeds 1 GiB".into()))?;
             let id = AssetId::from_path(&cooked_path);
             writer.add_entry(id, kind, cooked_path, cooked_bytes)?;
         }
@@ -220,11 +462,13 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
     }
 
     let entry_count = writer.entry_count();
-    let pak_bytes = writer.finish()?;
+    let reader = PakReader::from_bytes(Arc::from(writer.finish()?))?;
+    verify_entries(&reader)?;
+    let pak_bytes = reader.as_bytes();
     let output_bytes = pak_bytes.len() as u64;
-    let checksum = fnv1a_32(&pak_bytes);
+    let checksum = fnv1a_32(pak_bytes);
 
-    write_file_atomic(&config.output_path, &pak_bytes)?;
+    write_file_atomic(&config.output_path, pak_bytes)?;
 
     Ok(CookReport {
         entry_count,
@@ -240,14 +484,36 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
 /// Opens a `.pppak` archive via [`PakReader`], verifies every entry checksum,
 /// and validates every `.ppfh` heightfield chunk via [`decode_heightfield`].
 pub fn verify_pak_file(path: &Path) -> EngineResult<VerifyReport> {
-    let bytes = fs::read(path)?;
+    let bytes = read_bounded(path, MAX_PROJECT_BYTES)?;
     let total_bytes = bytes.len() as u64;
     let checksum = fnv1a_32(&bytes);
     let reader = PakReader::from_bytes(Arc::from(bytes))?;
 
+    let heightfields_verified = verify_entries(&reader)?;
+    Ok(VerifyReport {
+        entry_count: reader.entry_count(),
+        total_bytes,
+        checksum,
+        heightfields_verified,
+    })
+}
+
+fn verify_entries(reader: &PakReader) -> EngineResult<usize> {
     let mut heightfields_verified = 0usize;
     for entry in reader.list_entries() {
+        validate_project_path(&entry.name)?;
         let payload = reader.read_bytes(entry.id)?;
+        if entry.kind == AssetKind::Material {
+            decode_material(payload)?.verify_references(reader)?;
+        } else if entry.kind == AssetKind::Scene && has_extension_ci(&entry.name, "ppbindings") {
+            decode_scene_bindings(payload)?.verify_references(reader)?;
+        } else if entry.kind == AssetKind::Skeleton {
+            decode_skeleton(payload)?;
+        } else if entry.kind == AssetKind::Animation {
+            decode_animation(payload)?;
+        } else if entry.name == "scene.blueprint.json" {
+            validate_blueprint(payload)?;
+        }
         if entry.kind == AssetKind::Heightfield || has_extension_ci(&entry.name, "ppfh") {
             decode_heightfield(payload).map_err(|err| {
                 EngineError::CorruptData(format!("heightfield '{}': {err}", entry.name))
@@ -263,12 +529,7 @@ pub fn verify_pak_file(path: &Path) -> EngineResult<VerifyReport> {
         }
     }
 
-    Ok(VerifyReport {
-        entry_count: reader.entry_count(),
-        total_bytes,
-        checksum,
-        heightfields_verified,
-    })
+    Ok(heightfields_verified)
 }
 
 /// Reads and returns the deterministic TOC summary for a `.pppak` archive.
@@ -292,6 +553,17 @@ fn collect_files(
     skip_canonical: Option<&Path>,
     out: &mut BTreeMap<String, PathBuf>,
 ) -> EngineResult<()> {
+    if current
+        .strip_prefix(root)
+        .map_err(|_| EngineError::InvalidArgument("project path outside root".into()))?
+        .components()
+        .count()
+        > 128
+    {
+        return Err(EngineError::OutOfCapacity(
+            "project directory nesting limit".into(),
+        ));
+    }
     let mut entries: Vec<PathBuf> = Vec::new();
     for item in fs::read_dir(current)? {
         entries.push(item?.path());
@@ -305,6 +577,11 @@ fn collect_files(
                 "symlinks are not allowed in cook input directory: {}",
                 path.display()
             )));
+        }
+        if !path.canonicalize()?.starts_with(root) {
+            return Err(EngineError::InvalidArgument(
+                "input path escapes project root".into(),
+            ));
         }
         if meta.is_dir() {
             collect_files(root, &path, skip_canonical, out)?;
@@ -325,6 +602,12 @@ fn collect_files(
                 ))
             })?;
             let normalized = normalize_logical_path(rel_str);
+            validate_project_path(&normalized)?;
+            if out.len() >= MAX_PROJECT_ENTRIES {
+                return Err(EngineError::OutOfCapacity(
+                    "project source entry limit".into(),
+                ));
+            }
             if out.contains_key(&normalized) {
                 return Err(EngineError::InvalidArgument(format!(
                     "duplicate normalized source path: '{normalized}'"
@@ -433,7 +716,7 @@ fn infer_asset_kind(logical_path: &str) -> AssetKind {
         Some("png" | "jpg" | "jpeg" | "ktx2" | "dds" | "pptex") => AssetKind::Texture,
         Some("wgsl" | "hlsl" | "glsl" | "spv") => AssetKind::Shader,
         Some("ppfh") => AssetKind::Heightfield,
-        Some("scene" | "ppscene") => AssetKind::Scene,
+        Some("scene" | "ppscene" | "ppbindings") => AssetKind::Scene,
         Some("luau" | "lua") => AssetKind::Script,
         Some("wav" | "ogg" | "flac") => AssetKind::Audio,
         _ => AssetKind::Raw,
