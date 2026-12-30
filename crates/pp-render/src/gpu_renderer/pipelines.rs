@@ -474,7 +474,7 @@ struct PipelineSpec {
     /// Color target format and blending; `None` leaves only the depth attachment.
     target: ColorTarget,
     topology: wgpu::PrimitiveTopology,
-    cull_back: bool,
+    cull: Option<wgpu::Face>,
     depth: Option<DepthMode>,
 }
 
@@ -548,7 +548,7 @@ fn create_pipeline(
         }),
         primitive: wgpu::PrimitiveState {
             topology: spec.topology,
-            cull_mode: spec.cull_back.then_some(wgpu::Face::Back),
+            cull_mode: spec.cull,
             ..wgpu::PrimitiveState::default()
         },
         depth_stencil: spec.depth.map(|mode| wgpu::DepthStencilState {
@@ -572,6 +572,14 @@ pub(super) struct SurfacePipelines {
     pub(super) cutout: wgpu::RenderPipeline,
 }
 
+/// Pipelines blending the two sides of see-through surfaces.
+pub(super) struct BlendedPipelines {
+    /// Only faces turned away from the camera.
+    pub(super) back: wgpu::RenderPipeline,
+    /// Only faces turned to the camera.
+    pub(super) front: wgpu::RenderPipeline,
+}
+
 /// Compiled render pipelines for every pass of the forward renderer.
 pub(super) struct Pipelines {
     cache: SceneCache,
@@ -587,6 +595,8 @@ pub(super) struct Pipelines {
     pub(super) godrays_composite: wgpu::RenderPipeline,
     pub(super) pbr_static: SurfacePipelines,
     pub(super) pbr_skinned: SurfacePipelines,
+    pub(super) blended_static: BlendedPipelines,
+    pub(super) blended_skinned: BlendedPipelines,
     pub(super) foliage: wgpu::RenderPipeline,
     pub(super) particle_additive: wgpu::RenderPipeline,
     pub(super) particle_alpha: wgpu::RenderPipeline,
@@ -688,7 +698,7 @@ impl Pipelines {
                         buffers: &[],
                         target: Some(target),
                         topology: wgpu::PrimitiveTopology::TriangleList,
-                        cull_back: false,
+                        cull: None,
                         depth,
                     },
                 )
@@ -702,7 +712,7 @@ impl Pipelines {
                     vertex_entry,
                     buffers,
                     target: ColorTarget,
-                    cull_back,
+                    cull_back: bool,
                     depth| {
             builder.pipeline(
                 label,
@@ -715,7 +725,7 @@ impl Pipelines {
                     buffers,
                     target,
                     topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_back,
+                    cull: cull_back.then_some(wgpu::Face::Back),
                     depth: Some(depth),
                 },
             )
@@ -736,8 +746,25 @@ impl Pipelines {
                     buffers,
                     target,
                     topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_back: false,
+                    cull: None,
                     depth: Some(depth),
+                },
+            )
+        };
+        let blended = |label, vertex_entry, buffers, cull| {
+            builder.pipeline(
+                label,
+                &pbr_layout,
+                PipelineSpec {
+                    layout: pbr_layout.name,
+                    shader: SceneShader::PbrScene,
+                    vertex_entry,
+                    fragment_entry: Some("fs_blended"),
+                    buffers,
+                    target: hdr_blended,
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull: Some(cull),
+                    depth: Some(DEPTH_TEST),
                 },
             )
         };
@@ -753,7 +780,7 @@ impl Pipelines {
                     buffers,
                     target: Some((HDR_FORMAT, Some(blend))),
                     topology,
-                    cull_back: false,
+                    cull: None,
                     depth: Some(DEPTH_TEST),
                 },
             )
@@ -932,6 +959,34 @@ impl Pipelines {
                     DEPTH_TEST,
                 ),
             },
+            blended_static: BlendedPipelines {
+                back: blended(
+                    "pp-pbr-static-blended-back",
+                    "vs_main",
+                    static_buffers,
+                    wgpu::Face::Front,
+                ),
+                front: blended(
+                    "pp-pbr-static-blended-front",
+                    "vs_main",
+                    static_buffers,
+                    wgpu::Face::Back,
+                ),
+            },
+            blended_skinned: BlendedPipelines {
+                back: blended(
+                    "pp-pbr-skinned-blended-back",
+                    "vs_skinned",
+                    skinned_buffers,
+                    wgpu::Face::Front,
+                ),
+                front: blended(
+                    "pp-pbr-skinned-blended-front",
+                    "vs_skinned",
+                    skinned_buffers,
+                    wgpu::Face::Back,
+                ),
+            },
             foliage: mesh(
                 "pp-foliage",
                 &frame_layout,
@@ -1034,7 +1089,7 @@ mod tests {
             first,
             PipelineCacheStats {
                 hits: 0,
-                misses: 29
+                misses: 33
             }
         );
         let mut expected = first;
@@ -1044,9 +1099,9 @@ mod tests {
                 .reload_shader(shader, shader.builtin_source())
                 .expect("reload");
             expected.misses += users;
-            expected.hits += 29 - users;
+            expected.hits += 33 - users;
             assert_eq!(renderer.pipeline_cache_stats(), expected);
-            assert_eq!(renderer.pipelines.cache.len(), 29);
+            assert_eq!(renderer.pipelines.cache.len(), 33);
             assert_eq!(
                 renderer.pipelines.fxaa, before,
                 "unrelated pipeline is kept"

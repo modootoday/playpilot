@@ -6,7 +6,9 @@ use std::f32::consts::TAU;
 
 use pp_assets::{TextureAssetChunk, TexturePixelFormat, generate_rgba8_mipmaps};
 use pp_base::{EngineResult, Vec3};
-use pp_render::{GpuSceneRenderer, GpuTextureSetId, MaterialTextures, SkinnedMeshData};
+use pp_render::{
+    GpuSceneRenderer, GpuTextureSetId, MaterialTextures, SkinnedMeshData, SurfaceCoverage,
+};
 
 const TEXTURE_SIZE: usize = 1024;
 /// Meters covered by one repeat of the steel texture.
@@ -80,7 +82,7 @@ impl Armor {
                 texels.iter().flat_map(orm).collect(),
             )?),
             emissive: None,
-            cutout: false,
+            coverage: SurfaceCoverage::Solid,
         })
     }
 

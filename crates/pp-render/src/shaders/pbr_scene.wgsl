@@ -257,18 +257,28 @@ fn upsample_ssao(frag_xy: vec2<f32>, view_depth: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    return shade_surface(in, in.world_normal);
+    return shade_surface(in, in.world_normal, 1.0);
 }
 
 // Two-sided surface that fades out where the color map is transparent.
 @fragment
 fn fs_cutout(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    let color = shade_surface(in, select(-in.world_normal, in.world_normal, front));
+    let color = shade_surface(in, select(-in.world_normal, in.world_normal, front), 1.0);
     let alpha = cutout_alpha(in.uv, dpdx(in.uv), dpdy(in.uv));
     return vec4<f32>(color.rgb, min(alpha / SOLID_ALPHA, 1.0));
 }
 
-fn shade_surface(in: VsOut, world_normal: vec3<f32>) -> vec4<f32> {
+// See-through surface, as opaque as the color map and the vertex color say.
+@fragment
+fn fs_blended(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    // The occlusion buffer describes the solid surface behind this one.
+    let color = shade_surface(in, select(-in.world_normal, in.world_normal, front), 0.0);
+    let alpha = cutout_alpha(in.uv, dpdx(in.uv), dpdy(in.uv));
+    return vec4<f32>(color.rgb, clamp(alpha * color.a, 0.0, 1.0));
+}
+
+// `ssao_weight` scales how much the screen-space occlusion buffer darkens the surface.
+fn shade_surface(in: VsOut, world_normal: vec3<f32>, ssao_weight: f32) -> vec4<f32> {
     // Derivatives are taken once in uniform control flow, then passed to textureSampleGrad.
     let dpx = dpdx(in.world_pos);
     let dpy = dpdy(in.world_pos);
@@ -387,7 +397,7 @@ fn shade_surface(in: VsOut, world_normal: vec3<f32>) -> vec4<f32> {
 
     if (frame.feature_params.x > 0.5) {
         let view_depth = -(frame.view * vec4<f32>(in.world_pos, 1.0)).z;
-        ao = ao * mix(1.0, upsample_ssao(in.clip_pos.xy, view_depth), clamp(frame.feature_params.w, 0.0, 1.0));
+        ao = ao * mix(1.0, upsample_ssao(in.clip_pos.xy, view_depth), clamp(frame.feature_params.w, 0.0, 1.0) * ssao_weight);
     }
     color = color + shade_environment(surf, ao) + emissive;
     color = apply_fog(color, in.world_pos);

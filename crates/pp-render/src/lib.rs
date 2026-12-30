@@ -33,7 +33,9 @@ pub use atmosphere::{
     AtmosphereParams, EnvironmentMood, VolumetricFogParams, henyey_greenstein, interpolate_mood,
 };
 pub use cloud_noise::{CLOUD_NOISE_SIZE, generate_cloud_noise};
-pub use cooked::{CookedMaterial, CookedPart, CookedScene, CookedSceneRig, CookedTextures};
+pub use cooked::{
+    CookedMaterial, CookedPart, CookedScene, CookedSceneRig, CookedTextures, SurfaceCoverage,
+};
 pub use csm::{CsmConfig, CsmSplit, OrthoExtents, compute_csm_splits};
 pub use frame_plan::{FrameFeatures, FrameLayout, FramePass, FrameTexture};
 #[cfg(any(feature = "gpu-renderer", feature = "webgpu"))]

@@ -19,6 +19,21 @@ use crate::skinning::{HUMANOID_BONE_COUNT, SkinnedMeshData, SkinnedVertex};
 /// Opacity from which cutout shaders treat a surface as solid.
 const SOLID_ALPHA: f32 = 0.5;
 
+/// How a surface covers what is behind it, by the alpha of its base color map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurfaceCoverage {
+    /// Opaque and one-sided; alpha is ignored.
+    #[default]
+    Solid,
+    /// Two-sided and fading out where alpha is below one half, as for hair, lashes, and leaves.
+    Cutout,
+    /// See-through, drawn after everything solid from far to near. Casts no shadow.
+    Blended {
+        /// Whether back faces show too, behind the front faces.
+        two_sided: bool,
+    },
+}
+
 /// Texture maps of a cooked material in the layout that the shaders sample.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CookedTextures {
@@ -30,15 +45,14 @@ pub struct CookedTextures {
     pub occlusion_roughness_metallic: Option<Arc<TextureAssetChunk>>,
     /// Emitted light.
     pub emissive: Option<Arc<TextureAssetChunk>>,
-    /// Whether to show both sides and open holes where the opacity is low.
-    pub cutout: bool,
+    /// How the surface covers what is behind it.
+    pub coverage: SurfaceCoverage,
 }
 
 impl CookedTextures {
     /// Collects the maps of `material`, whose textures `load` decodes.
     ///
-    /// Returns `None` for an opaque one-sided material without textures. Blended materials
-    /// open like masked ones, since the renderer has no sorted transparency.
+    /// Returns `None` for an opaque one-sided material without textures.
     pub fn of(
         material: &MaterialAssetChunk,
         mut load: impl FnMut(AssetId) -> EngineResult<Arc<TextureAssetChunk>>,
@@ -59,9 +73,15 @@ impl CookedTextures {
         let linear = TexturePixelFormat::Rgba8Unorm;
         let occlusion = map(material.occlusion, linear)?;
         let metallic_roughness = map(material.metallic_roughness, linear)?;
-        let cutout = material.double_sided || material.alpha_mode != MaterialAlphaMode::Opaque;
+        let coverage = match material.alpha_mode {
+            MaterialAlphaMode::Blend => SurfaceCoverage::Blended {
+                two_sided: material.double_sided,
+            },
+            MaterialAlphaMode::Opaque if !material.double_sided => SurfaceCoverage::Solid,
+            MaterialAlphaMode::Opaque | MaterialAlphaMode::Mask => SurfaceCoverage::Cutout,
+        };
         let mut base_color = map(material.albedo, color)?;
-        if cutout {
+        if coverage != SurfaceCoverage::Solid {
             base_color = bake_opacity(material, base_color);
         }
         let textures = Self {
@@ -73,7 +93,7 @@ impl CookedTextures {
                 material.occlusion_strength,
             ),
             emissive: map(material.emissive, color)?,
-            cutout,
+            coverage,
         };
         let has_maps = textures.maps().iter().any(Option::is_some);
         Ok(has_maps.then_some(textures))
@@ -507,17 +527,21 @@ mod tests {
                 ..MaterialAssetChunk::default()
             };
             let maps = maps_of(&material, &images).expect("maps").expect("some");
-            (maps.cutout, first_texel(&maps.base_color)[3])
+            (maps.coverage, first_texel(&maps.base_color)[3])
         };
         use MaterialAlphaMode::{Blend, Mask, Opaque};
+        use SurfaceCoverage::{Blended, Cutout, Solid};
         // An alpha of 100 of 255 is about 0.39.
-        assert_eq!(alpha(Opaque, 1.0, 0.5, false), (false, 100));
-        assert_eq!(alpha(Opaque, 1.0, 0.5, true), (true, 255));
-        assert_eq!(alpha(Mask, 1.0, 0.5, false), (true, 100));
-        assert_eq!(alpha(Mask, 1.0, 0.25, false), (true, 200));
-        assert_eq!(alpha(Mask, 0.5, 0.25, false), (true, 100));
-        assert_eq!(alpha(Mask, 1.0, 0.0, false), (true, 255));
-        assert_eq!(alpha(Blend, 0.5, 0.9, false), (true, 50));
+        assert_eq!(alpha(Opaque, 1.0, 0.5, false), (Solid, 100));
+        assert_eq!(alpha(Opaque, 1.0, 0.5, true), (Cutout, 255));
+        assert_eq!(alpha(Mask, 1.0, 0.5, false), (Cutout, 100));
+        assert_eq!(alpha(Mask, 1.0, 0.25, false), (Cutout, 200));
+        assert_eq!(alpha(Mask, 0.5, 0.25, false), (Cutout, 100));
+        assert_eq!(alpha(Mask, 1.0, 0.0, false), (Cutout, 255));
+        for two_sided in [false, true] {
+            let expected = (Blended { two_sided }, 50);
+            assert_eq!(alpha(Blend, 0.5, 0.9, two_sided), expected);
+        }
     }
 
     #[test]

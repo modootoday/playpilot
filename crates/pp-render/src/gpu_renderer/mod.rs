@@ -24,6 +24,7 @@ use wgpu::BindingResource;
 use wgpu::util::DeviceExt;
 
 use crate::cloud_noise::{CLOUD_NOISE_SIZE, generate_cloud_noise};
+use crate::cooked::SurfaceCoverage;
 use crate::frame_plan::{
     FRAME_CASCADES as CASCADE_COUNT, FRAME_SHADOW_SIZE as SHADOW_MAP_SIZE, FrameFeatures, FramePass,
 };
@@ -94,8 +95,7 @@ fn unknown(id: impl Debug) -> EngineError {
 struct TextureSet {
     maps: MaterialMaps,
     bind_group: wgpu::BindGroup,
-    /// Whether transparent texels of the base color are holes.
-    cutout: bool,
+    coverage: SurfaceCoverage,
     has_emissive_map: bool,
 }
 
@@ -510,7 +510,7 @@ impl GpuSceneRenderer {
                 &targets.ssao_view,
             ),
             maps,
-            cutout: false,
+            coverage: SurfaceCoverage::Solid,
             has_emissive_map: false,
         };
         let grading_bind_group = create_grading_bind_group(&device, &layouts, &targets, &color_lut);
@@ -664,19 +664,19 @@ impl GpuSceneRenderer {
             textures.emissive,
         ];
         let maps = MaterialMaps::authored(&self.device, &self.queue, maps)?;
-        self.insert_texture_set(maps, textures.cutout, textures.emissive.is_some())
+        self.insert_texture_set(maps, textures.coverage, textures.emissive.is_some())
     }
 
     fn insert_texture_set(
         &mut self,
         maps: MaterialMaps,
-        cutout: bool,
+        coverage: SurfaceCoverage,
         has_emissive_map: bool,
     ) -> EngineResult<GpuTextureSetId> {
         let set = TextureSet {
             bind_group: self.bind_material(&maps),
             maps,
-            cutout,
+            coverage,
             has_emissive_map,
         };
         self.texture_sets.insert(set).map(GpuTextureSetId)
@@ -830,10 +830,10 @@ impl GpuSceneRenderer {
         }
     }
 
-    /// Returns whether a draw of `mesh` has transparent holes.
-    fn is_cutout(&self, mesh: &GpuMesh, material_id: u32) -> bool {
+    /// Returns how a draw of `mesh` covers what is behind it.
+    fn coverage(&self, mesh: &GpuMesh, material_id: u32) -> SurfaceCoverage {
         self.texture_set(mesh, material_id)
-            .is_some_and(|set| set.cutout)
+            .map_or(SurfaceCoverage::Solid, |set| set.coverage)
     }
 
     /// Returns the bind group shading a draw of `mesh` in the scene pass.
