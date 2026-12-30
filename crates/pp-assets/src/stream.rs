@@ -337,6 +337,11 @@ impl StreamingLoader {
         }
     }
 
+    // Used only by the immutable pack resolver after transactional preflight.
+    pub(crate) fn insert_resident(&mut self, id: AssetId, bytes: u64) {
+        self.cancel(id);
+        self.finish_request(id, Ok(bytes), &mut StepReport::default());
+    }
     /// Acquires a pin on a loaded asset, preventing LRU eviction until released.
     pub fn acquire(&mut self, id: AssetId) -> EngineResult<u32> {
         let entry = self
