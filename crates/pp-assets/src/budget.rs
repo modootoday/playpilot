@@ -330,6 +330,112 @@ mod tests {
     }
 
     #[test]
+    fn lru_matches_ordered_reference_under_deterministic_churn() {
+        const IDS: u128 = 16;
+        let sizes = [0, 1, 7, 64, 128, u64::MAX - 1, u64::MAX];
+        for seed in [1u64, 7, 19, 37, 101, 313, 997, 65537] {
+            let mut rng = seed;
+            let mut budget = LruBudget::new(64);
+            let mut limit = 64;
+            // An independent oldest-first model without links, slot reuse or cached totals.
+            let mut reference: Vec<(AssetId, u64)> = Vec::new();
+            for step in 0..1024 {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let id = AssetId(u128::from(rng >> 8) % IDS);
+                let bytes = sizes[((rng >> 24) % sizes.len() as u64) as usize];
+                let pos = reference.iter().position(|entry| entry.0 == id);
+                match rng % 8 {
+                    0..=2 => {
+                        budget.register(id, bytes);
+                        if let Some(pos) = pos {
+                            reference.remove(pos);
+                        }
+                        reference.push((id, bytes));
+                    }
+                    3 => {
+                        assert_eq!(budget.touch(id), pos.is_some(), "seed={seed}, step={step}");
+                        if let Some(pos) = pos {
+                            let entry = reference.remove(pos);
+                            reference.push(entry);
+                        }
+                    }
+                    4 => {
+                        let expected = pos.map(|pos| reference.remove(pos).1);
+                        assert_eq!(budget.remove(id), expected, "seed={seed}, step={step}");
+                    }
+                    5 => {
+                        limit = bytes;
+                        budget.set_budget_bytes(limit);
+                    }
+                    mode => {
+                        // Exercise fully pinned, unpinned and mixed eligibility.
+                        let mask = if mode == 6 {
+                            0
+                        } else if rng & 256 == 0 {
+                            u16::MAX
+                        } else {
+                            (rng >> 32) as u16
+                        };
+                        let eligible = |id: AssetId| mask & (1 << id.0) == 0;
+                        let mut expected = Vec::new();
+                        let mut offered = Vec::new();
+                        let mut cursor = 0;
+                        while reference
+                            .iter()
+                            .map(|entry| u128::from(entry.1))
+                            .sum::<u128>()
+                            > u128::from(limit)
+                            && cursor < reference.len()
+                        {
+                            let id = reference[cursor].0;
+                            offered.push(id);
+                            if eligible(id) {
+                                expected.push(reference.remove(cursor).0);
+                            } else {
+                                cursor += 1;
+                            }
+                        }
+                        let mut actual_offered = Vec::new();
+                        let actual = budget.evict_to_budget_with(|id| {
+                            actual_offered.push(id);
+                            eligible(id)
+                        });
+                        assert_eq!(actual, expected, "seed={seed}, step={step}");
+                        assert_eq!(actual_offered, offered, "seed={seed}, step={step}");
+                    }
+                }
+
+                let total = reference
+                    .iter()
+                    .map(|entry| u128::from(entry.1))
+                    .sum::<u128>();
+                assert_eq!(budget.used_bytes(), total.min(u128::from(u64::MAX)) as u64);
+                assert_eq!(budget.budget_bytes(), limit);
+                assert_eq!(budget.len(), reference.len());
+                assert_eq!(budget.is_empty(), reference.is_empty());
+                for id in (0..IDS).map(AssetId) {
+                    let expected = reference
+                        .iter()
+                        .find(|entry| entry.0 == id)
+                        .map(|entry| entry.1);
+                    assert_eq!(budget.contains(id), expected.is_some());
+                    assert_eq!(budget.size_of(id), expected);
+                }
+                // Drain a clone through the public API to check the entire LRU order.
+                let mut probe = budget.clone();
+                for &(id, bytes) in &reference {
+                    assert_eq!(probe.peek_lru(), Some(id), "seed={seed}, step={step}");
+                    assert_eq!(probe.remove(id), Some(bytes));
+                }
+                assert!(probe.is_empty());
+                assert_eq!(probe.peek_lru(), None);
+                assert_eq!(probe.used_bytes(), 0);
+            }
+        }
+    }
+    #[test]
     fn overflow_does_not_hide_resident_bytes() {
         let mut budget = LruBudget::new(u64::MAX);
         budget.register(AssetId(1), u64::MAX);
