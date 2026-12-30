@@ -37,7 +37,7 @@ pub enum DemoPhysics {
     #[cfg(all(not(target_arch = "wasm32"), feature = "native-demo"))]
     Rapier(Box<pp_physics::RapierPhysicsBackend>),
     /// Pure Rust deterministic fallback backend for WASM / non-Rapier builds.
-    Builtin(BuiltinPhysicsWorld),
+    Builtin(Box<BuiltinPhysicsWorld>),
 }
 
 impl DemoPhysics {
@@ -49,7 +49,7 @@ impl DemoPhysics {
         }
         #[cfg(not(all(not(target_arch = "wasm32"), feature = "native-demo")))]
         {
-            Self::Builtin(BuiltinPhysicsWorld::new())
+            Self::Builtin(Box::new(BuiltinPhysicsWorld::new()))
         }
     }
 
@@ -68,7 +68,7 @@ impl DemoPhysics {
         match self {
             #[cfg(all(not(target_arch = "wasm32"), feature = "native-demo"))]
             Self::Rapier(b) => b.as_ref(),
-            Self::Builtin(b) => b,
+            Self::Builtin(b) => b.as_ref(),
         }
     }
 
@@ -78,7 +78,7 @@ impl DemoPhysics {
         match self {
             #[cfg(all(not(target_arch = "wasm32"), feature = "native-demo"))]
             Self::Rapier(b) => b.as_mut(),
-            Self::Builtin(b) => b,
+            Self::Builtin(b) => b.as_mut(),
         }
     }
 
