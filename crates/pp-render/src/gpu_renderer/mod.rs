@@ -722,7 +722,7 @@ impl GpuSceneRenderer {
             .upload(&self.device, &self.queue, &raw);
     }
 
-    /// Replaces one WGSL program and rebuilds the pipelines.
+    /// Replaces one WGSL program and rebuilds the pipelines that use it.
     ///
     /// Compilation runs inside a validation scope. If the source or any pipeline using it is
     /// rejected, the error is returned and rendering continues with the previous pipelines.
@@ -730,7 +730,13 @@ impl GpuSceneRenderer {
     pub fn reload_shader(&mut self, shader: SceneShader, wgsl: &str) -> EngineResult<()> {
         let sources = self.shader_sources.with(shader, wgsl);
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let pipelines = Pipelines::new(&self.device, &self.layouts, self.output_format, &sources);
+        let pipelines = self.pipelines.rebuilt(
+            &self.device,
+            &self.layouts,
+            self.output_format,
+            &sources,
+            shader,
+        );
         if let Some(err) = pollster::block_on(scope.pop()) {
             return Err(EngineError::InvalidArgument(format!(
                 "{shader:?} shader reload rejected: {err}"
