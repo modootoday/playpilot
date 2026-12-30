@@ -1,21 +1,25 @@
 //! Public scene description types consumed by the GPU renderer.
 
 use pp_assets::TextureAssetChunk;
-use pp_base::{Mat4, Vec3, Vec4};
+use pp_base::{Handle, Mat4, Vec3, Vec4};
 
-use super::MAX_INTERACTORS;
+use super::{GpuMesh, MAX_INTERACTORS, TextureSet};
 use crate::atmosphere::AtmosphereParams;
 use crate::csm::look_to_rh;
 use crate::mesh::DebugLineBatch;
 use crate::post::{ColorGradingPreset, Tonemapper};
 
 /// Opaque handle referencing a mesh uploaded into [`super::GpuSceneRenderer`].
+///
+/// A released handle never refers to a later upload. Draws that still use it are skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GpuMeshId(pub usize);
+pub struct GpuMeshId(pub(super) Handle<GpuMesh>);
 
 /// Opaque handle referencing a skinned mesh uploaded into [`super::GpuSceneRenderer`].
+///
+/// A released handle never refers to a later upload. Draws that still use it are skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GpuSkinnedMeshId(pub usize);
+pub struct GpuSkinnedMeshId(pub(super) Handle<GpuMesh>);
 
 /// One GPU-skinned mesh draw instance referencing a slice of `bone_matrices`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -338,8 +342,29 @@ impl Default for RenderSettings {
 }
 
 /// Handle returned by [`super::GpuSceneRenderer::upload_texture_set`].
+///
+/// A released handle never refers to a later upload. Meshes that still use it show the
+/// procedural atlas again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GpuTextureSetId(pub(super) usize);
+pub struct GpuTextureSetId(pub(super) Handle<TextureSet>);
+
+/// Live uploads of a [`super::GpuSceneRenderer`] and the GPU memory they hold.
+///
+/// Fixed costs such as render targets and the procedural atlas are left out, so a scene that
+/// released everything it uploaded is back at the default value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GpuResourceUsage {
+    /// Static meshes.
+    pub meshes: usize,
+    /// Skinned meshes.
+    pub skinned_meshes: usize,
+    /// Authored texture sets.
+    pub texture_sets: usize,
+    /// Vertex and index buffer bytes of all meshes.
+    pub mesh_bytes: u64,
+    /// Texel bytes of all texture sets, including mips.
+    pub texture_bytes: u64,
+}
 
 /// Authored maps of one material in glTF conventions, multiplied with per-vertex factors.
 #[derive(Debug, Clone, Copy)]
@@ -412,7 +437,7 @@ mod tests {
 
     #[test]
     fn material_and_lobe_builders_pack_independently_of_call_order() {
-        let base = SceneDrawItem::new(GpuMeshId(0), Mat4::IDENTITY);
+        let base = SceneDrawItem::new(GpuMeshId(Handle::NULL), Mat4::IDENTITY);
         let a = base.with_material(4).with_lobe(SurfaceLobe::Clearcoat);
         let b = base.with_lobe(SurfaceLobe::Clearcoat).with_material(4);
         assert_eq!(a.material_id, b.material_id);

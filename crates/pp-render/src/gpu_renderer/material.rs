@@ -84,6 +84,29 @@ impl MaterialMaps {
         })
     }
 
+    fn textures(&self) -> [&wgpu::Texture; 4] {
+        [&self.base_color, &self.normal, &self.orm, &self.emissive].map(wgpu::TextureView::texture)
+    }
+
+    /// Texel bytes of all maps, including mips.
+    pub(super) fn bytes(&self) -> u64 {
+        let texels = |texture: &wgpu::Texture| {
+            let size = (texture.width(), texture.height());
+            let mips = (0..texture.mip_level_count()).map(|level| {
+                let (width, height) = mip_size(size, level);
+                u64::from(width) * u64::from(height)
+            });
+            mips.sum::<u64>() * u64::from(texture.depth_or_array_layers())
+        };
+        // Every map has four bytes per texel.
+        self.textures().into_iter().map(texels).sum::<u64>() * 4
+    }
+
+    /// Frees the texture memory now; browsers would otherwise wait for garbage collection.
+    pub(super) fn destroy(&self) {
+        self.textures().into_iter().for_each(wgpu::Texture::destroy);
+    }
+
     /// Binds these maps together with the resources every material shares.
     pub(super) fn bind(
         &self,

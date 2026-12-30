@@ -36,9 +36,10 @@ pub use csm::{CsmConfig, CsmSplit, OrthoExtents, compute_csm_splits};
 pub use frame_plan::{FrameFeatures, FrameLayout, FramePass, FrameTexture};
 #[cfg(any(feature = "gpu-renderer", feature = "webgpu"))]
 pub use gpu_renderer::{
-    FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, GpuTextureSetId,
-    MaterialTextures, ParticleGpu, PointLightGpu, RenderCamera, RenderSettings, RibbonVertex,
-    SceneDrawItem, SceneFrameInput, SceneLightingParams, SceneShader, SkinnedDrawItem, SurfaceLobe,
+    FoliageInstanceGpu, GpuMeshId, GpuResourceUsage, GpuSceneRenderer, GpuSkinnedMeshId,
+    GpuTextureSetId, MaterialTextures, ParticleGpu, PointLightGpu, RenderCamera, RenderSettings,
+    RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams, SceneShader,
+    SkinnedDrawItem, SurfaceLobe,
 };
 pub use graph::{
     AliasingAssignment, AliasingStats, BarrierHazard, CompiledBarrier, CompiledGraph, CompiledPass,

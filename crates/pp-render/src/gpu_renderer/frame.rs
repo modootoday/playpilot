@@ -719,7 +719,7 @@ impl GpuSceneRenderer {
             let textured = self
                 .meshes
                 .get(item.mesh.0)
-                .is_some_and(|m| m.textures.is_some());
+                .is_some_and(|mesh| self.texture_set(mesh).is_some());
             let (layer, flags) = unpack_material_id(item.material_id, textured);
             raw.extend_from_slice(&[layer, 0.0, 0.0, flags]);
         }
@@ -736,7 +736,7 @@ impl GpuSceneRenderer {
             let textured = self
                 .skinned_meshes
                 .get(item.mesh.0)
-                .is_some_and(|m| m.textures.is_some());
+                .is_some_and(|mesh| self.texture_set(mesh).is_some());
             let (layer, flags) = unpack_material_id(item.material_id, textured);
             raw.extend_from_slice(&[
                 layer,

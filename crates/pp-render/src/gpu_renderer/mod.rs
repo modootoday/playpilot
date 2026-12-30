@@ -8,6 +8,7 @@ mod pipelines;
 mod targets;
 mod types;
 
+use std::fmt::Debug;
 #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
 use std::fs::{self, File};
 #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
@@ -17,7 +18,7 @@ use std::path::Path;
 #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
 use std::sync::mpsc;
 
-use pp_base::{EngineError, EngineResult, Mat4, Vec3};
+use pp_base::{EngineError, EngineResult, Mat4, SlotMap, Vec3};
 use wgpu::BindingResource;
 use wgpu::util::DeviceExt;
 
@@ -38,9 +39,9 @@ use targets::create_target;
 use targets::{RenderTargets, TargetInputs};
 
 pub use types::{
-    FoliageInstanceGpu, GpuMeshId, GpuSkinnedMeshId, GpuTextureSetId, MaterialTextures,
-    ParticleGpu, PointLightGpu, RenderCamera, RenderSettings, RibbonVertex, SceneDrawItem,
-    SceneFrameInput, SceneLightingParams, SkinnedDrawItem, SurfaceLobe,
+    FoliageInstanceGpu, GpuMeshId, GpuResourceUsage, GpuSkinnedMeshId, GpuTextureSetId,
+    MaterialTextures, ParticleGpu, PointLightGpu, RenderCamera, RenderSettings, RibbonVertex,
+    SceneDrawItem, SceneFrameInput, SceneLightingParams, SkinnedDrawItem, SurfaceLobe,
 };
 
 const FRAME_UNIFORM_FLOATS: usize = 324;
@@ -65,6 +66,23 @@ struct GpuMesh {
     bounds_radius: f32,
     /// Authored texture set replacing the procedural atlas.
     textures: Option<GpuTextureSetId>,
+}
+
+impl GpuMesh {
+    fn bytes(&self) -> u64 {
+        self.vertex_buffer.size() + self.index_buffer.size()
+    }
+
+    /// Frees the buffers now; browsers would otherwise wait for garbage collection.
+    fn destroy(&self) {
+        self.vertex_buffer.destroy();
+        self.index_buffer.destroy();
+    }
+}
+
+/// Error for a handle that was released or belongs to another renderer.
+fn unknown(id: impl Debug) -> EngineError {
+    EngineError::InvalidArgument(format!("unknown or released {id:?}"))
 }
 
 /// Authored maps and the bind group combining them with the shared resources.
@@ -152,7 +170,7 @@ pub struct GpuSceneRenderer {
     atlas_size: u32,
     atlas_init_ms: f64,
     material_sampler: wgpu::Sampler,
-    texture_sets: Vec<TextureSet>,
+    texture_sets: SlotMap<TextureSet>,
 
     frame_uniforms: wgpu::Buffer,
     shadow_uniforms: [wgpu::Buffer; CASCADE_COUNT],
@@ -166,8 +184,8 @@ pub struct GpuSceneRenderer {
     bone_buffer: wgpu::Buffer,
     bone_capacity: usize,
 
-    meshes: Vec<GpuMesh>,
-    skinned_meshes: Vec<GpuMesh>,
+    meshes: SlotMap<GpuMesh>,
+    skinned_meshes: SlotMap<GpuMesh>,
     foliage_instance_count: u32,
     foliage_instances: DynamicVertexBuffer,
     draw_instances: DynamicVertexBuffer,
@@ -505,7 +523,7 @@ impl GpuSceneRenderer {
             atlas_size,
             atlas_init_ms,
             material_sampler,
-            texture_sets: Vec::new(),
+            texture_sets: SlotMap::new(),
             frame_uniforms,
             shadow_uniforms,
             post_uniforms,
@@ -517,8 +535,8 @@ impl GpuSceneRenderer {
             bones_bind_group,
             bone_buffer,
             bone_capacity: INITIAL_BONE_CAPACITY,
-            meshes: Vec::new(),
-            skinned_meshes: Vec::new(),
+            meshes: SlotMap::new(),
+            skinned_meshes: SlotMap::new(),
             foliage_instance_count: 0,
         })
     }
@@ -589,13 +607,14 @@ impl GpuSceneRenderer {
     /// Rebinds every material after the bone buffer or the occlusion target was recreated.
     fn rebuild_material_bind_groups(&mut self) {
         self.material_bind_group = self.bind_material(&self.atlas);
-        let rebuilt: Vec<_> = self
-            .texture_sets
-            .iter()
-            .map(|set| self.bind_material(&set.maps))
-            .collect();
-        for (set, bind_group) in self.texture_sets.iter_mut().zip(rebuilt) {
-            set.bind_group = bind_group;
+        for (_, set) in self.texture_sets.iter_mut() {
+            set.bind_group = set.maps.bind(
+                &self.device,
+                &self.layouts,
+                &self.material_sampler,
+                &self.bone_buffer,
+                &self.targets.ssao_view,
+            );
         }
     }
 
@@ -606,13 +625,52 @@ impl GpuSceneRenderer {
     ) -> EngineResult<GpuTextureSetId> {
         let maps = MaterialMaps::authored(&self.device, &self.queue, textures)?;
         let bind_group = self.bind_material(&maps);
-        let id = GpuTextureSetId(self.texture_sets.len());
-        self.texture_sets.push(TextureSet {
+        let set = TextureSet {
             maps,
             bind_group,
             cutout: textures.cutout,
-        });
-        Ok(id)
+        };
+        self.texture_sets.insert(set).map(GpuTextureSetId)
+    }
+
+    /// Frees the textures of a set. Meshes that still use it show the procedural atlas again.
+    pub fn release_texture_set(&mut self, id: GpuTextureSetId) -> EngineResult<()> {
+        let set = self.texture_sets.remove(id.0).ok_or_else(|| unknown(id))?;
+        set.maps.destroy();
+        Ok(())
+    }
+
+    /// Frees the buffers of a static mesh. Its texture set stays, since others may share it.
+    pub fn release_mesh(&mut self, id: GpuMeshId) -> EngineResult<()> {
+        let mesh = self.meshes.remove(id.0).ok_or_else(|| unknown(id))?;
+        mesh.destroy();
+        Ok(())
+    }
+
+    /// Skinned counterpart of [`release_mesh`](Self::release_mesh).
+    pub fn release_skinned_mesh(&mut self, id: GpuSkinnedMeshId) -> EngineResult<()> {
+        let mesh = self
+            .skinned_meshes
+            .remove(id.0)
+            .ok_or_else(|| unknown(id))?;
+        mesh.destroy();
+        Ok(())
+    }
+
+    /// Counts the live uploads and their GPU memory, for streaming budgets and leak checks.
+    pub fn resource_usage(&self) -> GpuResourceUsage {
+        let meshes = self.meshes.iter().chain(self.skinned_meshes.iter());
+        GpuResourceUsage {
+            meshes: self.meshes.len(),
+            skinned_meshes: self.skinned_meshes.len(),
+            texture_sets: self.texture_sets.len(),
+            mesh_bytes: meshes.map(|(_, mesh)| mesh.bytes()).sum(),
+            texture_bytes: self
+                .texture_sets
+                .iter()
+                .map(|(_, set)| set.maps.bytes())
+                .sum(),
+        }
     }
 
     /// Shades a static mesh with an authored texture set, or with the atlas again for `None`.
@@ -624,9 +682,7 @@ impl GpuSceneRenderer {
         textures: Option<GpuTextureSetId>,
     ) -> EngineResult<()> {
         self.check_texture_set(textures)?;
-        let slot = self.meshes.get_mut(mesh.0).ok_or_else(|| {
-            EngineError::InvalidArgument(format!("unknown GpuMeshId({})", mesh.0))
-        })?;
+        let slot = self.meshes.get_mut(mesh.0).ok_or_else(|| unknown(mesh))?;
         slot.textures = textures;
         Ok(())
     }
@@ -638,42 +694,41 @@ impl GpuSceneRenderer {
         textures: Option<GpuTextureSetId>,
     ) -> EngineResult<()> {
         self.check_texture_set(textures)?;
-        let slot = self.skinned_meshes.get_mut(mesh.0).ok_or_else(|| {
-            EngineError::InvalidArgument(format!("unknown GpuSkinnedMeshId({})", mesh.0))
-        })?;
+        let slot = self
+            .skinned_meshes
+            .get_mut(mesh.0)
+            .ok_or_else(|| unknown(mesh))?;
         slot.textures = textures;
         Ok(())
     }
 
     fn check_texture_set(&self, textures: Option<GpuTextureSetId>) -> EngineResult<()> {
         match textures {
-            Some(id) if id.0 >= self.texture_sets.len() => Err(EngineError::InvalidArgument(
-                format!("unknown GpuTextureSetId({})", id.0),
-            )),
+            Some(id) if !self.texture_sets.contains(id.0) => Err(unknown(id)),
             _ => Ok(()),
         }
     }
 
+    /// Returns the authored texture set of a mesh, unless it was released.
+    fn texture_set(&self, mesh: &GpuMesh) -> Option<&TextureSet> {
+        mesh.textures.and_then(|id| self.texture_sets.get(id.0))
+    }
+
     /// Returns whether a mesh has transparent holes.
     fn is_cutout(&self, mesh: &GpuMesh) -> bool {
-        mesh.textures
-            .and_then(|id| self.texture_sets.get(id.0))
-            .is_some_and(|set| set.cutout)
+        self.texture_set(mesh).is_some_and(|set| set.cutout)
     }
 
     /// Returns the bind group shading a mesh in the scene pass.
     fn mesh_material(&self, mesh: &GpuMesh) -> &wgpu::BindGroup {
-        mesh.textures
-            .and_then(|id| self.texture_sets.get(id.0))
+        self.texture_set(mesh)
             .map_or(&self.material_bind_group, |set| &set.bind_group)
     }
 
     /// Uploads a validated [`MeshData`] to GPU buffers and returns its handle.
     pub fn upload_mesh(&mut self, mesh: &MeshData) -> EngineResult<GpuMeshId> {
         let gpu = upload_mesh_buffers(&self.device, mesh)?;
-        let id = GpuMeshId(self.meshes.len());
-        self.meshes.push(gpu);
-        Ok(id)
+        self.meshes.insert(gpu).map(GpuMeshId)
     }
 
     /// Uploads a validated [`SkinnedMeshData`] to GPU buffers and returns its handle.
@@ -692,22 +747,17 @@ impl GpuSceneRenderer {
         bone_count: usize,
     ) -> EngineResult<GpuSkinnedMeshId> {
         let gpu = upload_skinned_mesh_buffers(&self.device, mesh, bone_count)?;
-        let id = GpuSkinnedMeshId(self.skinned_meshes.len());
-        self.skinned_meshes.push(gpu);
-        Ok(id)
+        self.skinned_meshes.insert(gpu).map(GpuSkinnedMeshId)
     }
 
     /// Replaces the GPU vertex/index buffers of an existing mesh handle, keeping its textures.
     pub fn replace_mesh(&mut self, id: GpuMeshId, mesh: &MeshData) -> EngineResult<()> {
-        let slot = self
-            .meshes
-            .get_mut(id.0)
-            .ok_or_else(|| EngineError::InvalidArgument(format!("unknown GpuMeshId({})", id.0)))?;
-        let textures = slot.textures;
-        *slot = GpuMesh {
-            textures,
+        let slot = self.meshes.get_mut(id.0).ok_or_else(|| unknown(id))?;
+        let replacement = GpuMesh {
+            textures: slot.textures,
             ..upload_mesh_buffers(&self.device, mesh)?
         };
+        std::mem::replace(slot, replacement).destroy();
         Ok(())
     }
 

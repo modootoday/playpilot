@@ -794,11 +794,8 @@ fn authored_texture_sets_shade_only_their_mesh_and_reject_bad_input() {
         cutout: false,
     };
     assert!(renderer.upload_texture_set(&bad).is_err());
-    assert!(
-        renderer
-            .set_mesh_textures(GpuMeshId(99), Some(set))
-            .is_err()
-    );
+    renderer.release_mesh(plain).expect("live mesh");
+    assert!(renderer.set_mesh_textures(plain, Some(set)).is_err());
 }
 
 #[test]
@@ -1403,5 +1400,107 @@ fn cutout_textures_open_holes_in_the_surface_and_its_shadow() {
             (through - lit).abs() < 6.0,
             "skinned {is_skinned}: floor through the hole {through}, directly {lit}"
         );
+    }
+}
+
+#[test]
+fn released_uploads_free_their_memory_and_their_handles_stay_dead() {
+    use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+    use pp_render::{GpuResourceUsage, MaterialTextures};
+
+    let mut renderer = GpuSceneRenderer::new_headless(96, 64).expect("headless renderer");
+    let empty = renderer
+        .render_frame_to_rgba8(&SceneFrameInput::default())
+        .expect("empty frame");
+    let sphere = build_sphere_mesh(1.0, 96, 128, [1.0; 4], 0.8, 0.0, [0.0; 3]);
+    let body = build_skinned_humanoid_mesh(HumanoidMeshConfig::default());
+    let bones = vec![Mat4::IDENTITY; HUMANOID_BONE_COUNT];
+    let map = TextureAssetChunk {
+        width: 512,
+        height: 512,
+        format: TexturePixelFormat::Rgba8UnormSrgb,
+        mips: vec![vec![200; 512 * 512 * 4]],
+    };
+
+    // Bytes the driver reports as handed out, once the GPU is done with every frame.
+    let allocated = |renderer: &GpuSceneRenderer| {
+        renderer
+            .device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .expect("device idles");
+        let report = renderer.device().generate_allocator_report();
+        report.map(|report| report.total_allocated_bytes)
+    };
+    let mut baseline = None;
+    let mut previous = None;
+    for cycle in 0..24 {
+        let mesh = renderer.upload_mesh(&sphere).expect("mesh");
+        let skinned = renderer.upload_skinned_mesh(&body).expect("skinned mesh");
+        let set = renderer
+            .upload_texture_set(&MaterialTextures {
+                base_color: &map,
+                normal: None,
+                occlusion_roughness_metallic: None,
+                emissive: None,
+                cutout: false,
+            })
+            .expect("texture set");
+        renderer
+            .set_mesh_textures(mesh, Some(set))
+            .expect("live handles");
+        let usage = renderer.resource_usage();
+        assert_eq!(
+            (usage.meshes, usage.skinned_meshes, usage.texture_sets),
+            (1, 1, 1)
+        );
+        // The authored map and three single-texel constants.
+        assert_eq!(usage.texture_bytes, 512 * 512 * 4 + 12);
+        assert!(usage.mesh_bytes > 400_000);
+
+        let draws = [SceneDrawItem::new(mesh, Mat4::IDENTITY)];
+        let skinned_draws = [SkinnedDrawItem::new(skinned, Mat4::IDENTITY)];
+        let input = SceneFrameInput {
+            draw_items: &draws,
+            skinned_draws: &skinned_draws,
+            bone_matrices: &bones,
+            foliage_mesh: Some(mesh),
+            ..SceneFrameInput::default()
+        };
+        let drawn = renderer.render_frame_to_rgba8(&input).expect("frame");
+        assert!(count_diff_pixels(&drawn, &empty, 12) > 100);
+
+        // A mesh outlives its textures.
+        renderer.release_texture_set(set).expect("first release");
+        renderer.render_frame_to_rgba8(&input).expect("atlas frame");
+        renderer.release_mesh(mesh).expect("first release");
+        renderer
+            .release_skinned_mesh(skinned)
+            .expect("first release");
+        assert_eq!(renderer.resource_usage(), GpuResourceUsage::default());
+
+        assert!(renderer.release_texture_set(set).is_err());
+        assert!(renderer.release_mesh(mesh).is_err());
+        assert!(renderer.release_skinned_mesh(skinned).is_err());
+        assert!(renderer.replace_mesh(mesh, &sphere).is_err());
+        let gone = renderer.render_frame_to_rgba8(&input).expect("empty frame");
+        assert_eq!(gone, empty, "released meshes are no longer drawn");
+
+        assert_ne!(previous, Some(mesh), "a reused slot gets a new handle");
+        previous = Some(mesh);
+        // The first cycles grow buffers that the renderer keeps.
+        match cycle {
+            2 => baseline = allocated(&renderer),
+            23 => {
+                let last = allocated(&renderer);
+                eprintln!("allocated bytes after cycle 3: {baseline:?}, after 24: {last:?}");
+                if let (Some(first), Some(last)) = (baseline, last) {
+                    assert!(last <= first, "GPU memory grew from {first} to {last}");
+                }
+            }
+            _ => {}
+        }
     }
 }
