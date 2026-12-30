@@ -12,6 +12,7 @@ publish = false
 [features]
 default = []
 rapier-backend = ["dep:rapier3d"]
+c-abi-plugin = []
 
 [dependencies]
 pp-base = { path = "../pp-base" }

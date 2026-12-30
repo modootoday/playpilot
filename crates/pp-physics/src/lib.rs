@@ -5,11 +5,13 @@
 //! generational handles, and `#[repr(C)]` descriptors without depending on any
 //! concrete third-party physics library types.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "c-abi-plugin"), forbid(unsafe_code))]
 
 pub mod abi;
 pub mod backend;
 pub mod handles;
+#[cfg(all(feature = "c-abi-plugin", not(target_arch = "wasm32")))]
+pub mod plugin;
 #[cfg(feature = "rapier-backend")]
 pub mod rapier_backend;
 pub mod world;
@@ -28,6 +30,8 @@ pub use handles::{
     BodyHandle, BodyMarker, CharacterHandle, CharacterMarker, ColliderHandle, ColliderMarker,
     from_raw_handle, invalid_raw_handle, to_raw_handle,
 };
+#[cfg(all(feature = "c-abi-plugin", not(target_arch = "wasm32")))]
+pub use plugin::{CAbiPhysicsPlugin, PHYSICS_PLUGIN_CREATE_SYMBOL, PhysicsPluginCreateFn};
 #[cfg(feature = "rapier-backend")]
 pub use rapier_backend::RapierPhysicsBackend;
 pub use world::BuiltinPhysicsWorld;
