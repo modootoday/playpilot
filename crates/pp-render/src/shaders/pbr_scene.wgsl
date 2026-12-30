@@ -91,6 +91,19 @@ fn resolve_surface(layer: f32, packed_flags: f32, extra: u32) -> vec2<u32> {
     return vec2<u32>(id, flags | extra);
 }
 
+// Turns a normal into world space so that it stays upright on unevenly scaled surfaces.
+fn world_normal(model: mat4x4<f32>, n: vec3<f32>) -> vec3<f32> {
+    let size = max(max(length(model[0].xyz), length(model[1].xyz)), length(model[2].xyz));
+    let inv = 1.0 / max(size, 1e-20);
+    let x = model[0].xyz * inv;
+    let y = model[1].xyz * inv;
+    let z = model[2].xyz * inv;
+    // The cofactors equal the inverse transpose up to the determinant, whose sign mirrors them.
+    let yz = cross(y, z);
+    let turned = yz * n.x + cross(z, x) * n.y + cross(x, y) * n.z;
+    return safe_normalize(select(turned, -turned, dot(x, yz) < 0.0), vec3<f32>(0.0, 1.0, 0.0));
+}
+
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     let model = mat4x4<f32>(in.model_0, in.model_1, in.model_2, in.model_3);
@@ -99,7 +112,7 @@ fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
     out.clip_pos = frame.view_proj * world_p;
     out.world_pos = world_p.xyz;
-    out.world_normal = safe_normalize((model * vec4<f32>(in.normal, 0.0)).xyz, vec3<f32>(0.0, 1.0, 0.0));
+    out.world_normal = world_normal(model, in.normal);
     out.color = in.color * in.tint;
     out.rough_metal_ao = vec3<f32>(in.uv_rm.zw, in.emissive_ao.w);
     out.emissive = select(in.emissive_ao.xyz, in.emissive_override.xyz, in.emissive_override.w > 0.5);

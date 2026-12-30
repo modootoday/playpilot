@@ -1762,3 +1762,98 @@ fn blended_meshes_sort_by_distance_and_let_the_background_through() {
     assert_eq!(center(&[item(1, 1.0, half_turn)]), empty, "one-sided");
     assert_ne!(center(&[item(2, 1.0, half_turn)]), empty, "two-sided");
 }
+
+#[test]
+fn uneven_scale_shades_like_a_mesh_modelled_in_that_shape() {
+    let size = 128_u32;
+    let mut renderer = GpuSceneRenderer::new_headless(size, size).expect("headless renderer");
+    let sphere = build_sphere_mesh(1.0, 32, 48, [0.6, 0.6, 0.6, 1.0], 0.6, 0.0, [0.0; 3]);
+    let scale = Vec3::new(1.6, 0.4, 1.0);
+    let mut flat = sphere.clone();
+    for vertex in &mut flat.vertices {
+        vertex.pos = (Vec3::from_array(vertex.pos) * scale).to_array();
+        let normal = Vec3::from_array(vertex.normal) / scale;
+        vertex.normal = normal.normalize().to_array();
+    }
+    let sphere = renderer.upload_mesh(&sphere).expect("sphere");
+    let flat = renderer.upload_mesh(&flat).expect("flat sphere");
+    let lift = Mat4::from_translation(Vec3::new(0.0, 5.0, 0.0));
+    let mut shoot = |mesh, model| {
+        let rgba = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            camera: RenderCamera {
+                position: Vec3::new(0.0, 6.5, 4.0),
+                target: Vec3::new(0.0, 5.0, 0.0),
+                ..RenderCamera::default()
+            },
+            lighting: sunlit(0.6),
+            draw_items: &[SceneDrawItem::new(mesh, model)],
+            ..SceneFrameInput::default()
+        });
+        rgba.expect("frame")
+    };
+    let modelled = shoot(flat, lift);
+    let scaled = shoot(sphere, lift * Mat4::from_scale(scale));
+    let different = count_diff_pixels(&modelled, &scaled, 12);
+    assert!(different < 20, "{different} pixels differ");
+}
+
+#[test]
+fn mirrored_draws_keep_their_outside() {
+    use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+    use pp_render::{MaterialTextures, PbrMaterial};
+
+    let size = 128_u32;
+    let mut renderer = GpuSceneRenderer::new_headless(size, size).expect("headless renderer");
+    let mut material = |coverage, alpha| {
+        let color = TextureAssetChunk {
+            width: 1,
+            height: 1,
+            format: TexturePixelFormat::Rgba8UnormSrgb,
+            mips: vec![vec![200, 160, 120, alpha]],
+        };
+        let set = renderer.upload_texture_set(&MaterialTextures {
+            base_color: &color,
+            normal: None,
+            occlusion_roughness_metallic: None,
+            emissive: None,
+            coverage,
+        });
+        PbrMaterial {
+            textures: Some(set.expect("texture set")),
+            ..PbrMaterial::default()
+        }
+    };
+    let materials = [
+        material(SurfaceCoverage::Solid, 255),
+        material(SurfaceCoverage::Cutout, 255),
+        material(SurfaceCoverage::Blended { two_sided: false }, 128),
+    ];
+    renderer.set_materials(&materials).expect("materials");
+    // Its mirror image is the sphere itself, so both must look the same.
+    let sphere = build_sphere_mesh(0.8, 32, 48, [1.0; 4], 0.6, 0.0, [0.0; 3]);
+    let sphere = renderer.upload_mesh(&sphere).expect("sphere");
+    let mut shoot = |material, side: f32| {
+        let at = |x| Mat4::from_translation(Vec3::new(x, 5.0, 0.0));
+        let mirror = Mat4::from_scale(Vec3::new(side, 1.0, 1.0));
+        let draws = [at(-1.0), at(1.0) * mirror]
+            .map(|model| SceneDrawItem::new(sphere, model).with_pbr_material(material));
+        let rgba = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            camera: RenderCamera {
+                position: Vec3::new(0.0, 5.5, 5.0),
+                target: Vec3::new(0.0, 5.0, 0.0),
+                ..RenderCamera::default()
+            },
+            lighting: sunlit(0.6),
+            draw_items: &draws,
+            ..SceneFrameInput::default()
+        });
+        rgba.expect("frame")
+    };
+    for material in 0..3 {
+        let different = count_diff_pixels(&shoot(material, 1.0), &shoot(material, -1.0), 12);
+        assert!(
+            different < 20,
+            "material {material}: {different} pixels differ"
+        );
+    }
+}
