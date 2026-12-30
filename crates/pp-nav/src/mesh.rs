@@ -91,11 +91,68 @@ impl NavPoly3D {
 pub struct NavMesh3D {
     vertices: Vec<Vec3>,
     polys: Vec<NavPoly3D>,
+    blocked: Vec<bool>,
     config: NavBuildConfig,
     bounds: Option<(Vec3, Vec3)>,
 }
 
 impl NavMesh3D {
+    /// Replaces the obstacle set with vertical cylinders (base center, radius, height).
+    /// Conservatively disables whole polygons by height range and horizontal footprint.
+    /// Baked indices remain stable. Replan existing paths after changing obstacles.
+    pub fn set_obstacles(&mut self, obstacles: &[(Vec3, f32, f32)]) -> EngineResult<()> {
+        if obstacles.is_empty() {
+            self.blocked.clear();
+            return Ok(());
+        }
+        for &(base, radius, height) in obstacles {
+            if !base.is_finite()
+                || !radius.is_finite()
+                || radius <= 0.0
+                || !(base.y + height).is_finite()
+                || height <= 0.0
+            {
+                return Err(EngineError::InvalidArgument(
+                    "invalid obstacle cylinder".into(),
+                ));
+            }
+        }
+        let mut blocked = Vec::new();
+        blocked
+            .try_reserve_exact(self.polys.len())
+            .map_err(|_| EngineError::OutOfCapacity("obstacle mask allocation failed".into()))?;
+        for poly in &self.polys {
+            let [a, b, c] = poly.vertices.map(|i| self.vertices[i as usize].as_dvec3());
+            blocked.push(obstacles.iter().any(|&(base, radius, height)| {
+                if base.y > poly.max_y || base.y + height < poly.min_y {
+                    return false;
+                }
+                let p = base.as_dvec3();
+                let mut inside = true;
+                for (from, to) in [(a, b), (b, c), (c, a)] {
+                    let edge = to - from;
+                    let delta = p - from;
+                    inside &= edge.z * delta.x >= edge.x * delta.z;
+                    let t = ((edge.x * delta.x + edge.z * delta.z)
+                        / (edge.x * edge.x + edge.z * edge.z))
+                        .clamp(0.0, 1.0);
+                    let gap = delta - edge * t;
+                    if gap.x * gap.x + gap.z * gap.z <= f64::from(radius).powi(2) {
+                        return true;
+                    }
+                }
+                inside
+            }));
+        }
+        self.blocked = blocked;
+        Ok(())
+    }
+
+    /// Returns whether a baked polygon is currently traversable.
+    pub fn is_walkable(&self, index: u32) -> bool {
+        self.poly(index).is_some() && !self.blocked.get(index as usize).copied().unwrap_or(false)
+    }
+
     /// Returns the welded 3D vertex buffer.
     #[inline]
     pub fn vertices(&self) -> &[Vec3] {
@@ -269,6 +326,13 @@ pub fn build_navmesh_from_triangles(
     let mut polys: Vec<NavPoly3D> = Vec::new();
     let mut edge_map: HashMap<(u32, u32), Vec<EdgeRef>> = HashMap::new();
 
+    let capacity = || EngineError::OutOfCapacity("navigation geometry allocation failed".into());
+    polys
+        .try_reserve_exact(indices.len() / 3)
+        .map_err(|_| capacity())?;
+    edge_map
+        .try_reserve(indices.len())
+        .map_err(|_| capacity())?;
     for &tri in indices.as_chunks::<3>().0 {
         let p0 = *positions.get(tri[0] as usize).ok_or_else(|| {
             EngineError::InvalidArgument("triangle index out of bounds".to_owned())
@@ -288,7 +352,12 @@ pub fn build_navmesh_from_triangles(
 
         let cross = (p1 - p0).cross(p2 - p0);
         let cross_len = cross.length();
-        if cross_len <= 1e-6 || !cross_len.is_finite() {
+        if !cross_len.is_finite() {
+            return Err(EngineError::InvalidArgument(
+                "triangle area overflow".into(),
+            ));
+        }
+        if cross_len <= 1e-6 {
             continue;
         }
         let normal = cross / cross_len;
@@ -308,7 +377,10 @@ pub fn build_navmesh_from_triangles(
         let wp2 = welder.vertices[v2 as usize];
         let w_cross = (wp1 - wp0).cross(wp2 - wp0);
         let w_cross_len = w_cross.length();
-        if w_cross_len <= 1e-6 || !w_cross_len.is_finite() {
+        if !w_cross_len.is_finite() {
+            return Err(EngineError::InvalidArgument("welded area overflow".into()));
+        }
+        if w_cross_len <= 1e-6 {
             continue;
         }
         let w_normal = w_cross / w_cross_len;
@@ -323,6 +395,13 @@ pub fn build_navmesh_from_triangles(
         let min_y = wp0.y.min(wp1.y).min(wp2.y);
         let max_y = wp0.y.max(wp1.y).max(wp2.y);
 
+        if !center.is_finite() {
+            return Err(EngineError::InvalidArgument(
+                "triangle center overflow".into(),
+            ));
+        }
+        let mut portals = Vec::new();
+        portals.try_reserve_exact(3).map_err(|_| capacity())?;
         polys.push(NavPoly3D {
             index: poly_index,
             vertices: [v0, v1, v2],
@@ -333,13 +412,20 @@ pub fn build_navmesh_from_triangles(
             max_y,
             area_id: config.area_id,
             flags: 0,
-            portals: Vec::new(),
+            portals,
         });
 
         let edges = [(v0, v1, 0u8), (v1, v2, 1u8), (v2, v0, 2u8)];
         for (a, b, edge_index) in edges {
             let key = canonical_edge_key(a, b);
-            edge_map.entry(key).or_default().push(EdgeRef {
+            let refs = edge_map.entry(key).or_default();
+            if refs.len() >= 2 || refs.first().is_some_and(|e| e.a == a) {
+                return Err(EngineError::InvalidArgument(
+                    "non-manifold or duplicate navigation edge".into(),
+                ));
+            }
+            refs.try_reserve(1).map_err(|_| capacity())?;
+            refs.push(EdgeRef {
                 poly_index,
                 edge_index,
                 a,
@@ -349,12 +435,13 @@ pub fn build_navmesh_from_triangles(
     }
 
     let vertices = welder.vertices;
-    link_shared_edge_portals(&vertices, &mut polys, &edge_map);
+    link_shared_edge_portals(&vertices, &mut polys, &edge_map)?;
 
     let bounds = compute_bounds(&vertices);
 
     Ok(NavMesh3D {
         vertices,
+        blocked: Vec::new(),
         polys,
         config,
         bounds,
@@ -387,18 +474,18 @@ fn link_shared_edge_portals(
     vertices: &[Vec3],
     polys: &mut [NavPoly3D],
     edge_map: &HashMap<(u32, u32), Vec<EdgeRef>>,
-) {
+) -> EngineResult<()> {
     // Collect sorted keys so portal vectors are built deterministically.
-    let mut keys: Vec<(u32, u32)> = edge_map.keys().copied().collect();
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(edge_map.len())
+        .map_err(|_| EngineError::OutOfCapacity("portal key allocation failed".into()))?;
+    keys.extend(edge_map.keys().copied());
     keys.sort_unstable();
 
     for key in keys {
         let Some(refs) = edge_map.get(&key) else {
             continue;
         };
-        if refs.len() < 2 {
-            continue;
-        }
         if refs.len() == 2 {
             let e0 = refs[0];
             let e1 = refs[1];
@@ -406,27 +493,9 @@ fn link_shared_edge_portals(
                 push_portal(vertices, polys, e0, e1.poly_index);
                 push_portal(vertices, polys, e1, e0.poly_index);
             }
-            continue;
-        }
-
-        // Non-manifold edge: pair each polygon with the distinct neighbor whose
-        // normal aligns most closely (smallest dihedral change).
-        for &e in refs {
-            let src_normal = polys[e.poly_index as usize].normal;
-            let best = refs
-                .iter()
-                .filter(|other| other.poly_index != e.poly_index)
-                .max_by(|lhs, rhs| {
-                    let dl = src_normal.dot(polys[lhs.poly_index as usize].normal);
-                    let dr = src_normal.dot(polys[rhs.poly_index as usize].normal);
-                    dl.total_cmp(&dr)
-                        .then_with(|| rhs.poly_index.cmp(&lhs.poly_index))
-                });
-            if let Some(&neighbor) = best {
-                push_portal(vertices, polys, e, neighbor.poly_index);
-            }
         }
     }
+    Ok(())
 }
 
 fn push_portal(vertices: &[Vec3], polys: &mut [NavPoly3D], edge: EdgeRef, neighbor: u32) {
@@ -533,8 +602,13 @@ impl VertexWelder3D {
         let new_idx = u32::try_from(self.vertices.len()).map_err(|_| {
             EngineError::OutOfCapacity("navmesh exceeded u32 vertex index range".to_owned())
         })?;
+        let capacity = |_| EngineError::OutOfCapacity("vertex weld allocation failed".into());
+        self.vertices.try_reserve(1).map_err(capacity)?;
+        self.grid.try_reserve(1).map_err(capacity)?;
+        let bucket = self.grid.entry((cx, cy, cz)).or_default();
+        bucket.try_reserve(1).map_err(capacity)?;
         self.vertices.push(point);
-        self.grid.entry((cx, cy, cz)).or_default().push(new_idx);
+        bucket.push(new_idx);
         Ok(new_idx)
     }
 }
