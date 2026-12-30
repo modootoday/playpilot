@@ -44,30 +44,81 @@ fn read_bounded(path: &Path, limit: u64) -> EngineResult<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The editor remains the authority for entity hierarchy and transform semantics.
-/// The cooker validates the versioned JSON envelope and preserves original bytes.
+/// Validate the editor's v1 wire contract without introducing an editor crate
+/// dependency. The editor remains the schema owner; preserve the source bytes.
 fn validate_blueprint(bytes: &[u8]) -> EngineResult<()> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entity {
+        id: u64,
+        #[serde(rename = "name")]
+        _name: String,
+        parent_id: Option<u64>,
+        position: [f64; 3],
+        rotation: [f64; 4],
+        scale: [f32; 3],
+    }
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Envelope {
         version: u32,
-        name: String,
-        entities: Vec<serde_json::Value>,
+        #[serde(rename = "name")]
+        _name: String,
+        entities: Vec<Entity>,
     }
     let scene: Envelope = serde_json::from_slice(bytes)
         .map_err(|e| EngineError::InvalidArgument(format!("invalid scene blueprint: {e}")))?;
-    if scene.version != 1
-        || scene.name.len() > u16::MAX as usize
-        || scene.entities.len() > MAX_PROJECT_ENTRIES
-        || scene.entities.iter().any(|entity| !entity.is_object())
-    {
-        return Err(EngineError::InvalidArgument(
-            "invalid scene blueprint envelope".into(),
-        ));
+    let invalid = || {
+        EngineError::InvalidArgument(
+            "invalid scene blueprint version, transform or hierarchy".into(),
+        )
+    };
+    if scene.version != 1 || scene.entities.len() > MAX_PROJECT_ENTRIES {
+        return Err(invalid());
+    }
+    let mut indices = BTreeMap::new();
+    for (index, entity) in scene.entities.iter().enumerate() {
+        let rotation_norm: f64 = entity.rotation.iter().map(|v| v * v).sum();
+        if indices.insert(entity.id, index).is_some()
+            || !entity.position.iter().all(|v| v.is_finite())
+            || !entity.scale.iter().all(|v| v.is_finite())
+            || !rotation_norm.is_finite()
+            || rotation_norm <= 0.0
+        {
+            return Err(invalid());
+        }
+    }
+    let parents = scene
+        .entities
+        .iter()
+        .map(|entity| {
+            entity
+                .parent_id
+                .map(|id| indices.get(&id).copied().ok_or_else(invalid))
+                .transpose()
+        })
+        .collect::<EngineResult<Vec<_>>>()?;
+    let mut state = vec![0u8; parents.len()];
+    for start in 0..parents.len() {
+        let mut cursor = Some(start);
+        let mut chain = Vec::new();
+        while let Some(index) = cursor {
+            match state[index] {
+                2 => break,
+                1 => return Err(invalid()),
+                _ => {
+                    state[index] = 1;
+                    chain.push(index);
+                    cursor = parents[index];
+                }
+            }
+        }
+        for index in chain {
+            state[index] = 2;
+        }
     }
     Ok(())
 }
-
 /// Configuration for [`cook_directory`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CookConfig {
@@ -204,6 +255,11 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
         } else if has_extension_ci(&logical_path, "glb") || has_extension_ci(&logical_path, "gltf")
         {
             let (scene, _) = cook_gltf_file_for_path(&fs_path, &logical_path)?;
+            if scene.unsupported_animation_channels != 0 {
+                return Err(EngineError::InvalidArgument(format!(
+                    "{logical_path}: unsupported non-skeletal or morph animation channels"
+                )));
+            }
             let stem = strip_extension(&logical_path);
             let single = scene.meshes.len() == 1;
             let mut out = Vec::new();
@@ -280,7 +336,7 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
                 out.push((path, AssetKind::Animation, encode_animation(clip)?));
             }
             out.push((
-                format!("{logical_path}.ppscene"),
+                format!("{logical_path}.ppbindings"),
                 AssetKind::Scene,
                 encode_scene_bindings(&bindings)?,
             ));
@@ -288,7 +344,7 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
         } else if has_extension_ci(&logical_path, "ppmat") {
             decode_material(&raw_bytes)?;
             vec![(logical_path, AssetKind::Material, raw_bytes)]
-        } else if has_extension_ci(&logical_path, "ppscene") {
+        } else if has_extension_ci(&logical_path, "ppbindings") {
             decode_scene_bindings(&raw_bytes)?;
             vec![(logical_path, AssetKind::Scene, raw_bytes)]
         } else if has_extension_ci(&logical_path, "ppsk") {
@@ -416,7 +472,7 @@ fn verify_entries(reader: &PakReader) -> EngineResult<usize> {
         let payload = reader.read_bytes(entry.id)?;
         if entry.kind == AssetKind::Material {
             decode_material(payload)?.verify_references(reader)?;
-        } else if entry.kind == AssetKind::Scene && has_extension_ci(&entry.name, "ppscene") {
+        } else if entry.kind == AssetKind::Scene && has_extension_ci(&entry.name, "ppbindings") {
             decode_scene_bindings(payload)?.verify_references(reader)?;
         } else if entry.kind == AssetKind::Skeleton {
             decode_skeleton(payload)?;
@@ -623,7 +679,7 @@ fn infer_asset_kind(logical_path: &str) -> AssetKind {
         Some("png" | "jpg" | "jpeg" | "ktx2" | "dds" | "pptex") => AssetKind::Texture,
         Some("wgsl" | "hlsl" | "glsl" | "spv") => AssetKind::Shader,
         Some("ppfh") => AssetKind::Heightfield,
-        Some("scene" | "ppscene") => AssetKind::Scene,
+        Some("scene" | "ppscene" | "ppbindings") => AssetKind::Scene,
         Some("luau" | "lua") => AssetKind::Script,
         Some("wav" | "ogg" | "flac") => AssetKind::Audio,
         _ => AssetKind::Raw,

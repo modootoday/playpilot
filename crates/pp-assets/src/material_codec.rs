@@ -4,7 +4,10 @@ use std::collections::BTreeSet;
 
 use pp_base::{EngineError, EngineResult, fnv1a_32};
 
-use crate::{AssetId, AssetKind, PakReader};
+use crate::{
+    AssetId, AssetKind, PakReader, TexturePixelFormat, decode_animation, decode_mesh,
+    decode_skeleton, decode_texture,
+};
 
 pub const MATERIAL_MAGIC: [u8; 4] = *b"PPMT";
 pub const BINDINGS_MAGIC: [u8; 4] = *b"PPSB";
@@ -74,6 +77,16 @@ impl MaterialAssetChunk {
             || self.alpha_cutoff < 0.0
             || !self.normal_scale.is_finite()
             || !unit(self.occlusion_strength)
+            || [
+                self.albedo,
+                self.normal,
+                self.metallic_roughness,
+                self.occlusion,
+                self.emissive,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|id| id.0 == 0)
         {
             return Err(EngineError::InvalidArgument(
                 "invalid material factor".into(),
@@ -84,17 +97,22 @@ impl MaterialAssetChunk {
 
     /// Verify texture kinds and payload checksums in the associated pack.
     pub fn verify_references(&self, pak: &PakReader) -> EngineResult<()> {
-        for id in [
-            self.albedo,
-            self.normal,
-            self.metallic_roughness,
-            self.occlusion,
-            self.emissive,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            verify_ref(pak, id, AssetKind::Texture)?;
+        self.validate()?;
+        for (id, expected_format) in [
+            (self.albedo, TexturePixelFormat::Rgba8UnormSrgb),
+            (self.emissive, TexturePixelFormat::Rgba8UnormSrgb),
+            (self.normal, TexturePixelFormat::Rgba8Unorm),
+            (self.metallic_roughness, TexturePixelFormat::Rgba8Unorm),
+            (self.occlusion, TexturePixelFormat::Rgba8Unorm),
+        ] {
+            if let Some(id) = id {
+                let texture = decode_texture(verify_ref(pak, id, AssetKind::Texture)?)?;
+                if texture.format != expected_format {
+                    return Err(EngineError::CorruptData(format!(
+                        "incorrect texture color encoding for {id}"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -133,6 +151,22 @@ pub struct SceneAssetBindings {
 
 impl SceneAssetBindings {
     pub fn validate(&self) -> EngineResult<()> {
+        if [
+            self.meshes.len(),
+            self.nodes.len(),
+            self.skeletons.len(),
+            self.animations.len(),
+        ]
+        .into_iter()
+        .any(|n| n > MAX_ASSET_BINDINGS)
+            || self
+                .nodes
+                .iter()
+                .try_fold(0usize, |sum, n| sum.checked_add(n.meshes.len()))
+                .is_none_or(|sum| sum > MAX_ASSET_BINDINGS)
+        {
+            return Err(invalid_binding());
+        }
         let mesh_ids: BTreeSet<_> = self.meshes.iter().map(|m| m.mesh).collect();
         let skeleton_ids: BTreeSet<_> = self.skeletons.iter().copied().collect();
         let mut all_meshes = mesh_ids.clone();
@@ -140,19 +174,15 @@ impl SceneAssetBindings {
         let mut clips = BTreeSet::new();
         if mesh_ids.len() != self.meshes.len()
             || skeleton_ids.len() != self.skeletons.len()
-            || [
-                self.meshes.len(),
-                self.nodes.len(),
-                self.skeletons.len(),
-                self.animations.len(),
-            ]
-            .into_iter()
-            .any(|n| n > MAX_ASSET_BINDINGS)
+            || mesh_ids.contains(&AssetId(0))
+            || skeleton_ids.contains(&AssetId(0))
         {
             return Err(invalid_binding());
         }
         for mesh in &self.meshes {
-            if mesh.lods.len() > MAX_LOD_LEVELS
+            if mesh.material.0 == 0
+                || mesh.lods.contains(&AssetId(0))
+                || mesh.lods.len() > MAX_LOD_LEVELS
                 || mesh.lods.iter().any(|id| !all_meshes.insert(*id))
             {
                 return Err(invalid_binding());
@@ -168,7 +198,10 @@ impl SceneAssetBindings {
             }
         }
         for anim in &self.animations {
-            if !clips.insert(anim.clip) || !skeleton_ids.contains(&anim.skeleton) {
+            if anim.clip.0 == 0
+                || !clips.insert(anim.clip)
+                || !skeleton_ids.contains(&anim.skeleton)
+            {
                 return Err(invalid_binding());
             }
         }
@@ -178,17 +211,71 @@ impl SceneAssetBindings {
     pub fn verify_references(&self, pak: &PakReader) -> EngineResult<()> {
         self.validate()?;
         for mesh in &self.meshes {
-            verify_ref(pak, mesh.mesh, AssetKind::Mesh)?;
-            verify_ref(pak, mesh.material, AssetKind::Material)?;
+            let base = decode_mesh(verify_ref(pak, mesh.mesh, AssetKind::Mesh)?)?;
+            decode_material(verify_ref(pak, mesh.material, AssetKind::Material)?)?
+                .verify_references(pak)?;
+            let mut previous_indices = base.indices.len();
             for &lod in &mesh.lods {
-                verify_ref(pak, lod, AssetKind::Mesh)?;
+                let lod = decode_mesh(verify_ref(pak, lod, AssetKind::Mesh)?)?;
+                if lod.material_index != base.material_index
+                    || lod.skinned != base.skinned
+                    || lod.indices.len() >= previous_indices
+                {
+                    return Err(EngineError::CorruptData(
+                        "inconsistent mesh LOD chain".into(),
+                    ));
+                }
+                previous_indices = lod.indices.len();
             }
         }
         for &id in &self.skeletons {
-            verify_ref(pak, id, AssetKind::Skeleton)?;
+            decode_skeleton(verify_ref(pak, id, AssetKind::Skeleton)?)?;
         }
         for anim in &self.animations {
-            verify_ref(pak, anim.clip, AssetKind::Animation)?;
+            let clip = decode_animation(verify_ref(pak, anim.clip, AssetKind::Animation)?)?;
+            let rig = decode_skeleton(verify_ref(pak, anim.skeleton, AssetKind::Skeleton)?)?;
+            if clip
+                .channels
+                .iter()
+                .any(|c| usize::from(c.joint_index) >= rig.joints.len())
+            {
+                return Err(EngineError::CorruptData(
+                    "clip targets missing skeleton joint".into(),
+                ));
+            }
+        }
+        for node in &self.nodes {
+            let joint_count = node
+                .skeleton
+                .map(|id| {
+                    decode_skeleton(verify_ref(pak, id, AssetKind::Skeleton)?)
+                        .map(|s| s.joints.len())
+                })
+                .transpose()?;
+            for &id in &node.meshes {
+                let binding = self
+                    .meshes
+                    .iter()
+                    .find(|mesh| mesh.mesh == id)
+                    .ok_or_else(invalid_binding)?;
+                for id in std::iter::once(id).chain(binding.lods.iter().copied()) {
+                    let mesh = decode_mesh(verify_ref(pak, id, AssetKind::Mesh)?)?;
+                    if mesh.skinned
+                        && joint_count.is_none_or(|count| {
+                            mesh.vertices.iter().any(|v| {
+                                v.joints
+                                    .iter()
+                                    .zip(v.weights)
+                                    .any(|(&j, w)| w > 0.0 && usize::from(j) >= count)
+                            })
+                        })
+                    {
+                        return Err(EngineError::CorruptData(
+                            "skinned node has missing or incompatible skeleton".into(),
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -198,7 +285,7 @@ fn invalid_binding() -> EngineError {
     EngineError::InvalidArgument("invalid scene asset binding".into())
 }
 
-fn verify_ref(pak: &PakReader, id: AssetId, kind: AssetKind) -> EngineResult<()> {
+fn verify_ref(pak: &PakReader, id: AssetId, kind: AssetKind) -> EngineResult<&[u8]> {
     let entry = pak
         .entry(id)
         .ok_or_else(|| EngineError::CorruptData(format!("missing asset reference {id}")))?;
@@ -207,8 +294,7 @@ fn verify_ref(pak: &PakReader, id: AssetId, kind: AssetKind) -> EngineResult<()>
             "wrong asset kind for {id}: expected {kind}"
         )));
     }
-    pak.read_bytes(id)?;
-    Ok(())
+    pak.read_bytes(id)
 }
 
 fn begin(magic: [u8; 4], version: u32) -> Vec<u8> {
@@ -431,4 +517,145 @@ pub fn decode_scene_bindings(bytes: &[u8]) -> EngineResult<SceneAssetBindings> {
     };
     result.validate().map_err(|_| corrupt())?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PakWriter, TextureAssetChunk, encode_texture};
+    use std::sync::Arc;
+
+    fn rehash(bytes: &mut [u8]) {
+        let n = bytes.len() - 4;
+        let hash = fnv1a_32(&bytes[..n]);
+        bytes[n..].copy_from_slice(&hash.to_le_bytes());
+    }
+
+    #[test]
+    fn material_round_trips_all_alpha_modes_and_rejects_corruption() {
+        for alpha_mode in [
+            MaterialAlphaMode::Opaque,
+            MaterialAlphaMode::Mask,
+            MaterialAlphaMode::Blend,
+        ] {
+            let value = MaterialAssetChunk {
+                alpha_mode,
+                albedo: Some(AssetId(1)),
+                normal: Some(AssetId(2)),
+                double_sided: true,
+                ..Default::default()
+            };
+            let bytes = encode_material(&value).unwrap();
+            assert_eq!(decode_material(&bytes).unwrap(), value);
+            for end in 0..bytes.len() {
+                assert!(decode_material(&bytes[..end]).is_err());
+            }
+            let mut corrupt_bytes = bytes.clone();
+            corrupt_bytes[10] ^= 1;
+            assert!(decode_material(&corrupt_bytes).is_err());
+            let mut invalid = bytes.clone();
+            invalid[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
+            rehash(&mut invalid);
+            assert!(decode_material(&invalid).is_err());
+            let mut invalid = bytes.clone();
+            invalid[56] = 3;
+            rehash(&mut invalid);
+            assert!(decode_material(&invalid).is_err());
+            let mut invalid = bytes.clone();
+            invalid[4..8].copy_from_slice(&2u32.to_le_bytes());
+            rehash(&mut invalid);
+            assert!(decode_material(&invalid).is_err());
+        }
+        assert!(
+            encode_material(&MaterialAssetChunk {
+                albedo: Some(AssetId(0)),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn binding_codec_rejects_bad_counts_references_and_checksum() {
+        let mut bindings = SceneAssetBindings {
+            meshes: vec![MeshAssetBinding {
+                mesh: AssetId(1),
+                material: AssetId(2),
+                lods: vec![AssetId(3)],
+            }],
+            nodes: vec![SceneNodeBinding {
+                node_index: 0,
+                meshes: vec![AssetId(1)],
+                skeleton: Some(AssetId(4)),
+            }],
+            skeletons: vec![AssetId(4)],
+            animations: vec![AnimationAssetBinding {
+                clip: AssetId(5),
+                skeleton: AssetId(4),
+            }],
+        };
+        let bytes = encode_scene_bindings(&bindings).unwrap();
+        assert_eq!(decode_scene_bindings(&bytes).unwrap(), bindings);
+        for end in 0..bytes.len() {
+            assert!(decode_scene_bindings(&bytes[..end]).is_err());
+        }
+        let mut invalid = bytes.clone();
+        invalid[8] ^= 1;
+        assert!(decode_scene_bindings(&invalid).is_err());
+        let mut invalid = bytes.clone();
+        invalid[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        rehash(&mut invalid);
+        assert!(decode_scene_bindings(&invalid).is_err());
+        let mut invalid = bytes.clone();
+        invalid[32] ^= 1;
+        rehash(&mut invalid);
+        assert_ne!(decode_scene_bindings(&invalid).ok(), Some(bindings.clone()));
+        bindings.nodes[0].skeleton = Some(AssetId(6));
+        assert!(encode_scene_bindings(&bindings).is_err());
+        bindings.nodes[0].skeleton = Some(AssetId(4));
+        bindings.meshes[0].lods.push(AssetId(1));
+        assert!(encode_scene_bindings(&bindings).is_err());
+    }
+
+    #[test]
+    fn material_references_require_actual_typed_texture_and_color_encoding() {
+        let id = AssetId(1);
+        let mat = MaterialAssetChunk {
+            albedo: Some(id),
+            ..Default::default()
+        };
+        let pack = |kind, bytes| {
+            let mut w = PakWriter::new();
+            w.add_entry(id, kind, "arbitrary.bin", bytes).unwrap();
+            PakReader::from_bytes(Arc::from(w.finish().unwrap())).unwrap()
+        };
+        assert!(
+            mat.verify_references(&pack(AssetKind::Texture, vec![0; 16]))
+                .is_err()
+        );
+        let texture = TextureAssetChunk {
+            width: 1,
+            height: 1,
+            format: TexturePixelFormat::Rgba8Unorm,
+            mips: vec![vec![0, 0, 0, 255]],
+        };
+        let linear = encode_texture(&texture).unwrap();
+        assert!(
+            mat.verify_references(&pack(AssetKind::Texture, linear))
+                .is_err()
+        );
+        let srgb = encode_texture(&TextureAssetChunk {
+            format: TexturePixelFormat::Rgba8UnormSrgb,
+            ..texture
+        })
+        .unwrap();
+        assert!(
+            mat.verify_references(&pack(AssetKind::Raw, srgb.clone()))
+                .is_err()
+        );
+        assert!(
+            mat.verify_references(&pack(AssetKind::Texture, srgb))
+                .is_ok()
+        );
+    }
 }

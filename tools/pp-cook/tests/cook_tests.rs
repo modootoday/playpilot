@@ -850,7 +850,7 @@ fn grid_lods_match_pack_and_repeat_exactly() {
     assert_eq!(report.entry_count, counts.len() + 2);
     let bindings = pp_assets::decode_scene_bindings(
         reader
-            .read_bytes(AssetId::from_path("grid.gltf.ppscene"))
+            .read_bytes(AssetId::from_path("grid.gltf.ppbindings"))
             .unwrap(),
     )
     .unwrap();
@@ -971,7 +971,7 @@ fn external_project_preserves_material_texture_skin_clip_and_scene_bindings() {
         b"return 42"
     );
     let metadata =
-        decode_scene_bindings(pak.read_bytes(id("assets/model.gltf.ppscene")).unwrap()).unwrap();
+        decode_scene_bindings(pak.read_bytes(id("assets/model.gltf.ppbindings")).unwrap()).unwrap();
     assert_eq!(metadata.meshes.len(), 2);
     assert_eq!(metadata.meshes[0].mesh, id("assets/model_0.ppmesh"));
     assert_ne!(metadata.meshes[0].material, metadata.meshes[1].material);
@@ -1040,6 +1040,16 @@ fn project_rejects_invalid_blueprint_and_dangling_material() {
     let output = dir.path().join("bad.pppak");
     assert!(cook_directory(&CookConfig::new(&root, &output)).is_err());
     assert!(!output.exists());
+    for bad in [
+        br#"{"version":1,"name":"bad","entities":[{}]}"#.as_slice(),
+        br#"{"version":1,"name":"bad","entities":[{"id":1,"name":"x","parent_id":2,"position":[0,0,0],"rotation":[0,0,0,1],"scale":[1,1,1]}]}"#,
+        br#"{"version":1,"name":"bad","entities":[{"id":1,"name":"x","parent_id":1,"position":[0,0,0],"rotation":[0,0,0,1],"scale":[1,1,1]}]}"#,
+        br#"{"version":1,"name":"bad","entities":[{"id":1,"name":"x","parent_id":null,"position":[0,0,0],"rotation":[0,0,0,0],"scale":[1,1,1]}]}"#,
+    ] {
+        write_file(&root,"scene.blueprint.json",bad);
+        assert!(cook_directory(&CookConfig::new(&root,&output)).is_err());
+        assert!(!output.exists());
+    }
     write_file(
         &root,
         "scene.blueprint.json",

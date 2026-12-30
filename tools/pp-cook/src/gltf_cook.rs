@@ -16,6 +16,8 @@ use pp_assets::{
 use pp_base::{EngineError, EngineResult};
 
 const MAX_EMBEDDED_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+const MAX_DOCUMENT_TEXTURE_BYTES: usize = 512 * 1024 * 1024;
+const MAX_DOCUMENT_GEOMETRY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PNG_DECODE_BYTES: usize = (MAX_TEX_DIMENSION as usize) * (MAX_TEX_DIMENSION as usize) * 8;
 
 /// Named cooked texture extracted from a glTF 2.0 material/image entry.
@@ -52,6 +54,8 @@ pub struct CookedGltfScene {
     pub animations: Vec<AnimationClipChunk>,
     /// Skeleton index for each animation in document order.
     pub animation_skins: Vec<usize>,
+    /// Non-skeletal or morph channels not representable by PPAN v1.
+    pub unsupported_animation_channels: usize,
 }
 
 /// Node-level mesh and skin associations from the source glTF.
@@ -162,7 +166,7 @@ pub(crate) fn cook_gltf_file_for_path(
         })
         .collect::<EngineResult<Vec<_>>>()?;
     let (skeletons, node_to_joint) = extract_skeletons(&gltf, &buffers, logical_name)?;
-    let (animations, animation_skins) =
+    let (animations, animation_skins, unsupported_animation_channels) =
         extract_animations(&gltf, &buffers, &node_to_joint, &skeletons, logical_name)?;
 
     Ok((
@@ -176,6 +180,7 @@ pub(crate) fn cook_gltf_file_for_path(
             skeletons,
             animations,
             animation_skins,
+            unsupported_animation_channels,
         },
         digest,
     ))
@@ -183,6 +188,33 @@ pub(crate) fn cook_gltf_file_for_path(
 
 // Validate declarations before resolving sibling files or constructing typed readers.
 fn validate_layout(doc: &gltf::Document) -> EngineResult<()> {
+    let over = || {
+        EngineError::OutOfCapacity(
+            "glTF document exceeds aggregate buffer or geometry limit".into(),
+        )
+    };
+    let total = doc
+        .buffers()
+        .try_fold(0usize, |sum, b| sum.checked_add(b.length()))
+        .ok_or_else(over)?;
+    if total > MAX_EMBEDDED_BUFFER_BYTES {
+        return Err(over());
+    }
+    let mut geometry = 0usize;
+    for primitive in doc.meshes().flat_map(|m| m.primitives()) {
+        let vertices = primitive
+            .get(&gltf::Semantic::Positions)
+            .map_or(0, |a| a.count());
+        let indices = primitive.indices().map_or(vertices, |a| a.count());
+        let bytes = vertices
+            .checked_mul(std::mem::size_of::<MeshVertex>())
+            .and_then(|n| indices.checked_mul(4).and_then(|i| n.checked_add(i)))
+            .ok_or_else(over)?;
+        geometry = geometry.checked_add(bytes).ok_or_else(over)?;
+        if geometry > MAX_DOCUMENT_GEOMETRY_BYTES {
+            return Err(over());
+        }
+    }
     for view in doc.views() {
         if view
             .offset()
@@ -643,6 +675,7 @@ pub fn cook_png_bytes(bytes: &[u8], srgb: bool) -> EngineResult<TextureAssetChun
 
 fn resolve_in_memory_buffers(gltf: &gltf::Gltf, logical_name: &str) -> EngineResult<Vec<Vec<u8>>> {
     let mut resolved = Vec::with_capacity(gltf.document.buffers().len());
+    let mut remaining = MAX_EMBEDDED_BUFFER_BYTES;
     for buffer in gltf.document.buffers() {
         let data = match buffer.source() {
             gltf::buffer::Source::Bin => {
@@ -652,7 +685,7 @@ fn resolve_in_memory_buffers(gltf: &gltf::Gltf, logical_name: &str) -> EngineRes
                         buffer.index()
                     ))
                 })?;
-                if blob.len() > MAX_EMBEDDED_BUFFER_BYTES {
+                if blob.len() > remaining {
                     return Err(EngineError::OutOfCapacity(format!(
                         "glTF '{logical_name}' BIN chunk exceeds maximum {MAX_EMBEDDED_BUFFER_BYTES} bytes"
                     )));
@@ -660,7 +693,7 @@ fn resolve_in_memory_buffers(gltf: &gltf::Gltf, logical_name: &str) -> EngineRes
                 blob.clone()
             }
             gltf::buffer::Source::Uri(uri) => {
-                decode_data_uri_base64(uri, logical_name, buffer.index())?
+                decode_data_uri_base64(uri, logical_name, buffer.index(), remaining)?
             }
         };
 
@@ -672,6 +705,9 @@ fn resolve_in_memory_buffers(gltf: &gltf::Gltf, logical_name: &str) -> EngineRes
                 buffer.length()
             )));
         }
+        remaining = remaining.checked_sub(data.len()).ok_or_else(|| {
+            EngineError::OutOfCapacity("aggregate glTF buffer size exceeded".into())
+        })?;
         resolved.push(data);
     }
     Ok(resolved)
@@ -681,6 +717,7 @@ fn decode_data_uri_base64(
     uri: &str,
     logical_name: &str,
     buffer_index: usize,
+    limit: usize,
 ) -> EngineResult<Vec<u8>> {
     let rest = uri.strip_prefix("data:").ok_or_else(|| {
         EngineError::InvalidArgument(format!(
@@ -693,14 +730,14 @@ fn decode_data_uri_base64(
         ))
     })?;
 
-    decode_base64_strict(encoded).map_err(|msg| {
+    decode_base64_strict(encoded, limit).map_err(|msg| {
         EngineError::InvalidArgument(format!(
             "glTF '{logical_name}' buffer {buffer_index} invalid base64 payload: {msg}"
         ))
     })
 }
 
-fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
+fn decode_base64_strict(input: &str, limit: usize) -> Result<Vec<u8>, String> {
     let symbols = || {
         input
             .bytes()
@@ -717,9 +754,9 @@ fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
     let max_out = (len / 4)
         .checked_mul(3)
         .ok_or_else(|| "base64 output size overflow".to_owned())?;
-    if max_out > MAX_EMBEDDED_BUFFER_BYTES {
+    if max_out > limit {
         return Err(format!(
-            "base64 decoded size {max_out} exceeds maximum {MAX_EMBEDDED_BUFFER_BYTES} bytes"
+            "base64 decoded size {max_out} exceeds remaining limit {limit} bytes"
         ));
     }
 
@@ -998,11 +1035,23 @@ fn append_input(hash: u64, data: &[u8]) -> u64 {
 }
 
 fn read_input(path: &Path) -> EngineResult<Vec<u8>> {
+    read_input_limit(path, MAX_EMBEDDED_BUFFER_BYTES)
+}
+
+fn read_input_limit(path: &Path, limit: usize) -> EngineResult<Vec<u8>> {
+    if fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(EngineError::InvalidArgument("symlink glTF input".into()));
+    }
     let file = fs::File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(EngineError::InvalidArgument(
             "expected regular glTF input".into(),
+        ));
+    }
+    if meta.len() > limit as u64 {
+        return Err(EngineError::OutOfCapacity(
+            "aggregate glTF input limit exceeded".into(),
         ));
     }
     read_exact_input(file, meta.len())
@@ -1090,7 +1139,15 @@ fn resolve_sandboxed_child(
             "glTF '{logical_name}' rejects escaping URI '{uri}'"
         )));
     }
-    let candidate = canon_base.join(rel);
+    let mut candidate = canon_base.to_path_buf();
+    for component in rel.components() {
+        candidate.push(component.as_os_str());
+        if fs::symlink_metadata(&candidate)?.file_type().is_symlink() {
+            return Err(EngineError::InvalidArgument(
+                "symlink glTF sibling URI".into(),
+            ));
+        }
+    }
     let canon = fs::canonicalize(&candidate).map_err(|err| {
         EngineError::Io(format!(
             "glTF '{logical_name}' missing referenced file '{uri}': {err}"
@@ -1141,6 +1198,7 @@ fn resolve_sandboxed_buffers(
     digest: &mut u64,
 ) -> EngineResult<Vec<Vec<u8>>> {
     let mut resolved = Vec::with_capacity(gltf.document.buffers().len());
+    let mut remaining = MAX_EMBEDDED_BUFFER_BYTES;
     for buffer in gltf.document.buffers() {
         let data = match buffer.source() {
             gltf::buffer::Source::Bin => {
@@ -1150,7 +1208,7 @@ fn resolve_sandboxed_buffers(
                         buffer.index()
                     ))
                 })?;
-                if blob.len() > MAX_EMBEDDED_BUFFER_BYTES {
+                if blob.len() > remaining {
                     return Err(EngineError::OutOfCapacity(format!(
                         "glTF '{logical_name}' BIN chunk exceeds {MAX_EMBEDDED_BUFFER_BYTES} bytes"
                     )));
@@ -1158,11 +1216,11 @@ fn resolve_sandboxed_buffers(
                 blob.clone()
             }
             gltf::buffer::Source::Uri(uri) if uri.starts_with("data:") => {
-                decode_data_uri_base64(uri, logical_name, buffer.index())?
+                decode_data_uri_base64(uri, logical_name, buffer.index(), remaining)?
             }
             gltf::buffer::Source::Uri(uri) => {
                 let file_path = resolve_sandboxed_child(canon_base, uri, logical_name)?;
-                let data = read_input(&file_path)?;
+                let data = read_input_limit(&file_path, remaining)?;
                 *digest = append_input(*digest, &data);
                 data
             }
@@ -1175,6 +1233,9 @@ fn resolve_sandboxed_buffers(
                 buffer.length()
             )));
         }
+        remaining = remaining.checked_sub(data.len()).ok_or_else(|| {
+            EngineError::OutOfCapacity("aggregate glTF buffer size exceeded".into())
+        })?;
         resolved.push(data);
     }
     Ok(resolved)
@@ -1208,6 +1269,7 @@ fn extract_png_textures(
     }
 
     let mut textures = Vec::new();
+    let mut remaining_texture_bytes = MAX_DOCUMENT_TEXTURE_BYTES;
     for image in gltf.document.images() {
         let img_idx = image.index();
         let (bytes, fallback_name) = match image.source() {
@@ -1232,7 +1294,8 @@ fn extract_png_textures(
                 (slice.to_vec(), format!("image_{img_idx}"))
             }
             gltf::image::Source::Uri { uri, .. } if uri.starts_with("data:") => {
-                let b = decode_data_uri_base64(uri, logical_name, img_idx)?;
+                let b =
+                    decode_data_uri_base64(uri, logical_name, img_idx, MAX_EMBEDDED_BUFFER_BYTES)?;
                 (b, format!("image_{img_idx}"))
             }
             gltf::image::Source::Uri { uri, .. } => {
@@ -1253,6 +1316,22 @@ fn extract_png_textures(
         let linear = linear_images.contains(&img_idx) || !srgb;
         for (use_variant, color) in [(linear, false), (srgb, true)] {
             if use_variant {
+                // Inspect dimensions before allocating decoded pixels or mip chains. Twice the
+                // RGBA8 base byte count bounds a full mip chain even for one-dimensional images.
+                let reader = png::Decoder::new(Cursor::new(&bytes))
+                    .read_info()
+                    .map_err(|e| EngineError::InvalidArgument(format!("invalid PNG: {e}")))?;
+                let info = reader.info();
+                let budget = (info.width as usize)
+                    .checked_mul(info.height as usize)
+                    .and_then(|n| n.checked_mul(8))
+                    .filter(|&n| n <= remaining_texture_bytes)
+                    .ok_or_else(|| {
+                        EngineError::OutOfCapacity(
+                            "aggregate decoded texture limit exceeded".into(),
+                        )
+                    })?;
+                remaining_texture_bytes -= budget;
                 textures.push(CookedTextureAsset {
                     name: truncate_utf8(&name, MAX_MESH_NAME_BYTES),
                     image_index: img_idx,
@@ -1337,7 +1416,7 @@ fn extract_materials(
     Ok(materials)
 }
 
-type NodeJointMap = HashMap<usize, (usize, u16)>;
+type NodeJointMap = HashMap<usize, Vec<(usize, u16)>>;
 
 fn extract_skeletons(
     gltf: &gltf::Gltf,
@@ -1352,7 +1431,7 @@ fn extract_skeletons(
     }
 
     let mut skeletons = Vec::new();
-    let mut node_to_joint: HashMap<usize, (usize, u16)> = HashMap::new();
+    let mut node_to_joint = NodeJointMap::new();
 
     for skin in gltf.document.skins() {
         let skin_idx = skin.index();
@@ -1373,7 +1452,8 @@ fn extract_skeletons(
             }
             node_to_joint
                 .entry(node.index())
-                .or_insert((skin_idx, ji_u16));
+                .or_default()
+                .push((skin_idx, ji_u16));
         }
 
         let reader = skin.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
@@ -1451,9 +1531,10 @@ fn extract_animations(
     node_to_joint: &NodeJointMap,
     skeletons: &[SkeletonAssetChunk],
     logical_name: &str,
-) -> EngineResult<(Vec<AnimationClipChunk>, Vec<usize>)> {
+) -> EngineResult<(Vec<AnimationClipChunk>, Vec<usize>, usize)> {
     let mut skins = Vec::new();
     let mut clips = Vec::new();
+    let mut unsupported_channels = 0usize;
     for anim in gltf.document.animations() {
         let mut by_joint: BTreeMap<u16, JointAnimChannel> = BTreeMap::new();
         let mut duration_sec = 0.0_f32;
@@ -1461,12 +1542,20 @@ fn extract_animations(
 
         for channel in anim.channels() {
             if channel.target().property() == gltf::animation::Property::MorphTargetWeights {
+                unsupported_channels += 1;
                 continue;
             }
             let target_node = channel.target().node().index();
-            let Some(&(skin_idx, joint_idx)) = node_to_joint.get(&target_node) else {
+            let Some(candidates) = node_to_joint.get(&target_node) else {
+                unsupported_channels += 1;
                 continue;
             };
+            let [(skin_idx, joint_idx)] = candidates.as_slice() else {
+                return Err(EngineError::InvalidArgument(
+                    "animated joint belongs to multiple skin tables".into(),
+                ));
+            };
+            let (skin_idx, joint_idx) = (*skin_idx, *joint_idx);
             if target_skin
                 .replace(skin_idx)
                 .is_some_and(|prev| prev != skin_idx)
@@ -1550,7 +1639,7 @@ fn extract_animations(
         skins.push(skin);
         clips.push(clip);
     }
-    Ok((clips, skins))
+    Ok((clips, skins, unsupported_channels))
 }
 
 #[cfg(test)]
@@ -1560,10 +1649,19 @@ mod tests {
     #[test]
     fn rejects_interior_padding_and_unused_base64_bits() {
         for bad in ["AA=A", "AB==", "AAB=", "AA==AAAA"] {
-            assert!(decode_base64_strict(bad).is_err(), "{bad}");
+            assert!(
+                decode_base64_strict(bad, MAX_EMBEDDED_BUFFER_BYTES).is_err(),
+                "{bad}"
+            );
         }
-        assert_eq!(decode_base64_strict(" AA==\n").ok(), Some(vec![0]));
-        assert_eq!(decode_base64_strict("AAE=").ok(), Some(vec![0, 1]));
+        assert_eq!(
+            decode_base64_strict(" AA==\n", MAX_EMBEDDED_BUFFER_BYTES).ok(),
+            Some(vec![0])
+        );
+        assert_eq!(
+            decode_base64_strict("AAE=", MAX_EMBEDDED_BUFFER_BYTES).ok(),
+            Some(vec![0, 1])
+        );
     }
 
     #[test]
