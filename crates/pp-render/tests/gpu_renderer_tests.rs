@@ -1118,3 +1118,168 @@ fn ambient_occlusion_darkens_contacts_without_bleeding_across_depth_edges() {
         "crease bleeds onto the post: {post_over_crease}"
     );
 }
+
+#[test]
+fn triplanar_projections_blend_without_a_seam() {
+    let size = 400_u32;
+    let mut renderer = GpuSceneRenderer::new_headless(size, size).expect("headless renderer");
+    let sphere = build_sphere_mesh(1.0, 96, 128, [0.5, 0.5, 0.5, 1.0], 1.0, 0.0, [0.0; 3]);
+    let sphere = renderer.upload_mesh(&sphere).expect("upload sphere");
+    let fov = 0.5_f32;
+    let eye = 8.0_f32;
+    let mut worst = 0.0_f32;
+    // At the origin both projections would read the same texels where they meet.
+    let center = Vec3::new(1.37, 0.0, 5.21);
+    for layer in [MaterialAtlasId::SlateCliff, MaterialAtlasId::WeatheredStone] {
+        let draws =
+            [SceneDrawItem::new(sphere, Mat4::from_translation(center))
+                .with_material(layer as u32)];
+        let quarter = std::f32::consts::FRAC_PI_4;
+        let rgba = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: center + Vec3::new(quarter.sin() * eye, 0.0, quarter.cos() * eye),
+                    target: center,
+                    fov_y_rad: fov,
+                    ..RenderCamera::default()
+                },
+                lighting: uniform_furnace_lighting(0.5),
+                draw_items: &draws,
+                ..SceneFrameInput::default()
+            })
+            .expect("render sphere");
+        // The X and Z projections weigh the same in the middle column of this view.
+        let half = 90_u32;
+        let mut steps = vec![0.0_f32; 2 * half as usize];
+        for row in size / 2 - 60..size / 2 + 60 {
+            let luma = row_luma(&rgba, size, row);
+            for (index, step) in steps.iter_mut().enumerate() {
+                let x = (size / 2 - half) as usize + index;
+                *step += (luma[x + 1] - luma[x]).abs() / 120.0;
+            }
+        }
+        let middle = steps[half as usize - 4..half as usize + 4]
+            .iter()
+            .copied()
+            .fold(0.0, f32::max);
+        let mut sorted = steps.clone();
+        sorted.sort_by(f32::total_cmp);
+        let typical = sorted[sorted.len() / 2];
+        eprintln!("triplanar {layer:?} step at blend={middle:.2} typical={typical:.2}");
+        assert!(typical > 0.2, "the material shows no detail");
+        worst = worst.max(middle / typical);
+    }
+    assert!(worst < 1.6, "seam {worst} times the usual contrast");
+}
+
+#[test]
+fn clouds_drift_while_a_clear_noon_sky_stands_still() {
+    let mut renderer = GpuSceneRenderer::new_headless(320, 180).expect("headless renderer");
+    let mut changed = |cloud_coverage| {
+        renderer.set_settings(RenderSettings {
+            cloud_coverage,
+            ..RenderSettings::default()
+        });
+        let [before, after] = [0.0, 40.0].map(|time_sec| {
+            renderer
+                .render_frame_to_rgba8(&SceneFrameInput {
+                    camera: RenderCamera {
+                        position: Vec3::new(0.0, 1.8, 0.0),
+                        target: Vec3::new(0.0, 7.0, -10.0),
+                        ..RenderCamera::default()
+                    },
+                    lighting: SceneLightingParams {
+                        atmosphere: atmosphere_at_time(12.0),
+                        time_sec,
+                        ..SceneLightingParams::default()
+                    },
+                    ..SceneFrameInput::default()
+                })
+                .expect("render sky")
+        });
+        count_diff_pixels(&before, &after, 12)
+    };
+    let (clear, cloudy) = (changed(0.0), changed(0.52));
+    eprintln!("sky pixels changed in 40 s: clear={clear} cloudy={cloudy}");
+    assert_eq!(clear, 0);
+    assert!(cloudy > 10_000, "clouds stand still: {cloudy}");
+}
+
+#[test]
+fn god_rays_light_open_air_but_not_shadowed_air() {
+    let (w, h) = (320_u32, 180_u32);
+    let mut renderer = GpuSceneRenderer::new_headless(w, h).expect("headless renderer");
+    let backdrop = upload_white_box(&mut renderer, Vec3::new(40.0, 20.0, 0.5));
+    let roof = upload_white_box(&mut renderer, Vec3::new(20.0, 0.2, 20.0));
+    let draws = [
+        SceneDrawItem::new(backdrop, Mat4::from_translation(Vec3::new(0.0, 0.0, -18.0))),
+        // Covers the left half of the view from above, out of sight of the camera.
+        SceneDrawItem::new(roof, Mat4::from_translation(Vec3::new(-20.0, 14.0, -5.0))),
+    ];
+    let mut shoot = |enable_god_rays| {
+        let mut lighting = uniform_furnace_lighting(0.05);
+        lighting.atmosphere.sun_direction = Vec3::new(0.0, 1.0, 0.1).normalize();
+        lighting.atmosphere.sun_intensity = 8.0;
+        lighting.atmosphere.fog_density = 0.03;
+        lighting.enable_god_rays = enable_god_rays;
+        renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, 2.0, 8.0),
+                    target: Vec3::new(0.0, 2.0, 0.0),
+                    ..RenderCamera::default()
+                },
+                lighting,
+                draw_items: &draws,
+                ..SceneFrameInput::default()
+            })
+            .expect("render shafts")
+    };
+    let (off, on) = (shoot(false), shoot(true));
+    let gain = |x| mean_luma(&on, w, (x, h / 2), 12) - mean_luma(&off, w, (x, h / 2), 12);
+    let (shadowed, open) = (gain(w / 6), gain(w * 5 / 6));
+    eprintln!("god ray gain: shadowed air={shadowed:.2} open air={open:.2}");
+    assert!(open > 5.0, "no visible shaft: {open}");
+    assert!(shadowed < open * 0.25, "shadowed air glows: {shadowed}");
+}
+
+#[test]
+fn fog_thickens_with_distance_and_thins_with_height() {
+    let size = 128_u32;
+    let mut renderer = GpuSceneRenderer::new_headless(size, size).expect("headless renderer");
+    let target = upload_white_box(&mut renderer, Vec3::new(60.0, 60.0, 0.5));
+    let mut blueness = |distance: f32, altitude: f32| {
+        let mut lighting = uniform_furnace_lighting(0.4);
+        lighting.atmosphere.fog_color = Vec3::new(0.0, 0.0, 0.8);
+        lighting.atmosphere.fog_density = 0.02;
+        lighting.atmosphere.fog_start = 5.0;
+        let rgba = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, altitude, distance),
+                    target: Vec3::new(0.0, altitude, 0.0),
+                    ..RenderCamera::default()
+                },
+                lighting,
+                draw_items: &[SceneDrawItem::new(
+                    target,
+                    Mat4::from_translation(Vec3::new(0.0, altitude, 0.0)),
+                )],
+                ..SceneFrameInput::default()
+            })
+            .expect("render fog");
+        let center = ((size / 2 * size + size / 2) * 4) as usize;
+        i32::from(rgba[center + 2]) - i32::from(rgba[center])
+    };
+    let near = blueness(5.0, 0.0);
+    let middle = blueness(25.0, 0.0);
+    let far = blueness(80.0, 0.0);
+    let high = blueness(80.0, 70.0);
+    eprintln!("fog tint near={near} middle={middle} far={far} far and high={high}");
+    assert!(near.abs() < 12, "fog starts too early: {near}");
+    assert!(near + 15 < middle && middle + 15 < far);
+    assert!(
+        high + 15 < far,
+        "fog ignores altitude: {high} against {far}"
+    );
+}
