@@ -269,8 +269,8 @@ pub fn build_skinned_humanoid_mesh(config: HumanoidMeshConfig) -> SkinnedMeshDat
     }
 
     let mut mesh = SkinnedMeshData {
-        vertices: Vec::with_capacity(2200),
-        indices: Vec::with_capacity(9600),
+        vertices: Vec::with_capacity(8192),
+        indices: Vec::with_capacity(48_000),
         bind_pose_inv,
     };
 
@@ -389,7 +389,7 @@ pub fn build_skinned_humanoid_mesh(config: HumanoidMeshConfig) -> SkinnedMeshDat
             w0: 0.18,
         },
     ];
-    push_sculpted_tube(&mut mesh, &torso_rings, 0.0, s, 16, true, true);
+    push_sculpted_tube(&mut mesh, &torso_rings, 0.0, s, 32, true, true);
 
     // 2. Sculpted fauld/tasset waist plates & woven front/back tabard.
     let fauld_rings = [
@@ -433,7 +433,7 @@ pub fn build_skinned_humanoid_mesh(config: HumanoidMeshConfig) -> SkinnedMeshDat
             w0: 0.95,
         },
     ];
-    push_fauld_skirt(&mut mesh, &fauld_rings, s, 16, config.trim_color, trim_rm);
+    push_fauld_skirt(&mut mesh, &fauld_rings, s, 32, config.trim_color, trim_rm);
 
     // 3. Sculpted visored greathelm (plus optional horned crown).
     build_greathelm(&mut mesh, &config, s, steel_rm, trim_rm);
@@ -476,6 +476,89 @@ struct RingSpec {
     w0: f32,
 }
 
+/// Mesh rows between two authored rings of a tube.
+const TUBE_ROWS: usize = 4;
+/// How far an armor plate stands proud of the next one where their materials meet.
+const PLATE_LIP: f32 = 0.005;
+
+/// Smooth cross-section of a tube at one height.
+#[derive(Clone, Copy)]
+struct Profile {
+    rx: f32,
+    rz: f32,
+    keel: f32,
+    z_off: f32,
+}
+
+impl Profile {
+    /// Surface point at `angle`. Forward is `-Z`, where the keel sharpens the plate.
+    fn point(self, angle: f32, y: f32) -> Vec3 {
+        let (sin, cos) = angle.sin_cos();
+        let keel = (-cos).max(0.0).powf(2.4) * self.keel;
+        Vec3::new(sin * self.rx, y, self.z_off + cos * self.rz - keel)
+    }
+}
+
+/// Interpolates the rings at height `y` without bulging past any authored radius.
+fn tube_profile(rings: &[RingSpec], y: f32) -> Profile {
+    let last = rings.len() - 1;
+    let low = rings[1..last].iter().take_while(|ring| ring.y <= y).count();
+    let (a, b) = (&rings[low], &rings[low + 1]);
+    let height = (b.y - a.y).max(1e-4);
+    let t = ((y - a.y) / height).clamp(0.0, 1.0);
+    let (t2, t3) = (t * t, t * t * t);
+    let field = |get: fn(&RingSpec) -> f32| {
+        let slope = |k: usize| {
+            (get(&rings[k + 1]) - get(&rings[k])) / (rings[k + 1].y - rings[k].y).max(1e-4)
+        };
+        // The harmonic mean of both slopes keeps the curve monotone between rings.
+        let tangent = |k: usize| {
+            if k == 0 {
+                return slope(0);
+            }
+            if k == last {
+                return slope(last - 1);
+            }
+            let (before, after) = (slope(k - 1), slope(k));
+            if before * after <= 0.0 {
+                0.0
+            } else {
+                2.0 * before * after / (before + after)
+            }
+        };
+        (2.0 * t3 - 3.0 * t2 + 1.0) * get(a)
+            + (t3 - 2.0 * t2 + t) * height * tangent(low)
+            + (3.0 * t2 - 2.0 * t3) * get(b)
+            + (t3 - t2) * height * tangent(low + 1)
+    };
+    Profile {
+        rx: field(|ring| ring.rx),
+        rz: field(|ring| ring.rz),
+        keel: field(|ring| ring.keel),
+        z_off: field(|ring| ring.z_off),
+    }
+}
+
+/// Joints and weights a fraction `t` of the way from ring `a` to ring `b`.
+fn blend_rings(a: &RingSpec, b: &RingSpec, t: f32) -> ([u32; 4], [f32; 4]) {
+    if (a.j0, a.j1) == (b.j0, b.j1) {
+        return norm_pair(a.j0, a.j1, a.w0 + (b.w0 - a.w0) * t);
+    }
+    let (from, to) = (a.w0.clamp(0.0, 1.0), b.w0.clamp(0.0, 1.0));
+    (
+        [a.j0, a.j1, b.j0, b.j1],
+        [
+            from * (1.0 - t),
+            (1.0 - from) * (1.0 - t),
+            to * t,
+            (1.0 - to) * t,
+        ],
+    )
+}
+
+/// Pushes a smooth tube through `rings`, ordered bottom to top.
+///
+/// Materials change on a crisp, slightly raised plate edge midway between two rings.
 fn push_sculpted_tube(
     mesh: &mut SkinnedMeshData,
     rings: &[RingSpec],
@@ -491,46 +574,65 @@ fn push_sculpted_tube(
     let stride = segs + 1;
     let base_vert = mesh.vertices.len() as u32;
     let ring_count = rings.len();
-    let total_h = (rings[ring_count - 1].y - rings[0].y).abs().max(0.05);
+    let (bottom, top) = (rings[0].y, rings[ring_count - 1].y);
+    let total_h = (top - bottom).max(0.05);
 
-    for (ri, r) in rings.iter().enumerate() {
-        let prev_r = &rings[ri.saturating_sub(1)];
-        let next_r = &rings[(ri + 1).min(ring_count - 1)];
-        let drx_dy = (next_r.rx - prev_r.rx) / (next_r.y - prev_r.y).abs().max(1e-4);
-        let drz_dy = (next_r.rz - prev_r.rz) / (next_r.y - prev_r.y).abs().max(1e-4);
-        let v_uv = ((r.y - rings[0].y) / total_h).clamp(0.0, 1.0) * 1.6;
-        let (joints, weights) = norm_pair(r.j0, r.j1, r.w0);
-
+    let mut rows = 0;
+    let mut push_row = |interval: usize, t: f32, upper: bool, lip: f32| {
+        let (a, b) = (&rings[interval], &rings[interval + 1]);
+        let style = if upper { b } else { a };
+        let y = a.y + (b.y - a.y) * t;
+        let profile = tube_profile(rings, y);
+        let (below, above) = ((y - 0.002).max(bottom), (y + 0.002).min(top));
+        let (under, over) = (tube_profile(rings, below), tube_profile(rings, above));
+        let (joints, weights) = blend_rings(a, b, t);
         for si in 0..=segs {
             let u_frac = si as f32 / segs as f32;
             let ang = u_frac * TAU;
-            let (sa, ca) = ang.sin_cos();
-            // Forward is -Z, so ca < 0 points to the chest/front keel.
-            let front_keel = (-ca).max(0.0).powf(2.4) * r.keel;
-            let lx = x_center + sa * r.rx;
-            let lz = r.z_off + ca * r.rz - front_keel;
-            let pos = [lx * scale, r.y * scale, lz * scale];
-
-            let slope_n = -0.5 * (sa * sa * drx_dy + ca * ca * drz_dy);
-            let n_raw = Vec3::new(sa / r.rx.max(1e-3), slope_n, ca / r.rz.max(1e-3));
-            let normal = n_raw.normalize_or(Vec3::Y);
-            let tangent = Vec3::new(ca, 0.0, -sa).normalize_or(Vec3::X);
-
+            let around = profile.point(ang + 0.01, y) - profile.point(ang - 0.01, y);
+            let upward = over.point(ang, above) - under.point(ang, below);
+            let normal = around.cross(upward).normalize_or(Vec3::Y);
+            let tangent = around.normalize_or(Vec3::X);
+            let pos = profile.point(ang, y) + normal * lip + Vec3::X * x_center;
             mesh.vertices.push(SkinnedVertex {
-                pos,
+                pos: (pos * scale).to_array(),
                 normal: normal.to_array(),
-                tangent: [tangent.x, tangent.y, tangent.z, 1.0],
-                uv: [u_frac * 2.0, v_uv],
-                color: r.color,
-                rough_metal_mat_ao: [r.rm[0], r.rm[1], r.rm[2], r.ao],
+                tangent: tangent.extend(1.0).to_array(),
+                uv: [u_frac * 2.0, (y - bottom) / total_h * 1.6],
+                color: style.color,
+                rough_metal_mat_ao: [
+                    style.rm[0],
+                    style.rm[1],
+                    style.rm[2],
+                    a.ao + (b.ao - a.ao) * t,
+                ],
                 emissive: [0.0; 3],
                 joints,
                 weights,
             });
         }
+        rows += 1;
+    };
+    for interval in 0..ring_count - 1 {
+        let (a, b) = (&rings[interval], &rings[interval + 1]);
+        let seam = a.rm != b.rm || a.color != b.color;
+        for row in 0..TUBE_ROWS {
+            if seam && row * 2 == TUBE_ROWS {
+                push_row(interval, 0.5, false, PLATE_LIP);
+                push_row(interval, 0.53, true, 0.0);
+            } else {
+                push_row(
+                    interval,
+                    row as f32 / TUBE_ROWS as f32,
+                    row * 2 >= TUBE_ROWS,
+                    0.0,
+                );
+            }
+        }
     }
+    push_row(ring_count - 2, 1.0, true, 0.0);
 
-    for ri in 0..ring_count - 1 {
+    for ri in 0..rows - 1 {
         for si in 0..segs {
             let a = base_vert + (ri * stride + si) as u32;
             let b = a + 1;
@@ -565,7 +667,7 @@ fn push_sculpted_tube(
     if cap_top {
         let rt = &rings[ring_count - 1];
         let (joints, weights) = norm_pair(rt.j0, rt.j1, rt.w0);
-        let top_start = base_vert + ((ring_count - 1) * stride) as u32;
+        let top_start = base_vert + ((rows - 1) * stride) as u32;
         let center_idx = mesh.vertices.len() as u32;
         mesh.vertices.push(SkinnedVertex {
             pos: [x_center * scale, rt.y * scale, rt.z_off * scale],
@@ -588,7 +690,7 @@ fn push_sculpted_tube(
 
 fn push_fauld_skirt(
     mesh: &mut SkinnedMeshData,
-    rings: &[RingSpec],
+    rings: &[RingSpec; 3],
     scale: f32,
     segs: usize,
     trim_color: [f32; 4],
@@ -596,31 +698,32 @@ fn push_fauld_skirt(
 ) {
     let stride = segs + 1;
     let base_vert = mesh.vertices.len() as u32;
+    let [waist, hip, hem] = rings;
+    let trim = (trim_color, trim_rm);
+    // Plate, a gilded border, and cloth, each starting on a crisp edge.
+    let rows = [
+        (waist, hip, 0.0, (waist.color, waist.rm)),
+        (waist, hip, 0.82, (hip.color, hip.rm)),
+        (waist, hip, 0.82, trim),
+        (hip, hem, 0.0, trim),
+        (hip, hem, 0.0, (hem.color, hem.rm)),
+        (hip, hem, 1.0, (hem.color, hem.rm)),
+    ];
 
-    for (ri, r) in rings.iter().enumerate() {
-        let v_uv = ri as f32 * 0.55;
+    for (a, b, t, (color, rm)) in rows {
+        let mix = |get: fn(&RingSpec) -> f32| get(a) + (get(b) - get(a)) * t;
+        let (y, rx, rz) = (mix(|r| r.y), mix(|r| r.rx), mix(|r| r.rz));
+        let (keel, ao) = (mix(|r| r.keel), mix(|r| r.ao));
+        // Blend the lower skirt toward the thighs so a stride stretches it gracefully.
+        let leg_bias = 0.44 * (waist.y - y) / (waist.y - hem.y);
         for si in 0..=segs {
             let u_frac = si as f32 / segs as f32;
-            let ang = u_frac * TAU;
-            let (sa, ca) = ang.sin_cos();
-            let front_keel = (-ca).max(0.0).powf(2.0) * r.keel;
-            let pos = [
-                sa * r.rx * scale,
-                r.y * scale,
-                (ca * r.rz - front_keel) * scale,
-            ];
+            let (sa, ca) = (u_frac * TAU).sin_cos();
+            let front_keel = (-ca).max(0.0).powf(2.0) * keel;
+            let pos = Vec3::new(sa * rx, y, ca * rz - front_keel) * scale;
             let normal =
-                Vec3::new(sa / r.rx.max(1e-3), 0.14, ca / r.rz.max(1e-3)).normalize_or(Vec3::Y);
+                Vec3::new(sa / rx.max(1e-3), 0.14, ca / rz.max(1e-3)).normalize_or(Vec3::Y);
             let tangent = Vec3::new(ca, 0.0, -sa).normalize_or(Vec3::X);
-
-            // Blend lower skirt outward toward left/right thighs so leg stride stretches gracefully.
-            let leg_bias = if ri == 2 {
-                0.44
-            } else if ri == 1 {
-                0.22
-            } else {
-                0.0
-            };
             let (joints, weights) = if sa < -0.15 {
                 norm_pair(0, 7, 1.0 - leg_bias)
             } else if sa > 0.15 {
@@ -628,17 +731,13 @@ fn push_fauld_skirt(
             } else {
                 norm_pair(0, 1, 0.94)
             };
-            let is_trim = ri == 1 && (sa.abs() > 0.85 || ca < -0.82);
-            let color = if is_trim { trim_color } else { r.color };
-            let rm = if is_trim { trim_rm } else { r.rm };
-
             mesh.vertices.push(SkinnedVertex {
-                pos,
+                pos: pos.to_array(),
                 normal: normal.to_array(),
-                tangent: [tangent.x, tangent.y, tangent.z, 1.0],
-                uv: [u_frac * 2.0, v_uv],
+                tangent: tangent.extend(1.0).to_array(),
+                uv: [u_frac * 2.0, (waist.y - y) * 4.5],
                 color,
-                rough_metal_mat_ao: [rm[0], rm[1], rm[2], r.ao],
+                rough_metal_mat_ao: [rm[0], rm[1], rm[2], ao],
                 emissive: [0.0; 3],
                 joints,
                 weights,
@@ -646,7 +745,7 @@ fn push_fauld_skirt(
         }
     }
 
-    for ri in 0..rings.len() - 1 {
+    for ri in 0..rows.len() - 1 {
         for si in 0..segs {
             let a = base_vert + (ri * stride + si) as u32;
             let b = a + 1;
@@ -731,7 +830,7 @@ fn build_greathelm(
             w0: 1.0,
         },
     ];
-    push_sculpted_tube(mesh, &helm_rings, 0.0, scale, 16, true, true);
+    push_sculpted_tube(mesh, &helm_rings, 0.0, scale, 32, true, true);
 
     // Glowing recessed visor slit strip facing -Z.
     let visor_z = -0.140 * scale;
@@ -970,7 +1069,7 @@ fn build_pauldron(
             w0: 0.25,
         },
     ];
-    push_sculpted_tube(mesh, &rings, sx, pal.scale, 12, true, true);
+    push_sculpted_tube(mesh, &rings, sx, pal.scale, 24, true, true);
 }
 
 fn build_arm_tube(
@@ -1077,7 +1176,7 @@ fn build_arm_tube(
             w0: 0.45,
         },
     ];
-    push_sculpted_tube(mesh, &rings, x, pal.scale, 10, true, true);
+    push_sculpted_tube(mesh, &rings, x, pal.scale, 20, true, true);
 }
 
 fn build_leg_and_sabaton(
@@ -1184,7 +1283,7 @@ fn build_leg_and_sabaton(
             w0: 0.46,
         },
     ];
-    push_sculpted_tube(mesh, &rings, x, pal.scale, 12, true, true);
+    push_sculpted_tube(mesh, &rings, x, pal.scale, 24, true, true);
 
     // Armored forward-pointing sabaton boot.
     let boot_rings = [
@@ -1228,7 +1327,7 @@ fn build_leg_and_sabaton(
             w0: 1.0,
         },
     ];
-    push_sculpted_tube(mesh, &boot_rings, x, pal.scale, 10, true, true);
+    push_sculpted_tube(mesh, &boot_rings, x, pal.scale, 20, true, true);
 }
 
 fn build_shoulder_mantle(
