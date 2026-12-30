@@ -745,3 +745,110 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn obstacle_carving_is_reversible_and_layer_local() -> EngineResult<()> {
+    let mut mesh = build_stacked_bridge_mesh()?;
+    let lower = Vec3::new(5.0, 0.0, 11.0);
+    let upper = Vec3::new(5.0, 3.0, 11.0);
+    let before = mesh.find_nearest_poly(lower, 0.01);
+    assert!(before.is_some());
+    assert!(mesh.find_nearest_poly(upper, 0.01).is_some());
+    mesh.set_obstacles(&[(lower, 0.5, 1.5)])?;
+    assert!(mesh.find_nearest_poly(lower, 0.01).is_none());
+    assert!(mesh.find_nearest_poly(upper, 0.01).is_some());
+    assert!(mesh.set_obstacles(&[(lower, f32::NAN, 1.0)]).is_err());
+    assert!(mesh.find_nearest_poly(lower, 0.01).is_none());
+    mesh.set_obstacles(&[])?;
+    assert_eq!(mesh.find_nearest_poly(lower, 0.01), before);
+    Ok(())
+}
+#[test]
+fn carved_strip_blocks_corridor_until_cleared() -> EngineResult<()> {
+    let mut mesh = build_flat_grid(7, 1, 1.0, 0.0, NavBuildConfig::default())?;
+    let a = Vec3::new(0.25, 0.0, 0.5);
+    let b = Vec3::new(6.75, 0.0, 0.5);
+    let path = mesh.find_path(a, b)?;
+    mesh.set_obstacles(&[(Vec3::new(3.5, 0.0, 0.5), 0.25, 1.0)])?;
+    assert!(mesh.find_path(a, b).is_err());
+    mesh.set_obstacles(&[])?;
+    assert_eq!(mesh.find_path(a, b)?, path);
+    Ok(())
+}
+
+#[test]
+fn bake_rejects_overflow_and_duplicate_faces() {
+    for (v, indices) in [
+        (
+            [Vec3::ZERO, Vec3::Z * f32::MAX, Vec3::X * f32::MAX],
+            vec![0, 1, 2],
+        ),
+        ([Vec3::ZERO, Vec3::Z, Vec3::X], vec![0, 1, 2, 1, 2, 0]),
+    ] {
+        assert!(build_navmesh_from_triangles(&v, &indices, NavBuildConfig::default()).is_err());
+    }
+}
+
+#[test]
+fn crowd_replays_1024_agents_on_two_decks() -> EngineResult<()> {
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    for y in [0.0, 5.0] {
+        push_quad(
+            &mut positions,
+            &mut indices,
+            Vec3::new(0.0, y, 0.0),
+            Vec3::new(0.0, y, 128.0),
+            Vec3::new(128.0, y, 128.0),
+            Vec3::new(128.0, y, 0.0),
+        );
+    }
+    let mesh = build_navmesh_from_triangles(&positions, &indices, NavBuildConfig::default())?;
+    let replay = || -> EngineResult<u64> {
+        let mut crowd = NavCrowd::new();
+        let params = NavAgentParams {
+            radius: 0.25,
+            max_speed: 3.0,
+            max_acceleration: 12.0,
+            avoidance_horizon: 0.5,
+            ..Default::default()
+        };
+        let mut handles = Vec::new();
+        for deck in [0.0, 5.0] {
+            for row in 0..32 {
+                for column in 0..16 {
+                    let x = 2.0 + 8.0 * column as f32;
+
+                    let side = if row % 2 == 0 { 1.0 } else { -1.0 };
+                    let center = Vec3::new(x + 2.0, deck, 4.0 + 8.0 * (row / 2) as f32);
+                    let start = center - Vec3::X * (side * 1.5);
+                    let h = crowd.add_agent(start, params)?;
+                    handles.push(h);
+                    crowd.set_target(h, center + Vec3::X * (side * 1.5), &mesh)?;
+                }
+            }
+        }
+        let mut digest = 0u64;
+        for _ in 0..180 {
+            crowd.update(1.0 / 60.0, &mesh)?;
+            for row_pair in handles.as_chunks::<32>().0 {
+                for i in 0..16 {
+                    let left = crowd.get_agent(row_pair[i]).expect("live");
+                    let right = crowd.get_agent(row_pair[i + 16]).expect("live");
+                    assert!(left.position.distance(right.position) >= 2.0 * params.radius - 0.0001);
+                }
+            }
+            for (_, agent) in crowd.iter() {
+                assert!(agent.position.is_finite());
+                assert!((agent.position.y - agent.target.expect("target").y).abs() < 1e-4);
+                for value in agent.position.to_array() {
+                    digest = pp_base::hash::fnv1a_64_extend(digest, &value.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(crowd.iter().filter(|(_, a)| a.arrived).count(), 1024);
+        Ok(digest)
+    };
+    assert_eq!(replay()?, replay()?);
+    Ok(())
+}

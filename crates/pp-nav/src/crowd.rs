@@ -189,25 +189,37 @@ impl NavCrowd {
         }
 
         // Snapshot frame state so every agent steers symmetrically.
-        let mut snapshots: Vec<AgentSnapshot> = self
-            .agents
-            .iter()
-            .map(|(handle, agent)| AgentSnapshot {
-                handle,
-                position: agent.position,
-                velocity: agent.velocity,
-                params: agent.params,
-                desired_vel: compute_desired_velocity(agent),
-            })
-            .collect();
+        let mut snapshots = Vec::new();
+        snapshots
+            .try_reserve_exact(self.len())
+            .map_err(|_| EngineError::OutOfCapacity("crowd snapshot allocation failed".into()))?;
+        snapshots.extend(self.agents.iter().map(|(handle, agent)| AgentSnapshot {
+            handle,
+            position: agent.position,
+            velocity: agent.velocity,
+            params: agent.params,
+            desired_vel: compute_desired_velocity(agent),
+        }));
 
         // Compute avoided velocity and integrate positions.
-        let mut new_velocities = Vec::with_capacity(snapshots.len());
-        let mut new_positions = Vec::with_capacity(snapshots.len());
+        let mut index = Neighborhood::new(&snapshots)?;
+        let mut new_velocities = Vec::new();
+        new_velocities
+            .try_reserve_exact(snapshots.len())
+            .map_err(|_| EngineError::OutOfCapacity("crowd velocity allocation failed".into()))?;
 
+        let mut planes = Vec::new();
+        planes
+            .try_reserve_exact(snapshots.len())
+            .map_err(|_| EngineError::OutOfCapacity("crowd plane allocation failed".into()))?;
         for i in 0..snapshots.len() {
             let self_snap = &snapshots[i];
-            let steered = apply_avoidance(i, &snapshots);
+            let params = self_snap.params;
+            let reach = (params.radius + index.max_radius) * 1.75
+                + (params.max_speed + index.max_speed) * params.avoidance_horizon;
+            let neighbors = index.query(i, &snapshots, reach);
+            planes.clear();
+            let steered = apply_avoidance(i, &snapshots, neighbors, dt, &mut planes);
             let delta = steered - self_snap.velocity;
             let max_dv = self_snap.params.max_acceleration * dt;
             let vel = if delta.length() > max_dv && max_dv > 0.0 {
@@ -215,18 +227,20 @@ impl NavCrowd {
             } else {
                 steered
             };
-            let next_pos = self_snap.position + Vec3::new(vel.x * dt, 0.0, vel.z * dt);
             new_velocities.push(vel);
-            new_positions.push(next_pos);
         }
 
-        for i in 0..snapshots.len() {
-            snapshots[i].velocity = new_velocities[i];
-            snapshots[i].position = new_positions[i];
+        for (agent, velocity) in snapshots.iter_mut().zip(new_velocities) {
+            agent.velocity = velocity;
+            agent.position += velocity * dt;
+            if !agent.position.is_finite() {
+                return Err(EngineError::InvalidArgument(
+                    "crowd integration overflow".into(),
+                ));
+            }
         }
 
-        // Pairwise overlap resolution on matching vertical layers.
-        resolve_overlaps(&mut snapshots);
+        resolve_overlaps(&mut snapshots, &mut index);
 
         // Project every agent onto the navmesh and update arrival status.
         for snap in snapshots {
@@ -346,7 +360,175 @@ fn compute_desired_velocity(agent: &NavAgent) -> Vec3 {
     (to_wp / dist) * speed
 }
 
-fn apply_avoidance(self_idx: usize, snapshots: &[AgentSnapshot]) -> Vec3 {
+// A sorted X sweep bounds the candidate set. Restore snapshot order before
+// accumulating forces so equivalent neighborhoods produce identical sums.
+struct Neighborhood {
+    order: Vec<usize>,
+    nearby: Vec<usize>,
+    max_radius: f32,
+    max_speed: f32,
+}
+
+impl Neighborhood {
+    fn new(snapshots: &[AgentSnapshot]) -> EngineResult<Self> {
+        let mut order = Vec::new();
+        let mut nearby = Vec::new();
+        for indices in [&mut order, &mut nearby] {
+            indices
+                .try_reserve_exact(snapshots.len())
+                .map_err(|_| EngineError::OutOfCapacity("crowd index allocation failed".into()))?;
+        }
+        order.extend(0..snapshots.len());
+        let mut index = Self {
+            order,
+            nearby,
+            max_radius: snapshots
+                .iter()
+                .map(|a| a.params.radius)
+                .fold(0.0, f32::max),
+            max_speed: snapshots
+                .iter()
+                .map(|a| a.params.max_speed)
+                .fold(0.0, f32::max),
+        };
+        index.sort(snapshots);
+        Ok(index)
+    }
+
+    fn sort(&mut self, snapshots: &[AgentSnapshot]) {
+        self.order.sort_unstable_by(|&i, &j| {
+            snapshots[i]
+                .position
+                .x
+                .total_cmp(&snapshots[j].position.x)
+                .then(i.cmp(&j))
+        });
+    }
+
+    fn query(&mut self, i: usize, snapshots: &[AgentSnapshot], reach: f32) -> &[usize] {
+        let p = snapshots[i].position;
+        let start = self
+            .order
+            .partition_point(|&j| snapshots[j].position.x < p.x - reach);
+        self.nearby.clear();
+        for &j in &self.order[start..] {
+            let q = snapshots[j].position;
+            if q.x > p.x + reach {
+                break;
+            }
+            if j != i
+                && (q.z - p.z).abs() <= reach
+                && same_elevation_layer(&snapshots[i], &snapshots[j])
+            {
+                self.nearby.push(j);
+            }
+        }
+        self.nearby.sort_unstable();
+        &self.nearby
+    }
+}
+
+// ORCA half-plane: a feasible velocity v satisfies normal.dot(v) >= offset.
+#[derive(Clone, Copy)]
+struct VelocityPlane {
+    normal: Vec3,
+    offset: f32,
+}
+
+fn perpendicular(v: Vec3) -> Vec3 {
+    Vec3::new(-v.z, 0.0, v.x)
+}
+
+fn reciprocal_plane(
+    me: &AgentSnapshot,
+    other: &AgentSnapshot,
+    p: Vec3,
+    radius: f32,
+    dt: f32,
+    fallback: Vec3,
+) -> VelocityPlane {
+    let relative = me.velocity - other.velocity;
+    let distance_sq = p.length_squared();
+    let radius_sq = radius * radius;
+    let overlap = distance_sq <= radius_sq;
+    let interval = if overlap {
+        dt
+    } else {
+        me.params.avoidance_horizon
+    };
+    let w = relative - p / interval;
+    let dot = w.dot(p);
+    let (normal, correction) =
+        if overlap || (dot < 0.0 && dot * dot > radius_sq * w.length_squared()) {
+            // Closest point is on the circular cap of the truncated velocity obstacle.
+            let normal = w.try_normalize().unwrap_or(fallback);
+            (normal, radius / interval - w.length())
+        } else {
+            // Otherwise project onto the nearer tangent leg.
+            let sign = if perpendicular(p).dot(w) > 0.0 {
+                1.0
+            } else {
+                -1.0
+            };
+            let leg = (distance_sq - radius_sq).sqrt();
+            let normal = (perpendicular(p) * (sign * leg) - p * radius) / distance_sq;
+            (normal, -relative.dot(normal))
+        };
+    let share = if other.params.max_speed == 0.0 {
+        1.0
+    } else {
+        0.5
+    };
+    VelocityPlane {
+        normal,
+        offset: me.velocity.dot(normal) + share * correction,
+    }
+}
+
+// Intersect the violated boundary with the speed disk and all earlier planes.
+// Keep the last feasible velocity if a crowded configuration is inconsistent.
+fn solve_velocity(preferred: Vec3, speed: f32, planes: &[VelocityPlane]) -> Vec3 {
+    let mut result = preferred;
+    for (i, plane) in planes.iter().enumerate() {
+        if result.dot(plane.normal) >= plane.offset {
+            continue;
+        }
+        let radius_sq = speed * speed - plane.offset * plane.offset;
+        if radius_sq < 0.0 {
+            continue;
+        }
+        let origin = plane.normal * plane.offset;
+        let tangent = perpendicular(plane.normal);
+        let mut hi = radius_sq.sqrt();
+        let mut lo = -hi;
+        for prior in &planes[..i] {
+            let slope = prior.normal.dot(tangent);
+            let needed = prior.offset - prior.normal.dot(origin);
+            if slope.abs() < 1e-6 {
+                if needed > 1e-6 {
+                    lo = f32::INFINITY;
+                    break;
+                }
+            } else if slope > 0.0 {
+                lo = lo.max(needed / slope);
+            } else {
+                hi = hi.min(needed / slope);
+            }
+        }
+        if lo <= hi {
+            result = origin + tangent * (preferred - origin).dot(tangent).clamp(lo, hi);
+        }
+    }
+    result
+}
+
+fn apply_avoidance(
+    self_idx: usize,
+    snapshots: &[AgentSnapshot],
+    neighbors: &[usize],
+    dt: f32,
+    planes: &mut Vec<VelocityPlane>,
+) -> Vec3 {
     let me = &snapshots[self_idx];
     let mut adjusted = me.desired_vel;
     if me.params.max_speed <= 0.0 {
@@ -357,10 +539,8 @@ fn apply_avoidance(self_idx: usize, snapshots: &[AgentSnapshot]) -> Vec3 {
     let mut avoid_force = Vec3::ZERO;
     let mut sep_force = Vec3::ZERO;
 
-    for (other_idx, other) in snapshots.iter().enumerate() {
-        if other_idx == self_idx || !same_elevation_layer(me, other) {
-            continue;
-        }
+    for &other_idx in neighbors {
+        let other = &snapshots[other_idx];
         let rel_pos = Vec3::new(
             other.position.x - me.position.x,
             0.0,
@@ -386,6 +566,19 @@ fn apply_avoidance(self_idx: usize, snapshots: &[AgentSnapshot]) -> Vec3 {
 
         // Predictive velocity-obstacle avoidance.
         if horizon > 0.0 {
+            let fallback = if self_idx < other_idx {
+                Vec3::X
+            } else {
+                Vec3::NEG_X
+            };
+            planes.push(reciprocal_plane(
+                me,
+                other,
+                rel_pos,
+                combined_radius,
+                dt,
+                fallback,
+            ));
             let other_vel = if other.velocity.length_squared() > 1e-4 {
                 other.velocity
             } else {
@@ -424,16 +617,19 @@ fn apply_avoidance(self_idx: usize, snapshots: &[AgentSnapshot]) -> Vec3 {
     if speed > me.params.max_speed {
         adjusted = (adjusted / speed) * me.params.max_speed;
     }
-    adjusted
+    solve_velocity(adjusted, me.params.max_speed, planes)
 }
 
-fn resolve_overlaps(snapshots: &mut [AgentSnapshot]) {
-    const ITERATIONS: usize = 2;
-    let count = snapshots.len();
-    for _ in 0..ITERATIONS {
-        for i in 0..count {
-            for j in (i + 1)..count {
-                if !same_elevation_layer(&snapshots[i], &snapshots[j]) {
+fn resolve_overlaps(snapshots: &mut [AgentSnapshot], index: &mut Neighborhood) {
+    for _ in 0..2 {
+        index.sort(snapshots);
+        let mut moved = false;
+        for i in 0..snapshots.len() {
+            let reach = snapshots[i].params.radius + index.max_radius;
+            // After a correction the sweep order may be stale. Rebuild before the next query.
+            let mut dirty = false;
+            for &j in index.query(i, snapshots, reach) {
+                if j <= i {
                     continue;
                 }
                 let dx = snapshots[j].position.x - snapshots[i].position.x;
@@ -453,7 +649,15 @@ fn resolve_overlaps(snapshots: &mut [AgentSnapshot]) {
                 snapshots[i].position.z -= nz * push;
                 snapshots[j].position.x += nx * push;
                 snapshots[j].position.z += nz * push;
+                dirty = true;
             }
+            if dirty {
+                moved = true;
+                index.sort(snapshots);
+            }
+        }
+        if !moved {
+            break;
         }
     }
 }
@@ -480,5 +684,58 @@ fn advance_waypoints(agent: &mut NavAgent) {
     {
         agent.arrived = true;
         agent.velocity = Vec3::ZERO;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn planes_clip_to_intersection_with_speed_disk() {
+        let planes = [
+            VelocityPlane {
+                normal: Vec3::X,
+                offset: 0.5,
+            },
+            VelocityPlane {
+                normal: Vec3::Z,
+                offset: 0.5,
+            },
+        ];
+        assert_eq!(
+            solve_velocity(Vec3::ZERO, 1.0, &planes),
+            Vec3::new(0.5, 0.0, 0.5)
+        );
+        let v = solve_velocity(Vec3::X, 1.0, &planes);
+        assert!(v.x >= 0.5 && v.z >= 0.5 && (v.length() - 1.0).abs() < 1e-6);
+    }
+
+    proptest! {
+        #[test]
+        fn sweep_matches_exhaustive_neighbors(
+            positions in prop::collection::vec((-30i16..30,0i16..4,-30i16..30),1..64),
+            reach in 0.0f32..20.0
+        ) {
+            let mut crowd=NavCrowd::new();
+            let mut snapshots=Vec::new();
+            for (x,y,z) in positions {
+                let position=Vec3::new(f32::from(x),f32::from(y),f32::from(z));
+                let params=NavAgentParams::default();
+                snapshots.push(AgentSnapshot {
+                    handle:crowd.add_agent(position,params).expect("register"),
+                    position,params,velocity:Vec3::ZERO,desired_vel:Vec3::X,
+                });
+            }
+            let mut sweep=Neighborhood::new(&snapshots).expect("index");
+            for (i,a) in snapshots.iter().enumerate() {
+                let expected: Vec<_> = snapshots.iter().enumerate().filter_map(|(j,b)| {
+                    let d=(a.position-b.position).abs();
+                    (i!=j && d.x<=reach && d.z<=reach && same_elevation_layer(a,b)).then_some(j)
+                }).collect();
+                prop_assert_eq!(sweep.query(i,&snapshots,reach),expected.as_slice());
+            }
+        }
     }
 }
