@@ -97,7 +97,7 @@ flowchart LR
     souls --> cook
 ```
 
-All 14 engine crates, `tools/pp-cook`, and both sample binaries enforce `#![forbid(unsafe_code)]` in default builds. When the opt-in `--features c-abi-plugin` flag is enabled on `pp-rhi`, `pp-physics`, or `pp-audio`, scoped `unsafe` FFI code is isolated strictly inside each crate's `src/plugin.rs` behind `#![expect(unsafe_code)]`.
+All 14 engine crates, `tools/pp-cook`, and both sample binaries enforce `#![forbid(unsafe_code)]` in default builds. When the opt-in `--features c-abi-plugin` flag is enabled on `pp-rhi`, `pp-physics`, `pp-audio`, or `pp-io`, scoped `unsafe` FFI code is isolated strictly inside each crate's `src/plugin.rs` behind `#![expect(unsafe_code)]`.
 
 ## Swappable Backend Seams (Trait + C-ABI)
 
@@ -109,7 +109,7 @@ Higher-ring crates program strictly against PlayPilot traits, opaque generationa
 | Physics | `pp-physics` | `PhysicsBackend` | `PhysicsCAbiVTable` (`PHYSICS_C_ABI_VERSION = 1`) | `BuiltinPhysicsWorld` | `rapier-backend` (`rapier3d 0.22.0`); **`c-abi-plugin` C11 dynamic loader proven** (Jolt ready) |
 | Audio | `pp-audio` | `AudioBackend` | `AudioCAbiVTable` (`AUDIO_C_ABI_VERSION = 1`) | `NullAudioBackend` | `cpal` / Web Audio; **`c-abi-plugin` C11 dynamic loader + stereo PCM proven** |
 | Navigation | `pp-nav` | `NavBackend` | `NavCAbiVTable` (`NAV_C_ABI_VERSION = 1`) | `NavMesh3D` + `NavCrowd` | C-ABI vtable locked; dynamic loader optional (Recast/Detour ready) |
-| Platform / IO | `pp-io` | `PlatformHal` | `PlatformCAbiVTable` (`PLATFORM_C_ABI_VERSION = 1`) | `HeadlessPlatformHal` | `windowed` feature; C-ABI vtable locked; dynamic loader optional (Steamworks ready) |
+| Platform / IO | `pp-io` | `PlatformHal` | `PlatformCAbiVTable` (`PLATFORM_C_ABI_VERSION = 1`) | `HeadlessPlatformHal` | `windowed` feature; **`c-abi-plugin` C11 dynamic loader proven** (Steamworks ready) |
 
 C-ABI descriptors use explicit `#[repr(u32)]` enums, `u8` booleans (`0`/`1`), and explicit layout/padding fields (`_Static_assert`-checked in canonical C11 headers) so foreign C/C++ plugins share deterministic binary layouts across toolchains.
 
@@ -130,5 +130,5 @@ Large open worlds lose sub-millimeter precision when entity coordinates are stor
 
 ## Scope & Current Verification State (`v0.1.0-rc.2`)
 
-- **Implemented & verified:** All 14 engine crates, `pp-cook`, `pbr-showcase`, `souls-sandbox`, `playpilot` CLI (`ProjectRuntime` headless pipeline + opt-in `--features native-player` windowed GPU player and standalone `playpilot edit` Studio GUI), `PPAN` v2 (`LINEAR` & `STEP` keyframe interpolation), `wgpu-backend`, `gpu-renderer`, `GpuPakCache` sliced uploads, `cpal`/Web Audio output, live Chromium WebGPU deployment (`https://playpilot.io/`), and C11 dynamic shared-library plug-in swap proofs for `pp-rhi`, `pp-physics`, and `pp-audio`.
-- **Follow-up / pending GA gates:** optional C11 dynamic loaders for `pp-nav` and `pp-io`, Safari/Firefox WebGPU QA, human interactive audio/pointer-lock playtest, Binaryen `>= 119` `wasm-opt`, and Ring `0 -> 4` `crates.io` publication (`publish = false`).
+- **Implemented & verified:** All 14 engine crates, `pp-cook`, `pbr-showcase`, `souls-sandbox`, `playpilot` CLI (`ProjectRuntime` headless pipeline + opt-in `--features native-player` windowed GPU player and standalone `playpilot edit` Studio GUI), `PPAN` v2 (`LINEAR` & `STEP` keyframe interpolation), cooked-rig foot planting & spring chains, `wgpu-backend`, `gpu-renderer`, `GpuPakCache` sliced uploads, `cpal`/Web Audio output, live Chromium WebGPU deployment (`https://playpilot.io/`), and C11 dynamic shared-library plug-in swap proofs for `pp-rhi`, `pp-physics`, `pp-audio`, and `pp-io`.
+- **Follow-up / pending GA gates:** optional C11 dynamic loader for `pp-nav` (`P-codex`), Safari/Firefox WebGPU QA, human interactive audio/pointer-lock playtest, Binaryen `>= 119` `wasm-opt`, and Ring `0 -> 4` `crates.io` publication (`publish = false`).

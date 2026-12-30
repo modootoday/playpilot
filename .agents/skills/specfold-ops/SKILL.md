@@ -21,4 +21,4 @@ description: Use when running Specfold commands (context, find, new, check, guar
    ```bash
    specfold sync assets --write
    ```
-5. Remember rule `S3`: every file directly under `.spec/` belongs inside `sot/`, `adr/`, `plan/`, `research/`, or `evidence/`.
+5. Remember rule `S3`: every file directly under `.spec/` belongs inside a recognized type directory (`sot`, `adr`, `plan`, `research`, or `evidence`).

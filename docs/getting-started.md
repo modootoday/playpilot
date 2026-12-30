@@ -80,6 +80,7 @@ cargo test -p pp-script --no-default-features
 cargo test -p pp-physics --features c-abi-plugin
 cargo test -p pp-rhi --features c-abi-plugin
 cargo test -p pp-audio --features c-abi-plugin
+cargo test -p pp-io --features c-abi-plugin
 
 # Clippy checks for native-demo and WebGPU + WASM browser demo target
 cargo clippy -p souls-sandbox --all-targets --features native-demo -- -D warnings
@@ -217,7 +218,7 @@ On Windows MSVC (`rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `w
 - Optimized WASM SIMD128 bundle (`souls_sandbox_bg.wasm`): `6,339,087 bytes` (`6.05 MiB`) raw / **`1,940,206 bytes` (`1.85 MiB`) gzip-9**; live Chromium WebView at `https://playpilot.io/` (`0` console errors, `0` failed requests, `F1` Studio docked with zero overlap).
 - Supply chain & CI: `.github/workflows/ci.yml` runs `cargo deny check`, `specfold check/guard`, feature suites, prebuilt `pp-cook` E2E tests, and Ubuntu/Windows/macOS CI checks.
 
-Pending follow-up / owner `A2` items: optional C11 dynamic loaders for `pp-nav` and `pp-io`, cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, hit-flash bloom tuning), Binaryen `>= 119` `wasm-opt` pass, `v0.1.0` tag, and Ring `0 -> 4` `crates.io` publish (`publish = false` -> `true`).
+Pending follow-up / owner `A2` items: optional C11 dynamic loader for `pp-nav` (`P-codex`), cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, hit-flash bloom tuning), Binaryen `>= 119` `wasm-opt` pass, `v0.1.0` tag, and Ring `0 -> 4` `crates.io` publish (`publish = false` -> `true`).
 
 ## Next Steps
 

@@ -25,6 +25,7 @@ cargo test -p pp-script --no-default-features
 cargo test -p pp-physics --features c-abi-plugin
 cargo test -p pp-rhi --features c-abi-plugin
 cargo test -p pp-audio --features c-abi-plugin
+cargo test -p pp-io --features c-abi-plugin
 ```
 
 ## Use the `playpilot` CLI

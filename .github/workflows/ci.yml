@@ -62,6 +62,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Clippy (native-player)
+        run: cargo clippy -p pp-editor --all-targets --features native-player -- -D warnings
+
       - name: Clippy (native-demo)
         run: cargo clippy -p souls-sandbox --all-targets --features native-demo -- -D warnings
 
@@ -90,6 +93,9 @@ jobs:
 
       - name: C-ABI plugin tests (pp-audio)
         run: cargo test -p pp-audio --features c-abi-plugin
+
+      - name: C-ABI plugin tests (pp-io)
+        run: cargo test -p pp-io --features c-abi-plugin
 
       - name: Supply-chain check
         run: cargo deny check
@@ -138,6 +144,9 @@ jobs:
 
       - name: C-ABI plugin tests (pp-audio)
         run: cargo test -p pp-audio --features c-abi-plugin
+
+      - name: C-ABI plugin tests (pp-io)
+        run: cargo test -p pp-io --features c-abi-plugin
 
       - name: Headless smoke (pbr-showcase)
         run: cargo run -p pbr-showcase -- --headless-smoke

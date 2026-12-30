@@ -11,6 +11,6 @@ Owning SoT: [[sot:playpilot/structural-conventions]] and [[sot:playpilot/crate-a
 
 ## Must not
 
-- Dump unrelated crates at repository root or unrelated files into a flat `src/` list.
+- Dump unrelated crates at repository root or unrelated files into a flat `crates/*/src/` list.
 - Create micro-crates or catch-all `util`/`common` modules for one-line helpers.
 - Introduce cyclic dependencies or invert Ring `0 -> 4` direction.

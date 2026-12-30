@@ -18,7 +18,7 @@ A clean-room, open-source (`MIT OR Apache-2.0`) native 3D game engine built in R
 - **Strict Ring 0 to 4 Architecture** -- 14 acyclic engine crates plus offline asset cooker `pp-cook`, zero backend leakage across trait boundaries, and zero unsafe code across default workspace builds (with opt-in C-ABI FFI isolated strictly to `plugin.rs`).
 - **Native and WebGPU Rendering** -- Automatic render graph with depth prepass, half-resolution SSAO, triplanar PBR rock strata, crepuscular shafts, HDR bloom, `GpuPakCache` sliced uploads, and WGSL shader hot reload running on both desktop GPUs and Chromium WebGPU.
 - **Live 3D Studio & `playpilot` CLI** -- Embedded `egui` viewport editor plus the standalone `playpilot` CLI (`new`, `inspect`, `apply`, `stage`, `cook`, `run [--windowed|--render-screenshot]`, `edit`, `playtest`, `studio-stdio`, `schemas`).
-- **Proven C11 Plug-Ins & Sandboxed Luau** -- Live C11 dynamic shared-library swap proofs across `pp-physics`, `pp-rhi`, and `pp-audio` alongside a budgeted Luau VM (`wasm_vm` parity) and a pinned `CC0-1.0` `gitlink` asset pipeline (`PPMT`, `PPSB v2`, `PPSK` v1, `PPAN` v2 with `LINEAR` & `STEP`, `.ppworld`).
+- **Proven C11 Plug-Ins & Sandboxed Luau** -- Live C11 dynamic shared-library swap proofs across `pp-physics`, `pp-rhi`, `pp-audio`, and `pp-io` alongside a budgeted Luau VM (`wasm_vm` parity) and a pinned `CC0-1.0` `gitlink` asset pipeline (`PPMT`, `PPSB v2`, `PPSK` v1, `PPAN` v2 with `LINEAR` & `STEP`, `.ppworld`).
 
 ## Quick Start
 

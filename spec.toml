@@ -22,6 +22,7 @@ require_when = { active = ["owners"] }
 [check]
 d1 = "specific"
 count_paths = ["README.md"]
+extra_keys = ["verify"]
 
 [cites]
 paths = ["README.md", "AGENTS.md", "CLAUDE.md", ".agents/**/*.md"]

@@ -12,5 +12,5 @@ Keep git history linear, atomic, and reviewable.
 ## Must not
 
 - Push `main`, release tags, or foreign branches.
-- Stage `.spec.local/`, `.env*`, or secrets.
+- Stage `.spec.local`, `.env*`, or secrets.
 - Commit Hangul characters in commit messages or tracked files.
