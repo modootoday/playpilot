@@ -143,6 +143,15 @@ impl GpuSceneRenderer {
         self.insert_texture_set(maps, textures.coverage, textures.emissive.is_some())
     }
 
+    /// Makes room for the maps of a cooked material, whose texels are written later.
+    pub(super) fn allocate_cooked_textures(
+        &mut self,
+        textures: &CookedTextures<'_>,
+    ) -> EngineResult<GpuTextureSetId> {
+        let maps = MaterialMaps::allocate(&self.device, &self.queue, textures.maps())?;
+        self.insert_texture_set(maps, textures.coverage, textures.emissive.is_some())
+    }
+
     /// Uploads a whole scene. After an error nothing of it stays on the GPU.
     pub fn upload_cooked_scene(&mut self, scene: &CookedScene) -> EngineResult<GpuCookedScene> {
         let mut uploaded = GpuCookedScene::default();

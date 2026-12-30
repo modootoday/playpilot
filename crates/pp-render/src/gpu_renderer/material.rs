@@ -1,5 +1,7 @@
 //! Material texture arrays: the shared procedural atlas and authored per-mesh texture sets.
 
+use std::ops::Range;
+
 use pp_assets::{TextureAssetChunk, TexturePixelFormat, full_mip_count};
 use pp_base::{EngineError, EngineResult};
 use wgpu::BindingResource;
@@ -187,37 +189,87 @@ impl MaterialMaps {
     pub(super) fn authored(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        chunks: [Option<&TextureAssetChunk>; 4],
+    ) -> EngineResult<Self> {
+        let maps = Self::allocate(device, queue, chunks)?;
+        maps.write(queue, chunks, 0, u64::MAX);
+        Ok(maps)
+    }
+
+    /// Like [`authored`](Self::authored), but leaves the texels of `chunks` to
+    /// [`write`](Self::write).
+    pub(super) fn allocate(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
         [base_color, normal, orm, emissive]: [Option<&TextureAssetChunk>; 4],
     ) -> EngineResult<Self> {
         let limit = device.limits().max_texture_dimension_2d;
-        let upload = |map: Option<&TextureAssetChunk>, neutral| -> EngineResult<_> {
-            match map {
-                Some(chunk) => {
-                    validate_chunk(chunk, limit)?;
-                    let format = match chunk.format {
-                        TexturePixelFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
-                        TexturePixelFormat::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8UnormSrgb,
-                    };
-                    let size = (chunk.width, chunk.height);
-                    let layers = [chunk.mips.as_slice()];
-                    Ok(upload_texture_array(
-                        device,
-                        queue,
-                        "pp-material-map",
-                        format,
-                        size,
-                        &layers,
-                    ))
-                }
-                None => Ok(upload_constant(device, queue, neutral)),
-            }
+        let allocate = |map: Option<&TextureAssetChunk>, neutral| -> EngineResult<_> {
+            let Some(chunk) = map else {
+                return Ok(upload_constant(device, queue, neutral));
+            };
+            validate_chunk(chunk, limit)?;
+            let format = match chunk.format {
+                TexturePixelFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+                TexturePixelFormat::Rgba8UnormSrgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+            };
+            let size = (chunk.width, chunk.height);
+            let levels = chunk.mips.len() as u32;
+            Ok(create_texture_array(
+                device,
+                "pp-material-map",
+                format,
+                size,
+                1,
+                levels,
+            ))
         };
         Ok(Self {
-            base_color: upload(base_color, NEUTRAL_COLOR)?,
-            normal: upload(normal, NEUTRAL_NORMAL)?,
-            orm: upload(orm, NEUTRAL_COLOR)?,
-            emissive: upload(emissive, NEUTRAL_EMISSIVE)?,
+            base_color: allocate(base_color, NEUTRAL_COLOR)?,
+            normal: allocate(normal, NEUTRAL_NORMAL)?,
+            orm: allocate(orm, NEUTRAL_COLOR)?,
+            emissive: allocate(emissive, NEUTRAL_EMISSIVE)?,
         })
+    }
+
+    /// Continues to copy the texels of the `chunks` that these maps were allocated for.
+    ///
+    /// All texels count as one run of bytes, of which `written` are done. Copies whole rows
+    /// until `limit` bytes are reached, and returns how many bytes that were. Zero means that
+    /// nothing is left.
+    pub(super) fn write(
+        &self,
+        queue: &wgpu::Queue,
+        chunks: [Option<&TextureAssetChunk>; 4],
+        written: u64,
+        limit: u64,
+    ) -> u64 {
+        let mut skip = written;
+        let mut copied = 0;
+        for (texture, chunk) in self.textures().into_iter().zip(chunks) {
+            for (level, texels) in (0_u32..).zip(chunk.iter().flat_map(|chunk| &chunk.mips)) {
+                let size = texels.len() as u64;
+                if skip >= size {
+                    skip -= size;
+                    continue;
+                }
+                if copied >= limit {
+                    return copied;
+                }
+                let (width, height) = mip_size((texture.width(), texture.height()), level);
+                let row = u64::from(width) * 4;
+                let first = (skip / row) as u32;
+                let wanted = (limit - copied).div_ceil(row);
+                let rows = u64::from(height - first).min(wanted) as u32;
+                write_rows(queue, texture, (level, 0), first..first + rows, texels);
+                copied += u64::from(rows) * row;
+                skip = 0;
+                if first + rows < height {
+                    return copied;
+                }
+            }
+        }
+        copied
     }
 
     fn textures(&self) -> [&wgpu::Texture; 4] {
@@ -341,13 +393,31 @@ fn upload_texture_array(
     size: (u32, u32),
     layers: &[&[Vec<u8>]],
 ) -> wgpu::TextureView {
-    let mip_level_count = layers.first().map_or(1, |chain| chain.len().max(1)) as u32;
+    let levels = layers.first().map_or(1, |chain| chain.len().max(1)) as u32;
+    let view = create_texture_array(device, label, format, size, layers.len() as u32, levels);
+    for (layer, chain) in (0_u32..).zip(layers) {
+        for (level, texels) in (0_u32..).zip(*chain) {
+            let rows = 0..mip_size(size, level).1;
+            write_rows(queue, view.texture(), (level, layer), rows, texels);
+        }
+    }
+    view
+}
+
+fn create_texture_array(
+    device: &wgpu::Device,
+    label: &str,
+    format: wgpu::TextureFormat,
+    (width, height): (u32, u32),
+    depth_or_array_layers: u32,
+    mip_level_count: u32,
+) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
-            width: size.0,
-            height: size.1,
-            depth_or_array_layers: layers.len() as u32,
+            width,
+            height,
+            depth_or_array_layers,
         },
         mip_level_count,
         sample_count: 1,
@@ -356,33 +426,43 @@ fn upload_texture_array(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    for (z, chain) in (0_u32..).zip(layers) {
-        for (mip_level, pixels) in (0_u32..).zip(*chain) {
-            let (width, height) = mip_size(size, mip_level);
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level,
-                    origin: wgpu::Origin3d { x: 0, y: 0, z },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
-    }
     texture.create_view(&wgpu::TextureViewDescriptor {
         label: Some(label),
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
     })
+}
+
+/// Copies `rows` of an RGBA8 mip level, whose `texels` are given in full, to one layer.
+fn write_rows(
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    (mip_level, layer): (u32, u32),
+    rows: Range<u32>,
+    texels: &[u8],
+) {
+    let (width, _) = mip_size((texture.width(), texture.height()), mip_level);
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level,
+            origin: wgpu::Origin3d {
+                x: 0,
+                y: rows.start,
+                z: layer,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        texels,
+        wgpu::TexelCopyBufferLayout {
+            offset: u64::from(rows.start) * u64::from(width) * 4,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(rows.len() as u32),
+        },
+        wgpu::Extent3d {
+            width,
+            height: rows.len() as u32,
+            depth_or_array_layers: 1,
+        },
+    );
 }
