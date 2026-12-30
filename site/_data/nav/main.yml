@@ -3,7 +3,6 @@
 - title: 3D Studio Editor
   url: /editor/
 - title: Documentation
-  url: /docs/getting-started/
   items:
     - {title: Getting Started, url: /docs/getting-started/}
     - {title: Architecture, url: /docs/architecture/}
