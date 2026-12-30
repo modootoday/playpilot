@@ -37,7 +37,7 @@ const CAST: [(&str, &str, f32); 8] = [
 const CYCLE_FRAMES: usize = 7;
 
 /// Neutral stage shared by all gallery shots.
-struct Studio {
+pub(crate) struct Studio {
     floor: GpuMeshId,
     plinth: GpuMeshId,
     lighting: SceneLightingParams,
@@ -45,7 +45,7 @@ struct Studio {
 }
 
 impl Studio {
-    fn new(renderer: &mut GpuSceneRenderer) -> EngineResult<Self> {
+    pub(crate) fn new(renderer: &mut GpuSceneRenderer) -> EngineResult<Self> {
         let floor = build_box_mesh(
             Vec3::new(40.0, 0.2, 40.0),
             [0.20, 0.19, 0.18, 1.0],
@@ -93,7 +93,7 @@ impl Studio {
         })
     }
 
-    fn floor(&self) -> SceneDrawItem {
+    pub(crate) fn floor(&self) -> SceneDrawItem {
         SceneDrawItem::new(
             self.floor,
             Mat4::from_translation(Vec3::new(0.0, -0.2, 0.0)),
@@ -110,7 +110,7 @@ impl Studio {
 }
 
 /// One gallery picture.
-struct Shot<'a> {
+pub(crate) struct Shot<'a> {
     file: &'a str,
     eye: Vec3,
     target: Vec3,
@@ -121,7 +121,7 @@ struct Shot<'a> {
 }
 
 impl Shot<'_> {
-    fn input<'a>(&'a self, studio: &'a Studio) -> SceneFrameInput<'a> {
+    pub(crate) fn input<'a>(&'a self, studio: &'a Studio) -> SceneFrameInput<'a> {
         SceneFrameInput {
             camera: RenderCamera {
                 position: self.eye,
@@ -181,7 +181,13 @@ fn filmstrip(
 
 impl FrameDraws {
     /// Frames this content for `file`.
-    fn view<'a>(&'a self, file: &'a str, eye: Vec3, target: Vec3, fov_deg: f32) -> Shot<'a> {
+    pub(crate) fn view<'a>(
+        &'a self,
+        file: &'a str,
+        eye: Vec3,
+        target: Vec3,
+        fov_deg: f32,
+    ) -> Shot<'a> {
         Shot {
             file,
             eye,

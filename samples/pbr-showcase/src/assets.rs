@@ -111,14 +111,18 @@ pub(crate) fn third_party(relative: &str) -> EngineResult<PathBuf> {
 
 /// Axis-aligned bounds of a loaded model in its own space.
 #[derive(Debug, Clone, Copy)]
-struct Bounds {
+pub(crate) struct Bounds {
     min: Vec3,
     max: Vec3,
 }
 
 impl Bounds {
-    fn of(meshes: &[MeshAssetChunk]) -> EngineResult<Self> {
-        let mut points = meshes.iter().flat_map(|mesh| &mesh.vertices).map(|v| v.pos);
+    /// Measures the vertices of `meshes`.
+    pub(crate) fn of<'a>(
+        meshes: impl IntoIterator<Item = &'a MeshAssetChunk>,
+    ) -> EngineResult<Self> {
+        let vertices = meshes.into_iter().flat_map(|mesh| &mesh.vertices);
+        let mut points = vertices.map(|v| v.pos);
         let first = points
             .next()
             .map(Vec3::from_array)
@@ -134,7 +138,7 @@ impl Bounds {
     }
 
     /// Scales the model to `height` and stands it on `base`, turned by `yaw`.
-    fn stand(&self, base: Vec3, yaw: f32, height: f32) -> Mat4 {
+    pub(crate) fn stand(&self, base: Vec3, yaw: f32, height: f32) -> Mat4 {
         let foot = Vec3::new(
             (self.min.x + self.max.x) * 0.5,
             self.min.y,
@@ -277,7 +281,10 @@ fn helm_mesh() -> MeshData {
 }
 
 /// Prepares a cooked skeleton and its clips for playback.
-fn cooked_rig(skeleton: &SkeletonAssetChunk, clips: &[AnimationClipChunk]) -> EngineResult<Rig> {
+pub(crate) fn cooked_rig(
+    skeleton: &SkeletonAssetChunk,
+    clips: &[AnimationClipChunk],
+) -> EngineResult<Rig> {
     fn keys<const N: usize, T>(
         times: &[f32],
         values: &[[f32; N]],

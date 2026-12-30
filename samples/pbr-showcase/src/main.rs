@@ -1,7 +1,7 @@
 //! PlayPilot PBR showcase.
 //!
 //! The default mode validates the render graph and editor seams without a GPU. With the
-//! `native-demo` feature it also renders the ruins vista, the CC0 asset gallery, lookdev
+//! `native-demo` feature it also renders the ruins vista, the CC0 asset gallery, cooked packs, lookdev
 //! comparison sheets, procedural animation sheets, and a frame-time benchmark of the animated ruins on real hardware.
 
 #![forbid(unsafe_code)]
@@ -16,6 +16,8 @@ mod gallery;
 mod knight;
 #[cfg(feature = "native-demo")]
 mod lookdev;
+#[cfg(feature = "native-demo")]
+mod pack;
 #[cfg(feature = "native-demo")]
 mod plating;
 #[cfg(feature = "native-demo")]
@@ -38,6 +40,11 @@ enum ShowcaseMode {
     #[cfg(feature = "native-demo")]
     RenderCharacter {
         model: String,
+        out_dir: String,
+    },
+    #[cfg(feature = "native-demo")]
+    RenderPack {
+        pack: String,
         out_dir: String,
     },
     #[cfg(feature = "native-demo")]
@@ -69,6 +76,11 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<ShowcaseMo
             out_dir: value_of(&mut args, &arg, "an output directory path")?,
         },
         #[cfg(feature = "native-demo")]
+        "--render-pack" => ShowcaseMode::RenderPack {
+            pack: value_of(&mut args, &arg, "a .pppak path")?,
+            out_dir: value_of(&mut args, &arg, "an output directory path")?,
+        },
+        #[cfg(feature = "native-demo")]
         "--render-lookdev" => {
             ShowcaseMode::RenderLookdev(value_of(&mut args, &arg, "an output directory path")?)
         }
@@ -88,7 +100,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<ShowcaseMo
         }
         other => {
             return Err(EngineError::InvalidArgument(format!(
-                "unsupported argument '{other}' (expected --headless-smoke, or with the native-demo feature --render-screenshot <path>, --render-cc0-test <dir>, --render-character <glb> <dir>, --render-lookdev <dir>, --render-anim <dir>, or --bench-frames <N>)"
+                "unsupported argument '{other}' (expected --headless-smoke, or with the native-demo feature --render-screenshot <path>, --render-cc0-test <dir>, --render-character <glb> <dir>, --render-pack <pppak> <dir>, --render-lookdev <dir>, --render-anim <dir>, or --bench-frames <N>)"
             )));
         }
     };
@@ -121,6 +133,8 @@ fn run(mode: ShowcaseMode) -> EngineResult<()> {
         ShowcaseMode::RenderCharacter { model, out_dir } => {
             gallery::render_character(&model, &out_dir)?
         }
+        #[cfg(feature = "native-demo")]
+        ShowcaseMode::RenderPack { pack, out_dir } => pack::render_pack(&pack, &out_dir)?,
         #[cfg(feature = "native-demo")]
         ShowcaseMode::RenderLookdev(dir) => lookdev::render_lookdev(&dir)?,
         #[cfg(feature = "native-demo")]
@@ -173,6 +187,7 @@ mod tests {
             Some(ShowcaseMode::RenderLookdev("out".into()))
         );
         assert!(parse(&["--render-character", "person.glb"]).is_err());
+        assert!(parse(&["--render-pack", "game.pppak"]).is_err());
         assert_eq!(
             parse(&["--render-anim", "out"]).ok(),
             Some(ShowcaseMode::RenderAnimation("out".into()))
