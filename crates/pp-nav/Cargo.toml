@@ -9,6 +9,10 @@ authors.workspace = true
 description = "PlayPilot swappable 3D navigation mesh, SSFA funnel pathfinding, and crowd steering"
 publish = false
 
+[features]
+default = []
+c-abi-plugin = []
+
 [dependencies]
 pp-base = { path = "../pp-base" }
 

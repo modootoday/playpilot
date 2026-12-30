@@ -5,6 +5,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.0-rc.3] - 2026-12-31
+
+Pre-release candidate (`Pre-release = true`; all 17 workspace crates remain `publish = false` pending post-soak owner `A2` approval).
+
+### Added
+- **Standalone Native GPU Player & Windowed Studio (`#83`):**
+  - Added frame-steppable `LiveProjectSession` (`OrbitCamera`, `to_camera_relative`, NDC ray picking, fixed 60 Hz ECS/physics/Luau/streaming tick, transactional edits/undo/redo/save, and disk script hot reload).
+  - Added opt-in `--features native-player` on `pp-editor` composing `winit`, `GpuSceneRenderer`, `GpuPakCache`, `EguiOverlayRenderer`, and `CpalAudioBackend` for `playpilot run --windowed` / `--render-screenshot` and standalone `playpilot edit <project-dir>` with verified zero GPU leaks on teardown.
+- **glTF `STEP` Interpolation (`PPAN` v2) & Cooked-Rig Secondary Motion (`#82`, `#85`):**
+  - Upgraded `PPAN` to v2 with FNV-1a 64-bit checksummed per-track `LINEAR`/`STEP` interpolation modes independently across translation, rotation, and scale (legacy v1 rejected fail-closed under the pre-release no-legacy policy), verified across both pinned CC0 source fixtures (`64,341 + 6,018` keys, `3,405 + 526` `STEP` tracks).
+  - Added CPU foot planting, reach-aware release, and rig spring-chain secondary motion for cooked skeletons while preserving exact `PPAN` v2 `STEP` regression behavior.
+- **4th Dynamic C11 Plug-In Proof (`pp-io`) & `pp-nav` C-ABI Pre-Wiring (`#86`):**
+  - Added opt-in `c-abi-plugin` feature, canonical C11 header (`playpilot_platform_abi.h`), zero-warning Steamworks-style reference shared library, and zero-dependency `LoadLibraryW`/`dlopen` loader (`CAbiPlatformPlugin`) in `pp-io` (including dynamic buffer growth on `OutOfCapacity` for `read_cloud_save`).
+  - Added `c-abi-plugin` feature manifest in `crates/pp-nav/Cargo.toml` and `NavPluginInstance` wrapper (`NavDestroyFn` + `abi_version` + `struct_size` + `ctx` + `destroy_nav` + unchanged `NavCAbiVTable`) in `crates/pp-nav/src/abi.rs` ready for `P-codex`'s final 5th dynamic C11 loader.
+- **Cross-Platform CI Matrix, `specfold` Hygiene & Binaryen `wasm-opt` (`#81`, `#84`, `#86`):**
+  - Hardened `.github/workflows/ci.yml` with parallel `ci / windows-latest` and `ci / macos-latest` matrix jobs, `libasound2-dev`/`pkg-config`, `native-player` and `native-demo` clippy, `rustdoc -D warnings`, explicit `pp-cook` prebuild for E2E tests, `wasm_vm`, all 4 C11 `c-abi-plugin` swap suites (`pp-physics`, `pp-rhi`, `pp-audio`, `pp-io`), and `--playtest-telemetry`.
+  - Enabled SHA-256 verified Binaryen `version_134.a` `wasm-opt -Oz --enable-simd` post-link optimization inside `.github/workflows/pages.yml` with raw/gzip-9 size reporting.
+  - Reduced `specfold check` warnings from `56` to `4` (0 errors; remaining 4 are intentional GitHub-clickable `README.md` links) and synced `.claude/` mirrors.
+
+### Changed
+- Consolidated AI provider isolation to active 2-provider ownership (`#80`, `v0.4.0`: `P-claude` inactive and transferred to `P-codex`).
+- Synchronized `README.md`, `docs/*.md`, `site/` pages, and `.spec/sot/agy-automated-development.sot.md` §7 to `v0.1.0-rc.3`, `PPAN` v2, `native-player` CLI, and the 3-OS CI standard (`#81`, `#84`, `#86`).
+
+### Remaining `v1.0.0` GA Gates
+- All 17 workspace crates remain `publish = false` until post-soak owner approval.
+- Final optional C-ABI seam: `P-codex` `pp-nav` C11 dynamic shared-library loader (manifest + `NavPluginInstance` pre-wired).
+- Owner `A2` items: Safari/Firefox WebGPU QA, human interactive audio/pointer-lock/combat playtest, post-soak `v0.1.0` tag, and Ring `0 -> 4` `crates.io` publication.
+
 ## [0.1.0-rc.2] - 2026-12-30
 
 Pre-release candidate (`Pre-release = true`; all 17 workspace crates remain `publish = false` pending post-soak owner `A2` approval).

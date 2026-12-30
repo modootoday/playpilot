@@ -292,9 +292,89 @@ impl Default for NavCAbiVTable {
     }
 }
 
+/// C-ABI function pointer releasing a foreign navigation backend context.
+pub type NavDestroyFn = unsafe extern "C" fn(ctx: *mut c_void);
+
+/// Complete dynamic plug-in instance returned by foreign `pp-nav` shared libraries.
+///
+/// Wraps [`NavCAbiVTable`] without altering its layout so existing conformance tests
+/// and static tables remain byte-for-byte compatible.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct NavPluginInstance {
+    /// ABI version, expected to match [`NAV_C_ABI_VERSION`].
+    pub abi_version: u32,
+    /// Must equal `core::mem::size_of::<NavPluginInstance>() as u32`.
+    pub struct_size: u32,
+    /// Opaque foreign backend instance pointer passed as the first argument to every hook.
+    pub ctx: *mut c_void,
+    /// Cleanup callback executed strictly before unloading the OS shared library.
+    pub destroy_nav: Option<NavDestroyFn>,
+    /// Underlying navigation callback table.
+    pub vtable: NavCAbiVTable,
+}
+
+impl NavPluginInstance {
+    /// Constructs an empty plug-in instance tagged with `backend_kind` and [`NAV_C_ABI_VERSION`].
+    #[inline]
+    pub const fn empty(backend_kind: NavBackendKind) -> Self {
+        Self {
+            abi_version: NAV_C_ABI_VERSION,
+            struct_size: core::mem::size_of::<Self>() as u32,
+            ctx: core::ptr::null_mut(),
+            destroy_nav: None,
+            vtable: NavCAbiVTable::empty(backend_kind),
+        }
+    }
+
+    /// Returns `true` when the header matches [`NAV_C_ABI_VERSION`] and exact struct size.
+    #[inline]
+    pub const fn is_header_valid(&self) -> bool {
+        self.abi_version == NAV_C_ABI_VERSION
+            && self.struct_size as usize == core::mem::size_of::<Self>()
+    }
+
+    /// Returns `true` when the header, destroy hook, and all vtable callbacks are populated.
+    #[inline]
+    pub const fn is_complete(&self) -> bool {
+        self.is_header_valid() && self.destroy_nav.is_some() && self.vtable.is_complete()
+    }
+
+    /// Validates header ABI version, struct size, `destroy_nav`, and every vtable callback slot.
+    pub fn validate(&self) -> EngineResult<()> {
+        if self.abi_version != NAV_C_ABI_VERSION {
+            return Err(EngineError::InvalidArgument(format!(
+                "nav plugin ABI version mismatch: expected {NAV_C_ABI_VERSION}, got {}",
+                self.abi_version
+            )));
+        }
+        if self.struct_size as usize != core::mem::size_of::<Self>() {
+            return Err(EngineError::InvalidArgument(format!(
+                "nav plugin struct size mismatch: expected {}, got {}",
+                core::mem::size_of::<Self>(),
+                self.struct_size
+            )));
+        }
+        if self.destroy_nav.is_none() {
+            return Err(EngineError::InvalidArgument(
+                "nav plugin instance missing required slot 'destroy_nav'".to_owned(),
+            ));
+        }
+        self.vtable.validate()
+    }
+}
+
+impl Default for NavPluginInstance {
+    fn default() -> Self {
+        Self::empty(NavBackendKind::Builtin)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    extern "C" fn stub_destroy_nav(_ctx: *mut c_void) {}
 
     extern "C" fn stub_poly_count(_ctx: *const c_void) -> u32 {
         0
@@ -412,5 +492,42 @@ mod tests {
 
         table.abi_version = NAV_C_ABI_VERSION + 1;
         assert!(table.validate().is_err());
+    }
+
+    #[test]
+    fn nav_plugin_instance_layout_and_validation() {
+        let ptr_size = core::mem::size_of::<usize>();
+        let expected_size = 8 + 2 * ptr_size + core::mem::size_of::<NavCAbiVTable>();
+        assert_eq!(core::mem::size_of::<NavPluginInstance>(), expected_size);
+        assert_eq!(core::mem::align_of::<NavPluginInstance>(), ptr_size.max(4));
+        assert_eq!(core::mem::offset_of!(NavPluginInstance, abi_version), 0);
+        assert_eq!(core::mem::offset_of!(NavPluginInstance, struct_size), 4);
+        assert_eq!(core::mem::offset_of!(NavPluginInstance, ctx), 8);
+        assert_eq!(
+            core::mem::offset_of!(NavPluginInstance, destroy_nav),
+            8 + ptr_size
+        );
+        assert_eq!(
+            core::mem::offset_of!(NavPluginInstance, vtable),
+            8 + 2 * ptr_size
+        );
+
+        let mut inst = NavPluginInstance::empty(NavBackendKind::Recast);
+        assert!(inst.is_header_valid());
+        assert!(!inst.is_complete());
+        assert!(inst.validate().is_err());
+
+        inst.destroy_nav = Some(stub_destroy_nav);
+        assert!(inst.validate().is_err());
+
+        inst.vtable.poly_count = Some(stub_poly_count);
+        inst.vtable.find_nearest_poly = Some(stub_find_nearest_poly);
+        inst.vtable.sample_height = Some(stub_sample_height);
+        inst.vtable.find_path = Some(stub_find_path);
+        assert!(inst.is_complete());
+        assert!(inst.validate().is_ok());
+
+        inst.struct_size = 4;
+        assert!(inst.validate().is_err());
     }
 }

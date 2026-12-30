@@ -4,7 +4,7 @@ description: Build and run PlayPilot natively on desktop, run the test suite and
 ---
 # Getting Started
 
-PlayPilot (`0.1.0-rc.2`) targets desktop GPUs via `wgpu` (DirectX 12, Vulkan, Metal) and modern browsers via WebGPU + WebAssembly SIMD128.
+PlayPilot (`0.1.0-rc.3`) targets desktop GPUs via `wgpu` (DirectX 12, Vulkan, Metal) and modern browsers via WebGPU + WebAssembly SIMD128.
 
 ## Prerequisites
 

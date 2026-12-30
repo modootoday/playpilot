@@ -49,13 +49,45 @@ jobs:
         if: steps.cache-wbg.outputs.cache-hit != 'true'
         run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
 
+      - name: Cache Binaryen (wasm-opt)
+        id: cache-binaryen
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/binaryen-134.a
+          key: binaryen-134.a-${{ runner.os }}
+
+      - name: Install Binaryen version_134.a (SHA-256 verified)
+        if: steps.cache-binaryen.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          BASE_URL="https://github.com/WebAssembly/binaryen/releases/download/version_134.a"
+          TARBALL="binaryen-version_134.a-x86_64-linux.tar.gz"
+          TMPDIR=$(mktemp -d)
+          trap 'rm -rf "$TMPDIR"' EXIT
+          curl -sSL "${BASE_URL}/${TARBALL}" -o "${TMPDIR}/${TARBALL}"
+          curl -sSL "${BASE_URL}/${TARBALL}.sha256" -o "${TMPDIR}/${TARBALL}.sha256"
+          EXPECTED=$(awk '{print $1}' "${TMPDIR}/${TARBALL}.sha256")
+          ACTUAL=$(sha256sum "${TMPDIR}/${TARBALL}" | awk '{print $1}')
+          test -n "$EXPECTED" && test "$EXPECTED" = "$ACTUAL"
+          mkdir -p ~/.local/binaryen-134.a
+          tar -xzf "${TMPDIR}/${TARBALL}" -C ~/.local/binaryen-134.a --strip-components=1
+          ~/.local/binaryen-134.a/bin/wasm-opt --version
+
       - name: Build WebGPU WASM SIMD128 bundle
         env:
           RUSTFLAGS: "-C target-feature=+simd128"
         run: |
+          set -euo pipefail
           cargo build --profile wasm-release --target wasm32-unknown-unknown -p souls-sandbox --no-default-features --features web-demo --lib
           mkdir -p site/demo/pkg
           wasm-bindgen --target web --out-dir site/demo/pkg --out-name souls_sandbox --no-typescript target/wasm32-unknown-unknown/wasm-release/souls_sandbox_core.wasm
+          BEFORE_RAW=$(stat -c%s site/demo/pkg/souls_sandbox_bg.wasm)
+          BEFORE_GZ=$(gzip -9 -c site/demo/pkg/souls_sandbox_bg.wasm | wc -c)
+          ~/.local/binaryen-134.a/bin/wasm-opt -Oz --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals -o site/demo/pkg/souls_sandbox_bg.opt.wasm site/demo/pkg/souls_sandbox_bg.wasm
+          mv site/demo/pkg/souls_sandbox_bg.opt.wasm site/demo/pkg/souls_sandbox_bg.wasm
+          AFTER_RAW=$(stat -c%s site/demo/pkg/souls_sandbox_bg.wasm)
+          AFTER_GZ=$(gzip -9 -c site/demo/pkg/souls_sandbox_bg.wasm | wc -c)
+          echo "wasm-opt -Oz: raw ${BEFORE_RAW} -> ${AFTER_RAW} bytes; gzip-9 ${BEFORE_GZ} -> ${AFTER_GZ} bytes"
           ls -lh site/demo/pkg
 
       - name: Upload WASM package artifact
