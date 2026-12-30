@@ -8,12 +8,15 @@ use pp_anim::{Rig, RigPlayback, RiggedSkeletonPlayer};
 use pp_assets::{
     AssetId, AssetKind, CookedAsset, PakReader, PakSceneBundle, PakStreamingResolver, SelectedMesh,
 };
-use pp_base::{EngineError, EngineResult, Vec3};
-use pp_render::{CookedScene, GpuPakCache, GpuResourceUsage, GpuSceneRenderer};
+use pp_base::{EngineError, EngineResult, Mat4, Vec3};
+use pp_render::{CookedScene, GpuPakCache, GpuResourceUsage, GpuSceneRenderer, mesh_nodes};
 
 use crate::assets::Bounds;
 use crate::gallery::{HEIGHT, Studio, WIDTH, save_shot};
 use crate::knight::FrameDraws;
+
+/// Placement of skinned meshes, which their joints move instead of a node.
+const REST: [Mat4; 1] = [Mat4::IDENTITY];
 
 /// How often every scene is loaded, drawn, and evicted again.
 const LOADS: usize = 4;
@@ -89,7 +92,14 @@ fn cycle_scene(
         receipt.rigs = scene.rigs.len();
 
         renderer.set_materials(&uploaded.materials)?;
-        let bounds = Bounds::of(scene.parts.iter().map(|part| &part.levels[0]))?;
+        let bounds = Bounds::of_placed(scene.parts.iter().map(|part| {
+            let nodes = if part.rig.is_some() {
+                &REST
+            } else {
+                &part.nodes[..]
+            };
+            (&part.levels[0], nodes)
+        }))?;
         let model = bounds.stand(Vec3::ZERO, 0.5, 1.5);
         let mut frame = FrameDraws {
             items: vec![studio.floor()],
@@ -240,16 +250,23 @@ fn streamed_frame(
         items: vec![studio.floor()],
         ..FrameDraws::default()
     };
-    let chunks = meshes
-        .iter()
-        .filter_map(|mesh| match resolver.asset(mesh.mesh) {
-            Some(CookedAsset::Mesh(chunk)) => Some(chunk),
-            _ => None,
-        });
-    let model = Bounds::of(chunks)?.stand(Vec3::ZERO, 0.5, 1.5);
-    let mut bindings = resolver.bundle().bindings();
-    let (_, bindings) = bindings.find(|(id, _)| *id == scene).ok_or_else(missing)?;
+    let placed = resolver.bundle().bindings_with_transforms(scene)?;
+    let bindings = &placed.bindings;
+    let mut chunks = Vec::new();
     for mesh in meshes {
+        let Some(CookedAsset::Mesh(chunk)) = resolver.asset(mesh.mesh) else {
+            return Err(missing());
+        };
+        let nodes = if chunk.skinned {
+            REST.to_vec()
+        } else {
+            mesh_nodes(&placed, mesh.base)
+        };
+        chunks.push((chunk, nodes));
+    }
+    let measured = chunks.iter().map(|(chunk, nodes)| (*chunk, &nodes[..]));
+    let model = Bounds::of_placed(measured)?.stand(Vec3::ZERO, 0.5, 1.5);
+    for (mesh, (_, nodes)) in meshes.iter().zip(&chunks) {
         let users = bindings
             .nodes
             .iter()
@@ -258,8 +275,10 @@ fn streamed_frame(
         skeletons.sort_unstable();
         skeletons.dedup();
         if skeletons.is_empty() {
-            let draw = cache.static_draw(*mesh, model, 0);
-            frame.items.push(draw.ok_or_else(missing)?);
+            for &node in nodes {
+                let draw = cache.static_draw(*mesh, model * node, 0);
+                frame.items.push(draw.ok_or_else(missing)?);
+            }
         }
         for id in skeletons {
             let Some(CookedAsset::Skeleton(skeleton)) = resolver.asset(id) else {
@@ -354,7 +373,6 @@ mod tests {
     use super::*;
     use crate::assets::third_party;
     use pp_assets::ResolverReport;
-    use pp_base::Mat4;
     use pp_cook::{CookConfig, cook_directory};
 
     /// Cooks pinned glTF sample models the way a project directory is cooked.

@@ -8,8 +8,9 @@ use std::sync::Arc;
 
 use pp_assets::{
     AnimationClipChunk, AssetId, AssetKind, MaterialAlphaMode, MaterialAssetChunk, MeshAssetChunk,
-    PakReader, SkeletonAssetChunk, TextureAssetChunk, TexturePixelFormat, decode_animation,
-    decode_material, decode_mesh, decode_scene_bindings, decode_skeleton, decode_texture,
+    PakReader, SceneAssetBindingsWithTransforms, SkeletonAssetChunk, TextureAssetChunk,
+    TexturePixelFormat, decode_animation, decode_material, decode_mesh,
+    decode_scene_bindings_with_transforms, decode_skeleton, decode_texture,
 };
 use pp_base::{EngineError, EngineResult, Mat4};
 
@@ -276,6 +277,24 @@ pub struct CookedPart {
     pub material: usize,
     /// Index into [`CookedScene::rigs`] for skinned meshes.
     pub rig: Option<usize>,
+    /// Where to draw a rigid mesh in the space of the scene, once for each entry. Joints place
+    /// skinned meshes instead.
+    pub nodes: Vec<Mat4>,
+}
+
+/// Returns where the nodes of a scene place the rigid mesh `mesh`.
+///
+/// Packs cooked before nodes had transforms place every mesh once, at the origin.
+pub fn mesh_nodes(bindings: &SceneAssetBindingsWithTransforms, mesh: AssetId) -> Vec<Mat4> {
+    if bindings.node_world_transforms.is_none() {
+        return vec![Mat4::IDENTITY];
+    }
+    bindings
+        .node_instances()
+        .filter(|node| node.binding.meshes.contains(&mesh))
+        .filter_map(|node| node.world_transform)
+        .map(|world| Mat4::from_cols_array(&world.map(|value| value as f32)))
+        .collect()
 }
 
 /// Skeleton of a [`CookedScene`] with its clips.
@@ -328,7 +347,8 @@ pub(crate) fn texture_key(material: &MaterialAssetChunk) -> MaterialAssetChunk {
 impl CookedScene {
     /// Decodes the scene behind the `.ppbindings` entry `bindings` of a pack.
     pub fn from_pak(pak: &PakReader, bindings: AssetId) -> EngineResult<Self> {
-        let bindings = decode_scene_bindings(read(pak, bindings, AssetKind::Scene)?)?;
+        let placed = decode_scene_bindings_with_transforms(read(pak, bindings, AssetKind::Scene)?)?;
+        let bindings = &placed.bindings;
         bindings.validate()?;
         let mut scene = Self::default();
 
@@ -381,22 +401,23 @@ impl CookedScene {
                     "detail levels disagree about skinning".into(),
                 ));
             }
-            let mut add = |levels, rig| {
+            let mut add = |levels, rig, nodes| {
                 scene.parts.push(CookedPart {
                     levels,
                     material,
                     rig,
+                    nodes,
                 });
             };
             if !skinned {
-                add(levels, None);
+                add(levels, None, mesh_nodes(&placed, binding.mesh));
                 continue;
             }
             let rigs = users.get(&binding.mesh).filter(|rigs| !rigs.is_empty());
             let rigs = rigs
                 .ok_or_else(|| EngineError::CorruptData("a skinned mesh has no skeleton".into()))?;
             for &rig in rigs {
-                add(levels.clone(), Some(rig));
+                add(levels.clone(), Some(rig), Vec::new());
             }
         }
         Ok(scene)
@@ -675,6 +696,29 @@ mod tests {
         assert!(MeshData::from(&scene.parts[0].levels[0]).is_valid());
         let skinned = SkinnedMeshData::from(&scene.parts[1].levels[0]);
         assert!(skinned.is_valid_for_bone_count(1));
+    }
+
+    #[test]
+    fn nodes_place_a_mesh_as_often_as_they_use_it() {
+        let mesh = AssetId(10);
+        let node = |node_index| SceneNodeBinding {
+            node_index,
+            meshes: vec![mesh],
+            skeleton: None,
+        };
+        let shift = |x| Mat4::from_translation(pp_base::Vec3::new(x, 0.0, 0.0));
+        let world = |x| shift(x).to_cols_array().map(f64::from);
+        let mut placed = SceneAssetBindingsWithTransforms {
+            bindings: SceneAssetBindings {
+                nodes: vec![node(3), node(5)],
+                ..SceneAssetBindings::default()
+            },
+            node_world_transforms: Some([(3, world(1.0)), (5, world(-2.0))].into()),
+        };
+        assert_eq!(mesh_nodes(&placed, mesh), [shift(1.0), shift(-2.0)]);
+        assert!(mesh_nodes(&placed, AssetId(11)).is_empty());
+        placed.node_world_transforms = None;
+        assert_eq!(mesh_nodes(&placed, mesh), [Mat4::IDENTITY]);
     }
 
     #[test]

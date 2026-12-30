@@ -35,6 +35,7 @@ pub use atmosphere::{
 pub use cloud_noise::{CLOUD_NOISE_SIZE, generate_cloud_noise};
 pub use cooked::{
     CookedMaterial, CookedPart, CookedScene, CookedSceneRig, CookedTextures, SurfaceCoverage,
+    mesh_nodes,
 };
 pub use csm::{CsmConfig, CsmSplit, OrthoExtents, compute_csm_splits};
 pub use frame_plan::{FrameFeatures, FrameLayout, FramePass, FrameTexture};

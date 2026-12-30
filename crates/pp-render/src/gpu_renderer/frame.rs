@@ -1,5 +1,7 @@
 //! Per-frame uniform packing, instance uploads, and render pass encoding.
 
+use std::ops::Range;
+
 use pp_base::{EngineResult, Mat4, Vec3, Vec4};
 
 use super::pipelines::{BlendedPipelines, SurfacePipelines, bind_group};
@@ -245,6 +247,7 @@ struct BlendedDraw<'a> {
     bindings: &'a wgpu::BindGroup,
     pipelines: &'a BlendedPipelines,
     instances: &'a wgpu::Buffer,
+    indices: Range<u32>,
     /// Row of the instance buffer.
     index: u32,
     two_sided: bool,
@@ -569,6 +572,7 @@ impl GpuSceneRenderer {
             (mesh.index_count > 0).then(|| BlendedDraw {
                 mesh,
                 bindings: self.draw_bindings(mesh, material_id),
+                indices: mesh.index_range(model),
                 pipelines: &self.pipelines.blended_static,
                 instances: &self.draw_instances.buffer,
                 index,
@@ -604,7 +608,7 @@ impl GpuSceneRenderer {
             ];
             for pipeline in sides.into_iter().flatten() {
                 pass.set_pipeline(pipeline);
-                pass.draw_indexed(0..draw.mesh.index_count, 0, draw.index..draw.index + 1);
+                pass.draw_indexed(draw.indices.clone(), 0, draw.index..draw.index + 1);
             }
         }
     }
@@ -633,10 +637,12 @@ impl GpuSceneRenderer {
                 continue;
             };
             let bindings = self.draw_bindings(mesh, items[start].material_id);
+            let indices = mesh.index_range(&items[start].model);
             let mut end = start + 1;
             while end < items.len()
                 && items[end].mesh == items[start].mesh
                 && std::ptr::eq(self.draw_bindings(mesh, items[end].material_id), bindings)
+                && mesh.index_range(&items[end].model) == indices
                 && visible(&items[end]).is_some()
             {
                 end += 1;
@@ -646,7 +652,7 @@ impl GpuSceneRenderer {
             }
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, start as u32..end as u32);
+            pass.draw_indexed(indices, 0, start as u32..end as u32);
             start = end;
         }
     }
@@ -670,7 +676,7 @@ impl GpuSceneRenderer {
                 }
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.index_count, 0, index..index + 1);
+                pass.draw_indexed(mesh.index_range(&item.model), 0, index..index + 1);
             }
         }
     }
