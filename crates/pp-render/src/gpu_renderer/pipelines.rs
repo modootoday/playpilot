@@ -1,6 +1,8 @@
 //! Bind group layouts, vertex layouts, and render pipelines for the forward renderer.
 
 use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
+use std::collections::BTreeMap;
 
 use wgpu::{BindingResource, ShaderStages, TextureFormat, VertexAttribute, VertexStepMode};
 
@@ -446,8 +448,8 @@ const DEPTH_SHADOW: DepthMode = DepthMode {
 
 /// Everything that varies between the renderer's pipelines.
 struct PipelineSpec<'a> {
-    label: &'a str,
-    module: &'a wgpu::ShaderModule,
+    label: &'static str,
+    shader: SceneShader,
     vertex_entry: &'a str,
     fragment_entry: &'a str,
     buffers: &'a [VertexLayout],
@@ -458,8 +460,48 @@ struct PipelineSpec<'a> {
     depth: Option<DepthMode>,
 }
 
-fn build_pipeline(
+/// Creates pipelines, taking over those of a previous set that an edit leaves unchanged.
+struct PipelineBuilder<'a> {
+    device: &'a wgpu::Device,
+    sources: &'a ShaderSources,
+    /// Pipelines to take over, except those using the edited shader.
+    previous: Option<(&'a PipelineCache, SceneShader)>,
+    /// Shader modules compiled on first use, since reused pipelines need none.
+    modules: [OnceCell<wgpu::ShaderModule>; SceneShader::ALL.len()],
+    built: RefCell<PipelineCache>,
+}
+
+impl PipelineBuilder<'_> {
+    fn module(&self, shader: SceneShader) -> &wgpu::ShaderModule {
+        self.modules[shader as usize].get_or_init(|| {
+            let descriptor = wgpu::ShaderModuleDescriptor {
+                label: Some(&format!("pp-{shader:?}-wgsl")),
+                source: wgpu::ShaderSource::Wgsl(self.sources.0[shader as usize].clone()),
+            };
+            self.device.create_shader_module(descriptor)
+        })
+    }
+
+    fn pipeline(
+        &self,
+        layout: &wgpu::PipelineLayout,
+        spec: &PipelineSpec<'_>,
+    ) -> wgpu::RenderPipeline {
+        let pipeline = self
+            .previous
+            .filter(|(_, edited)| *edited != spec.shader)
+            .and_then(|(cache, _)| cache.get(spec.label).cloned())
+            .unwrap_or_else(|| {
+                create_pipeline(self.device, self.module(spec.shader), layout, spec)
+            });
+        self.built.borrow_mut().insert(spec.label, pipeline.clone());
+        pipeline
+    }
+}
+
+fn create_pipeline(
     device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
     spec: &PipelineSpec<'_>,
 ) -> wgpu::RenderPipeline {
@@ -472,13 +514,13 @@ fn build_pipeline(
         label: Some(spec.label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: spec.module,
+            module,
             entry_point: Some(spec.vertex_entry),
             buffers: spec.buffers,
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: spec.target.is_some().then(|| wgpu::FragmentState {
-            module: spec.module,
+            module,
             entry_point: Some(spec.fragment_entry),
             targets: &targets,
             compilation_options: wgpu::PipelineCompilationOptions::default(),
@@ -501,8 +543,13 @@ fn build_pipeline(
     })
 }
 
+/// Render pipelines by their unique label.
+type PipelineCache = BTreeMap<&'static str, wgpu::RenderPipeline>;
+
 /// Compiled render pipelines for every pass of the forward renderer.
 pub(super) struct Pipelines {
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    cache: PipelineCache,
     pub(super) sky: wgpu::RenderPipeline,
     pub(super) shadow_static: wgpu::RenderPipeline,
     pub(super) shadow_skinned: wgpu::RenderPipeline,
@@ -529,19 +576,44 @@ pub(super) struct Pipelines {
 }
 
 impl Pipelines {
+    /// Compiles every pipeline from `sources`.
     pub(super) fn new(
         device: &wgpu::Device,
         layouts: &BindLayouts,
         output_format: TextureFormat,
         sources: &ShaderSources,
     ) -> Self {
-        let modules = SceneShader::ALL.map(|shader| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(&format!("pp-{shader:?}-wgsl")),
-                source: wgpu::ShaderSource::Wgsl(sources.0[shader as usize].clone()),
-            })
-        });
-        let module = |shader: SceneShader| &modules[shader as usize];
+        Self::build(device, layouts, output_format, sources, None)
+    }
+
+    /// Compiles only the pipelines that use the `edited` shader and shares the others.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    pub(super) fn rebuilt(
+        &self,
+        device: &wgpu::Device,
+        layouts: &BindLayouts,
+        output_format: TextureFormat,
+        sources: &ShaderSources,
+        edited: SceneShader,
+    ) -> Self {
+        let previous = Some((&self.cache, edited));
+        Self::build(device, layouts, output_format, sources, previous)
+    }
+
+    fn build(
+        device: &wgpu::Device,
+        layouts: &BindLayouts,
+        output_format: TextureFormat,
+        sources: &ShaderSources,
+        previous: Option<(&PipelineCache, SceneShader)>,
+    ) -> Self {
+        let builder = PipelineBuilder {
+            device,
+            sources,
+            previous,
+            modules: std::array::from_fn(|_| OnceCell::new()),
+            built: RefCell::default(),
+        };
         let layout = |label: &str, groups: &[&wgpu::BindGroupLayout]| {
             let groups: Vec<_> = groups.iter().copied().map(Some).collect();
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -571,13 +643,12 @@ impl Pipelines {
         let skinned_buffers = [SKINNED_VERTEX, SKINNED_INSTANCE];
         let foliage_buffers = [PBR_VERTEX, FOLIAGE_INSTANCE];
 
-        let fullscreen_entry = |label, layout, module, fragment_entry, target, depth| {
-            build_pipeline(
-                device,
+        let fullscreen_entry = |label, layout, shader, fragment_entry, target, depth| {
+            builder.pipeline(
                 layout,
                 &PipelineSpec {
                     label,
-                    module,
+                    shader,
                     vertex_entry: "vs_fullscreen",
                     fragment_entry,
                     buffers: &[],
@@ -588,16 +659,15 @@ impl Pipelines {
                 },
             )
         };
-        let fullscreen = |label, layout, module, target, depth| {
-            fullscreen_entry(label, layout, module, "fs_main", target, depth)
+        let fullscreen = |label, layout, shader, target, depth| {
+            fullscreen_entry(label, layout, shader, "fs_main", target, depth)
         };
-        let mesh = |label, layout, module, vertex_entry, buffers, target, cull_back, depth| {
-            build_pipeline(
-                device,
+        let mesh = |label, layout, shader, vertex_entry, buffers, target, cull_back, depth| {
+            builder.pipeline(
                 layout,
                 &PipelineSpec {
                     label,
-                    module,
+                    shader,
                     vertex_entry,
                     fragment_entry: "fs_main",
                     buffers,
@@ -608,13 +678,12 @@ impl Pipelines {
                 },
             )
         };
-        let effect = |label, module, buffers, blend, topology| {
-            build_pipeline(
-                device,
+        let effect = |label, shader, buffers, blend, topology| {
+            builder.pipeline(
                 &effect_layout,
                 &PipelineSpec {
                     label,
-                    module,
+                    shader,
                     vertex_entry: "vs_main",
                     fragment_entry: "fs_main",
                     buffers,
@@ -631,14 +700,14 @@ impl Pipelines {
             sky: fullscreen(
                 "pp-sky",
                 &sky_layout,
-                module(SceneShader::Sky),
+                SceneShader::Sky,
                 (HDR_FORMAT, None),
                 Some(DEPTH_TEST),
             ),
             shadow_static: mesh(
                 "pp-shadow-static",
                 &view_layout,
-                module(SceneShader::Shadow),
+                SceneShader::Shadow,
                 "vs_static",
                 &static_buffers,
                 None,
@@ -648,7 +717,7 @@ impl Pipelines {
             shadow_skinned: mesh(
                 "pp-shadow-skinned",
                 &view_bones_layout,
-                module(SceneShader::Shadow),
+                SceneShader::Shadow,
                 "vs_skinned",
                 &skinned_buffers,
                 None,
@@ -658,7 +727,7 @@ impl Pipelines {
             shadow_foliage: mesh(
                 "pp-shadow-foliage",
                 &view_layout,
-                module(SceneShader::Shadow),
+                SceneShader::Shadow,
                 "vs_foliage",
                 &foliage_buffers,
                 None,
@@ -668,7 +737,7 @@ impl Pipelines {
             prepass_static: mesh(
                 "pp-prepass-static",
                 &view_layout,
-                module(SceneShader::DepthPrepass),
+                SceneShader::DepthPrepass,
                 "vs_static",
                 &static_buffers,
                 None,
@@ -678,7 +747,7 @@ impl Pipelines {
             prepass_skinned: mesh(
                 "pp-prepass-skinned",
                 &view_bones_layout,
-                module(SceneShader::DepthPrepass),
+                SceneShader::DepthPrepass,
                 "vs_skinned",
                 &skinned_buffers,
                 None,
@@ -688,35 +757,35 @@ impl Pipelines {
             ssao: fullscreen(
                 "pp-ssao",
                 &depth_effect_layout,
-                module(SceneShader::Ssao),
+                SceneShader::Ssao,
                 (SSAO_FORMAT, None),
                 None,
             ),
             ssao_blur: fullscreen(
                 "pp-ssao-blur",
                 &color_input_layout,
-                module(SceneShader::SsaoBlur),
+                SceneShader::SsaoBlur,
                 (SSAO_FORMAT, None),
                 None,
             ),
             godrays: fullscreen(
                 "pp-godrays",
                 &effect_layout,
-                module(SceneShader::GodRays),
+                SceneShader::GodRays,
                 (HDR_FORMAT, None),
                 None,
             ),
             godrays_composite: fullscreen(
                 "pp-godrays-composite",
                 &color_input_layout,
-                module(SceneShader::GodRaysComposite),
+                SceneShader::GodRaysComposite,
                 (HDR_FORMAT, Some(ADDITIVE)),
                 Some(DEPTH_IGNORE),
             ),
             pbr_static: mesh(
                 "pp-pbr-static",
                 &pbr_layout,
-                module(SceneShader::PbrScene),
+                SceneShader::PbrScene,
                 "vs_main",
                 &static_buffers,
                 hdr,
@@ -726,7 +795,7 @@ impl Pipelines {
             pbr_skinned: mesh(
                 "pp-pbr-skinned",
                 &pbr_layout,
-                module(SceneShader::PbrScene),
+                SceneShader::PbrScene,
                 "vs_skinned",
                 &skinned_buffers,
                 hdr,
@@ -736,7 +805,7 @@ impl Pipelines {
             foliage: mesh(
                 "pp-foliage",
                 &frame_layout,
-                module(SceneShader::Foliage),
+                SceneShader::Foliage,
                 "vs_main",
                 &foliage_buffers,
                 hdr,
@@ -745,28 +814,28 @@ impl Pipelines {
             ),
             particle_additive: effect(
                 "pp-particles-additive",
-                module(SceneShader::Particles),
+                SceneShader::Particles,
                 &[PARTICLE_INSTANCE],
                 ADDITIVE,
                 triangles,
             ),
             particle_alpha: effect(
                 "pp-particles-alpha",
-                module(SceneShader::Particles),
+                SceneShader::Particles,
                 &[PARTICLE_INSTANCE],
                 wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
                 triangles,
             ),
             ribbon: effect(
                 "pp-ribbon",
-                module(SceneShader::Ribbon),
+                SceneShader::Ribbon,
                 &[RIBBON_VERTEX],
                 ADDITIVE_ALPHA_WEIGHTED,
                 triangles,
             ),
             debug_line: effect(
                 "pp-debug-lines",
-                module(SceneShader::DebugLines),
+                SceneShader::DebugLines,
                 &[DEBUG_LINE_VERTEX],
                 wgpu::BlendState::ALPHA_BLENDING,
                 wgpu::PrimitiveTopology::LineList,
@@ -774,21 +843,21 @@ impl Pipelines {
             clouds: fullscreen(
                 "pp-clouds",
                 &clouds_layout,
-                module(SceneShader::Clouds),
+                SceneShader::Clouds,
                 (HDR_FORMAT, None),
                 None,
             ),
             bloom_prefilter: fullscreen(
                 "pp-bloom-prefilter",
                 &post_layout,
-                module(SceneShader::BloomPrefilter),
+                SceneShader::BloomPrefilter,
                 (HDR_FORMAT, None),
                 None,
             ),
             bloom_downsample: fullscreen_entry(
                 "pp-bloom-downsample",
                 &color_input_layout,
-                module(SceneShader::Bloom),
+                SceneShader::Bloom,
                 "fs_downsample",
                 (HDR_FORMAT, None),
                 None,
@@ -796,7 +865,7 @@ impl Pipelines {
             bloom_upsample: fullscreen_entry(
                 "pp-bloom-upsample",
                 &color_input_layout,
-                module(SceneShader::Bloom),
+                SceneShader::Bloom,
                 "fs_upsample",
                 (HDR_FORMAT, Some(ADDITIVE)),
                 None,
@@ -804,17 +873,54 @@ impl Pipelines {
             tonemap: fullscreen(
                 "pp-tonemap",
                 &tonemap_layout,
-                module(SceneShader::Tonemap),
+                SceneShader::Tonemap,
                 (LDR_FORMAT, None),
                 None,
             ),
             fxaa: fullscreen(
                 "pp-fxaa",
                 &post_layout,
-                module(SceneShader::Fxaa),
+                SceneShader::Fxaa,
                 (output_format, None),
                 None,
             ),
+            // Evaluated last, once every pipeline above is recorded.
+            #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+            cache: builder.built.into_inner(),
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+mod tests {
+    use super::*;
+    use crate::gpu_renderer::GpuSceneRenderer;
+
+    #[test]
+    fn shader_reload_rebuilds_only_the_pipelines_that_use_it() {
+        let mut renderer = GpuSceneRenderer::new_headless(64, 64).expect("headless renderer");
+        let before = renderer.pipelines.cache.clone();
+        for (shader, users) in [
+            (
+                SceneShader::Bloom,
+                &["pp-bloom-downsample", "pp-bloom-upsample"][..],
+            ),
+            (SceneShader::Tonemap, &["pp-tonemap"][..]),
+        ] {
+            let previous = renderer.pipelines.cache.clone();
+            renderer
+                .reload_shader(shader, shader.builtin_source())
+                .expect("reload");
+            let cache = &renderer.pipelines.cache;
+            assert_eq!(cache.len(), before.len());
+            let rebuilt: Vec<&str> = cache
+                .iter()
+                .filter(|(label, pipeline)| previous[*label] != **pipeline)
+                .map(|(label, _)| *label)
+                .collect();
+            assert_eq!(rebuilt, users);
+        }
+        // One entry per pipeline field, so no two pipelines share a label.
+        assert_eq!(before.len(), 23);
     }
 }

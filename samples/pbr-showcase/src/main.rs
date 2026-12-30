@@ -17,6 +17,8 @@ mod knight;
 #[cfg(feature = "native-demo")]
 mod lookdev;
 #[cfg(feature = "native-demo")]
+mod plating;
+#[cfg(feature = "native-demo")]
 mod refine;
 #[cfg(feature = "native-demo")]
 mod ruins;
