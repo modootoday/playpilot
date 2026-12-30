@@ -71,6 +71,8 @@ struct GpuMesh {
 struct TextureSet {
     maps: MaterialMaps,
     bind_group: wgpu::BindGroup,
+    /// Whether transparent texels of the base color are holes.
+    cutout: bool,
 }
 
 struct SurfaceContext {
@@ -605,7 +607,11 @@ impl GpuSceneRenderer {
         let maps = MaterialMaps::authored(&self.device, &self.queue, textures)?;
         let bind_group = self.bind_material(&maps);
         let id = GpuTextureSetId(self.texture_sets.len());
-        self.texture_sets.push(TextureSet { maps, bind_group });
+        self.texture_sets.push(TextureSet {
+            maps,
+            bind_group,
+            cutout: textures.cutout,
+        });
         Ok(id)
     }
 
@@ -646,6 +652,13 @@ impl GpuSceneRenderer {
             )),
             _ => Ok(()),
         }
+    }
+
+    /// Returns whether a mesh has transparent holes.
+    fn is_cutout(&self, mesh: &GpuMesh) -> bool {
+        mesh.textures
+            .and_then(|id| self.texture_sets.get(id.0))
+            .is_some_and(|set| set.cutout)
     }
 
     /// Returns the bind group shading a mesh in the scene pass.

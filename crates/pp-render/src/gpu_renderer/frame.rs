@@ -2,7 +2,7 @@
 
 use pp_base::{EngineResult, Mat4, Vec3, Vec4};
 
-use super::pipelines::bind_group;
+use super::pipelines::{SurfacePipelines, bind_group};
 use super::types::unpack_material_id;
 use super::{
     CASCADE_COUNT, DEBUG_LINE_FLOATS, DRAW_INSTANCE_FLOATS, FRAME_UNIFORM_FLOATS, GpuSceneRenderer,
@@ -220,6 +220,18 @@ struct EffectCounts {
     debug_vertices: u32,
 }
 
+/// How one render pass draws the static and skinned meshes of a frame.
+struct MeshPass<'a> {
+    input: &'a SceneFrameInput<'a>,
+    /// Static items outside are skipped.
+    volume: &'a CullVolume,
+    accept: fn(&SceneDrawItem) -> bool,
+    /// Pipelines of static and skinned meshes.
+    pipelines: [&'a SurfacePipelines; 2],
+    /// Whether solid meshes need their material too, which cutouts always do.
+    shaded: bool,
+}
+
 impl GpuSceneRenderer {
     /// Uploads frame data and encodes every pass, ending with graded color in `output`.
     pub(super) fn encode_frame(
@@ -370,14 +382,18 @@ impl GpuSceneRenderer {
             ..Default::default()
         });
         pass.set_bind_group(0, &self.shadow_bind_groups[index], &[]);
-        pass.set_pipeline(&self.pipelines.shadow_static);
-        let casts_shadow = |item: &SceneDrawItem| item.casts_shadow;
-        self.draw_static(&mut pass, input.draw_items, &volume, casts_shadow, false);
-        if !input.skinned_draws.is_empty() {
-            pass.set_pipeline(&self.pipelines.shadow_skinned);
-            pass.set_bind_group(1, &self.bones_bind_group, &[]);
-            self.draw_skinned(&mut pass, input.skinned_draws, false);
-        }
+        let meshes = MeshPass {
+            input,
+            volume: &volume,
+            accept: |item| item.casts_shadow,
+            pipelines: [
+                &self.pipelines.shadow_static,
+                &self.pipelines.shadow_skinned,
+            ],
+            shaded: false,
+        };
+        self.draw_meshes(&mut pass, &meshes, false);
+        self.draw_meshes(&mut pass, &meshes, true);
         if index < FOLIAGE_CASCADES {
             self.draw_foliage(&mut pass, input, &self.pipelines.shadow_foliage);
         }
@@ -398,14 +414,18 @@ impl GpuSceneRenderer {
             ..Default::default()
         });
         pass.set_bind_group(0, &self.prepass_bind_group, &[]);
-        pass.set_pipeline(&self.pipelines.prepass_static);
-        let volume = CullVolume::new(&frame.view_proj);
-        self.draw_static(&mut pass, input.draw_items, &volume, |_| true, false);
-        if !input.skinned_draws.is_empty() {
-            pass.set_pipeline(&self.pipelines.prepass_skinned);
-            pass.set_bind_group(1, &self.bones_bind_group, &[]);
-            self.draw_skinned(&mut pass, input.skinned_draws, false);
-        }
+        let meshes = MeshPass {
+            input,
+            volume: &CullVolume::new(&frame.view_proj),
+            accept: |_| true,
+            pipelines: [
+                &self.pipelines.prepass_static,
+                &self.pipelines.prepass_skinned,
+            ],
+            shaded: false,
+        };
+        self.draw_meshes(&mut pass, &meshes, false);
+        self.draw_meshes(&mut pass, &meshes, true);
     }
 
     fn encode_scene(
@@ -430,15 +450,17 @@ impl GpuSceneRenderer {
             &[&self.frame_bind_group, &self.targets.sky_bind_group],
         );
 
-        pass.set_pipeline(&self.pipelines.pbr_static);
-        let volume = CullVolume::new(&frame.view_proj);
-        self.draw_static(&mut pass, input.draw_items, &volume, |_| true, true);
-        if !input.skinned_draws.is_empty() {
-            pass.set_pipeline(&self.pipelines.pbr_skinned);
-            self.draw_skinned(&mut pass, input.skinned_draws, true);
-        }
-        pass.set_bind_group(1, &self.material_bind_group, &[]);
+        let meshes = MeshPass {
+            input,
+            volume: &CullVolume::new(&frame.view_proj),
+            accept: |_| true,
+            pipelines: [&self.pipelines.pbr_static, &self.pipelines.pbr_skinned],
+            shaded: true,
+        };
+        self.draw_meshes(&mut pass, &meshes, false);
         self.draw_foliage(&mut pass, input, &self.pipelines.foliage);
+        // Soft edges blend over everything solid behind them.
+        self.draw_meshes(&mut pass, &meshes, true);
     }
 
     /// Draws transparent effects over the opaque scene, sampling its depth to fade softly.
@@ -485,24 +507,43 @@ impl GpuSceneRenderer {
         }
     }
 
-    /// Draws accepted items inside `volume`, merging runs that share a mesh into instanced draws.
-    ///
-    /// `shaded` passes also bind the material of every mesh.
+    /// Draws either the solid meshes or the cutouts of a frame.
+    fn draw_meshes(&self, pass: &mut wgpu::RenderPass<'_>, meshes: &MeshPass<'_>, cutout: bool) {
+        let [statics, skinned] = meshes.pipelines.map(|pipelines| {
+            if cutout {
+                &pipelines.cutout
+            } else {
+                &pipelines.solid
+            }
+        });
+        let textured = meshes.shaded || cutout;
+        pass.set_pipeline(statics);
+        self.draw_static(pass, meshes, cutout, textured);
+        if !meshes.input.skinned_draws.is_empty() {
+            pass.set_pipeline(skinned);
+            pass.set_bind_group(1, &self.bones_bind_group, &[]);
+            self.draw_skinned(pass, meshes.input.skinned_draws, cutout, textured);
+        }
+    }
+
+    /// Draws accepted items in view, merging runs that share a mesh into instanced draws.
     fn draw_static(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        items: &[SceneDrawItem],
-        volume: &CullVolume,
-        accept: impl Fn(&SceneDrawItem) -> bool,
-        shaded: bool,
+        meshes: &MeshPass<'_>,
+        cutout: bool,
+        textured: bool,
     ) {
+        let items = meshes.input.draw_items;
         let visible = |item: &SceneDrawItem| {
             self.meshes
                 .get(item.mesh.0)
-                .filter(|mesh| mesh.index_count > 0 && accept(item))
+                .filter(|mesh| mesh.index_count > 0 && (meshes.accept)(item))
+                .filter(|mesh| self.is_cutout(mesh) == cutout)
                 .filter(|mesh| {
                     let center = item.model.transform_point3(mesh.bounds_center);
-                    volume.contains_sphere(center, mesh.bounds_radius * max_scale(&item.model))
+                    let radius = mesh.bounds_radius * max_scale(&item.model);
+                    meshes.volume.contains_sphere(center, radius)
                 })
         };
         pass.set_vertex_buffer(1, self.draw_instances.buffer.slice(..));
@@ -519,7 +560,7 @@ impl GpuSceneRenderer {
             {
                 end += 1;
             }
-            if shaded {
+            if textured {
                 pass.set_bind_group(1, self.mesh_material(mesh), &[]);
             }
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
@@ -529,19 +570,21 @@ impl GpuSceneRenderer {
         }
     }
 
-    /// Draws every skinned item; animated bounds are unknown here, so none are culled.
+    /// Draws skinned items; animated bounds are unknown here, so none are culled.
     fn draw_skinned(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         items: &[SkinnedDrawItem],
-        shaded: bool,
+        cutout: bool,
+        textured: bool,
     ) {
         pass.set_vertex_buffer(1, self.skinned_instances.buffer.slice(..));
         for (index, item) in (0_u32..).zip(items) {
             if let Some(mesh) = self.skinned_meshes.get(item.mesh.0)
                 && mesh.index_count > 0
+                && self.is_cutout(mesh) == cutout
             {
-                if shaded {
+                if textured {
                     pass.set_bind_group(1, self.mesh_material(mesh), &[]);
                 }
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));

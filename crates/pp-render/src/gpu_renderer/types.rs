@@ -352,6 +352,9 @@ pub struct MaterialTextures<'a> {
     pub occlusion_roughness_metallic: Option<&'a TextureAssetChunk>,
     /// Emitted light added to the vertex emission; black when absent.
     pub emissive: Option<&'a TextureAssetChunk>,
+    /// Fades out where the base color alpha is below one half and shows both sides, as for
+    /// hair, lashes, and leaves. Alpha is ignored otherwise.
+    pub cutout: bool,
 }
 
 /// Shader flag marking draws that use an authored texture set.

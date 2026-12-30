@@ -94,8 +94,13 @@ impl SceneShader {
     pub const fn builtin_source(self) -> &'static str {
         match self {
             Self::Sky => wgsl!("frame_common", "fullscreen", "sky"),
-            Self::Shadow => wgsl!("skin_blend", "foliage_wind", "shadow"),
-            Self::DepthPrepass => wgsl!("frame_common", "skin_blend", "depth_prepass"),
+            Self::Shadow => wgsl!("skin_blend", "alpha_cutout", "foliage_wind", "shadow"),
+            Self::DepthPrepass => wgsl!(
+                "frame_common",
+                "skin_blend",
+                "alpha_cutout",
+                "depth_prepass"
+            ),
             Self::Ssao => wgsl!("frame_common", "fullscreen", "ssao"),
             Self::SsaoBlur => wgsl!("fullscreen", "ssao_blur"),
             Self::GodRays => wgsl!("frame_common", "fullscreen", "shadow_sampling", "godrays"),
@@ -106,6 +111,7 @@ impl SceneShader {
                 "shadow_sampling",
                 "brdf",
                 "skin_blend",
+                "alpha_cutout",
                 "pbr_scene",
             ),
             Self::Foliage => wgsl!(
@@ -216,7 +222,7 @@ pub(super) struct BindLayouts {
     pub(super) frame: wgpu::BindGroupLayout,
     /// One vertex-visible uniform block (shadow cascade or depth prepass).
     pub(super) view_uniform: wgpu::BindGroupLayout,
-    /// Material texture arrays, bone palette, and ambient occlusion.
+    /// Bone palette, material texture arrays, and ambient occlusion.
     pub(super) material: wgpu::BindGroupLayout,
     /// Bone palette for depth-only skinned passes.
     pub(super) bones: wgpu::BindGroupLayout,
@@ -257,11 +263,11 @@ impl BindLayouts {
             material: create(
                 "pp-material-bgl",
                 &[
-                    layout_entry(0, fs, COLOR_ARRAY),
+                    layout_entry(0, vs, STORAGE),
                     layout_entry(1, fs, COLOR_ARRAY),
                     layout_entry(2, fs, COLOR_ARRAY),
-                    layout_entry(3, fs, FILTERING),
-                    layout_entry(4, vs, STORAGE),
+                    layout_entry(3, fs, COLOR_ARRAY),
+                    layout_entry(4, fs, FILTERING),
                     layout_entry(5, fs, COLOR_2D),
                     layout_entry(6, fs, COLOR_ARRAY),
                 ],
@@ -446,15 +452,19 @@ const DEPTH_SHADOW: DepthMode = DepthMode {
     ..DEPTH_WRITE
 };
 
+/// Color target format and blending, if a pipeline writes color.
+type ColorTarget = Option<(TextureFormat, Option<wgpu::BlendState>)>;
+
 /// Everything that varies between the renderer's pipelines.
 struct PipelineSpec<'a> {
     label: &'static str,
     shader: SceneShader,
     vertex_entry: &'a str,
-    fragment_entry: &'a str,
+    /// `None` writes depth without running a fragment shader.
+    fragment_entry: Option<&'a str>,
     buffers: &'a [VertexLayout],
-    /// Color target format and blending; `None` builds a depth-only pipeline.
-    target: Option<(TextureFormat, Option<wgpu::BlendState>)>,
+    /// Color target format and blending; `None` leaves only the depth attachment.
+    target: ColorTarget,
     topology: wgpu::PrimitiveTopology,
     cull_back: bool,
     depth: Option<DepthMode>,
@@ -505,11 +515,13 @@ fn create_pipeline(
     layout: &wgpu::PipelineLayout,
     spec: &PipelineSpec<'_>,
 ) -> wgpu::RenderPipeline {
-    let targets = [spec.target.map(|(format, blend)| wgpu::ColorTargetState {
-        format,
-        blend,
-        write_mask: wgpu::ColorWrites::ALL,
-    })];
+    let target = spec.target.map(|(format, blend)| {
+        Some(wgpu::ColorTargetState {
+            format,
+            blend,
+            write_mask: wgpu::ColorWrites::ALL,
+        })
+    });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(spec.label),
         layout: Some(layout),
@@ -519,10 +531,10 @@ fn create_pipeline(
             buffers: spec.buffers,
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
-        fragment: spec.target.is_some().then(|| wgpu::FragmentState {
+        fragment: spec.fragment_entry.map(|entry| wgpu::FragmentState {
             module,
-            entry_point: Some(spec.fragment_entry),
-            targets: &targets,
+            entry_point: Some(entry),
+            targets: target.as_slice(),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         }),
         primitive: wgpu::PrimitiveState {
@@ -546,22 +558,30 @@ fn create_pipeline(
 /// Render pipelines by their unique label.
 type PipelineCache = BTreeMap<&'static str, wgpu::RenderPipeline>;
 
+/// Pipelines drawing the same vertices as solid surfaces or as cutouts.
+pub(super) struct SurfacePipelines {
+    /// Single-sided surface without holes.
+    pub(super) solid: wgpu::RenderPipeline,
+    /// Two-sided surface with holes and soft edges where its color map is transparent.
+    pub(super) cutout: wgpu::RenderPipeline,
+}
+
 /// Compiled render pipelines for every pass of the forward renderer.
 pub(super) struct Pipelines {
     #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     cache: PipelineCache,
     pub(super) sky: wgpu::RenderPipeline,
-    pub(super) shadow_static: wgpu::RenderPipeline,
-    pub(super) shadow_skinned: wgpu::RenderPipeline,
+    pub(super) shadow_static: SurfacePipelines,
+    pub(super) shadow_skinned: SurfacePipelines,
     pub(super) shadow_foliage: wgpu::RenderPipeline,
-    pub(super) prepass_static: wgpu::RenderPipeline,
-    pub(super) prepass_skinned: wgpu::RenderPipeline,
+    pub(super) prepass_static: SurfacePipelines,
+    pub(super) prepass_skinned: SurfacePipelines,
     pub(super) ssao: wgpu::RenderPipeline,
     pub(super) ssao_blur: wgpu::RenderPipeline,
     pub(super) godrays: wgpu::RenderPipeline,
     pub(super) godrays_composite: wgpu::RenderPipeline,
-    pub(super) pbr_static: wgpu::RenderPipeline,
-    pub(super) pbr_skinned: wgpu::RenderPipeline,
+    pub(super) pbr_static: SurfacePipelines,
+    pub(super) pbr_skinned: SurfacePipelines,
     pub(super) foliage: wgpu::RenderPipeline,
     pub(super) particle_additive: wgpu::RenderPipeline,
     pub(super) particle_alpha: wgpu::RenderPipeline,
@@ -639,6 +659,7 @@ impl Pipelines {
         let tonemap_layout = layout("pp-tonemap-layout", &[&layouts.post, &layouts.grading]);
 
         let hdr = Some((HDR_FORMAT, None));
+        let hdr_blended = Some((HDR_FORMAT, Some(wgpu::BlendState::ALPHA_BLENDING)));
         let static_buffers = [PBR_VERTEX, DRAW_INSTANCE];
         let skinned_buffers = [SKINNED_VERTEX, SKINNED_INSTANCE];
         let foliage_buffers = [PBR_VERTEX, FOLIAGE_INSTANCE];
@@ -650,7 +671,7 @@ impl Pipelines {
                     label,
                     shader,
                     vertex_entry: "vs_fullscreen",
-                    fragment_entry,
+                    fragment_entry: Some(fragment_entry),
                     buffers: &[],
                     target: Some(target),
                     topology: wgpu::PrimitiveTopology::TriangleList,
@@ -662,18 +683,45 @@ impl Pipelines {
         let fullscreen = |label, layout, shader, target, depth| {
             fullscreen_entry(label, layout, shader, "fs_main", target, depth)
         };
-        let mesh = |label, layout, shader, vertex_entry, buffers, target, cull_back, depth| {
+        let mesh = |label,
+                    layout,
+                    shader,
+                    vertex_entry,
+                    buffers,
+                    target: ColorTarget,
+                    cull_back,
+                    depth| {
             builder.pipeline(
                 layout,
                 &PipelineSpec {
                     label,
                     shader,
                     vertex_entry,
-                    fragment_entry: "fs_main",
+                    fragment_entry: target.map(|_| "fs_main"),
                     buffers,
                     target,
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     cull_back,
+                    depth: Some(depth),
+                },
+            )
+        };
+        let cutout_layout = layout(
+            "pp-cutout-depth-layout",
+            &[&layouts.view_uniform, &layouts.material],
+        );
+        let cutout = |label, layout, shader, vertex_entry, buffers, target, depth| {
+            builder.pipeline(
+                layout,
+                &PipelineSpec {
+                    label,
+                    shader,
+                    vertex_entry,
+                    fragment_entry: Some("fs_cutout"),
+                    buffers,
+                    target,
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_back: false,
                     depth: Some(depth),
                 },
             )
@@ -685,7 +733,7 @@ impl Pipelines {
                     label,
                     shader,
                     vertex_entry: "vs_main",
-                    fragment_entry: "fs_main",
+                    fragment_entry: Some("fs_main"),
                     buffers,
                     target: Some((HDR_FORMAT, Some(blend))),
                     topology,
@@ -704,26 +752,48 @@ impl Pipelines {
                 (HDR_FORMAT, None),
                 Some(DEPTH_TEST),
             ),
-            shadow_static: mesh(
-                "pp-shadow-static",
-                &view_layout,
-                SceneShader::Shadow,
-                "vs_static",
-                &static_buffers,
-                None,
-                true,
-                DEPTH_SHADOW,
-            ),
-            shadow_skinned: mesh(
-                "pp-shadow-skinned",
-                &view_bones_layout,
-                SceneShader::Shadow,
-                "vs_skinned",
-                &skinned_buffers,
-                None,
-                true,
-                DEPTH_SHADOW,
-            ),
+            shadow_static: SurfacePipelines {
+                solid: mesh(
+                    "pp-shadow-static",
+                    &view_layout,
+                    SceneShader::Shadow,
+                    "vs_static",
+                    &static_buffers,
+                    None,
+                    true,
+                    DEPTH_SHADOW,
+                ),
+                cutout: cutout(
+                    "pp-shadow-static-cutout",
+                    &cutout_layout,
+                    SceneShader::Shadow,
+                    "vs_static_cutout",
+                    &static_buffers,
+                    None,
+                    DEPTH_SHADOW,
+                ),
+            },
+            shadow_skinned: SurfacePipelines {
+                solid: mesh(
+                    "pp-shadow-skinned",
+                    &view_bones_layout,
+                    SceneShader::Shadow,
+                    "vs_skinned",
+                    &skinned_buffers,
+                    None,
+                    true,
+                    DEPTH_SHADOW,
+                ),
+                cutout: cutout(
+                    "pp-shadow-skinned-cutout",
+                    &cutout_layout,
+                    SceneShader::Shadow,
+                    "vs_skinned_cutout",
+                    &skinned_buffers,
+                    None,
+                    DEPTH_SHADOW,
+                ),
+            },
             shadow_foliage: mesh(
                 "pp-shadow-foliage",
                 &view_layout,
@@ -734,26 +804,48 @@ impl Pipelines {
                 false,
                 DEPTH_SHADOW,
             ),
-            prepass_static: mesh(
-                "pp-prepass-static",
-                &view_layout,
-                SceneShader::DepthPrepass,
-                "vs_static",
-                &static_buffers,
-                None,
-                true,
-                DEPTH_WRITE,
-            ),
-            prepass_skinned: mesh(
-                "pp-prepass-skinned",
-                &view_bones_layout,
-                SceneShader::DepthPrepass,
-                "vs_skinned",
-                &skinned_buffers,
-                None,
-                true,
-                DEPTH_WRITE,
-            ),
+            prepass_static: SurfacePipelines {
+                solid: mesh(
+                    "pp-prepass-static",
+                    &view_layout,
+                    SceneShader::DepthPrepass,
+                    "vs_static",
+                    &static_buffers,
+                    None,
+                    true,
+                    DEPTH_WRITE,
+                ),
+                cutout: cutout(
+                    "pp-prepass-static-cutout",
+                    &cutout_layout,
+                    SceneShader::DepthPrepass,
+                    "vs_static_cutout",
+                    &static_buffers,
+                    None,
+                    DEPTH_WRITE,
+                ),
+            },
+            prepass_skinned: SurfacePipelines {
+                solid: mesh(
+                    "pp-prepass-skinned",
+                    &view_bones_layout,
+                    SceneShader::DepthPrepass,
+                    "vs_skinned",
+                    &skinned_buffers,
+                    None,
+                    true,
+                    DEPTH_WRITE,
+                ),
+                cutout: cutout(
+                    "pp-prepass-skinned-cutout",
+                    &cutout_layout,
+                    SceneShader::DepthPrepass,
+                    "vs_skinned_cutout",
+                    &skinned_buffers,
+                    None,
+                    DEPTH_WRITE,
+                ),
+            },
             ssao: fullscreen(
                 "pp-ssao",
                 &depth_effect_layout,
@@ -782,26 +874,48 @@ impl Pipelines {
                 (HDR_FORMAT, Some(ADDITIVE)),
                 Some(DEPTH_IGNORE),
             ),
-            pbr_static: mesh(
-                "pp-pbr-static",
-                &pbr_layout,
-                SceneShader::PbrScene,
-                "vs_main",
-                &static_buffers,
-                hdr,
-                true,
-                DEPTH_TEST,
-            ),
-            pbr_skinned: mesh(
-                "pp-pbr-skinned",
-                &pbr_layout,
-                SceneShader::PbrScene,
-                "vs_skinned",
-                &skinned_buffers,
-                hdr,
-                true,
-                DEPTH_TEST,
-            ),
+            pbr_static: SurfacePipelines {
+                solid: mesh(
+                    "pp-pbr-static",
+                    &pbr_layout,
+                    SceneShader::PbrScene,
+                    "vs_main",
+                    &static_buffers,
+                    hdr,
+                    true,
+                    DEPTH_TEST,
+                ),
+                cutout: cutout(
+                    "pp-pbr-static-cutout",
+                    &pbr_layout,
+                    SceneShader::PbrScene,
+                    "vs_main",
+                    &static_buffers,
+                    hdr_blended,
+                    DEPTH_TEST,
+                ),
+            },
+            pbr_skinned: SurfacePipelines {
+                solid: mesh(
+                    "pp-pbr-skinned",
+                    &pbr_layout,
+                    SceneShader::PbrScene,
+                    "vs_skinned",
+                    &skinned_buffers,
+                    hdr,
+                    true,
+                    DEPTH_TEST,
+                ),
+                cutout: cutout(
+                    "pp-pbr-skinned-cutout",
+                    &pbr_layout,
+                    SceneShader::PbrScene,
+                    "vs_skinned",
+                    &skinned_buffers,
+                    hdr_blended,
+                    DEPTH_TEST,
+                ),
+            },
             foliage: mesh(
                 "pp-foliage",
                 &frame_layout,
@@ -920,7 +1034,7 @@ mod tests {
                 .collect();
             assert_eq!(rebuilt, users);
         }
-        // One entry per pipeline field, so no two pipelines share a label.
-        assert_eq!(before.len(), 23);
+        // One entry per pipeline, so no two pipelines share a label.
+        assert_eq!(before.len(), 29);
     }
 }

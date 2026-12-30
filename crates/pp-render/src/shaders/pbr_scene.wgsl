@@ -1,13 +1,9 @@
 @group(1) @binding(0)
-var albedo_array: texture_2d_array<f32>;
-@group(1) @binding(1)
-var normal_array: texture_2d_array<f32>;
-@group(1) @binding(2)
-var orm_array: texture_2d_array<f32>;
-@group(1) @binding(3)
-var material_sampler: sampler;
-@group(1) @binding(4)
 var<storage, read> bone_matrices: array<mat4x4<f32>>;
+@group(1) @binding(2)
+var normal_array: texture_2d_array<f32>;
+@group(1) @binding(3)
+var orm_array: texture_2d_array<f32>;
 @group(1) @binding(5)
 var ssao_tex: texture_2d<f32>;
 @group(1) @binding(6)
@@ -247,15 +243,27 @@ fn upsample_ssao(frag_xy: vec2<f32>, view_depth: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return shade_surface(in, in.world_normal);
+}
+
+// Two-sided surface that fades out where the color map is transparent.
+@fragment
+fn fs_cutout(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let color = shade_surface(in, select(-in.world_normal, in.world_normal, front));
+    let alpha = cutout_alpha(in.uv, dpdx(in.uv), dpdy(in.uv));
+    return vec4<f32>(color.rgb, min(alpha / SOLID_ALPHA, 1.0));
+}
+
+fn shade_surface(in: VsOut, world_normal: vec3<f32>) -> vec4<f32> {
     // Derivatives are taken once in uniform control flow, then passed to textureSampleGrad.
     let dpx = dpdx(in.world_pos);
     let dpy = dpdy(in.world_pos);
     let duvx = dpdx(in.uv);
     let duvy = dpdy(in.uv);
-    let dnx = dpdx(in.world_normal);
-    let dny = dpdy(in.world_normal);
+    let dnx = dpdx(world_normal);
+    let dny = dpdy(world_normal);
 
-    let base_n = safe_normalize(in.world_normal, vec3<f32>(0.0, 1.0, 0.0));
+    let base_n = safe_normalize(world_normal, vec3<f32>(0.0, 1.0, 0.0));
     let to_cam = frame.camera_pos_time.xyz - in.world_pos;
     let cam_dist = length(to_cam);
     let v = to_cam / max(cam_dist, 1e-5);
