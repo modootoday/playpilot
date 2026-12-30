@@ -6,7 +6,7 @@ use core::f32::consts::{PI, TAU};
 use pp_base::{EngineResult, Mat4, Quat, Vec3};
 use pp_render::{
     FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, HUMANOID_BONE_COUNT,
-    HumanoidMeshConfig, MaterialAtlasId, MeshData, SceneDrawItem, build_box_mesh,
+    HumanoidMeshConfig, MaterialAtlasId, MeshData, PbrVertex, SceneDrawItem, build_box_mesh,
     build_cylinder_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
     build_heater_shield_mesh, build_ruin_arch_mesh, build_skinned_humanoid_mesh,
     build_spectral_tree_mesh, build_sphere_mesh, build_tapered_blade_mesh, build_terrain_mesh,
@@ -184,6 +184,136 @@ pub fn rebuild_terrain_mesh(terrain: &HeightmapTerrain) -> EngineResult<MeshData
         terrain.heights(),
         &weights,
     )
+}
+
+/// Builds a continuous LOD terrain [`MeshData`] using [`HeightmapTerrain::cdlod_patches`].
+///
+/// Each quadtree patch is triangulated along the consistent minimum-to-maximum diagonal
+/// `(i00, i01, i11)` / `(i00, i11, i10)` (`+Y` CCW winding) so adjacent patches share
+/// exact border vertices with zero seam cracks during camera traversal.
+pub fn build_cdlod_terrain_mesh(
+    terrain: &HeightmapTerrain,
+    camera_xz: [f64; 2],
+) -> EngineResult<MeshData> {
+    let patches = terrain.cdlod_patches(camera_xz)?;
+    let cell = terrain.cell_size();
+    let half_w = (terrain.width() - 1) as f32 * 0.5 * cell;
+    let half_d = (terrain.depth() - 1) as f32 * 0.5 * cell;
+    let span_w = ((terrain.width() - 1) as f32 * cell).max(1e-5);
+    let span_d = ((terrain.depth() - 1) as f32 * cell).max(1e-5);
+
+    let col_meadow = [0.16_f32, 0.175, 0.075];
+    let col_earth = [0.105_f32, 0.078, 0.052];
+    let col_rock = [0.135_f32, 0.145, 0.165];
+    let col_snow = [0.46_f32, 0.45, 0.43];
+
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let eps = cell.max(0.25);
+
+    for patch in &patches {
+        let [cx, cz] = patch.cells();
+        if cx == 0 || cz == 0 {
+            continue;
+        }
+        let base_vertex = vertices.len() as u32;
+        let stride = cx + 1;
+
+        for v in 0..=cz {
+            for u in 0..=cx {
+                let p64 = patch.vertex(terrain, [u, v]).ok_or_else(|| {
+                    pp_base::EngineError::Internal(format!(
+                        "CDLOD patch vertex [{u}, {v}] out of bounds for cells [{cx}, {cz}]"
+                    ))
+                })?;
+                let px = p64.x as f32;
+                let py = p64.y as f32;
+                let pz = p64.z as f32;
+
+                let hl = terrain.height_at(px - eps, pz);
+                let hr = terrain.height_at(px + eps, pz);
+                let hd = terrain.height_at(px, pz - eps);
+                let hu = terrain.height_at(px, pz + eps);
+                let raw_n = Vec3::new(hl - hr, 2.0 * eps, hd - hu);
+                let n = if raw_n.length_squared() > 1e-8 && raw_n.is_finite() {
+                    raw_n.normalize()
+                } else {
+                    Vec3::Y
+                };
+
+                let slope = (1.0 - n.y.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                let road_dx = (px - causeway_center_x(pz)).abs();
+                let road = if (-4.5..=29.0).contains(&pz) {
+                    (1.0 - smoothstep(1.8, 4.6, road_dx)) * 0.85
+                } else {
+                    0.0
+                };
+                let da = ((px - ARENA_CENTER.x).powi(2) + (pz - ARENA_CENTER.z).powi(2)).sqrt();
+                let arena_floor =
+                    (1.0 - smoothstep(ARENA_RADIUS - 2.0, ARENA_RADIUS + 3.0, da)) * 0.72;
+
+                let w3 = smoothstep(17.5, 29.0, py) * (1.0 - smoothstep(0.28, 0.58, slope));
+                let w2 = (smoothstep(0.14, 0.42, slope) + arena_floor * 0.52).clamp(0.0, 1.0);
+                let w1 = (road + arena_floor * 0.30 + smoothstep(0.05, 0.16, slope) * 0.22)
+                    .clamp(0.0, 1.0);
+                let w0 = (1.0 - w2 * 0.75 - w1 * 0.82 - w3 * 0.85).max(0.05);
+                let sum = (w0 + w1 + w2 + w3).max(1e-5);
+                let (w0, w1, w2, w3) = (w0 / sum, w1 / sum, w2 / sum, w3 / sum);
+
+                let rock_boost = smoothstep(0.18, 0.55, slope);
+                let r = lerp(
+                    col_meadow[0] * w0 + col_earth[0] * w1 + col_rock[0] * w2 + col_snow[0] * w3,
+                    col_rock[0],
+                    rock_boost * 0.72,
+                );
+                let g = lerp(
+                    col_meadow[1] * w0 + col_earth[1] * w1 + col_rock[1] * w2 + col_snow[1] * w3,
+                    col_rock[1],
+                    rock_boost * 0.72,
+                );
+                let b = lerp(
+                    col_meadow[2] * w0 + col_earth[2] * w1 + col_rock[2] * w2 + col_snow[2] * w3,
+                    col_rock[2],
+                    rock_boost * 0.72,
+                );
+                let roughness = lerp(0.90, 0.76, rock_boost * 0.6 + w3 * 0.35).clamp(0.55, 0.98);
+                let concavity = ((0.25 * (hl + hr + hd + hu) - py) * 0.65).clamp(-0.2, 0.45);
+                let ao = (1.0 - concavity - slope * 0.14).clamp(0.45, 1.0);
+
+                vertices.push(PbrVertex::new(
+                    [px, py, pz],
+                    n.to_array(),
+                    [
+                        r.clamp(0.01, 1.0),
+                        g.clamp(0.01, 1.0),
+                        b.clamp(0.01, 1.0),
+                        1.0,
+                    ],
+                    [
+                        (px + half_w) / span_w,
+                        (pz + half_d) / span_d,
+                        roughness,
+                        0.02,
+                    ],
+                    [0.0, 0.0, 0.0],
+                    ao,
+                ));
+            }
+        }
+
+        // Consistent minimum-to-maximum diagonal (i00 -> i01 -> i11, i00 -> i11 -> i10).
+        for v in 0..cz {
+            for u in 0..cx {
+                let i00 = base_vertex + v * stride + u;
+                let i10 = i00 + 1;
+                let i01 = i00 + stride;
+                let i11 = i01 + 1;
+                indices.extend_from_slice(&[i00, i01, i11, i00, i11, i10]);
+            }
+        }
+    }
+
+    Ok(MeshData { vertices, indices })
 }
 
 /// GPU-skinned armored humanoid mesh handle bundle plus attached equipment.
@@ -1698,4 +1828,57 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cdlod_terrain_mesh_is_valid_lighter_and_seamless() -> EngineResult<()> {
+        let terrain = build_ashen_terrain()?;
+        let dense = rebuild_terrain_mesh(&terrain)?;
+
+        for cam in [SPAWN_POS, FOG_GATE_POS, ARENA_CENTER] {
+            let lod = build_cdlod_terrain_mesh(&terrain, [f64::from(cam.x), f64::from(cam.z)])?;
+            assert!(!lod.vertices.is_empty());
+            assert!(!lod.indices.is_empty());
+            assert_eq!(lod.indices.len() % 3, 0);
+            assert!(
+                lod.indices.len() < dense.indices.len(),
+                "expected CDLOD mesh ({} idx) to reduce dense terrain ({} idx)",
+                lod.indices.len(),
+                dense.indices.len()
+            );
+
+            for v in &lod.vertices {
+                assert!(v.pos.iter().all(|c| c.is_finite()));
+                assert!(v.normal.iter().all(|c| c.is_finite()));
+                assert!(v.normal[1] > 0.0, "expected +Y normal, got {:?}", v.normal);
+            }
+            for &idx in &lod.indices {
+                assert!((idx as usize) < lod.vertices.len());
+            }
+
+            // Confirm adjacent CDLOD patches emit exact matching corner heights on shared edges.
+            let patches = terrain.cdlod_patches([f64::from(cam.x), f64::from(cam.z)])?;
+            let mut corner_heights = std::collections::BTreeMap::<(i64, i64), f64>::new();
+            for patch in &patches {
+                let [cx, cz] = patch.cells();
+                for uv in [[0, 0], [cx, 0], [0, cz], [cx, cz]] {
+                    if let Some(p) = patch.vertex(&terrain, uv) {
+                        let key = ((p.x * 1000.0).round() as i64, (p.z * 1000.0).round() as i64);
+                        if let Some(prev_y) = corner_heights.insert(key, p.y) {
+                            assert!(
+                                (prev_y - p.y).abs() <= 1e-6,
+                                "CDLOD seam height mismatch at {key:?}: {prev_y} vs {}",
+                                p.y
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
