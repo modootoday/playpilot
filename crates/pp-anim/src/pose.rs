@@ -867,8 +867,8 @@ fn build_leg_ik(hip_pos: Vec3, foot_target: Vec3, pole_world: Vec3) -> (Mat4, Ma
     let thigh_dir = unit_or_fallback(ik.mid - ik.root, Vec3::NEG_Y);
     let shin_dir = unit_or_fallback(ik.end - ik.mid, Vec3::NEG_Y);
 
-    let thigh_rot = rotation_from_neg_y(thigh_dir, Vec3::NEG_Z);
-    let shin_rot = rotation_from_neg_y(shin_dir, Vec3::NEG_Z);
+    let thigh_rot = rotation_from_neg_y(thigh_dir);
+    let shin_rot = rotation_from_neg_y(shin_dir);
 
     (
         Mat4::from_rotation_translation(thigh_rot, ik.root),
@@ -894,16 +894,13 @@ fn build_leg_fk(
     (thigh_mat, shin_mat)
 }
 
-/// Builds a right-handed quaternion whose local `-Y` axis aligns with `dir`
-/// and whose local `-Z` stays oriented near `forward_hint`.
-fn rotation_from_neg_y(dir: Vec3, forward_hint: Vec3) -> Quat {
-    let down = unit_or_fallback(dir, Vec3::NEG_Y);
-    let up = -down;
-    let mut right = up.cross(forward_hint);
-    if right.length_squared() < 1e-6 {
-        right = up.cross(Vec3::X);
-    }
-    let right = unit_or_fallback(right, Vec3::X);
+/// Turns a limb hanging along `-Y` toward `dir` while its local `+X` stays on the right.
+///
+/// Anchoring the sideways axis keeps the front of the limb continuous when it swings past
+/// horizontal, which a forward hint cannot do.
+fn rotation_from_neg_y(dir: Vec3) -> Quat {
+    let up = -unit_or_fallback(dir, Vec3::NEG_Y);
+    let right = unit_or_fallback(Vec3::X - up * up.x, Vec3::Z);
     let back = unit_or_fallback(right.cross(up), Vec3::Z);
     let mat = Mat4::from_cols(
         right.extend(0.0),
