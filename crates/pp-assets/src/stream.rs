@@ -93,6 +93,22 @@ pub struct StreamingLoader {
     next_seq: u64,
 }
 
+// The loader stays exclusively borrowed while a fetch is suspended. Removed
+// requests fit back in the original queue and map without growing either.
+struct PendingBatch<'a> {
+    loader: &'a mut StreamingLoader,
+    items: Vec<(HeapItem, PendingEntry, Option<EngineResult<u64>>)>,
+}
+
+impl Drop for PendingBatch<'_> {
+    fn drop(&mut self) {
+        for (item, request, _) in self.items.drain(..) {
+            self.loader.pending.insert(item.id, request);
+            self.loader.queue.push(item);
+        }
+    }
+}
+
 impl StreamingLoader {
     /// Creates a streaming loader constrained by `budget_bytes`.
     pub fn new(budget_bytes: u64) -> Self {
@@ -227,12 +243,64 @@ impl StreamingLoader {
         F: FnMut(AssetId) -> EngineResult<u64>,
     {
         let mut report = StepReport::default();
-        let mut processed = 0usize;
-
-        while processed < max_count {
-            let Some(item) = self.queue.pop() else {
+        for _ in 0..max_count {
+            let Some((item, _)) = self.take_request() else {
                 break;
             };
+            self.finish_request(item.id, fetcher(item.id), &mut report);
+        }
+        self.compact_queue();
+        report.evicted = self.evict_to_budget();
+        report
+    }
+
+    /// Fetches a batch asynchronously and commits it in priority/FIFO order.
+    ///
+    /// Only one fetch is in flight at a time. Dropping the future before the
+    /// final commit restores the batch to the queue, including completed reads.
+    /// External fetch side effects cannot be rolled back. Fetchers should allow retries.
+    pub async fn step_async<F, Fut>(
+        &mut self,
+        max_count: usize,
+        mut fetcher: F,
+    ) -> EngineResult<StepReport>
+    where
+        F: FnMut(AssetId) -> Fut,
+        Fut: std::future::Future<Output = EngineResult<u64>>,
+    {
+        let count = max_count.min(self.pending.len());
+        let mut batch = PendingBatch {
+            loader: self,
+            items: Vec::new(),
+        };
+        batch
+            .items
+            .try_reserve_exact(count)
+            .map_err(|_| EngineError::OutOfCapacity("stream batch allocation failed".into()))?;
+        while batch.items.len() < count {
+            let Some((item, request)) = batch.loader.take_request() else {
+                break;
+            };
+            batch.items.push((item, request, None));
+            let result = fetcher(item.id).await;
+            if let Some((_, _, staged)) = batch.items.last_mut() {
+                *staged = Some(result);
+            }
+        }
+        let mut report = StepReport::default();
+        for (item, _, result) in batch.items.drain(..) {
+            if let Some(outcome) = result {
+                batch.loader.finish_request(item.id, outcome, &mut report);
+            }
+        }
+        batch.loader.compact_queue();
+        report.evicted = batch.loader.evict_to_budget();
+        Ok(report)
+    }
+
+    fn take_request(&mut self) -> Option<(HeapItem, PendingEntry)> {
+        loop {
+            let item = self.queue.pop()?;
             let Some(&pending) = self.pending.get(&item.id) else {
                 continue; // cancelled lazily
             };
@@ -246,28 +314,27 @@ impl StreamingLoader {
                 continue;
             }
 
-            processed += 1;
-            match fetcher(item.id) {
-                Ok(actual_bytes) => {
-                    self.budget.register(item.id, actual_bytes);
-                    let entry = self.loaded.entry(item.id).or_insert(LoadedEntry {
-                        ref_count: 0,
-                        generation: 0,
-                        pending_remove: false,
-                    });
-                    entry.generation = entry.generation.saturating_add(1);
-                    entry.pending_remove = false;
-                    report.loaded.push(item.id);
-                }
-                Err(err) => {
-                    report.failed.push((item.id, err));
-                }
+            return Some((item, pending));
+        }
+    }
+
+    fn finish_request(&mut self, id: AssetId, result: EngineResult<u64>, report: &mut StepReport) {
+        match result {
+            Ok(actual_bytes) => {
+                self.budget.register(id, actual_bytes);
+                let entry = self.loaded.entry(id).or_insert(LoadedEntry {
+                    ref_count: 0,
+                    generation: 0,
+                    pending_remove: false,
+                });
+                entry.generation = entry.generation.saturating_add(1);
+                entry.pending_remove = false;
+                report.loaded.push(id);
+            }
+            Err(err) => {
+                report.failed.push((id, err));
             }
         }
-
-        self.compact_queue();
-        report.evicted = self.evict_to_budget();
-        report
     }
 
     /// Acquires a pin on a loaded asset, preventing LRU eviction until released.
@@ -541,5 +608,124 @@ mod tests {
             assert_eq!(loader.step(1, |_| Ok(1)).evicted, [AssetId(i - 2)]);
             assert_eq!(loader.budget().used_bytes(), 2);
         }
+    }
+    #[test]
+    fn cancelled_reload_preserves_generation_pins_and_priority() -> EngineResult<()> {
+        use std::task::{Context, Waker};
+        let mut loader = StreamingLoader::new(8);
+        let id = AssetId(1);
+        loader.enqueue(id, 1, 8);
+        loader.step(1, |_| Ok(8));
+        loader.acquire(id)?;
+        loader.enqueue(AssetId(2), 10, 8);
+        let mut source = MockReloadSource {
+            events: VecDeque::from([vec![HotReloadEvent::Modified {
+                id,
+                logical_path: "fixture".into(),
+            }]]),
+        };
+        loader.apply_hot_reload(&mut source)?;
+        {
+            let mut task = std::pin::pin!(loader.step_async(usize::MAX, |key| async move {
+                if key != id {
+                    std::future::pending::<()>().await;
+                }
+                Ok(4)
+            }));
+            assert!(
+                task.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(loader.budget().size_of(id), Some(8));
+        assert_eq!(loader.generation(id), Some(1));
+        assert_eq!(loader.ref_count(id), 1);
+        assert_eq!(loader.pending_count(), 2);
+        let report = loader.step(2, |_| Ok(6));
+        assert_eq!(report.loaded, [id, AssetId(2)]);
+        assert_eq!(report.evicted, [AssetId(2)]);
+        assert_eq!(loader.generation(id), Some(2));
+        assert_eq!(loader.release(id)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_async_batch_retries_in_original_order() {
+        use std::task::{Context, Poll, Waker};
+        let mut loader = StreamingLoader::new(4);
+        for i in 1..=3 {
+            loader.enqueue(AssetId(i), 1, 1);
+        }
+        {
+            let mut task = std::pin::pin!(loader.step_async(3, |id| async move {
+                if id == AssetId(2) {
+                    std::future::pending::<()>().await;
+                }
+                Ok(1)
+            }));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+        }
+        assert_eq!(loader.pending_count(), 3);
+        assert_eq!(loader.loaded_count(), 0);
+        assert_eq!(loader.budget().used_bytes(), 0);
+        assert_eq!(
+            loader.step(3, |_| Ok(1)).loaded,
+            [AssetId(1), AssetId(2), AssetId(3)]
+        );
+    }
+
+    #[test]
+    fn async_soak_matches_sync_failure_and_eviction_replay() -> EngineResult<()> {
+        use std::task::{Context, Poll, Waker};
+        let mut sync = StreamingLoader::new(64);
+        let mut asynchronous = StreamingLoader::new(64);
+        let fetch = |id: AssetId| {
+            if id.0.is_multiple_of(17) {
+                Err(EngineError::Io("fixture".into()))
+            } else {
+                Ok(1 + (id.0 % 7) as u64)
+            }
+        };
+        for tick in 0..4096u128 {
+            for i in 0..4 {
+                let id = AssetId(4 * tick + i);
+                for loader in [&mut sync, &mut asynchronous] {
+                    loader.enqueue(id, (i % 2) as i32, 4);
+                }
+            }
+            let expected = sync.step(4, fetch);
+            let actual = {
+                let mut task = std::pin::pin!(asynchronous.step_async(4, |id| {
+                    let mut ready = false;
+                    std::future::poll_fn(move |cx| {
+                        if ready {
+                            return Poll::Ready(fetch(id));
+                        }
+                        ready = true;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    })
+                }));
+                let mut cx = Context::from_waker(Waker::noop());
+                for _ in 0..4 {
+                    assert!(task.as_mut().poll(&mut cx).is_pending());
+                }
+                let Poll::Ready(report) = task.as_mut().poll(&mut cx) else {
+                    return Err(EngineError::Io("batch failed to finish".into()));
+                };
+                report?
+            };
+            assert_eq!(actual, expected);
+            assert_eq!(
+                asynchronous.budget().used_bytes(),
+                sync.budget().used_bytes()
+            );
+            assert!(asynchronous.budget().used_bytes() <= 64);
+            assert!(asynchronous.loaded_count() <= 64);
+            assert_eq!(asynchronous.pending_count(), 0);
+        }
+        Ok(())
     }
 }
