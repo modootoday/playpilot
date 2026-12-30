@@ -626,3 +626,58 @@ proptest! {
         prop_assert!(err < 1e-4, "error {err} exceeded 0.1 mm");
     }
 }
+
+#[test]
+fn rejects_unbounded_generation_and_origin_overflow() {
+    assert!(WorldStreamer::new(f64::MIN_POSITIVE, 0.0, 10.0, 20.0).is_err());
+    let mut anchor = FloatingOrigin::with_origin(DVec3::splat(f64::MAX), 1.0).expect("finite");
+    assert!(anchor.maybe_rebase(DVec3::splat(f64::MAX)).is_none());
+    assert!(anchor.origin().is_finite());
+    for config in [
+        TerrainConfig {
+            width: u32::MAX,
+            depth: u32::MAX,
+            ..Default::default()
+        },
+        TerrainConfig {
+            octaves: u32::MAX,
+            ..Default::default()
+        },
+        TerrainConfig {
+            frequency: f32::MAX,
+            ..Default::default()
+        },
+    ] {
+        assert!(HeightmapTerrain::generate(config).is_err());
+    }
+}
+
+#[test]
+fn streaming_replays_three_rings_at_continental_distances() {
+    let mut a = WorldStreamer::new(32.0, 48.0, 96.0, 128.0).expect("rings");
+    let mut b = a.clone();
+    let mut anchor = FloatingOrigin::new(512.0).expect("anchor");
+    let mut seen = [false; 4];
+    for tick in 0..4096 {
+        let p = DVec3::new(1_000_000.0 + 13.0 * tick as f64, 3.0, -900_000.0);
+        anchor.maybe_rebase(anchor.to_local(p));
+        let relative = anchor.to_camera_relative_f32(p + DVec3::splat(0.0005));
+        assert!(
+            (anchor.to_world(relative.as_dvec3()) - p - DVec3::splat(0.0005)).length() < 0.00005
+        );
+        let delta = a.update(p.x, p.z);
+        assert_eq!(delta, b.update(p.x, p.z));
+        for (flag, batch) in seen.iter_mut().zip([
+            delta.activated,
+            delta.visual_loaded,
+            delta.downgraded_to_visual,
+            delta.unloaded,
+        ]) {
+            *flag |= !batch.is_empty();
+            assert!(batch.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+        assert!(a.loaded_count() <= 81);
+        assert_eq!(a.loaded_count(), a.active_count() + a.visual_count());
+    }
+    assert!(seen.into_iter().all(|v| v));
+}
