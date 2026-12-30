@@ -1072,8 +1072,7 @@ fn external_project_preserves_material_texture_skin_clip_and_scene_bindings() {
     cook_directory(&CookConfig::new(&second, dir.path().join("constant.pppak"))).unwrap();
 
     // A varying STEP track is kept by the historical direct API, but now
-    // carries an explicit approximation diagnostic; strict directory cooking
-    // cannot silently ship a package whose animation differs.
+    // carries an explicit approximation diagnostic; the directory uses exact v2.
     write_file(&second, "assets/model.bin", &bin);
     let approximate = pp_cook::cook_gltf_file(&second.join("assets/model.gltf")).unwrap();
     assert_eq!(approximate.approximate_step_channels, 1);
@@ -1081,9 +1080,20 @@ fn external_project_preserves_material_texture_skin_clip_and_scene_bindings() {
         approximate.animations[0].channels[0].translations,
         clip.channels[0].translations
     );
+    let accepted = dir.path().join("step.pppak");
+    cook_directory(&CookConfig::new(&second, &accepted)).unwrap();
+    let reader = PakReader::open_file(&accepted).unwrap();
+    let bytes = reader
+        .read_bytes(AssetId::from_path("assets/model.gltf.clip0.ppan"))
+        .unwrap();
+    let exact = pp_assets::decode_animation_with_interpolation(bytes).unwrap();
+    assert!(exact.requires_step_playback());
+    assert!(pp_assets::decode_animation(bytes).is_err());
+    assert_eq!(
+        exact.interpolation[0].translation,
+        pp_assets::TrackInterpolation::Step
+    );
     let rejected = dir.path().join("rejected.pppak");
-    assert!(cook_directory(&CookConfig::new(&second, &rejected)).is_err());
-    assert!(!rejected.exists());
     // An animated node shared by two different skin tables must not be
     // silently bound to whichever skin happened to appear first.
     doc["animations"][0]["samplers"][0]["interpolation"] = serde_json::json!("LINEAR");

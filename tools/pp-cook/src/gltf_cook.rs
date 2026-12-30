@@ -8,10 +8,11 @@ use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 
 use pp_assets::{
-    AnimationClipChunk, AssetId, JointAnimChannel, MAX_ANIM_CHANNELS, MAX_MESH_INDICES,
-    MAX_MESH_NAME_BYTES, MAX_MESH_VERTICES, MAX_SKELETON_JOINTS, MAX_TEX_DIMENSION,
-    MaterialAlphaMode, MaterialAssetChunk, MeshAssetChunk, MeshVertex, SkeletonAssetChunk,
-    SkeletonJoint, TextureAssetChunk, TexturePixelFormat, generate_rgba8_mipmaps,
+    AnimationClipChunk, AnimationClipWithInterpolation, AssetId, JointAnimChannel,
+    JointTrackInterpolation, MAX_ANIM_CHANNELS, MAX_MESH_INDICES, MAX_MESH_NAME_BYTES,
+    MAX_MESH_VERTICES, MAX_SKELETON_JOINTS, MAX_TEX_DIMENSION, MaterialAlphaMode,
+    MaterialAssetChunk, MeshAssetChunk, MeshVertex, SkeletonAssetChunk, SkeletonJoint,
+    TextureAssetChunk, TexturePixelFormat, TrackInterpolation, generate_rgba8_mipmaps,
 };
 use pp_base::{DMat4, DQuat, DVec3, EngineError, EngineResult};
 
@@ -52,12 +53,14 @@ pub struct CookedGltfScene {
     pub skeletons: Vec<SkeletonAssetChunk>,
     /// Cooked TRS animation clips (`PPAN` v1).
     pub animations: Vec<AnimationClipChunk>,
+    /// Explicit per-joint TRS interpolation aligned to animations and channels.
+    pub animation_interpolation: Vec<Vec<JointTrackInterpolation>>,
     /// Skeleton index for each animation in document order.
     pub animation_skins: Vec<usize>,
     /// Non-skeletal or morph channels omitted because PPAN v1 cannot represent them.
     pub unsupported_animation_channels: usize,
     /// Varying STEP channels retained with the historical direct API linear approximation.
-    /// Strict directory cooking rejects these; constant/single-key STEP tracks are exact.
+    /// The legacy direct clip projection remains approximate; directory cooking preserves exact modes.
     pub approximate_step_channels: usize,
 }
 
@@ -116,7 +119,7 @@ pub(crate) fn cook_gltf_file_for_path(
 ) -> EngineResult<(CookedGltfScene, u64)> {
     let raw_bytes = read_input(path)?;
     let mut digest = append_input(
-        pp_base::fnv1a_64(b"pp-cook/gltf/3"),
+        pp_base::fnv1a_64(b"pp-cook/gltf/4"),
         logical_name.as_bytes(),
     );
     digest = append_input(digest, &raw_bytes);
@@ -173,8 +176,13 @@ pub(crate) fn cook_gltf_file_for_path(
         })
         .collect::<EngineResult<Vec<_>>>()?;
     let (skeletons, node_to_joint) = extract_skeletons(&gltf, &buffers, logical_name)?;
-    let (animations, animation_skins, unsupported_animation_channels, approximate_step_channels) =
-        extract_animations(&gltf, &buffers, &node_to_joint, &skeletons, logical_name)?;
+    let ExtractedAnimations {
+        clips: animations,
+        skins: animation_skins,
+        interpolation: animation_interpolation,
+        unsupported_channels: unsupported_animation_channels,
+        approximate_step_channels,
+    } = extract_animations(&gltf, &buffers, &node_to_joint, &skeletons, logical_name)?;
 
     Ok((
         CookedGltfScene {
@@ -186,6 +194,7 @@ pub(crate) fn cook_gltf_file_for_path(
             textures,
             skeletons,
             animations,
+            animation_interpolation,
             animation_skins,
             unsupported_animation_channels,
             approximate_step_channels,
@@ -1614,19 +1623,29 @@ fn extract_skeletons(
     Ok((skeletons, node_to_joint))
 }
 
+struct ExtractedAnimations {
+    clips: Vec<AnimationClipChunk>,
+    skins: Vec<usize>,
+    interpolation: Vec<Vec<JointTrackInterpolation>>,
+    unsupported_channels: usize,
+    approximate_step_channels: usize,
+}
+
 fn extract_animations(
     gltf: &gltf::Gltf,
     buffers: &[Vec<u8>],
     node_to_joint: &NodeJointMap,
     skeletons: &[SkeletonAssetChunk],
     logical_name: &str,
-) -> EngineResult<(Vec<AnimationClipChunk>, Vec<usize>, usize, usize)> {
+) -> EngineResult<ExtractedAnimations> {
     let mut skins = Vec::new();
     let mut clips = Vec::new();
     let mut unsupported_channels = 0usize;
     let mut approximate_step_channels = 0usize;
+    let mut clip_interpolation = Vec::new();
     for anim in gltf.document.animations() {
         let mut by_joint: BTreeMap<u16, JointAnimChannel> = BTreeMap::new();
+        let mut by_mode: BTreeMap<u16, JointTrackInterpolation> = BTreeMap::new();
         let mut duration_sec = 0.0_f32;
         let mut target_skin = None;
 
@@ -1638,7 +1657,7 @@ fn extract_animations(
             let interpolation = channel.sampler().interpolation();
             if interpolation == gltf::animation::Interpolation::CubicSpline {
                 return Err(EngineError::InvalidArgument(
-                    "cubic spline animation not representable by PPAN v1".into(),
+                    "cubic spline animation not representable by PPAN".into(),
                 ));
             }
             let step = interpolation == gltf::animation::Interpolation::Step;
@@ -1688,9 +1707,16 @@ fn extract_animations(
                     scales: Vec::new(),
                 });
 
+            let modes = by_mode.entry(joint_idx).or_default();
+            let mode = if step {
+                TrackInterpolation::Step
+            } else {
+                TrackInterpolation::Linear
+            };
             use gltf::animation::util::ReadOutputs;
             match reader.read_outputs().ok_or_else(malformed)? {
                 ReadOutputs::Translations(iter) if entry.translation_times.is_empty() => {
+                    modes.translation = mode;
                     entry.translation_times = times;
                     entry.translations = iter.collect();
                     if step && entry.translations.windows(2).any(|keys| keys[0] != keys[1]) {
@@ -1698,6 +1724,7 @@ fn extract_animations(
                     }
                 }
                 ReadOutputs::Rotations(iter) if entry.rotation_times.is_empty() => {
+                    modes.rotation = mode;
                     entry.rotation_times = times;
                     entry.rotations = iter.into_f32().collect();
                     if step && entry.rotations.windows(2).any(|keys| keys[0] != keys[1]) {
@@ -1705,6 +1732,7 @@ fn extract_animations(
                     }
                 }
                 ReadOutputs::Scales(iter) if entry.scale_times.is_empty() => {
+                    modes.scale = mode;
                     entry.scale_times = times;
                     entry.scales = iter.collect();
                     if step && entry.scales.windows(2).any(|keys| keys[0] != keys[1]) {
@@ -1742,15 +1770,27 @@ fn extract_animations(
             .get(skin)
             .ok_or_else(|| EngineError::InvalidArgument("missing animation skin".into()))?;
         crate::validate_clip_binding(rig, &clip)?;
+        let interpolation: Vec<_> = by_mode.into_values().collect();
+        let exact = AnimationClipWithInterpolation {
+            clip,
+            interpolation,
+        };
+        exact.validate()?;
+        let AnimationClipWithInterpolation {
+            clip,
+            interpolation,
+        } = exact;
+        clip_interpolation.push(interpolation);
         skins.push(skin);
         clips.push(clip);
     }
-    Ok((
+    Ok(ExtractedAnimations {
         clips,
         skins,
+        interpolation: clip_interpolation,
         unsupported_channels,
         approximate_step_channels,
-    ))
+    })
 }
 
 #[cfg(test)]

@@ -534,3 +534,173 @@ fn verify_real_node_assembly(asset_path: &Path, id: &str) {
         mesh_nodes.len()
     );
 }
+
+#[test]
+fn strict_directory_cooks_actual_step_sources_deterministically()
+-> Result<(), Box<dyn std::error::Error>> {
+    use pp_assets::{
+        CookedAsset, PakReader, PakSceneBundle, TrackInterpolation,
+        decode_animation_with_interpolation,
+    };
+    use std::process::Command;
+    let root = workspace_root();
+    let paths = [
+        "third_party/universal-animation-library/glTF/AnimationLibrary_Godot_Standard.gltf",
+        "third_party/universal-animation-library/glTF/AnimationLibrary_Godot_Standard.bin",
+        "third_party/cc0-rigged-characters/GLB/blocky_01_hero.glb",
+    ];
+    if paths.iter().any(|p| !root.join(p).is_file()) {
+        if std::env::var("PLAYPILOT_REQUIRE_CC0_ASSETS").as_deref() == Ok("1") {
+            return Err("required local STEP fixtures absent".into());
+        }
+        eprintln!("STEP CC0 fixtures absent; explicit strict mode refuses skip");
+        return Ok(());
+    }
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "playpilot_node_world_{}_step_{unique}",
+        std::process::id()
+    ));
+    fs::create_dir(&dir)?;
+    let fixture = OwnedFixture(dir);
+    for name in ["a", "b"] {
+        let input = fixture.0.join(name);
+        fs::create_dir(&input)?;
+        for p in paths {
+            let source = root.join(p);
+            let name = source.file_name().ok_or("missing fixture basename")?;
+            fs::copy(&source, input.join(name))?;
+        }
+    }
+    let exe = env!("CARGO_BIN_EXE_pp-cook");
+    for name in ["a", "b"] {
+        let input = fixture.0.join(name);
+        let output = fixture.0.join(format!("{name}.pppak"));
+        let r = Command::new(exe)
+            .arg("cook")
+            .arg("--input")
+            .arg(input)
+            .arg("--output")
+            .arg(&output)
+            .arg("--validate-refs")
+            .output()?;
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        println!("{}", String::from_utf8_lossy(&r.stdout));
+        assert!(
+            Command::new(exe)
+                .arg("verify")
+                .arg("--input")
+                .arg(&output)
+                .status()?
+                .success()
+        );
+    }
+    let a = fs::read(fixture.0.join("a.pppak"))?;
+    assert_eq!(a, fs::read(fixture.0.join("b.pppak"))?);
+    let reader = PakReader::from_bytes(std::sync::Arc::from(a))?;
+    let bundle = PakSceneBundle::from_reader(reader.clone())?;
+    bundle.verify_bindings()?;
+    // Independent source sampler-to-joint mode mapping from the actual glTF files.
+    use pp_assets::JointTrackInterpolation;
+    let docs = [
+        gltf::Gltf::open(root.join(paths[0]))?,
+        gltf::Gltf::open(root.join(paths[2]))?,
+    ];
+    let mut expected = [Vec::new(), Vec::new()];
+    for (at, doc) in docs.iter().enumerate() {
+        let joints: std::collections::BTreeMap<_, _> = doc
+            .document
+            .skins()
+            .flat_map(|skin| {
+                skin.joints()
+                    .enumerate()
+                    .map(|(i, node)| (node.index(), i as u16))
+            })
+            .collect();
+        for anim in doc.document.animations() {
+            let mut modes = std::collections::BTreeMap::<u16, JointTrackInterpolation>::new();
+            for channel in anim.channels() {
+                let joint = *joints
+                    .get(&channel.target().node().index())
+                    .ok_or("source animation lacks skeletal joint")?;
+                let mode = match channel.sampler().interpolation() {
+                    gltf::animation::Interpolation::Linear => TrackInterpolation::Linear,
+                    gltf::animation::Interpolation::Step => TrackInterpolation::Step,
+                    _ => return Err("unexpected source interpolation".into()),
+                };
+                let m = modes.entry(joint).or_default();
+                match channel.target().property() {
+                    gltf::animation::Property::Translation => m.translation = mode,
+                    gltf::animation::Property::Rotation => m.rotation = mode,
+                    gltf::animation::Property::Scale => m.scale = mode,
+                    _ => return Err("unexpected source property".into()),
+                }
+            }
+            expected[at].push(modes);
+        }
+    }
+    let mut totals = [0usize; 2];
+    let mut clips = [0usize; 2];
+    let mut all_step = [0usize; 2];
+    for entry in reader
+        .list_entries()
+        .into_iter()
+        .filter(|e| e.kind == AssetKind::Animation)
+    {
+        let at = usize::from(entry.name.starts_with("blocky_01_hero"));
+        let exact = decode_animation_with_interpolation(reader.read_bytes(entry.id)?)?;
+        let clip_index: usize = entry
+            .name
+            .rsplit_once(".clip")
+            .ok_or("missing clip path suffix")?
+            .1
+            .strip_suffix(".ppan")
+            .ok_or("missing clip extension")?
+            .parse()?;
+        let actual: std::collections::BTreeMap<_, _> = exact
+            .clip
+            .channels
+            .iter()
+            .map(|ch| ch.joint_index)
+            .zip(exact.interpolation.iter().copied())
+            .collect();
+        assert_eq!(&actual, &expected[at][clip_index]);
+        clips[at] += 1;
+        for (ch, m) in exact.clip.channels.iter().zip(&exact.interpolation) {
+            for (mode, varying) in [
+                (
+                    m.translation,
+                    ch.translations.windows(2).any(|v| v[0] != v[1]),
+                ),
+                (m.rotation, ch.rotations.windows(2).any(|v| v[0] != v[1])),
+                (m.scale, ch.scales.windows(2).any(|v| v[0] != v[1])),
+            ] {
+                if mode == TrackInterpolation::Step {
+                    all_step[at] += 1;
+                    if varying {
+                        totals[at] += 1;
+                    }
+                }
+            }
+        }
+        if exact.has_step() {
+            assert!(matches!(
+                bundle.decode(entry.id)?,
+                CookedAsset::AnimationWithInterpolation(_)
+            ));
+        }
+        if exact.requires_step_playback() {
+            assert!(decode_animation(reader.read_bytes(entry.id)?).is_err());
+        }
+    }
+    println!(
+        "STEP fixtures clips {clips:?}, all explicit STEP tracks {all_step:?}, varying STEP tracks {totals:?}, pack {} bytes",
+        reader.as_bytes().len()
+    );
+    assert_eq!(totals, [263, 77]);
+    assert_eq!(clips, [46, 10]);
+    assert_eq!(all_step, [3405, 526]);
+    Ok(())
+}
