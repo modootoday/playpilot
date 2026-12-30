@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blend;
+mod cooked;
 pub mod foot_lock;
 pub mod graph;
 pub mod ik;

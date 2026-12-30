@@ -5,6 +5,7 @@
 mod cooked;
 mod frame;
 mod material;
+mod pak_cache;
 mod pipelines;
 mod targets;
 mod types;
@@ -43,6 +44,7 @@ use targets::{RenderTargets, TargetInputs};
 use types::{MAX_MATERIALS, material_index};
 
 pub use cooked::{GpuCookedMesh, GpuCookedPart, GpuCookedScene};
+pub use pak_cache::GpuPakCache;
 pub use types::{
     FoliageInstanceGpu, GpuMeshId, GpuResourceUsage, GpuSkinnedMeshId, GpuTextureSetId,
     MaterialTextures, ParticleGpu, PbrMaterial, PointLightGpu, RenderCamera, RenderSettings,

@@ -4,8 +4,8 @@ use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use pp_anim::{JointPose, Rig, RigChannel, RigClip, RigJoint, RigPlayback, RiggedSkeletonPlayer};
-use pp_assets::{AnimationClipChunk, MeshAssetChunk, SkeletonAssetChunk, TextureAssetChunk};
+use pp_anim::{Rig, RigPlayback, RiggedSkeletonPlayer};
+use pp_assets::{MeshAssetChunk, TextureAssetChunk};
 use pp_base::{EngineError, EngineResult, Mat4, Quat, Vec3};
 use pp_cook::{CookedGltfScene, cook_gltf_file};
 use pp_render::{
@@ -280,54 +280,6 @@ fn helm_mesh() -> MeshData {
     }
 }
 
-/// Prepares a cooked skeleton and its clips for playback.
-pub(crate) fn cooked_rig(
-    skeleton: &SkeletonAssetChunk,
-    clips: &[AnimationClipChunk],
-) -> EngineResult<Rig> {
-    fn keys<const N: usize, T>(
-        times: &[f32],
-        values: &[[f32; N]],
-        convert: fn([f32; N]) -> T,
-    ) -> Vec<(f32, T)> {
-        let values = values.iter().map(|value| convert(*value));
-        times.iter().copied().zip(values).collect()
-    }
-    let joints = skeleton.joints.iter().map(|joint| RigJoint {
-        name: joint.name.clone(),
-        parent: joint.parent,
-        rest: JointPose {
-            translation: Vec3::from_array(joint.local_translation),
-            rotation: Quat::from_array(joint.local_rotation),
-            scale: Vec3::from_array(joint.local_scale),
-        },
-        inverse_bind: Mat4::from_cols_array(&joint.inverse_bind_matrix),
-    });
-    let clips = clips.iter().map(|clip| RigClip {
-        name: clip.name.clone(),
-        duration_sec: clip.duration_sec,
-        channels: clip
-            .channels
-            .iter()
-            .map(|channel| RigChannel {
-                joint: channel.joint_index,
-                translations: keys(
-                    &channel.translation_times,
-                    &channel.translations,
-                    Vec3::from_array,
-                ),
-                rotations: keys(
-                    &channel.rotation_times,
-                    &channel.rotations,
-                    Quat::from_array,
-                ),
-                scales: keys(&channel.scale_times, &channel.scales, Vec3::from_array),
-            })
-            .collect(),
-    });
-    Rig::new(joints.collect(), clips.collect())
-}
-
 /// Rigged glTF character with its animation clips.
 pub(crate) struct Character {
     /// One mesh and its shading lobe per glTF material.
@@ -518,7 +470,7 @@ impl Character {
         }
         Ok(Self {
             meshes,
-            rig: Arc::new(cooked_rig(&skeleton, &scene.animations)?),
+            rig: Arc::new(Rig::from_cooked(&skeleton, &scene.animations)?),
             bounds,
             held: Vec::new(),
             triangles,
@@ -655,7 +607,7 @@ mod tests {
                 .map(|clip| encode_animation(clip).and_then(|bytes| decode_animation(&bytes)))
                 .collect::<EngineResult<_>>()
                 .expect("clips survive their codec");
-            let rig = Arc::new(cooked_rig(&skeleton, &clips).expect("valid rig"));
+            let rig = Arc::new(Rig::from_cooked(&skeleton, &clips).expect("valid rig"));
             let mut player = RiggedSkeletonPlayer::new(rig);
             let mut largest = 0.0_f32;
             for (index, clip) in clips.iter().enumerate() {
