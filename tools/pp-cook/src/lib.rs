@@ -8,6 +8,9 @@
 pub mod cooker;
 pub mod gltf_cook;
 pub mod manifest;
+pub mod retarget;
+
+pub use retarget::{retarget_clip, validate_clip_binding};
 
 pub use cooker::{
     CookConfig, CookReport, PakInspectionEntry, VerifyReport, cook_directory, inspect_pak_file,

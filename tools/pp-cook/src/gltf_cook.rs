@@ -40,6 +40,8 @@ pub struct CookedGltfScene {
     pub skeletons: Vec<SkeletonAssetChunk>,
     /// Cooked TRS animation clips (`PPAN` v1).
     pub animations: Vec<AnimationClipChunk>,
+    /// Skeleton index for each animation in document order.
+    pub animation_skins: Vec<usize>,
 }
 
 /// Decodes a `.glb` or self-contained `.gltf` buffer strictly in memory (zero
@@ -96,7 +98,8 @@ pub fn cook_gltf_file_with_hash(path: &Path) -> EngineResult<(CookedGltfScene, u
     let meshes = extract_meshes(&gltf, &buffers, logical_name)?;
     let textures = extract_png_textures(&gltf, &buffers, &canon_base, logical_name, &mut digest)?;
     let (skeletons, node_to_joint) = extract_skeletons(&gltf, &buffers, logical_name)?;
-    let animations = extract_animations(&gltf, &buffers, &node_to_joint, logical_name)?;
+    let (animations, animation_skins) =
+        extract_animations(&gltf, &buffers, &node_to_joint, &skeletons, logical_name)?;
 
     Ok((
         CookedGltfScene {
@@ -104,6 +107,7 @@ pub fn cook_gltf_file_with_hash(path: &Path) -> EngineResult<(CookedGltfScene, u
             textures,
             skeletons,
             animations,
+            animation_skins,
         },
         digest,
     ))
@@ -1281,8 +1285,10 @@ fn extract_animations(
     gltf: &gltf::Gltf,
     buffers: &[Vec<u8>],
     node_to_joint: &NodeJointMap,
+    skeletons: &[SkeletonAssetChunk],
     logical_name: &str,
-) -> EngineResult<Vec<AnimationClipChunk>> {
+) -> EngineResult<(Vec<AnimationClipChunk>, Vec<usize>)> {
+    let mut skins = Vec::new();
     let mut clips = Vec::new();
     for anim in gltf.document.animations() {
         let mut by_joint: BTreeMap<u16, JointAnimChannel> = BTreeMap::new();
@@ -1290,6 +1296,9 @@ fn extract_animations(
         let mut target_skin = None;
 
         for channel in anim.channels() {
+            if channel.target().property() == gltf::animation::Property::MorphTargetWeights {
+                continue;
+            }
             let target_node = channel.target().node().index();
             let Some(&(skin_idx, joint_idx)) = node_to_joint.get(&target_node) else {
                 continue;
@@ -1303,14 +1312,15 @@ fn extract_animations(
                 ));
             }
             let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
-            let Some(inputs) = reader.read_inputs() else {
-                continue;
+            let malformed = || {
+                EngineError::InvalidArgument(format!(
+                    "glTF '{logical_name}' invalid or duplicate TRS track on node {target_node}"
+                ))
             };
-            let times: Vec<f32> = inputs
-                .map(|t| if t.is_finite() && t >= 0.0 { t } else { 0.0 })
-                .collect();
-            if times.is_empty() {
-                continue;
+            let inputs = reader.read_inputs().ok_or_else(malformed)?;
+            let times: Vec<f32> = inputs.collect();
+            if times.is_empty() || channel.sampler().output().count() != times.len() {
+                return Err(malformed());
             }
             if let Some(&last_t) = times.last() {
                 duration_sec = duration_sec.max(last_t);
@@ -1328,37 +1338,21 @@ fn extract_animations(
                     scales: Vec::new(),
                 });
 
-            if let Some(outputs) = reader.read_outputs() {
-                match outputs {
-                    gltf::animation::util::ReadOutputs::Translations(iter) => {
-                        let vals: Vec<[f32; 3]> = iter.collect();
-                        if vals.len() == times.len()
-                            && vals.iter().all(|v| v.iter().all(|c| c.is_finite()))
-                        {
-                            entry.translation_times = normalize_monotonic(times);
-                            entry.translations = vals;
-                        }
-                    }
-                    gltf::animation::util::ReadOutputs::Rotations(iter) => {
-                        let vals: Vec<[f32; 4]> = iter.into_f32().collect();
-                        if vals.len() == times.len()
-                            && vals.iter().all(|v| v.iter().all(|c| c.is_finite()))
-                        {
-                            entry.rotation_times = normalize_monotonic(times);
-                            entry.rotations = vals;
-                        }
-                    }
-                    gltf::animation::util::ReadOutputs::Scales(iter) => {
-                        let vals: Vec<[f32; 3]> = iter.collect();
-                        if vals.len() == times.len()
-                            && vals.iter().all(|v| v.iter().all(|c| c.is_finite()))
-                        {
-                            entry.scale_times = normalize_monotonic(times);
-                            entry.scales = vals;
-                        }
-                    }
-                    gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => {}
+            use gltf::animation::util::ReadOutputs;
+            match reader.read_outputs().ok_or_else(malformed)? {
+                ReadOutputs::Translations(iter) if entry.translation_times.is_empty() => {
+                    entry.translation_times = times;
+                    entry.translations = iter.collect();
                 }
+                ReadOutputs::Rotations(iter) if entry.rotation_times.is_empty() => {
+                    entry.rotation_times = times;
+                    entry.rotations = iter.into_f32().collect();
+                }
+                ReadOutputs::Scales(iter) if entry.scale_times.is_empty() => {
+                    entry.scale_times = times;
+                    entry.scales = iter.collect();
+                }
+                _ => return Err(malformed()),
             }
         }
 
@@ -1383,21 +1377,16 @@ fn extract_animations(
             duration_sec,
             channels: by_joint.into_values().collect(),
         };
-        pp_assets::validate_animation(&clip)?;
+        let skin = target_skin
+            .ok_or_else(|| EngineError::InvalidArgument("animation without skin".into()))?;
+        let rig = skeletons
+            .get(skin)
+            .ok_or_else(|| EngineError::InvalidArgument("missing animation skin".into()))?;
+        crate::validate_clip_binding(rig, &clip)?;
+        skins.push(skin);
         clips.push(clip);
     }
-    Ok(clips)
-}
-
-fn normalize_monotonic(mut times: Vec<f32>) -> Vec<f32> {
-    let mut prev = 0.0_f32;
-    for t in &mut times {
-        if *t < prev {
-            *t = prev;
-        }
-        prev = *t;
-    }
-    times
+    Ok((clips, skins))
 }
 
 #[cfg(test)]
