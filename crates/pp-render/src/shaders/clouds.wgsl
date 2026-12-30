@@ -48,6 +48,14 @@ fn cloud_density(p: vec3<f32>, detailed: bool) -> f32 {
     return density;
 }
 
+// Nine evenly spread start offsets in a 3x3 tile. The sky averages exactly one tile, which
+// leaves no trace of the pattern and nine times as many samples along the ray.
+fn march_offset(frag_xy: vec2<f32>) -> f32 {
+    let p = vec2<u32>(frag_xy);
+    let rank = 3u * ((p.x + p.y) % 3u) + (p.x + 2u * p.y) % 3u;
+    return (f32(rank) + 0.5) / 9.0;
+}
+
 @fragment
 fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
     let clear = vec4<f32>(0.0, 0.0, 0.0, 1.0);
@@ -80,7 +88,7 @@ fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
     let ambient_top = mix(zenith, vec3<f32>(luminance(zenith)), 0.45) * 1.15 + mix(horizon, vec3<f32>(luminance(horizon)), 0.45) * 0.55;
     let ambient_base = ambient_top * 0.42 + frame.ground_fog_end.xyz * 0.40;
 
-    var t = entry + dt * interleaved_gradient_noise(in.clip_pos.xy);
+    var t = entry + dt * march_offset(in.clip_pos.xy);
     var light = vec3<f32>(0.0);
     var transmittance = 1.0;
     var depth_sum = 0.0;
