@@ -415,6 +415,8 @@ pub struct PbrMaterial {
     pub roughness: f32,
     /// Linear HDR emission, multiplied with the emissive map if there is one.
     pub emissive: [f32; 3],
+    /// Strength of the normal map.
+    pub normal_scale: f32,
     /// Maps that replace those of the mesh; `None` shades with the factors alone.
     pub textures: Option<GpuTextureSetId>,
 }
@@ -427,17 +429,18 @@ impl Default for PbrMaterial {
             metallic: 1.0,
             roughness: 1.0,
             emissive: [0.0; 3],
+            normal_scale: 1.0,
             textures: None,
         }
     }
 }
 
 impl PbrMaterial {
-    /// Whether every factor is finite and not negative.
+    /// Whether every factor is finite and, except for the normal scale, not negative.
     pub(super) fn is_valid(&self) -> bool {
         let factors = [self.metallic, self.roughness];
         let colors = self.base_color.iter().chain(&self.emissive);
-        colors.chain(&factors).all(|f| f.is_finite() && *f >= 0.0)
+        self.normal_scale.is_finite() && colors.chain(&factors).all(|f| f.is_finite() && *f >= 0.0)
     }
 }
 

@@ -4,6 +4,7 @@ struct MaterialFactors {
     base_color: vec4<f32>,
     // w: roughness.
     emissive: vec4<f32>,
+    // w: normal map strength.
     emissive_map: vec4<f32>,
 };
 
@@ -305,7 +306,7 @@ fn shade_surface(in: VsOut, world_normal: vec3<f32>) -> vec4<f32> {
         rough = clamp(rough * orm.g, 0.045, 1.0);
         metal = metal * orm.b;
         if (normal_maps) {
-            var ts = decode_normal(textureSampleGrad(normal_array, material_sampler, in.uv, 0u, duvx, duvy).rgb, 1.0);
+            var ts = decode_normal(textureSampleGrad(normal_array, material_sampler, in.uv, 0u, duvx, duvy).rgb, factors.emissive_map.w);
             // Authored maps point green up the image while V grows downward.
             ts.y = -ts.y;
             n = perturb_normal(base_n, ts, dpx, dpy, duvx, duvy);

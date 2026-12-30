@@ -2,6 +2,7 @@
 //! ground-truth ambient occlusion, multi-scatter GGX with analytic image-based
 //! lighting, procedural sky, wind-swept foliage, HDR particles, and filmic grading.
 
+mod cooked;
 mod frame;
 mod material;
 mod pipelines;
@@ -40,6 +41,7 @@ use targets::create_target;
 use targets::{RenderTargets, TargetInputs};
 use types::{MAX_MATERIALS, material_index};
 
+pub use cooked::{GpuCookedMesh, GpuCookedPart, GpuCookedScene};
 pub use types::{
     FoliageInstanceGpu, GpuMeshId, GpuResourceUsage, GpuSkinnedMeshId, GpuTextureSetId,
     MaterialTextures, ParticleGpu, PbrMaterial, PointLightGpu, RenderCamera, RenderSettings,
@@ -655,13 +657,27 @@ impl GpuSceneRenderer {
         &mut self,
         textures: &MaterialTextures<'_>,
     ) -> EngineResult<GpuTextureSetId> {
-        let maps = MaterialMaps::authored(&self.device, &self.queue, textures)?;
-        let bind_group = self.bind_material(&maps);
+        let maps = [
+            Some(textures.base_color),
+            textures.normal,
+            textures.occlusion_roughness_metallic,
+            textures.emissive,
+        ];
+        let maps = MaterialMaps::authored(&self.device, &self.queue, maps)?;
+        self.insert_texture_set(maps, textures.cutout, textures.emissive.is_some())
+    }
+
+    fn insert_texture_set(
+        &mut self,
+        maps: MaterialMaps,
+        cutout: bool,
+        has_emissive_map: bool,
+    ) -> EngineResult<GpuTextureSetId> {
         let set = TextureSet {
+            bind_group: self.bind_material(&maps),
             maps,
-            bind_group,
-            cutout: textures.cutout,
-            has_emissive_map: textures.emissive.is_some(),
+            cutout,
+            has_emissive_map,
         };
         self.texture_sets.insert(set).map(GpuTextureSetId)
     }
@@ -676,8 +692,7 @@ impl GpuSceneRenderer {
 
     /// Replaces the materials that draws pick with [`SceneDrawItem::with_pbr_material`].
     ///
-    /// Every texture set must be live and every factor finite and not negative; otherwise the
-    /// previous list stays. A material whose set is released later shades with its factors alone.
+    /// Every texture set must be live and every factor valid; otherwise the previous list stays. A material whose set is released later shades with its factors alone.
     pub fn set_materials(&mut self, materials: &[PbrMaterial]) -> EngineResult<()> {
         if materials.len() > MAX_MATERIALS {
             return Err(EngineError::OutOfCapacity(format!(
@@ -689,7 +704,7 @@ impl GpuSceneRenderer {
             self.check_texture_set(material.textures)?;
             if !material.is_valid() {
                 return Err(EngineError::InvalidArgument(format!(
-                    "material {index} has a negative or non-finite factor"
+                    "material {index} has a invalid factor"
                 )));
             }
         }
