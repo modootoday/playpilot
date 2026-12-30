@@ -1,0 +1,1180 @@
+//! Frame-steppable live project session driving arbitrary PlayPilot projects
+//! and `.pppak` bundles across ECS, physics/raycasts, chunk streaming, cooked
+//! scenes, audio cue emission, sandboxed Luau scripting, and Studio editing.
+//!
+//! This module has zero GPU or windowing dependencies so default headless test
+//! runs verify every session, ray-picking, transform, undo/redo, persistence,
+//! hot-reload, and streaming invariant directly.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use pp_assets::{
+    AssetId, AssetKind, PakReader, PakSceneBundle, ResolverReport,
+    decode_scene_bindings_with_transforms, validate_node_world_transform,
+};
+use pp_base::{DQuat, DVec3, EngineError, EngineResult, Vec3, WorldTransform, to_camera_relative};
+use pp_ecs::{EntityId, GlobalTransform, LocalTransform, Parent, World, propagate_transforms};
+use pp_physics::{
+    BodyHandle, BodyKind, BuiltinPhysicsWorld, ColliderShapeDesc, FIXED_STEP_DT, PhysicsBackend,
+    PhysicsBodyDesc, to_raw_handle,
+};
+use pp_render::CookedScene;
+use pp_script::{
+    BudgetKind, CameraCommand, LuauRuntime, ScriptBudget, ScriptCameraState, ScriptHealth,
+    ScriptId, ScriptRaycastHandler, ScriptRaycastHit,
+};
+use pp_world::{BakedWorld, BakedWorldLoader, ChunkState};
+
+use crate::project::{StudioProject, validate_project_relative_path};
+use crate::runtime::ProjectRunConfig;
+use crate::scene::{SceneBlueprint, SceneEntityEntry};
+use crate::studio::{AiStudioCommand, StudioLightingSpec, StudioMaterialSpec};
+
+const MIN_ORBIT_DISTANCE: f64 = 1.5;
+const MAX_ORBIT_DISTANCE: f64 = 500.0;
+const MIN_PITCH_RAD: f64 = -1.45;
+const MAX_PITCH_RAD: f64 = 1.45;
+const DEFAULT_FOV_DEG: f32 = 55.0;
+const DEFAULT_NEAR: f32 = 0.1;
+const DEFAULT_FAR: f32 = 1000.0;
+
+fn has_extension_ci(name: &str, expected: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(expected))
+}
+
+/// Double-precision orbit camera supporting camera-relative rendering and ray picking.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrbitCamera {
+    /// World-space pivot point (`f64`).
+    pub target: DVec3,
+    /// Horizontal orbit angle in radians around `+Y`.
+    pub yaw_rad: f64,
+    /// Vertical orbit elevation angle in radians (`[-1.45, 1.45]`).
+    pub pitch_rad: f64,
+    /// Distance from `target` to eye in meters (`[1.5, 500.0]`).
+    pub distance: f64,
+    /// Vertical field of view in degrees.
+    pub fov_deg: f32,
+    /// Near clip plane distance in meters.
+    pub near: f32,
+    /// Far clip plane distance in meters.
+    pub far: f32,
+}
+
+impl Default for OrbitCamera {
+    fn default() -> Self {
+        Self::from_eye_and_target([0.0, 2.5, 7.0], DVec3::new(0.0, 0.5, 0.0))
+    }
+}
+
+impl OrbitCamera {
+    /// Constructs an orbit camera looking from `eye` toward `target`.
+    pub fn from_eye_and_target(eye: [f64; 3], target: DVec3) -> Self {
+        let eye_vec = DVec3::new(eye[0], eye[1], eye[2]);
+        let offset = eye_vec - target;
+        let distance = offset
+            .length()
+            .clamp(MIN_ORBIT_DISTANCE, MAX_ORBIT_DISTANCE);
+        let dir = if offset.length_squared() > 1e-12 {
+            offset / offset.length()
+        } else {
+            DVec3::new(0.0, 0.35, 1.0).normalize()
+        };
+        let pitch_rad = dir
+            .y
+            .clamp(-1.0, 1.0)
+            .asin()
+            .clamp(MIN_PITCH_RAD, MAX_PITCH_RAD);
+        let yaw_rad = dir.x.atan2(dir.z);
+        Self {
+            target,
+            yaw_rad,
+            pitch_rad,
+            distance,
+            fov_deg: DEFAULT_FOV_DEG,
+            near: DEFAULT_NEAR,
+            far: DEFAULT_FAR,
+        }
+    }
+
+    /// World-space eye position derived from `(target, yaw_rad, pitch_rad, distance)`.
+    pub fn eye_position(&self) -> DVec3 {
+        let cp = self.pitch_rad.cos();
+        let sp = self.pitch_rad.sin();
+        let offset =
+            DVec3::new(self.yaw_rad.sin() * cp, sp, self.yaw_rad.cos() * cp) * self.distance;
+        self.target + offset
+    }
+
+    /// Unit forward direction from eye toward target (`f32`).
+    pub fn forward(&self) -> Vec3 {
+        let delta = self.target - self.eye_position();
+        if delta.length_squared() > 1e-12 {
+            delta.normalize().as_vec3()
+        } else {
+            Vec3::NEG_Z
+        }
+    }
+
+    /// Unit camera-right vector projected orthogonal to world up (`f32`).
+    pub fn right(&self) -> Vec3 {
+        let fwd = self.forward();
+        let cross = fwd.cross(Vec3::Y);
+        if cross.length_squared() > 1e-8 {
+            cross.normalize()
+        } else {
+            Vec3::X
+        }
+    }
+
+    /// Unit camera-up vector orthogonal to forward and right (`f32`).
+    pub fn up(&self) -> Vec3 {
+        let r = self.right();
+        let f = self.forward();
+        let u = r.cross(f);
+        if u.length_squared() > 1e-8 {
+            u.normalize()
+        } else {
+            Vec3::Y
+        }
+    }
+
+    /// Rotates yaw and clamped pitch angles in radians.
+    pub fn orbit(&mut self, dyaw_rad: f64, dpitch_rad: f64) {
+        if dyaw_rad.is_finite() {
+            self.yaw_rad += dyaw_rad;
+        }
+        if dpitch_rad.is_finite() {
+            self.pitch_rad = (self.pitch_rad + dpitch_rad).clamp(MIN_PITCH_RAD, MAX_PITCH_RAD);
+        }
+    }
+
+    /// Scales orbit distance by `factor`, clamped to `[1.5, 500.0]`.
+    pub fn zoom(&mut self, factor: f64) {
+        if factor.is_finite() && factor > 0.0 {
+            self.distance = (self.distance * factor).clamp(MIN_ORBIT_DISTANCE, MAX_ORBIT_DISTANCE);
+        }
+    }
+
+    /// Pans the orbit target along local horizontal right, horizontal forward, and world up.
+    pub fn pan_local(&mut self, right: f64, forward: f64, up: f64) {
+        let r = self.right();
+        let f = self.forward();
+        let horiz_fwd = {
+            let v = DVec3::new(f64::from(f.x), 0.0, f64::from(f.z));
+            if v.length_squared() > 1e-8 {
+                v.normalize()
+            } else {
+                DVec3::NEG_Z
+            }
+        };
+        let horiz_right = DVec3::new(f64::from(r.x), 0.0, f64::from(r.z));
+        let delta = horiz_right * right + horiz_fwd * forward + DVec3::Y * up;
+        if delta.is_finite() {
+            self.target += delta;
+        }
+    }
+
+    /// Returns a world-space ray `(origin, unit_direction)` for normalized device coordinates
+    /// `ndc_x` (`-1..=1` left-to-right) and `ndc_y` (`-1..=1` bottom-to-top).
+    pub fn ray_from_ndc(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> (DVec3, DVec3) {
+        let safe_aspect = if aspect.is_finite() && aspect > 1e-4 {
+            aspect
+        } else {
+            16.0 / 9.0
+        };
+        let half_tan = (self.fov_deg.clamp(10.0, 120.0).to_radians() * 0.5).tan();
+        let fwd = self.forward();
+        let r = self.right();
+        let u = self.up();
+        let dir_f32 = fwd + r * (ndc_x * safe_aspect * half_tan) + u * (ndc_y * half_tan);
+        let dir = DVec3::new(
+            f64::from(dir_f32.x),
+            f64::from(dir_f32.y),
+            f64::from(dir_f32.z),
+        );
+        let unit = if dir.length_squared() > 1e-12 {
+            dir.normalize()
+        } else {
+            DVec3::NEG_Z
+        };
+        (self.eye_position(), unit)
+    }
+
+    /// Converts an absolute `f64` world position into camera-relative `f32` coordinates.
+    pub fn to_relative(&self, world_pos: DVec3) -> Vec3 {
+        to_camera_relative(world_pos, self.eye_position())
+    }
+}
+
+/// Game-agnostic audio cue emitted by Luau scripts during a live tick.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveAudioCue {
+    /// Logical audio cue identifier.
+    pub cue_id: String,
+    /// Linear playback gain multiplier.
+    pub gain: f32,
+    /// Playback pitch multiplier.
+    pub pitch: f32,
+    /// Optional world-space emitter position for 3D attenuation and panning.
+    pub position: Option<[f64; 3]>,
+}
+
+/// Per-tick runtime summary emitted by [`LiveProjectSession::step_fixed_tick`].
+#[derive(Debug)]
+pub struct LiveTickOutput {
+    /// Total fixed ticks executed so far.
+    pub ticks_executed: u64,
+    /// Audio cues drained during this tick.
+    pub audio_cues: Vec<LiveAudioCue>,
+    /// Number of animation triggers emitted during this tick.
+    pub anim_triggers: usize,
+    /// Streaming resolver report emitted if `.ppworld` updated on this tick.
+    pub resolver_report: Option<ResolverReport>,
+    /// Number of currently resident `.ppworld` chunks.
+    pub world_chunks_loaded: usize,
+    /// Number of currently resident streamed assets.
+    pub streamed_assets_resident: usize,
+    /// Count of scripts in `Active` health.
+    pub active_scripts: usize,
+    /// Count of scripts in `Quarantined` health.
+    pub quarantined_scripts: usize,
+}
+
+/// Lighting and post-processing controls synchronized between Studio UI and GPU renderer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveLightingState {
+    /// Directional sun elevation angle in degrees.
+    pub sun_elevation_deg: f32,
+    /// Directional sun azimuth angle in degrees.
+    pub sun_azimuth_deg: f32,
+    /// Exponential atmospheric fog density.
+    pub fog_density: f32,
+    /// Additive bloom strength.
+    pub bloom_intensity: f32,
+    /// Camera exposure scalar.
+    pub exposure: f32,
+    /// Enables half-res SSAO.
+    pub enable_ssao: bool,
+    /// Enables volumetric crepuscular god-rays.
+    pub enable_god_rays: bool,
+    /// Enables tangent-space and triplanar normal mapping.
+    pub enable_normal_maps: bool,
+    /// SSAO contact darkening strength.
+    pub ssao_strength: f32,
+    /// God-ray additive scatter intensity.
+    pub god_ray_intensity: f32,
+}
+
+impl Default for LiveLightingState {
+    fn default() -> Self {
+        Self {
+            sun_elevation_deg: 28.0,
+            sun_azimuth_deg: 38.0,
+            fog_density: 0.004,
+            bloom_intensity: 0.28,
+            exposure: 1.0,
+            enable_ssao: true,
+            enable_god_rays: true,
+            enable_normal_maps: true,
+            ssao_strength: 0.72,
+            god_ray_intensity: 0.36,
+        }
+    }
+}
+
+impl LiveLightingState {
+    /// Populates sun angles, fog density, and exposure from a [`StudioLightingSpec`].
+    pub fn apply_spec(&mut self, spec: &StudioLightingSpec) {
+        let dir = Vec3::new(
+            -spec.sun_direction[0],
+            -spec.sun_direction[1],
+            -spec.sun_direction[2],
+        );
+        if dir.is_finite() && dir.length_squared() > 1e-6 {
+            let n = dir.normalize();
+            self.sun_elevation_deg = n.y.clamp(-1.0, 1.0).asin().to_degrees().clamp(2.0, 88.0);
+            self.sun_azimuth_deg = n.x.atan2(n.z).to_degrees();
+        }
+        if spec.fog_density.is_finite() && spec.fog_density >= 0.0 {
+            self.fog_density = spec.fog_density;
+        }
+        if spec.exposure.is_finite() && spec.exposure > 0.0 {
+            self.exposure = spec.exposure;
+        }
+    }
+
+    /// Computes unit vector pointing toward the directional sun.
+    pub fn sun_direction(&self) -> Vec3 {
+        let el = self.sun_elevation_deg.clamp(2.0, 88.0).to_radians();
+        let az = self.sun_azimuth_deg.to_radians();
+        let ce = el.cos();
+        Vec3::new(az.sin() * ce, el.sin(), az.cos() * ce).normalize()
+    }
+}
+
+enum SessionBacking {
+    Project(Box<StudioProject>),
+    Pak {
+        blueprint: SceneBlueprint,
+        source_path: PathBuf,
+    },
+}
+
+/// Interactive, frame-steppable session powering both `playpilot run` (headless/windowed)
+/// and standalone `playpilot edit <project_dir>`.
+pub struct LiveProjectSession {
+    project_id: String,
+    source_kind: &'static str,
+    backing: SessionBacking,
+    world: World,
+    physics: Arc<Mutex<BuiltinPhysicsWorld>>,
+    body_to_entity: Arc<Mutex<BTreeMap<(u32, u32), u64>>>,
+    id_map: BTreeMap<u64, EntityId>,
+    entity_to_body: Vec<(EntityId, BodyHandle)>,
+    raycasts_served: Arc<AtomicU64>,
+    luau: LuauRuntime,
+    script_ids: Vec<ScriptId>,
+    world_flags: BTreeMap<String, bool>,
+    cooked_scenes: Vec<CookedScene>,
+    world_loader: Option<BakedWorldLoader>,
+    last_stream_xz: Option<[f64; 2]>,
+    camera: OrbitCamera,
+    lighting: LiveLightingState,
+    materials: BTreeMap<u64, StudioMaterialSpec>,
+    selected_entity_id: Option<u64>,
+    ticks_executed: u64,
+    script_reloads: u32,
+}
+
+impl Drop for LiveProjectSession {
+    fn drop(&mut self) {
+        // Release raycast closure borrows cleanly before dropping physics/world state.
+        self.luau.set_raycast_handler(None);
+    }
+}
+
+impl LiveProjectSession {
+    /// Opens a path automatically dispatching between a `StudioProject` directory and `.pppak`.
+    pub fn open_path(path: impl AsRef<Path>, config: &ProjectRunConfig) -> EngineResult<Self> {
+        let p = path.as_ref();
+        if p.is_dir() {
+            Self::open_project_dir(p, config)
+        } else {
+            Self::open_pak_file(p, config)
+        }
+    }
+
+    /// Opens a mutable disk-backed [`StudioProject`] directory for live playback or editing.
+    pub fn open_project_dir(
+        root: impl AsRef<Path>,
+        config: &ProjectRunConfig,
+    ) -> EngineResult<Self> {
+        config.validate()?;
+        let project = StudioProject::open(root)?;
+        let doc = project.session().document();
+
+        let project_id = doc.manifest.project_id.clone();
+        let blueprint = doc.blueprint.clone();
+        let materials = doc.materials.clone();
+        let mut lighting = LiveLightingState::default();
+        lighting.apply_spec(&doc.lighting);
+
+        let mut scripts: BTreeMap<String, String> = BTreeMap::new();
+        for attachments in doc.scripts.values() {
+            for attachment in attachments {
+                if attachment.enabled {
+                    scripts.insert(attachment.script_id.clone(), attachment.source.clone());
+                }
+            }
+        }
+
+        Self::build(
+            project_id,
+            "project_dir",
+            SessionBacking::Project(Box::new(project)),
+            &blueprint,
+            &scripts,
+            Vec::new(),
+            None,
+            materials,
+            lighting,
+            config,
+        )
+    }
+
+    /// Opens an immutable cooked `.pppak` bundle for live playback and streaming inspection.
+    pub fn open_pak_file(
+        pak_path: impl AsRef<Path>,
+        config: &ProjectRunConfig,
+    ) -> EngineResult<Self> {
+        config.validate()?;
+        let path_ref = pak_path.as_ref();
+        let reader = PakReader::open_file(path_ref)?;
+
+        let mut scene_bytes: Option<&[u8]> = None;
+        let mut binding_ids: Vec<AssetId> = Vec::new();
+        let mut world_id: Option<AssetId> = None;
+        let mut scripts: BTreeMap<String, String> = BTreeMap::new();
+
+        for entry in reader.list_entries() {
+            match entry.kind {
+                AssetKind::Scene if has_extension_ci(&entry.name, "ppbindings") => {
+                    binding_ids.push(entry.id);
+                }
+                AssetKind::Scene if scene_bytes.is_none() => {
+                    scene_bytes = Some(reader.read_bytes(entry.id)?);
+                }
+                AssetKind::Raw
+                    if world_id.is_none() && has_extension_ci(&entry.name, "ppworld") =>
+                {
+                    world_id = Some(entry.id);
+                }
+                AssetKind::Script => {
+                    let bytes = reader.read_bytes(entry.id)?;
+                    let src = std::str::from_utf8(bytes).map_err(|err| {
+                        EngineError::CorruptData(format!(
+                            "script asset {} is not valid UTF-8: {err}",
+                            entry.id
+                        ))
+                    })?;
+                    scripts.insert(entry.id.to_string(), src.to_owned());
+                }
+                _ => {}
+            }
+        }
+
+        let blueprint = if let Some(scene_raw) = scene_bytes {
+            let scene_str = std::str::from_utf8(scene_raw).map_err(|err| {
+                EngineError::CorruptData(format!("scene blueprint is not valid UTF-8: {err}"))
+            })?;
+            SceneBlueprint::deserialize(scene_str)?
+        } else if !binding_ids.is_empty() || world_id.is_some() {
+            let fallback_name = path_ref
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("cooked_bundle");
+            SceneBlueprint::new(fallback_name)
+        } else {
+            return Err(EngineError::NotFound(
+                "pppak bundle contains no Scene blueprint entry".to_owned(),
+            ));
+        };
+
+        let mut cooked_scenes = Vec::with_capacity(binding_ids.len());
+        for binding_id in binding_ids {
+            let scene = CookedScene::from_pak(&reader, binding_id)?;
+            let with_transforms =
+                decode_scene_bindings_with_transforms(reader.read_bytes(binding_id)?)?;
+            for instance in with_transforms.node_instances() {
+                if let Some(matrix) = instance.world_transform {
+                    validate_node_world_transform(matrix)?;
+                }
+            }
+            cooked_scenes.push(scene);
+        }
+
+        let world_loader = if let Some(id) = world_id {
+            let bundle = PakSceneBundle::from_reader(reader)?;
+            let baked_world = BakedWorld::from_pack(&bundle, id)?;
+            let cell_size = baked_world.cell_size;
+            Some(BakedWorldLoader::new(
+                baked_world,
+                bundle,
+                config.stream_budget_bytes,
+                cell_size * 1.5,
+                cell_size * 3.0,
+                cell_size * 4.5,
+            )?)
+        } else {
+            None
+        };
+
+        let project_id = blueprint.name.clone();
+        Self::build(
+            project_id,
+            "pppak",
+            SessionBacking::Pak {
+                blueprint: blueprint.clone(),
+                source_path: path_ref.to_path_buf(),
+            },
+            &blueprint,
+            &scripts,
+            cooked_scenes,
+            world_loader,
+            BTreeMap::new(),
+            LiveLightingState::default(),
+            config,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor wires independent session subsystems without wrapping overhead"
+    )]
+    fn build(
+        project_id: String,
+        source_kind: &'static str,
+        backing: SessionBacking,
+        blueprint: &SceneBlueprint,
+        scripts: &BTreeMap<String, String>,
+        cooked_scenes: Vec<CookedScene>,
+        world_loader: Option<BakedWorldLoader>,
+        materials: BTreeMap<u64, StudioMaterialSpec>,
+        lighting: LiveLightingState,
+        config: &ProjectRunConfig,
+    ) -> EngineResult<Self> {
+        blueprint.validate()?;
+
+        let (world, physics_inner, id_map, entity_to_body, body_to_entity_map) =
+            rebuild_ecs_and_physics(blueprint)?;
+
+        let physics = Arc::new(Mutex::new(physics_inner));
+        let body_to_entity = Arc::new(Mutex::new(body_to_entity_map));
+        let raycasts_served = Arc::new(AtomicU64::new(0));
+
+        let mut luau = LuauRuntime::new(ScriptBudget::headless_ci())?;
+        install_raycast_handler(&mut luau, &physics, &body_to_entity, &raycasts_served);
+
+        let camera = OrbitCamera::from_eye_and_target(config.camera_position, DVec3::ZERO);
+        luau.set_camera_state(ScriptCameraState {
+            position: camera.eye_position(),
+            forward: camera.forward(),
+            fov_deg: camera.fov_deg,
+        });
+
+        let mut script_ids = Vec::with_capacity(scripts.len());
+        for (name, source) in scripts {
+            let id = ScriptId::new(name.clone());
+            luau.load_script(id.clone(), source)?;
+            if let Err(err) = luau.call_hook(&id, "on_init", &[], BudgetKind::Init)
+                && !matches!(err, EngineError::NotFound(_))
+            {
+                return Err(err);
+            }
+            script_ids.push(id);
+        }
+
+        let selected_entity_id = blueprint.entities.first().map(|e| e.id);
+
+        Ok(Self {
+            project_id,
+            source_kind,
+            backing,
+            world,
+            physics,
+            body_to_entity,
+            id_map,
+            entity_to_body,
+            raycasts_served,
+            luau,
+            script_ids,
+            world_flags: BTreeMap::new(),
+            cooked_scenes,
+            world_loader,
+            last_stream_xz: None,
+            camera,
+            lighting,
+            materials,
+            selected_entity_id,
+            ticks_executed: 0,
+            script_reloads: 0,
+        })
+    }
+
+    /// Advances simulation, physics, streaming, scripts, and audio cues by one fixed 60 Hz tick.
+    pub fn step_fixed_tick(&mut self) -> EngineResult<LiveTickOutput> {
+        let mut resolver_report: Option<ResolverReport> = None;
+        let cam_pos = self.camera.eye_position();
+        if let Some(loader) = self.world_loader.as_mut() {
+            let cam_xz = [cam_pos.x, cam_pos.z];
+            let needs_update = self.last_stream_xz.is_none_or(|prev| {
+                (prev[0] - cam_xz[0]).abs() > 1e-6 || (prev[1] - cam_xz[1]).abs() > 1e-6
+            });
+            if needs_update {
+                let report = loader.update(cam_xz[0], cam_xz[1])?;
+                self.last_stream_xz = Some(cam_xz);
+                if self.ticks_executed == 0 || !report.transitions.activated.is_empty() {
+                    let active_coords: Vec<_> = loader
+                        .resident_chunks()
+                        .filter_map(|(coord, state)| (state == ChunkState::Active).then_some(coord))
+                        .collect();
+                    for coord in active_coords {
+                        let _ = loader.terrain_view(coord, cam_xz)?;
+                    }
+                }
+                resolver_report = Some(report.streaming);
+            }
+        }
+
+        self.luau.set_camera_state(ScriptCameraState {
+            position: self.camera.eye_position(),
+            forward: self.camera.forward(),
+            fov_deg: self.camera.fov_deg,
+        });
+        self.luau.sync_from_world(&self.world);
+        let _ = self.luau.tick_all(f64::from(FIXED_STEP_DT));
+        let _ = self.luau.apply_commands_to_world(&mut self.world)?;
+        let _ = propagate_transforms(&mut self.world)?;
+
+        {
+            let mut guard = self
+                .physics
+                .lock()
+                .map_err(|_| EngineError::Internal("physics mutex poisoned".to_owned()))?;
+            for &(ent, body) in &self.entity_to_body {
+                if let Some(global) = self.world.get::<GlobalTransform>(ent) {
+                    let t = global.0;
+                    guard.set_kinematic_target(body, t.position, t.rotation.as_quat())?;
+                }
+            }
+            let _ = guard.step(FIXED_STEP_DT)?;
+        }
+
+        let audio_cues = self
+            .luau
+            .drain_audio_cues()
+            .into_iter()
+            .map(|cue| LiveAudioCue {
+                cue_id: cue.cue_id,
+                gain: cue.gain,
+                pitch: cue.pitch,
+                position: cue.position.map(|p| [p.x, p.y, p.z]),
+            })
+            .collect();
+
+        let anim_triggers = self.luau.drain_anim_triggers().len();
+
+        for (key, value) in self.luau.drain_flag_mutations() {
+            self.world_flags.insert(key, value);
+        }
+
+        for cmd in self.luau.drain_camera_commands() {
+            match cmd {
+                CameraCommand::SetFov { fov_deg } => {
+                    self.camera.fov_deg = fov_deg.clamp(15.0, 110.0);
+                }
+                CameraCommand::FocusTarget { position, .. } => {
+                    if position.is_finite() {
+                        self.camera.target = position;
+                    }
+                }
+                CameraCommand::Shake { .. } => {}
+            }
+        }
+
+        self.ticks_executed = self.ticks_executed.saturating_add(1);
+
+        let (active_scripts, quarantined_scripts) = self.script_health_counts();
+        let (world_chunks_loaded, streamed_assets_resident) =
+            if let Some(loader) = self.world_loader.as_ref() {
+                (
+                    loader.resident_chunks().count(),
+                    loader.resolver().resident_count(),
+                )
+            } else {
+                (0, 0)
+            };
+
+        Ok(LiveTickOutput {
+            ticks_executed: self.ticks_executed,
+            audio_cues,
+            anim_triggers,
+            resolver_report,
+            world_chunks_loaded,
+            streamed_assets_resident,
+            active_scripts,
+            quarantined_scripts,
+        })
+    }
+
+    fn script_health_counts(&self) -> (usize, usize) {
+        let mut active = 0usize;
+        let mut quarantined = 0usize;
+        for id in &self.script_ids {
+            if let Some(stats) = self.luau.script_stats(id) {
+                match stats.health {
+                    ScriptHealth::Active => active = active.saturating_add(1),
+                    ScriptHealth::Quarantined { .. } => {
+                        quarantined = quarantined.saturating_add(1);
+                    }
+                }
+            }
+        }
+        (active, quarantined)
+    }
+
+    fn resync_from_project(&mut self) -> EngineResult<()> {
+        let (blueprint, materials) = match &self.backing {
+            SessionBacking::Project(project) => {
+                let doc = project.session().document();
+                (doc.blueprint.clone(), doc.materials.clone())
+            }
+            SessionBacking::Pak { .. } => {
+                return Err(EngineError::InvalidArgument(
+                    "cannot mutate a read-only .pppak session".to_owned(),
+                ));
+            }
+        };
+
+        let (world, physics_inner, id_map, entity_to_body, body_to_entity_map) =
+            rebuild_ecs_and_physics(&blueprint)?;
+        self.world = world;
+        {
+            let mut p_guard = self
+                .physics
+                .lock()
+                .map_err(|_| EngineError::Internal("physics mutex poisoned".to_owned()))?;
+            *p_guard = physics_inner;
+        }
+        {
+            let mut m_guard = self
+                .body_to_entity
+                .lock()
+                .map_err(|_| EngineError::Internal("body map mutex poisoned".to_owned()))?;
+            *m_guard = body_to_entity_map;
+        }
+        self.id_map = id_map;
+        self.entity_to_body = entity_to_body;
+        self.materials = materials;
+        if let Some(sel) = self.selected_entity_id
+            && !self.id_map.contains_key(&sel)
+        {
+            self.selected_entity_id = blueprint.entities.first().map(|e| e.id);
+        }
+        Ok(())
+    }
+
+    /// Returns the project slug or scene name.
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+
+    /// Returns `"project_dir"` or `"pppak"`.
+    pub fn source_kind(&self) -> &'static str {
+        self.source_kind
+    }
+
+    /// Returns `true` when backed by a mutable [`StudioProject`] directory.
+    pub fn is_editable(&self) -> bool {
+        matches!(self.backing, SessionBacking::Project(_))
+    }
+
+    /// Returns the optional source path for `.pppak` sessions.
+    pub fn pak_source_path(&self) -> Option<&Path> {
+        match &self.backing {
+            SessionBacking::Pak { source_path, .. } => Some(source_path.as_path()),
+            SessionBacking::Project(_) => None,
+        }
+    }
+
+    /// Returns a reference to the active ECS world.
+    pub fn world(&self) -> &World {
+        &self.world
+    }
+
+    /// Returns the active scene blueprint.
+    pub fn blueprint(&self) -> &SceneBlueprint {
+        match &self.backing {
+            SessionBacking::Project(project) => &project.session().document().blueprint,
+            SessionBacking::Pak { blueprint, .. } => blueprint,
+        }
+    }
+
+    /// Returns live `(blueprint_id, label, world_transform)` tuples for every blueprint entity.
+    pub fn blueprint_entities_world(&self) -> Vec<(u64, String, WorldTransform)> {
+        self.blueprint()
+            .entities
+            .iter()
+            .filter_map(|entry| {
+                let &ent = self.id_map.get(&entry.id)?;
+                let transform = self
+                    .world
+                    .get::<GlobalTransform>(ent)
+                    .map(|g| g.0)
+                    .or_else(|| self.world.get::<LocalTransform>(ent).map(|l| l.0))
+                    .unwrap_or_else(|| entry.to_transform());
+                Some((entry.id, entry.name.clone(), transform))
+            })
+            .collect()
+    }
+
+    /// Returns per-entity authoring material overrides.
+    pub fn materials(&self) -> &BTreeMap<u64, StudioMaterialSpec> {
+        &self.materials
+    }
+
+    /// Returns decoded `.ppbindings` cooked scenes from `.pppak` sessions.
+    pub fn cooked_scenes(&self) -> &[CookedScene] {
+        &self.cooked_scenes
+    }
+
+    /// Returns the optional `.ppworld` streaming loader.
+    pub fn world_loader(&self) -> Option<&BakedWorldLoader> {
+        self.world_loader.as_ref()
+    }
+
+    /// Returns a shared reference to the orbit camera.
+    pub fn camera(&self) -> &OrbitCamera {
+        &self.camera
+    }
+
+    /// Returns a mutable reference to the orbit camera.
+    pub fn camera_mut(&mut self) -> &mut OrbitCamera {
+        &mut self.camera
+    }
+
+    /// Returns the active lighting and post-process state.
+    pub fn lighting(&self) -> LiveLightingState {
+        self.lighting
+    }
+
+    /// Updates lighting and post-process overrides from Studio UI controls.
+    pub fn set_lighting(&mut self, lighting: LiveLightingState) {
+        self.lighting = lighting;
+    }
+
+    /// Returns cumulative fixed ticks executed.
+    pub fn ticks_executed(&self) -> u64 {
+        self.ticks_executed
+    }
+
+    /// Returns total raycasts served to Luau scripts.
+    pub fn raycasts_served(&self) -> u64 {
+        self.raycasts_served.load(Ordering::Relaxed)
+    }
+
+    /// Returns cumulative successful disk script hot-reloads.
+    pub fn script_reloads(&self) -> u32 {
+        self.script_reloads
+    }
+
+    /// Returns `(active_scripts, quarantined_scripts)`.
+    pub fn script_status_summary(&self) -> String {
+        let (active, quarantined) = self.script_health_counts();
+        format!(
+            "active={active} quarantined={quarantined} reloads={} flags={} raycasts={}",
+            self.script_reloads,
+            self.world_flags.len(),
+            self.raycasts_served()
+        )
+    }
+
+    /// Returns the currently selected blueprint entity id, if any.
+    pub fn selected_entity_id(&self) -> Option<u64> {
+        self.selected_entity_id
+    }
+
+    /// Sets the currently selected blueprint entity id.
+    pub fn select_entity(&mut self, id: Option<u64>) {
+        self.selected_entity_id = id.filter(|v| self.id_map.contains_key(v));
+    }
+
+    /// Returns `(undo_count, redo_count)` for editable projects, or `(0, 0)` for `.pppak`.
+    pub fn history_counts(&self) -> (usize, usize) {
+        match &self.backing {
+            SessionBacking::Project(project) => {
+                (project.session().undo_len(), project.session().redo_len())
+            }
+            SessionBacking::Pak { .. } => (0, 0),
+        }
+    }
+
+    /// Picks the closest blueprint entity intersected by a viewport NDC ray.
+    pub fn pick_entity(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Option<u64> {
+        let (origin, dir) = self.camera.ray_from_ndc(ndc_x, ndc_y, aspect);
+        let mut best: Option<(f64, u64)> = None;
+        for (id, _, transform) in self.blueprint_entities_world() {
+            let max_scale = transform
+                .scale
+                .x
+                .abs()
+                .max(transform.scale.y.abs())
+                .max(transform.scale.z.abs());
+            let radius = f64::from(max_scale.max(0.5) * 0.85);
+            let oc = origin - transform.position;
+            let b = oc.dot(dir);
+            let c = oc.dot(oc) - radius * radius;
+            let disc = b * b - c;
+            if disc < 0.0 {
+                continue;
+            }
+            let sqrt_d = disc.sqrt();
+            let t = if -b - sqrt_d >= 0.0 {
+                -b - sqrt_d
+            } else if -b + sqrt_d >= 0.0 {
+                -b + sqrt_d
+            } else {
+                continue;
+            };
+            if best.is_none_or(|(best_t, _)| t < best_t) {
+                best = Some((t, id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Commits a transform edit on the currently selected entity through the transactional
+    /// Studio command bus and re-syncs ECS and physics state.
+    pub fn commit_selected_transform(
+        &mut self,
+        position: [f64; 3],
+        yaw_deg: f32,
+        uniform_scale: f32,
+    ) -> EngineResult<()> {
+        let Some(selected) = self.selected_entity_id else {
+            return Err(EngineError::NotFound("no entity selected".to_owned()));
+        };
+        if !position.iter().all(|v| v.is_finite())
+            || !yaw_deg.is_finite()
+            || !uniform_scale.is_finite()
+            || uniform_scale <= 0.0
+        {
+            return Err(EngineError::InvalidArgument(
+                "transform values must be finite with positive scale".to_owned(),
+            ));
+        }
+        let rot = DQuat::from_rotation_y(f64::from(yaw_deg).to_radians());
+        let cmd = AiStudioCommand::SetTransform {
+            id: selected,
+            position,
+            rotation: [rot.x, rot.y, rot.z, rot.w],
+            scale: [uniform_scale; 3],
+        };
+        match &mut self.backing {
+            SessionBacking::Project(project) => {
+                project.session_mut().execute_command(cmd)?;
+            }
+            SessionBacking::Pak { .. } => {
+                return Err(EngineError::InvalidArgument(
+                    "cannot edit transforms on a read-only .pppak bundle".to_owned(),
+                ));
+            }
+        }
+        self.resync_from_project()
+    }
+
+    /// Spawns a new entity at the orbit camera's target position and selects it.
+    pub fn spawn_entity_in_front_of_camera(&mut self) -> EngineResult<u64> {
+        let target = self.camera.target;
+        let next_id = match &mut self.backing {
+            SessionBacking::Project(project) => {
+                let max_id = project
+                    .session()
+                    .document()
+                    .blueprint
+                    .entities
+                    .iter()
+                    .map(|e| e.id)
+                    .max()
+                    .unwrap_or(0);
+                let new_id = max_id.saturating_add(1);
+                let cmd = AiStudioCommand::SpawnEntity {
+                    id: new_id,
+                    name: format!("Entity_{new_id}"),
+                    parent_id: None,
+                    position: [target.x, target.y, target.z],
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                    scale: [1.0, 1.0, 1.0],
+                };
+                project.session_mut().execute_command(cmd)?;
+                new_id
+            }
+            SessionBacking::Pak { .. } => {
+                return Err(EngineError::InvalidArgument(
+                    "cannot spawn entities in a read-only .pppak bundle".to_owned(),
+                ));
+            }
+        };
+        self.selected_entity_id = Some(next_id);
+        self.resync_from_project()?;
+        Ok(next_id)
+    }
+
+    /// Undoes the most recent Studio transaction and re-syncs ECS/physics.
+    pub fn undo(&mut self) -> EngineResult<Option<String>> {
+        let label = match &mut self.backing {
+            SessionBacking::Project(project) => project.session_mut().undo(),
+            SessionBacking::Pak { .. } => {
+                return Err(EngineError::InvalidArgument(
+                    "undo is unavailable on read-only .pppak bundles".to_owned(),
+                ));
+            }
+        };
+        if label.is_some() {
+            self.resync_from_project()?;
+        }
+        Ok(label)
+    }
+
+    /// Redoes the most recently undone Studio transaction and re-syncs ECS/physics.
+    pub fn redo(&mut self) -> EngineResult<Option<String>> {
+        let label = match &mut self.backing {
+            SessionBacking::Project(project) => project.session_mut().redo(),
+            SessionBacking::Pak { .. } => {
+                return Err(EngineError::InvalidArgument(
+                    "redo is unavailable on read-only .pppak bundles".to_owned(),
+                ));
+            }
+        };
+        if label.is_some() {
+            self.resync_from_project()?;
+        }
+        Ok(label)
+    }
+
+    /// Saves the active [`StudioProject`] back to disk.
+    pub fn save_project(&self) -> EngineResult<()> {
+        match &self.backing {
+            SessionBacking::Project(project) => project.save(),
+            SessionBacking::Pak { .. } => Err(EngineError::InvalidArgument(
+                "cannot save a read-only .pppak bundle".to_owned(),
+            )),
+        }
+    }
+
+    /// Reloads all enabled scripts from disk and applies transactional hot reload in Luau.
+    pub fn reload_scripts_from_disk(&mut self) -> EngineResult<usize> {
+        let (root, script_paths) = match &self.backing {
+            SessionBacking::Project(project) => {
+                let paths: Vec<String> = project.session().document().manifest.scripts.clone();
+                (project.root().to_path_buf(), paths)
+            }
+            SessionBacking::Pak { .. } => {
+                return Err(EngineError::InvalidArgument(
+                    "script hot reload from disk requires a project directory".to_owned(),
+                ));
+            }
+        };
+
+        let mut reloaded = 0usize;
+        for rel in script_paths {
+            let safe_rel = validate_project_relative_path(&rel)?;
+            let full_path = root.join(safe_rel);
+            let source = fs::read_to_string(&full_path)
+                .map_err(|err| EngineError::Io(format!("failed to read script '{rel}': {err}")))?;
+            let id = ScriptId::new(rel.clone());
+            self.luau.reload_script(&id, &source)?;
+            if !self.script_ids.contains(&id) {
+                self.script_ids.push(id);
+            }
+            reloaded = reloaded.saturating_add(1);
+            self.script_reloads = self.script_reloads.saturating_add(1);
+        }
+        Ok(reloaded)
+    }
+
+    /// Helper returning editable `(position_f32, yaw_deg, uniform_scale)` for the selected entity.
+    pub fn selected_entity_ui_fields(&self) -> Option<(String, [f32; 3], f32, f32)> {
+        let sel_id = self.selected_entity_id?;
+        let entry: &SceneEntityEntry = self.blueprint().entities.iter().find(|e| e.id == sel_id)?;
+        let t = self
+            .id_map
+            .get(&sel_id)
+            .and_then(|ent| self.world.get::<GlobalTransform>(*ent).map(|g| g.0))
+            .unwrap_or_else(|| entry.to_transform());
+        let yaw_deg = (2.0
+            * (t.rotation.w * t.rotation.y + t.rotation.x * t.rotation.z)
+                .atan2(1.0 - 2.0 * (t.rotation.y * t.rotation.y + t.rotation.z * t.rotation.z)))
+        .to_degrees() as f32;
+        let scale = t.scale.x.max(0.05);
+        Some((
+            format!("{} (#{sel_id})", entry.name),
+            [
+                t.position.x as f32,
+                t.position.y as f32,
+                t.position.z as f32,
+            ],
+            yaw_deg,
+            scale,
+        ))
+    }
+}
+
+type BuiltSceneState = (
+    World,
+    BuiltinPhysicsWorld,
+    BTreeMap<u64, EntityId>,
+    Vec<(EntityId, BodyHandle)>,
+    BTreeMap<(u32, u32), u64>,
+);
+
+fn rebuild_ecs_and_physics(blueprint: &SceneBlueprint) -> EngineResult<BuiltSceneState> {
+    let mut world = World::new();
+    let mut physics_inner = BuiltinPhysicsWorld::new();
+    let mut id_map: BTreeMap<u64, EntityId> = BTreeMap::new();
+    let mut entity_to_body: Vec<(EntityId, BodyHandle)> =
+        Vec::with_capacity(blueprint.entities.len());
+    let mut body_to_entity_map: BTreeMap<(u32, u32), u64> = BTreeMap::new();
+
+    for entry in &blueprint.entities {
+        let entity = world.spawn()?;
+        let transform = entry.to_transform();
+        let _ = world.insert(entity, LocalTransform(transform))?;
+        let desc = PhysicsBodyDesc::new(
+            BodyKind::Kinematic,
+            transform.position,
+            ColliderShapeDesc::sphere(0.5),
+        );
+        let body = physics_inner.create_body(&desc)?;
+        let raw_body = to_raw_handle(body);
+        body_to_entity_map.insert((raw_body.index, raw_body.generation), entity.to_raw());
+        entity_to_body.push((entity, body));
+        id_map.insert(entry.id, entity);
+    }
+    for entry in &blueprint.entities {
+        if let Some(parent_id) = entry.parent_id
+            && let (Some(&child_ent), Some(&parent_ent)) =
+                (id_map.get(&entry.id), id_map.get(&parent_id))
+        {
+            let _ = world.insert(child_ent, Parent(parent_ent))?;
+        }
+    }
+    let _ = propagate_transforms(&mut world)?;
+    Ok((
+        world,
+        physics_inner,
+        id_map,
+        entity_to_body,
+        body_to_entity_map,
+    ))
+}
+
+fn install_raycast_handler(
+    luau: &mut LuauRuntime,
+    physics: &Arc<Mutex<BuiltinPhysicsWorld>>,
+    body_to_entity: &Arc<Mutex<BTreeMap<(u32, u32), u64>>>,
+    raycasts_served: &Arc<AtomicU64>,
+) {
+    let physics_ref = Arc::clone(physics);
+    let map_ref = Arc::clone(body_to_entity);
+    let count_ref = Arc::clone(raycasts_served);
+    luau.set_raycast_handler(Some(ScriptRaycastHandler::new(
+        move |origin, direction, max_distance| {
+            count_ref.fetch_add(1, Ordering::Relaxed);
+            let hit = physics_ref
+                .lock()
+                .ok()?
+                .raycast(origin, direction, max_distance)
+                .ok()
+                .flatten()?;
+            let hit_entity_raw = map_ref
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&(hit.body.index, hit.body.generation)).copied())
+                .unwrap_or(0);
+            Some(ScriptRaycastHit {
+                hit_entity_raw,
+                distance: hit.distance,
+                point: DVec3::new(hit.point[0], hit.point[1], hit.point[2]),
+                normal: Vec3::new(hit.normal[0], hit.normal[1], hit.normal[2]),
+            })
+        },
+    )));
+}

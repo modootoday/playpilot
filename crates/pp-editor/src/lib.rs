@@ -2,8 +2,8 @@
 //!
 //! Provides transform gizmo snapping, bounded undo/redo command history,
 //! versioned double-precision scene blueprints, ECS-backed editor session
-//! state, and engine-owned inspector view models suitable for binding to an
-//! `egui` front end without requiring GPU or windowing dependencies in CI.
+//! state, engine-owned inspector view models, and opt-in native GPU playback
+//! and standalone Studio GUI (`--features native-player`).
 
 #![forbid(unsafe_code)]
 
@@ -11,7 +11,11 @@ pub mod bridge;
 #[cfg(feature = "egui-overlay")]
 pub mod egui_overlay;
 pub mod gizmo;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod live_session;
 pub mod panels;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-player"))]
+pub mod player;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project;
 #[cfg(not(target_arch = "wasm32"))]
@@ -29,11 +33,17 @@ pub use gizmo::{
     DEFAULT_HISTORY_CAPACITY, GizmoMode, GizmoSnap, TransformCommand, UndoRedoStack,
     ray_aabb_intersect, screen_to_world_ray,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use live_session::{
+    LiveAudioCue, LiveLightingState, LiveProjectSession, LiveTickOutput, OrbitCamera,
+};
 pub use panels::{
     DEFAULT_HOT_RELOAD_CAPACITY, DEFAULT_PROFILER_CAPACITY, EditorDockLayout, HotReloadKind,
     HotReloadMonitor, HotReloadStatusEntry, ProfilerHistory, RenderGraphInspector,
     RenderGraphPassView,
 };
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-player"))]
+pub use player::{GpuRenderReceipt, WindowMode, render_project_screenshot, run_windowed_player};
 pub use pp_base::{DQuat, DVec3, EngineError, EngineResult, FrameStats, Vec3, WorldTransform};
 pub use pp_ecs::{EntityId, LocalTransform, Parent, World};
 #[cfg(not(target_arch = "wasm32"))]
