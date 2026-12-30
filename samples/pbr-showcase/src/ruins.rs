@@ -93,7 +93,7 @@ fn place_props(renderer: &mut GpuSceneRenderer) -> EngineResult<Vec<SceneDrawIte
         0.06,
         [0.0; 3],
     );
-    let tree = build_spectral_tree_mesh(16.5, [0.38, 0.26, 0.11, 1.0], [1.15, 0.78, 0.22]);
+    let tree = build_spectral_tree_mesh(10.5, [0.38, 0.26, 0.11, 1.0], [1.15, 0.78, 0.22]);
     let lantern_core = build_sphere_mesh(
         0.28,
         24,
@@ -142,11 +142,12 @@ fn place_props(renderer: &mut GpuSceneRenderer) -> EngineResult<Vec<SceneDrawIte
                 Vec3::new(0.0, terrain_h(0.0, -21.0) - 0.35, -21.0),
             ),
         ),
-        // Monumental glowing spectral tree beyond the arches.
+        // Monumental glowing spectral tree, framed by the arches.
         SceneDrawItem::new(
             tree_id,
-            Mat4::from_translation(Vec3::new(4.2, terrain_h(4.2, -31.0) - 0.5, -31.0)),
-        ),
+            Mat4::from_translation(Vec3::new(-3.4, terrain_h(-3.4, -31.0) - 0.2, -31.0)),
+        )
+        .with_material(MaterialAtlasId::MossEarth as u32),
         // Glowing golden grace lantern pedestal in the midground.
         SceneDrawItem::new(
             plinth_id,
@@ -409,7 +410,7 @@ impl Ruins {
                     intensity: 14.0,
                 },
                 PointLightGpu {
-                    position: Vec3::new(2.2, 13.0, -31.0),
+                    position: Vec3::new(-3.0, 9.0, -28.0),
                     radius: 52.0,
                     color: [1.0, 0.82, 0.36],
                     intensity: 28.0,

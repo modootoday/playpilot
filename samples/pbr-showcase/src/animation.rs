@@ -134,6 +134,30 @@ fn pose_sheet(
     )
 }
 
+/// The guard stance from both sides, close enough to judge the visor and the gauntlets.
+fn portrait_sheet(stage: &mut Lookdev, meshes: &KnightMeshes) -> EngineResult<()> {
+    let mut frame = stage.frame();
+    for (x, yaw) in [(-0.62, PI + 0.75), (0.62, PI - 0.55)] {
+        let stance = Stance {
+            position: Vec3::X * x,
+            yaw,
+        };
+        let rest = pose(CombatAnimPoseKind::Idle, 0.25, 0.0);
+        let mut knight = Knight::new(rest, stance, Vec3::new(1.5, 0.0, 0.0), true)?;
+        for _ in 0..steps(SETTLE_SEC) {
+            knight.step(&rest, stance, flat);
+        }
+        meshes.draw(&knight, Vec3::ZERO, &mut frame);
+    }
+    shoot(
+        stage,
+        "anim_portrait.png",
+        "pose=Idle views=2",
+        camera(Vec3::new(0.0, 1.55, 3.3), Vec3::new(0.0, 1.36, 0.0), 30.0),
+        &frame,
+    )
+}
+
 /// One gait cycle seen from the side, sampled while running over the ground.
 fn gait_sheet(
     stage: &mut Lookdev,
@@ -405,6 +429,7 @@ fn wind_sheet(stage: &mut Lookdev, meshes: &KnightMeshes) -> EngineResult<()> {
 pub(crate) fn render_animation(out_dir: &str) -> EngineResult<()> {
     let mut stage = Lookdev::new(Path::new(out_dir), "anim")?;
     let meshes = KnightMeshes::upload(stage.renderer())?;
+    portrait_sheet(&mut stage, &meshes)?;
     pose_sheet(&mut stage, &meshes, "anim_attacks.png", &ATTACKS)?;
     pose_sheet(&mut stage, &meshes, "anim_stances.png", &STANCES)?;
     for (file, kind, speed) in [

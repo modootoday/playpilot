@@ -9,9 +9,9 @@ use pp_render::{
     ParticleBufferDesc, PassKind, PassResourceAccess, RenderGraph, ResourceDesc, ResourceStorage,
     ShaderRegistry, VolumetricFogParams, aces_tonemap, aces_tonemap_scalar, build_aaa_frame_graph,
     build_box_mesh, build_cylinder_mesh, build_gothic_pillar_mesh, build_heater_shield_mesh,
-    build_ruin_arch_mesh, build_skinned_humanoid_mesh, build_sphere_mesh, build_tapered_blade_mesh,
-    color_grading_params, compute_csm_splits, compute_particle_dispatch, execute,
-    henyey_greenstein, interpolate_mood,
+    build_ruin_arch_mesh, build_skinned_humanoid_mesh, build_spectral_tree_mesh, build_sphere_mesh,
+    build_tapered_blade_mesh, canonical_bind_positions, color_grading_params, compute_csm_splits,
+    compute_particle_dispatch, execute, henyey_greenstein, interpolate_mood,
 };
 use pp_rhi::{
     NullRhiBackend, RhiBarrierKind, RhiBufferDesc, RhiBufferUsage, RhiDevice, RhiShaderStage,
@@ -784,4 +784,41 @@ fn humanoid_armor_faces_outward() {
         (vertex.pos, vertex.normal)
     });
     assert_eq!(flipped, 0, "of {} triangles", armor.len() / 3);
+}
+
+#[test]
+fn weapon_hand_closes_around_the_grip() {
+    let mesh = build_skinned_humanoid_mesh(HumanoidMeshConfig::default());
+    let socket = canonical_bind_positions(1.0)[11];
+    let mut sides = [0_usize; 4];
+    for vertex in mesh.vertices.iter().filter(|v| v.joints[0] == 11) {
+        assert_eq!(vertex.weights[0], 1.0, "the fist must stay rigid");
+        let local = Vec3::from_array(vertex.pos) - socket;
+        let around = local.with_y(0.0).length();
+        assert!(around < 0.075, "{local} strays from the grip");
+        // Fingers wrap the 2.4 cm grip instead of cutting through its axis.
+        if around > 0.024 {
+            sides[usize::from(local.x > 0.0) * 2 + usize::from(local.z > 0.0)] += 1;
+        }
+    }
+    assert!(sides.iter().all(|&count| count > 100), "{sides:?}");
+}
+
+#[test]
+fn spectral_tree_is_repeatable_and_stays_in_its_budget() {
+    let build = || build_spectral_tree_mesh(16.0, [0.4, 0.3, 0.1, 1.0], [1.0, 0.8, 0.2]);
+    let tree = build();
+    assert!(tree.is_valid());
+    assert_eq!(tree, build());
+    let triangles = tree.indices.len() / 3;
+    assert!((15_000..35_000).contains(&triangles), "{triangles}");
+    let (low, high) = tree.compute_bounds().unwrap_or_default();
+    assert!((13.0..19.0).contains(&high.y), "crown at {high}");
+    assert!((-2.0..0.0).contains(&low.y), "roots at {low}");
+    // Leaves glow on every side of the trunk.
+    let mut sides = [0_usize; 4];
+    for vertex in tree.vertices.iter().filter(|v| v.pos[1] > 8.0) {
+        sides[usize::from(vertex.pos[0] > 0.0) * 2 + usize::from(vertex.pos[2] > 0.0)] += 1;
+    }
+    assert!(sides.iter().all(|&count| count > 3_000), "{sides:?}");
 }
