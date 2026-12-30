@@ -457,7 +457,7 @@ impl EguiOverlayRenderer {
             hot_reload,
         } = args;
         let mut actions = StudioPanelActions::default();
-        let full_output = self.ctx.run_ui(raw_input, |ui| {
+        let mut full_output = self.ctx.run_ui(raw_input, |ui| {
             let ctx = ui.ctx().clone();
             let viewport = ctx.content_rect();
             let painter =
@@ -535,6 +535,7 @@ impl EguiOverlayRenderer {
         for id in &full_output.textures_delta.free {
             self.renderer.free_texture(id);
         }
+        full_output.textures_delta.clear();
 
         (actions, full_output.platform_output)
     }
