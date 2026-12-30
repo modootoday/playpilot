@@ -9,11 +9,10 @@ use std::sync::Arc;
 use pp_base::{EngineError, EngineResult};
 
 use crate::{
-    AnimationClipChunk, AnimationClipWithInterpolation, AssetId, AssetKind, HeightfieldChunk,
-    MaterialAssetChunk, MeshAssetBinding, MeshAssetChunk, PakEntry, PakReader, SceneAssetBindings,
-    SkeletonAssetChunk, StreamingLoader, TextureAssetChunk, decode_animation_with_interpolation,
-    decode_heightfield, decode_material, decode_mesh, decode_scene_bindings, decode_skeleton,
-    decode_texture,
+    AnimationClipChunk, AssetId, AssetKind, HeightfieldChunk, MaterialAssetChunk, MeshAssetBinding,
+    MeshAssetChunk, PakEntry, PakReader, SceneAssetBindings, SkeletonAssetChunk, StreamingLoader,
+    TextureAssetChunk, decode_animation, decode_heightfield, decode_material, decode_mesh,
+    decode_scene_bindings, decode_skeleton, decode_texture,
 };
 
 /// Immutable typed bundle. Only binding tables are decoded during construction.
@@ -43,8 +42,6 @@ pub enum CookedAsset {
     Material(MaterialAssetChunk),
     Skeleton(SkeletonAssetChunk),
     Animation(AnimationClipChunk),
-    /// Exact STEP-bearing clip; legacy animation consumers must opt in.
-    AnimationWithInterpolation(AnimationClipWithInterpolation),
     Heightfield(HeightfieldChunk),
     Script(String),
     SceneBindings(SceneAssetBindings),
@@ -325,14 +322,7 @@ impl PakSceneBundle {
                 CookedAsset::Material(material)
             }
             AssetKind::Skeleton => CookedAsset::Skeleton(decode_skeleton(data)?),
-            AssetKind::Animation => {
-                let exact = decode_animation_with_interpolation(data)?;
-                if exact.has_step() {
-                    CookedAsset::AnimationWithInterpolation(exact)
-                } else {
-                    CookedAsset::Animation(exact.clip)
-                }
-            }
+            AssetKind::Animation => CookedAsset::Animation(decode_animation(data)?),
             AssetKind::Heightfield => CookedAsset::Heightfield(decode_heightfield(data)?),
             AssetKind::Script => CookedAsset::Script(
                 std::str::from_utf8(data)
@@ -398,18 +388,11 @@ fn decoded_logical_bytes(asset: &CookedAsset) -> u64 {
             let translation = len(c.translation_times.len()).saturating_mul(16);
             let rotation = len(c.rotation_times.len()).saturating_mul(20);
             let scale = len(c.scale_times.len()).saturating_mul(16);
-            n.saturating_add(translation)
+            n.saturating_add(3)
+                .saturating_add(translation)
                 .saturating_add(rotation)
                 .saturating_add(scale)
         }),
-        CookedAsset::AnimationWithInterpolation(a) => {
-            a.clip.channels.iter().fold(len(a.clip.name.len()), |n, c| {
-                n.saturating_add(3)
-                    .saturating_add(len(c.translation_times.len()).saturating_mul(16))
-                    .saturating_add(len(c.rotation_times.len()).saturating_mul(20))
-                    .saturating_add(len(c.scale_times.len()).saturating_mul(16))
-            })
-        }
         CookedAsset::Heightfield(h) => len(h.heights.len()).saturating_mul(4),
         CookedAsset::Script(s) => len(s.len()),
         CookedAsset::SceneBytes(b) => len(b.len()),
@@ -746,6 +729,7 @@ mod tests {
             duration_sec: 1.0,
             channels: vec![JointAnimChannel {
                 joint_index: 0,
+                interpolation: crate::JointTrackInterpolation::default(),
                 translation_times: vec![0.0, 1.0],
                 translations: vec![[0.0; 3], [1.0, 0.0, 0.0]],
                 rotation_times: vec![],

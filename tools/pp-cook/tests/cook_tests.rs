@@ -1064,20 +1064,25 @@ fn external_project_preserves_material_texture_skin_clip_and_scene_bindings() {
     constant_bin[translation_offset + 12..translation_offset + 24].fill(0);
     write_file(&second, "assets/model.bin", &constant_bin);
     let exact = pp_cook::cook_gltf_file(&second.join("assets/model.gltf")).unwrap();
-    assert_eq!(exact.approximate_step_channels, 0);
+    assert_eq!(
+        exact.animations[0].channels[0].interpolation.translation,
+        pp_assets::TrackInterpolation::Step
+    );
     assert_eq!(
         exact.animations[0].channels[0].translations,
         vec![[0.0; 3]; 2]
     );
     cook_directory(&CookConfig::new(&second, dir.path().join("constant.pppak"))).unwrap();
 
-    // A varying STEP track is kept by the historical direct API, but now
-    // carries an explicit approximation diagnostic; the directory uses exact v2.
+    // A varying STEP track retains its exact interpolation in memory and on disk.
     write_file(&second, "assets/model.bin", &bin);
-    let approximate = pp_cook::cook_gltf_file(&second.join("assets/model.gltf")).unwrap();
-    assert_eq!(approximate.approximate_step_channels, 1);
+    let stepped = pp_cook::cook_gltf_file(&second.join("assets/model.gltf")).unwrap();
     assert_eq!(
-        approximate.animations[0].channels[0].translations,
+        stepped.animations[0].channels[0].interpolation.translation,
+        pp_assets::TrackInterpolation::Step
+    );
+    assert_eq!(
+        stepped.animations[0].channels[0].translations,
         clip.channels[0].translations
     );
     let accepted = dir.path().join("step.pppak");
@@ -1086,12 +1091,8 @@ fn external_project_preserves_material_texture_skin_clip_and_scene_bindings() {
     let bytes = reader
         .read_bytes(AssetId::from_path("assets/model.gltf.clip0.ppan"))
         .unwrap();
-    let exact = pp_assets::decode_animation_with_interpolation(bytes).unwrap();
-    assert!(exact.requires_step_playback());
-    assert!(pp_assets::decode_animation(bytes).is_err());
-    assert_eq!(
-        exact.interpolation[0].translation,
-        pp_assets::TrackInterpolation::Step
+    assert!(
+        matches!(pp_assets::decode_animation(bytes), Ok(exact) if exact.channels[0].interpolation.translation == pp_assets::TrackInterpolation::Step)
     );
     let rejected = dir.path().join("rejected.pppak");
     // An animated node shared by two different skin tables must not be

@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use pp_base::{EngineError, EngineResult, fnv1a_32};
 
 use crate::{
-    AssetId, AssetKind, PakReader, TexturePixelFormat, decode_animation_with_interpolation,
-    decode_mesh, decode_skeleton, decode_texture,
+    AssetId, AssetKind, PakReader, TexturePixelFormat, decode_animation, decode_mesh,
+    decode_skeleton, decode_texture,
 };
 
 pub const MATERIAL_MAGIC: [u8; 4] = *b"PPMT";
@@ -316,12 +316,7 @@ impl SceneAssetBindings {
             skeleton_counts.insert(id, rig.joints.len());
         }
         for anim in &self.animations {
-            let clip = decode_animation_with_interpolation(verify_ref(
-                pak,
-                anim.clip,
-                AssetKind::Animation,
-            )?)?
-            .clip;
+            let clip = decode_animation(verify_ref(pak, anim.clip, AssetKind::Animation)?)?;
             let count = skeleton_counts[&anim.skeleton];
             if clip
                 .channels

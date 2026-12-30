@@ -35,13 +35,11 @@ pub use mesh_codec::{
 };
 pub use pak::{PAK_HEADER_SIZE, PAK_MAGIC, PAK_VERSION, PakEntry, PakReader, PakWriter};
 pub use rig_codec::{
-    ANIM_INTERPOLATION_VERSION, ANIM_MAGIC, ANIM_VERSION, AnimationClipChunk,
-    AnimationClipWithInterpolation, JointAnimChannel, JointTrackInterpolation, MAX_ANIM_CHANNELS,
-    MAX_ANIM_KEYFRAMES, MAX_RIG_NAME_BYTES, MAX_SKELETON_JOINTS, NO_PARENT_JOINT,
-    RIG_CHECKSUM_SIZE, SKELETON_MAGIC, SKELETON_VERSION, SkeletonAssetChunk, SkeletonJoint,
-    TrackInterpolation, decode_animation, decode_animation_with_interpolation, decode_skeleton,
-    encode_animation, encode_animation_with_interpolation, encode_skeleton, evaluate_skin_matrices,
-    evaluate_skin_matrices_with_interpolation, validate_animation, validate_skeleton,
+    ANIM_MAGIC, ANIM_VERSION, AnimationClipChunk, JointAnimChannel, JointTrackInterpolation,
+    MAX_ANIM_CHANNELS, MAX_ANIM_KEYFRAMES, MAX_RIG_NAME_BYTES, MAX_SKELETON_JOINTS,
+    NO_PARENT_JOINT, RIG_CHECKSUM_SIZE, SKELETON_MAGIC, SKELETON_VERSION, SkeletonAssetChunk,
+    SkeletonJoint, TrackInterpolation, decode_animation, decode_skeleton, encode_animation,
+    encode_skeleton, evaluate_skin_matrices, validate_animation, validate_skeleton,
 };
 pub use scene_bundle::{
     AssetEviction, CookedAsset, PakSceneBundle, PakStreamingResolver, ResolverReport, SelectedMesh,

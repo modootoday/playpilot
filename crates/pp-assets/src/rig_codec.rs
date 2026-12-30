@@ -1,4 +1,4 @@
-//! Canonical skeletal rig (`PPSK` v1) and animation clip (`PPAN` v1) binary codecs,
+//! Canonical skeletal rig (`PPSK` v1) and animation clip (`PPAN` v2) binary codecs,
 //! plus deterministic TRS keyframe evaluation into skinning matrices.
 //!
 //! All multi-byte fields are little-endian and protected by a trailing FNV-1a 64-bit checksum.
@@ -12,9 +12,7 @@ pub const SKELETON_VERSION: u32 = 1;
 /// File magic for `.ppanim` animation clip chunks.
 pub const ANIM_MAGIC: [u8; 4] = *b"PPAN";
 /// Current `.ppanim` format version.
-pub const ANIM_VERSION: u32 = 1;
-/// Explicit per-track interpolation format; legacy writer remains v1.
-pub const ANIM_INTERPOLATION_VERSION: u32 = 2;
+pub const ANIM_VERSION: u32 = 2;
 /// Trailing FNV-1a 64-bit checksum size in bytes.
 pub const RIG_CHECKSUM_SIZE: usize = 8;
 /// Maximum allowed joints per skeleton chunk.
@@ -72,6 +70,8 @@ pub struct SkeletonAssetChunk {
 pub struct JointAnimChannel {
     /// Target joint index in the matching [`SkeletonAssetChunk`].
     pub joint_index: u16,
+    /// Independent interpolation modes for translation, rotation and scale.
+    pub interpolation: JointTrackInterpolation,
     /// Strictly non-decreasing keyframe timestamps in seconds (`>= 0.0`).
     pub translation_times: Vec<f32>,
     /// Translation values matching `translation_times`.
@@ -86,7 +86,7 @@ pub struct JointAnimChannel {
     pub scales: Vec<[f32; 3]>,
 }
 
-/// Decoded animation clip asset chunk (`PPAN` v1).
+/// Decoded animation clip asset chunk (`PPAN` v2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimationClipChunk {
     /// Logical clip name.
@@ -126,59 +126,6 @@ pub struct JointTrackInterpolation {
     pub translation: TrackInterpolation,
     pub rotation: TrackInterpolation,
     pub scale: TrackInterpolation,
-}
-/// Exact clip metadata; modes are aligned to the legacy channel array.
-#[derive(Debug, Clone, PartialEq)]
-pub struct AnimationClipWithInterpolation {
-    pub clip: AnimationClipChunk,
-    pub interpolation: Vec<JointTrackInterpolation>,
-}
-impl AnimationClipWithInterpolation {
-    pub fn validate(&self) -> EngineResult<()> {
-        validate_animation(&self.clip)?;
-        if self.interpolation.len() != self.clip.channels.len() {
-            return Err(EngineError::InvalidArgument(
-                "animation interpolation count mismatch".into(),
-            ));
-        }
-        for (ch, modes) in self.clip.channels.iter().zip(&self.interpolation) {
-            for (times, mode) in [
-                (&ch.translation_times, modes.translation),
-                (&ch.rotation_times, modes.rotation),
-                (&ch.scale_times, modes.scale),
-            ] {
-                if mode == TrackInterpolation::Step
-                    && (times.is_empty() || times.windows(2).any(|t| t[0] >= t[1]))
-                {
-                    return Err(EngineError::InvalidArgument(
-                        "STEP track needs nonempty strictly increasing keys".into(),
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-    pub fn has_step(&self) -> bool {
-        self.interpolation
-            .iter()
-            .any(|m| *m != JointTrackInterpolation::default())
-    }
-    /// A legacy linear consumer can represent constant/single-key STEP tracks,
-    /// but must refuse varying ones rather than silently blending them.
-    pub fn requires_step_playback(&self) -> bool {
-        self.clip
-            .channels
-            .iter()
-            .zip(&self.interpolation)
-            .any(|(ch, m)| {
-                (m.translation == TrackInterpolation::Step
-                    && ch.translations.windows(2).any(|v| v[0] != v[1]))
-                    || (m.rotation == TrackInterpolation::Step
-                        && ch.rotations.windows(2).any(|v| v[0] != v[1]))
-                    || (m.scale == TrackInterpolation::Step
-                        && ch.scales.windows(2).any(|v| v[0] != v[1]))
-            })
-    }
 }
 /// Validates skeleton hierarchy bounds, finiteness, and acyclicity.
 pub fn validate_skeleton(chunk: &SkeletonAssetChunk) -> EngineResult<()> {
@@ -276,6 +223,19 @@ pub fn validate_animation(chunk: &AnimationClipChunk) -> EngineResult<()> {
         validate_track(ci, "translation", &ch.translation_times, &ch.translations)?;
         validate_track(ci, "rotation", &ch.rotation_times, &ch.rotations)?;
         validate_track(ci, "scale", &ch.scale_times, &ch.scales)?;
+        for (times, mode) in [
+            (&ch.translation_times, ch.interpolation.translation),
+            (&ch.rotation_times, ch.interpolation.rotation),
+            (&ch.scale_times, ch.interpolation.scale),
+        ] {
+            if mode == TrackInterpolation::Step
+                && (times.is_empty() || times.windows(2).any(|t| t[0] >= t[1]))
+            {
+                return Err(EngineError::InvalidArgument(
+                    "STEP track needs nonempty strictly increasing keys".into(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -379,30 +339,15 @@ pub fn decode_skeleton(bytes: &[u8]) -> EngineResult<SkeletonAssetChunk> {
     Ok(chunk)
 }
 
-/// Encodes an [`AnimationClipChunk`] into canonical little-endian `PPAN` v1 bytes.
+/// Encodes current PPAN v2: each joint index is followed by three T/R/S mode bytes.
 pub fn encode_animation(chunk: &AnimationClipChunk) -> EngineResult<Vec<u8>> {
-    encode_animation_internal(chunk, None)
-}
-
-/// Emits v2 with explicit three interpolation bytes immediately after each joint index.
-pub fn encode_animation_with_interpolation(
-    chunk: &AnimationClipWithInterpolation,
-) -> EngineResult<Vec<u8>> {
-    chunk.validate()?;
-    encode_animation_internal(&chunk.clip, Some(&chunk.interpolation))
-}
-fn encode_animation_internal(
-    chunk: &AnimationClipChunk,
-    modes: Option<&[JointTrackInterpolation]>,
-) -> EngineResult<Vec<u8>> {
     validate_animation(chunk)?;
     // Each channel has a u16 joint, three counts and time/value tuples.
     let size = chunk
         .channels
         .iter()
         .try_fold(28 + chunk.name.len(), |size, ch| {
-            let bytes = 14
-                + if modes.is_some() { 3 } else { 0 }
+            let bytes = 17
                 + 16 * ch.translation_times.len()
                 + 20 * ch.rotation_times.len()
                 + 16 * ch.scale_times.len();
@@ -411,25 +356,16 @@ fn encode_animation_internal(
         })?;
     let mut out = crate::codec_buffer(size)?;
     out.extend_from_slice(&ANIM_MAGIC);
-    out.extend_from_slice(
-        &if modes.is_some() {
-            ANIM_INTERPOLATION_VERSION
-        } else {
-            ANIM_VERSION
-        }
-        .to_le_bytes(),
-    );
+    out.extend_from_slice(&ANIM_VERSION.to_le_bytes());
     write_str(&mut out, &chunk.name)?;
     out.extend_from_slice(&chunk.duration_sec.to_le_bytes());
     let ch_count = u32::try_from(chunk.channels.len())
         .map_err(|_| EngineError::OutOfCapacity("channel count overflow".into()))?;
     out.extend_from_slice(&ch_count.to_le_bytes());
-    for (i, ch) in chunk.channels.iter().enumerate() {
+    for ch in &chunk.channels {
         out.extend_from_slice(&ch.joint_index.to_le_bytes());
-        if let Some(modes) = modes {
-            let m = modes[i];
-            out.extend_from_slice(&[m.translation.tag(), m.rotation.tag(), m.scale.tag()]);
-        }
+        let m = ch.interpolation;
+        out.extend_from_slice(&[m.translation.tag(), m.rotation.tag(), m.scale.tag()]);
         write_track(&mut out, &ch.translation_times, &ch.translations)?;
         write_track(&mut out, &ch.rotation_times, &ch.rotations)?;
         write_track(&mut out, &ch.scale_times, &ch.scales)?;
@@ -439,20 +375,8 @@ fn encode_animation_internal(
     Ok(out)
 }
 
-/// Decodes and validates a `PPAN` v1 animation clip chunk.
+/// Decodes only the current PPAN v2 format. Older packs must be recooked.
 pub fn decode_animation(bytes: &[u8]) -> EngineResult<AnimationClipChunk> {
-    let decoded = decode_animation_with_interpolation(bytes)?;
-    if decoded.requires_step_playback() {
-        return Err(EngineError::InvalidArgument(
-            "PPAN STEP playback requires interpolation-aware consumer".into(),
-        ));
-    }
-    Ok(decoded.clip)
-}
-/// Reads v1 implicit Linear and v2 explicit interpolation modes.
-pub fn decode_animation_with_interpolation(
-    bytes: &[u8],
-) -> EngineResult<AnimationClipWithInterpolation> {
     if bytes.len() < 4 + 4 + 4 + 4 + 4 + RIG_CHECKSUM_SIZE {
         return Err(EngineError::InvalidArgument(
             "animation chunk is truncated".into(),
@@ -473,9 +397,9 @@ pub fn decode_animation_with_interpolation(
         ));
     }
     let version = read_u32(payload, 4)?;
-    if version != ANIM_VERSION && version != ANIM_INTERPOLATION_VERSION {
+    if version != ANIM_VERSION {
         return Err(EngineError::InvalidArgument(format!(
-            "unsupported animation version {version}"
+            "unsupported animation version {version}; recook assets as PPAN v2"
         )));
     }
     let mut cur = 8_usize;
@@ -488,28 +412,23 @@ pub fn decode_animation_with_interpolation(
         )));
     }
     let mut channels = crate::codec_buffer(ch_count)?;
-    let mut interpolation = crate::codec_buffer(ch_count)?;
     for _ in 0..ch_count {
         let joint_index = read_u16_cursor(payload, &mut cur)?;
-        let mode = if version == ANIM_INTERPOLATION_VERSION {
-            let raw = payload
-                .get(cur..cur + 3)
-                .ok_or_else(|| EngineError::CorruptData("truncated PPAN interpolation".into()))?;
-            cur += 3;
-            JointTrackInterpolation {
-                translation: TrackInterpolation::from_tag(raw[0])?,
-                rotation: TrackInterpolation::from_tag(raw[1])?,
-                scale: TrackInterpolation::from_tag(raw[2])?,
-            }
-        } else {
-            JointTrackInterpolation::default()
+        let raw = payload
+            .get(cur..cur + 3)
+            .ok_or_else(|| EngineError::CorruptData("truncated PPAN interpolation".into()))?;
+        cur += 3;
+        let interpolation = JointTrackInterpolation {
+            translation: TrackInterpolation::from_tag(raw[0])?,
+            rotation: TrackInterpolation::from_tag(raw[1])?,
+            scale: TrackInterpolation::from_tag(raw[2])?,
         };
-        interpolation.push(mode);
         let (translation_times, translations) = read_track::<3>(payload, &mut cur)?;
         let (rotation_times, rotations) = read_track::<4>(payload, &mut cur)?;
         let (scale_times, scales) = read_track::<3>(payload, &mut cur)?;
         channels.push(JointAnimChannel {
             joint_index,
+            interpolation,
             translation_times,
             translations,
             rotation_times,
@@ -528,12 +447,8 @@ pub fn decode_animation_with_interpolation(
         duration_sec,
         channels,
     };
-    let decoded = AnimationClipWithInterpolation {
-        clip: chunk,
-        interpolation,
-    };
-    decoded.validate()?;
-    Ok(decoded)
+    validate_animation(&chunk)?;
+    Ok(chunk)
 }
 
 /// Evaluates `skeleton` (optionally sampled from `clip` at `time_sec`, wrapped to
@@ -541,39 +456,6 @@ pub fn decode_animation_with_interpolation(
 pub fn evaluate_skin_matrices(
     skeleton: &SkeletonAssetChunk,
     clip: Option<&AnimationClipChunk>,
-    time_sec: f32,
-) -> EngineResult<Vec<Mat4>> {
-    evaluate_skin_matrices_internal(skeleton, clip, None, time_sec)
-}
-/// Same looping time policy as the legacy evaluator, with exact track modes.
-/// The clip duration wraps to zero; incorrect joint bindings are rejected.
-pub fn evaluate_skin_matrices_with_interpolation(
-    skeleton: &SkeletonAssetChunk,
-    clip: &AnimationClipWithInterpolation,
-    time_sec: f32,
-) -> EngineResult<Vec<Mat4>> {
-    clip.validate()?;
-    if clip
-        .clip
-        .channels
-        .iter()
-        .any(|ch| usize::from(ch.joint_index) >= skeleton.joints.len())
-    {
-        return Err(EngineError::InvalidArgument(
-            "animation joint not present in skeleton".into(),
-        ));
-    }
-    evaluate_skin_matrices_internal(
-        skeleton,
-        Some(&clip.clip),
-        Some(&clip.interpolation),
-        time_sec,
-    )
-}
-fn evaluate_skin_matrices_internal(
-    skeleton: &SkeletonAssetChunk,
-    clip: Option<&AnimationClipChunk>,
-    modes: Option<&[JointTrackInterpolation]>,
     time_sec: f32,
 ) -> EngineResult<Vec<Mat4>> {
     let order = joint_order(skeleton)?;
@@ -594,11 +476,13 @@ fn evaluate_skin_matrices_internal(
         } else {
             0.0
         };
-        for (idx, ch) in c.channels.iter().enumerate() {
-            let mode = modes.map_or(JointTrackInterpolation::default(), |m| m[idx]);
+        for ch in &c.channels {
+            let mode = ch.interpolation;
             let ji = ch.joint_index as usize;
             if ji >= count {
-                continue;
+                return Err(EngineError::InvalidArgument(
+                    "animation joint not present in skeleton".into(),
+                ));
             }
             if !ch.translation_times.is_empty() {
                 pose[ji].2 = Vec3::from_array(sample_vec(
@@ -938,6 +822,7 @@ mod tests {
             duration_sec: 1.0,
             channels: vec![JointAnimChannel {
                 joint_index: 1,
+                interpolation: JointTrackInterpolation::default(),
                 translation_times: vec![0.0, 1.0],
                 translations: vec![[0.5, 0.25, 0.0], [0.5, 0.75, 0.0]],
                 rotation_times: vec![0.0, 1.0],
@@ -1050,6 +935,7 @@ mod tests {
             duration_sec: 2.0,
             channels: vec![JointAnimChannel {
                 joint_index: 0,
+                interpolation: JointTrackInterpolation::default(),
                 translation_times: vec![0., 1.],
                 translations: vec![[0., 0., 0.], [4., 0., 0.]],
                 rotation_times: vec![0., 1.],
@@ -1077,24 +963,20 @@ mod tests {
             }
         }
         v1.extend_from_slice(&fnv1a_64(&v1).to_le_bytes());
-        assert_eq!(encode_animation(&clip)?, v1);
-        let linear = decode_animation_with_interpolation(&v1)?;
-        assert_eq!(linear.clip, clip);
-        assert!(!linear.has_step());
-        let exact = AnimationClipWithInterpolation {
-            clip,
-            interpolation: vec![JointTrackInterpolation {
-                translation: TrackInterpolation::Step,
-                rotation: TrackInterpolation::Step,
-                scale: TrackInterpolation::Linear,
-            }],
+        assert!(decode_animation(&v1).is_err());
+        let linear = decode_animation(&encode_animation(&clip)?)?;
+        assert_eq!(linear, clip);
+        let mut exact = clip;
+        exact.channels[0].interpolation = JointTrackInterpolation {
+            translation: TrackInterpolation::Step,
+            rotation: TrackInterpolation::Step,
+            scale: TrackInterpolation::Linear,
         };
-        let bytes = encode_animation_with_interpolation(&exact)?;
+        let bytes = encode_animation(&exact)?;
         assert_eq!(bytes.len(), v1.len() + 3);
-        assert_eq!(decode_animation_with_interpolation(&bytes)?, exact);
-        assert!(decode_animation(&bytes).is_err());
+        assert_eq!(decode_animation(&bytes)?, exact);
         for t in [0., 0.5, 0.9999] {
-            let m = evaluate_skin_matrices_with_interpolation(&rig, &exact, t)?[0];
+            let m = evaluate_skin_matrices(&rig, Some(&exact), t)?[0];
             let expected = Mat4::from_scale_rotation_translation(
                 Vec3::splat(1. + 2. * t),
                 Quat::IDENTITY,
@@ -1113,7 +995,7 @@ mod tests {
             Vec3::new(4., 0., 0.),
         );
         for t in [1., 1.5] {
-            let m = evaluate_skin_matrices_with_interpolation(&rig, &exact, t)?[0];
+            let m = evaluate_skin_matrices(&rig, Some(&exact), t)?[0];
             assert!(
                 (m - expected)
                     .to_cols_array()
@@ -1122,25 +1004,25 @@ mod tests {
             );
         }
         let mut stepped_scale = exact.clone();
-        stepped_scale.interpolation[0].scale = TrackInterpolation::Step;
+        stepped_scale.channels[0].interpolation.scale = TrackInterpolation::Step;
         assert_eq!(
-            evaluate_skin_matrices_with_interpolation(&rig, &stepped_scale, 0.5)?[0],
+            evaluate_skin_matrices(&rig, Some(&stepped_scale), 0.5)?[0],
             Mat4::IDENTITY
         );
         let mut bad = bytes.clone();
         let tag = 8 + 4 + 3 + 4 + 4 + 2;
         bad[tag] = 7;
-        assert!(decode_animation_with_interpolation(&bad).is_err());
+        assert!(decode_animation(&bad).is_err());
         let end = bad.len() - RIG_CHECKSUM_SIZE;
         let checksum = fnv1a_64(&bad[..end]);
         bad[end..].copy_from_slice(&checksum.to_le_bytes());
-        assert!(decode_animation_with_interpolation(&bad).is_err());
+        assert!(decode_animation(&bad).is_err());
         let mut bad_binding = exact.clone();
-        bad_binding.clip.channels[0].joint_index = 1;
-        assert!(evaluate_skin_matrices_with_interpolation(&rig, &bad_binding, 0.5).is_err());
+        bad_binding.channels[0].joint_index = 1;
+        assert!(evaluate_skin_matrices(&rig, Some(&bad_binding), 0.5).is_err());
         let mut invalid = exact;
-        invalid.clip.channels[0].translation_times[1] = 0.;
-        assert!(encode_animation_with_interpolation(&invalid).is_err());
+        invalid.channels[0].translation_times[1] = 0.;
+        assert!(encode_animation(&invalid).is_err());
         Ok(())
     }
 }

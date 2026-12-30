@@ -262,17 +262,13 @@ fn cc0_gitlink_assets_cook_deterministically_and_evaluate_skin_poses() {
         }
 
         eprintln!(
-            "{}: {base_triangles} triangles -> {reduced_triangles}, {} clips, {} unsupported channels, {} approximate STEP channels",
+            "{}: {base_triangles} triangles -> {reduced_triangles}, {} clips, {} unsupported channels",
             case.id,
             scene.animations.len(),
-            scene.unsupported_animation_channels,
-            scene.approximate_step_channels
+            scene.unsupported_animation_channels
         );
         if case.id == "universal-animation-library" {
-            // Pinned fixture: preserve the established direct API clips and
-            // expose the non-exact STEP tracks instead of dropping them.
             assert_eq!(scene.animations.len(), 46);
-            assert_eq!(scene.approximate_step_channels, 263);
         }
         if case.expect_skinned {
             assert!(
@@ -538,10 +534,7 @@ fn verify_real_node_assembly(asset_path: &Path, id: &str) {
 #[test]
 fn strict_directory_cooks_actual_step_sources_deterministically()
 -> Result<(), Box<dyn std::error::Error>> {
-    use pp_assets::{
-        CookedAsset, PakReader, PakSceneBundle, TrackInterpolation,
-        decode_animation_with_interpolation,
-    };
+    use pp_assets::{CookedAsset, PakReader, PakSceneBundle, TrackInterpolation};
     use std::process::Command;
     let root = workspace_root();
     let paths = [
@@ -603,13 +596,21 @@ fn strict_directory_cooks_actual_step_sources_deterministically()
     let bundle = PakSceneBundle::from_reader(reader.clone())?;
     bundle.verify_bindings()?;
     // Independent source sampler-to-joint mode mapping from the actual glTF files.
-    use pp_assets::JointTrackInterpolation;
+    use pp_assets::{JointAnimChannel, JointTrackInterpolation};
     let docs = [
         gltf::Gltf::open(root.join(paths[0]))?,
         gltf::Gltf::open(root.join(paths[2]))?,
     ];
     let mut expected = [Vec::new(), Vec::new()];
+    let external_bin = fs::read(root.join(paths[1]))?;
+    let mut raw_key_count = [0usize; 2];
     for (at, doc) in docs.iter().enumerate() {
+        assert_eq!(doc.document.buffers().count(), 1);
+        let source_buffer = if at == 0 {
+            external_bin.as_slice()
+        } else {
+            doc.blob.as_deref().ok_or("GLB binary absent")?
+        };
         let joints: std::collections::BTreeMap<_, _> = doc
             .document
             .skins()
@@ -620,7 +621,7 @@ fn strict_directory_cooks_actual_step_sources_deterministically()
             })
             .collect();
         for anim in doc.document.animations() {
-            let mut modes = std::collections::BTreeMap::<u16, JointTrackInterpolation>::new();
+            let mut modes = std::collections::BTreeMap::<u16, JointAnimChannel>::new();
             for channel in anim.channels() {
                 let joint = *joints
                     .get(&channel.target().node().index())
@@ -630,11 +631,48 @@ fn strict_directory_cooks_actual_step_sources_deterministically()
                     gltf::animation::Interpolation::Step => TrackInterpolation::Step,
                     _ => return Err("unexpected source interpolation".into()),
                 };
-                let m = modes.entry(joint).or_default();
-                match channel.target().property() {
-                    gltf::animation::Property::Translation => m.translation = mode,
-                    gltf::animation::Property::Rotation => m.rotation = mode,
-                    gltf::animation::Property::Scale => m.scale = mode,
+                let m = modes.entry(joint).or_insert_with(|| JointAnimChannel {
+                    joint_index: joint,
+                    interpolation: JointTrackInterpolation::default(),
+                    translation_times: Vec::new(),
+                    translations: Vec::new(),
+                    rotation_times: Vec::new(),
+                    rotations: Vec::new(),
+                    scale_times: Vec::new(),
+                    scales: Vec::new(),
+                });
+                let reader = channel.reader(|buffer| {
+                    if buffer.index() == 0 {
+                        Some(source_buffer)
+                    } else {
+                        None
+                    }
+                });
+                let times: Vec<f32> = reader
+                    .read_inputs()
+                    .ok_or("source times missing")?
+                    .collect();
+                raw_key_count[at] += times.len();
+                use gltf::animation::util::ReadOutputs;
+                match reader.read_outputs().ok_or("source values missing")? {
+                    ReadOutputs::Translations(values) => {
+                        assert!(m.translation_times.is_empty());
+                        m.interpolation.translation = mode;
+                        m.translation_times = times;
+                        m.translations = values.collect();
+                    }
+                    ReadOutputs::Rotations(values) => {
+                        assert!(m.rotation_times.is_empty());
+                        m.interpolation.rotation = mode;
+                        m.rotation_times = times;
+                        m.rotations = values.into_f32().collect();
+                    }
+                    ReadOutputs::Scales(values) => {
+                        assert!(m.scale_times.is_empty());
+                        m.interpolation.scale = mode;
+                        m.scale_times = times;
+                        m.scales = values.collect();
+                    }
                     _ => return Err("unexpected source property".into()),
                 }
             }
@@ -650,7 +688,7 @@ fn strict_directory_cooks_actual_step_sources_deterministically()
         .filter(|e| e.kind == AssetKind::Animation)
     {
         let at = usize::from(entry.name.starts_with("blocky_01_hero"));
-        let exact = decode_animation_with_interpolation(reader.read_bytes(entry.id)?)?;
+        let exact = decode_animation(reader.read_bytes(entry.id)?)?;
         let clip_index: usize = entry
             .name
             .rsplit_once(".clip")
@@ -660,15 +698,14 @@ fn strict_directory_cooks_actual_step_sources_deterministically()
             .ok_or("missing clip extension")?
             .parse()?;
         let actual: std::collections::BTreeMap<_, _> = exact
-            .clip
             .channels
             .iter()
-            .map(|ch| ch.joint_index)
-            .zip(exact.interpolation.iter().copied())
+            .map(|ch| (ch.joint_index, ch.clone()))
             .collect();
         assert_eq!(&actual, &expected[at][clip_index]);
         clips[at] += 1;
-        for (ch, m) in exact.clip.channels.iter().zip(&exact.interpolation) {
+        for ch in &exact.channels {
+            let m = ch.interpolation;
             for (mode, varying) in [
                 (
                     m.translation,
@@ -685,20 +722,13 @@ fn strict_directory_cooks_actual_step_sources_deterministically()
                 }
             }
         }
-        if exact.has_step() {
-            assert!(matches!(
-                bundle.decode(entry.id)?,
-                CookedAsset::AnimationWithInterpolation(_)
-            ));
-        }
-        if exact.requires_step_playback() {
-            assert!(decode_animation(reader.read_bytes(entry.id)?).is_err());
-        }
+        assert!(matches!(bundle.decode(entry.id)?, CookedAsset::Animation(a) if a == exact));
     }
     println!(
         "STEP fixtures clips {clips:?}, all explicit STEP tracks {all_step:?}, varying STEP tracks {totals:?}, pack {} bytes",
         reader.as_bytes().len()
     );
+    println!("Raw glTF key times and decoded values matched exactly: {raw_key_count:?}");
     assert_eq!(totals, [263, 77]);
     assert_eq!(clips, [46, 10]);
     assert_eq!(all_step, [3405, 526]);

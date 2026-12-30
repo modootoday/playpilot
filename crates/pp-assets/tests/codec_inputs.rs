@@ -52,6 +52,7 @@ fn fixtures() -> EngineResult<Vec<(Vec<u8>, Decoder)>> {
                 duration_sec: 1.0,
                 channels: vec![JointAnimChannel {
                     joint_index: 0,
+                    interpolation: pp_assets::JointTrackInterpolation::default(),
                     translation_times: vec![0.0, 1.0],
                     translations: vec![[0.0; 3], [1.0; 3]],
                     rotation_times: vec![],

@@ -83,6 +83,8 @@ pub struct RigJoint {
 pub struct RigChannel {
     /// Index of the animated joint.
     pub joint: u16,
+    /// Independent translation, rotation, and scale interpolation.
+    pub interpolation: pp_assets::JointTrackInterpolation,
     /// Translation keys.
     pub translations: Vec<(f32, Vec3)>,
     /// Rotation keys.
@@ -139,7 +141,23 @@ impl Rig {
                 let valid = keys_are_valid(&channel.translations, Vec3::is_finite)
                     && keys_are_valid(&channel.rotations, Quat::is_finite)
                     && keys_are_valid(&channel.scales, Vec3::is_finite);
-                if !valid {
+                let step_valid = [
+                    (
+                        channel.interpolation.translation,
+                        step_times_valid(&channel.translations),
+                    ),
+                    (
+                        channel.interpolation.rotation,
+                        step_times_valid(&channel.rotations),
+                    ),
+                    (
+                        channel.interpolation.scale,
+                        step_times_valid(&channel.scales),
+                    ),
+                ]
+                .into_iter()
+                .all(|(mode, valid)| mode != pp_assets::TrackInterpolation::Step || valid);
+                if !valid || !step_valid {
                     return Err(invalid(format!(
                         "clip '{name}' has bad keys for joint {joint}"
                     )));
@@ -204,6 +222,9 @@ fn unit(rotation: Quat) -> Quat {
     }
 }
 
+fn step_times_valid<T>(keys: &[(f32, T)]) -> bool {
+    !keys.is_empty() && keys.windows(2).all(|keys| keys[0].0 < keys[1].0)
+}
 fn keys_are_valid<T: Copy>(keys: &[(f32, T)], is_finite: impl Fn(T) -> bool) -> bool {
     keys.iter()
         .all(|(time, value)| time.is_finite() && is_finite(*value))
@@ -237,7 +258,18 @@ fn parent_first(joints: &[RigJoint]) -> EngineResult<Vec<u16>> {
 }
 
 /// Interpolates between the keys around `time` and holds the outer ones.
-fn sample<T: Copy>(keys: &[(f32, T)], time: f32, mix: impl Fn(T, T, f32) -> T) -> Option<T> {
+fn sample<T: Copy>(
+    keys: &[(f32, T)],
+    time: f32,
+    mode: pp_assets::TrackInterpolation,
+    mix: impl Fn(T, T, f32) -> T,
+) -> Option<T> {
+    if mode == pp_assets::TrackInterpolation::Step {
+        let index = keys
+            .partition_point(|(key, _)| *key <= time)
+            .saturating_sub(1);
+        return keys.get(index).map(|key| key.1);
+    }
     let after = keys.partition_point(|(key, _)| *key < time);
     let next = keys.get(after).or(keys.last())?;
     let previous = &keys[after.saturating_sub(1)];
@@ -544,13 +576,28 @@ impl RiggedSkeletonPlayer {
         self.sampled.extend(rest);
         for channel in &self.rig.clips[clip].channels {
             let joint = &mut self.sampled[usize::from(channel.joint)];
-            if let Some(value) = sample(&channel.translations, time, Vec3::lerp) {
+            if let Some(value) = sample(
+                &channel.translations,
+                time,
+                channel.interpolation.translation,
+                Vec3::lerp,
+            ) {
                 joint.translation = value;
             }
-            if let Some(value) = sample(&channel.rotations, time, Quat::slerp) {
+            if let Some(value) = sample(
+                &channel.rotations,
+                time,
+                channel.interpolation.rotation,
+                Quat::slerp,
+            ) {
                 joint.rotation = value;
             }
-            if let Some(value) = sample(&channel.scales, time, Vec3::lerp) {
+            if let Some(value) = sample(
+                &channel.scales,
+                time,
+                channel.interpolation.scale,
+                Vec3::lerp,
+            ) {
                 joint.scale = value;
             }
         }
@@ -670,6 +717,7 @@ mod tests {
             duration_sec: 1.0,
             channels: vec![RigChannel {
                 joint: 0,
+                interpolation: pp_assets::JointTrackInterpolation::default(),
                 rotations: vec![
                     (0.0, Quat::from_rotation_z(from)),
                     (1.0, Quat::from_rotation_z(to)),

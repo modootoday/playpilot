@@ -8,11 +8,11 @@ use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 
 use pp_assets::{
-    AnimationClipChunk, AnimationClipWithInterpolation, AssetId, JointAnimChannel,
-    JointTrackInterpolation, MAX_ANIM_CHANNELS, MAX_MESH_INDICES, MAX_MESH_NAME_BYTES,
-    MAX_MESH_VERTICES, MAX_SKELETON_JOINTS, MAX_TEX_DIMENSION, MaterialAlphaMode,
-    MaterialAssetChunk, MeshAssetChunk, MeshVertex, SkeletonAssetChunk, SkeletonJoint,
-    TextureAssetChunk, TexturePixelFormat, TrackInterpolation, generate_rgba8_mipmaps,
+    AnimationClipChunk, AssetId, JointAnimChannel, JointTrackInterpolation, MAX_ANIM_CHANNELS,
+    MAX_MESH_INDICES, MAX_MESH_NAME_BYTES, MAX_MESH_VERTICES, MAX_SKELETON_JOINTS,
+    MAX_TEX_DIMENSION, MaterialAlphaMode, MaterialAssetChunk, MeshAssetChunk, MeshVertex,
+    SkeletonAssetChunk, SkeletonJoint, TextureAssetChunk, TexturePixelFormat, TrackInterpolation,
+    generate_rgba8_mipmaps,
 };
 use pp_base::{DMat4, DQuat, DVec3, EngineError, EngineResult};
 
@@ -51,17 +51,12 @@ pub struct CookedGltfScene {
     pub textures: Vec<CookedTextureAsset>,
     /// Cooked skeletal hierarchies (`PPSK` v1).
     pub skeletons: Vec<SkeletonAssetChunk>,
-    /// Cooked TRS animation clips (`PPAN` v1).
+    /// Cooked TRS animation clips (`PPAN` v2).
     pub animations: Vec<AnimationClipChunk>,
-    /// Explicit per-joint TRS interpolation aligned to animations and channels.
-    pub animation_interpolation: Vec<Vec<JointTrackInterpolation>>,
     /// Skeleton index for each animation in document order.
     pub animation_skins: Vec<usize>,
-    /// Non-skeletal or morph channels omitted because PPAN v1 cannot represent them.
+    /// Non-skeletal or morph channels omitted because PPAN cannot represent them.
     pub unsupported_animation_channels: usize,
-    /// Varying STEP channels retained with the historical direct API linear approximation.
-    /// The legacy direct clip projection remains approximate; directory cooking preserves exact modes.
-    pub approximate_step_channels: usize,
 }
 
 /// Node-level mesh, skin and source-scene world transform from glTF.
@@ -119,7 +114,7 @@ pub(crate) fn cook_gltf_file_for_path(
 ) -> EngineResult<(CookedGltfScene, u64)> {
     let raw_bytes = read_input(path)?;
     let mut digest = append_input(
-        pp_base::fnv1a_64(b"pp-cook/gltf/4"),
+        pp_base::fnv1a_64(b"pp-cook/gltf/5"),
         logical_name.as_bytes(),
     );
     digest = append_input(digest, &raw_bytes);
@@ -179,9 +174,8 @@ pub(crate) fn cook_gltf_file_for_path(
     let ExtractedAnimations {
         clips: animations,
         skins: animation_skins,
-        interpolation: animation_interpolation,
+
         unsupported_channels: unsupported_animation_channels,
-        approximate_step_channels,
     } = extract_animations(&gltf, &buffers, &node_to_joint, &skeletons, logical_name)?;
 
     Ok((
@@ -194,10 +188,9 @@ pub(crate) fn cook_gltf_file_for_path(
             textures,
             skeletons,
             animations,
-            animation_interpolation,
+
             animation_skins,
             unsupported_animation_channels,
-            approximate_step_channels,
         },
         digest,
     ))
@@ -1626,9 +1619,8 @@ fn extract_skeletons(
 struct ExtractedAnimations {
     clips: Vec<AnimationClipChunk>,
     skins: Vec<usize>,
-    interpolation: Vec<Vec<JointTrackInterpolation>>,
+
     unsupported_channels: usize,
-    approximate_step_channels: usize,
 }
 
 fn extract_animations(
@@ -1641,11 +1633,10 @@ fn extract_animations(
     let mut skins = Vec::new();
     let mut clips = Vec::new();
     let mut unsupported_channels = 0usize;
-    let mut approximate_step_channels = 0usize;
-    let mut clip_interpolation = Vec::new();
+
     for anim in gltf.document.animations() {
         let mut by_joint: BTreeMap<u16, JointAnimChannel> = BTreeMap::new();
-        let mut by_mode: BTreeMap<u16, JointTrackInterpolation> = BTreeMap::new();
+
         let mut duration_sec = 0.0_f32;
         let mut target_skin = None;
 
@@ -1699,6 +1690,7 @@ fn extract_animations(
                 .entry(joint_idx)
                 .or_insert_with(|| JointAnimChannel {
                     joint_index: joint_idx,
+                    interpolation: JointTrackInterpolation::default(),
                     translation_times: Vec::new(),
                     translations: Vec::new(),
                     rotation_times: Vec::new(),
@@ -1707,7 +1699,7 @@ fn extract_animations(
                     scales: Vec::new(),
                 });
 
-            let modes = by_mode.entry(joint_idx).or_default();
+            let modes = &mut entry.interpolation;
             let mode = if step {
                 TrackInterpolation::Step
             } else {
@@ -1719,25 +1711,16 @@ fn extract_animations(
                     modes.translation = mode;
                     entry.translation_times = times;
                     entry.translations = iter.collect();
-                    if step && entry.translations.windows(2).any(|keys| keys[0] != keys[1]) {
-                        approximate_step_channels += 1;
-                    }
                 }
                 ReadOutputs::Rotations(iter) if entry.rotation_times.is_empty() => {
                     modes.rotation = mode;
                     entry.rotation_times = times;
                     entry.rotations = iter.into_f32().collect();
-                    if step && entry.rotations.windows(2).any(|keys| keys[0] != keys[1]) {
-                        approximate_step_channels += 1;
-                    }
                 }
                 ReadOutputs::Scales(iter) if entry.scale_times.is_empty() => {
                     modes.scale = mode;
                     entry.scale_times = times;
                     entry.scales = iter.collect();
-                    if step && entry.scales.windows(2).any(|keys| keys[0] != keys[1]) {
-                        approximate_step_channels += 1;
-                    }
                 }
                 _ => return Err(malformed()),
             }
@@ -1770,26 +1753,13 @@ fn extract_animations(
             .get(skin)
             .ok_or_else(|| EngineError::InvalidArgument("missing animation skin".into()))?;
         crate::validate_clip_binding(rig, &clip)?;
-        let interpolation: Vec<_> = by_mode.into_values().collect();
-        let exact = AnimationClipWithInterpolation {
-            clip,
-            interpolation,
-        };
-        exact.validate()?;
-        let AnimationClipWithInterpolation {
-            clip,
-            interpolation,
-        } = exact;
-        clip_interpolation.push(interpolation);
         skins.push(skin);
         clips.push(clip);
     }
     Ok(ExtractedAnimations {
         clips,
         skins,
-        interpolation: clip_interpolation,
         unsupported_channels,
-        approximate_step_channels,
     })
 }
 

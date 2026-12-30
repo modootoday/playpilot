@@ -8,12 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pp_assets::{
-    AnimationAssetBinding, AnimationClipWithInterpolation, AssetId, AssetKind,
-    JointTrackInterpolation, MeshAssetBinding, PakReader, PakWriter, SceneAssetBindings,
-    SceneNodeBinding, decode_animation_with_interpolation, decode_heightfield, decode_material,
+    AnimationAssetBinding, AssetId, AssetKind, MeshAssetBinding, PakReader, PakWriter,
+    SceneAssetBindings, SceneNodeBinding, decode_animation, decode_heightfield, decode_material,
     decode_mesh, decode_scene_bindings, decode_skeleton, decode_texture, encode_animation,
-    encode_animation_with_interpolation, encode_material, encode_mesh,
-    encode_scene_bindings_with_transforms, encode_skeleton, encode_texture, normalize_logical_path,
+    encode_material, encode_mesh, encode_scene_bindings_with_transforms, encode_skeleton,
+    encode_texture, normalize_logical_path,
 };
 use pp_base::{EngineError, EngineResult, fnv1a_32};
 
@@ -562,19 +561,7 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
                     clip: AssetId::from_path(&path),
                     skeleton: bindings.skeletons[skin],
                 });
-                let modes = &scene.animation_interpolation[idx];
-                let bytes = if modes
-                    .iter()
-                    .any(|m| *m != JointTrackInterpolation::default())
-                {
-                    encode_animation_with_interpolation(&AnimationClipWithInterpolation {
-                        clip: clip.clone(),
-                        interpolation: modes.clone(),
-                    })?
-                } else {
-                    encode_animation(clip)?
-                };
-                out.push((path, AssetKind::Animation, bytes));
+                out.push((path, AssetKind::Animation, encode_animation(clip)?));
             }
             out.push((
                 format!("{logical_path}.ppbindings"),
@@ -599,7 +586,7 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
             decode_skeleton(&raw_bytes)?;
             vec![(logical_path, AssetKind::Skeleton, raw_bytes)]
         } else if has_extension_ci(&logical_path, "ppan") {
-            decode_animation_with_interpolation(&raw_bytes)?;
+            decode_animation(&raw_bytes)?;
             vec![(logical_path, AssetKind::Animation, raw_bytes)]
         } else if has_extension_ci(&logical_path, "ppmesh") {
             decode_mesh(&raw_bytes)
@@ -724,7 +711,7 @@ fn verify_entries(reader: &PakReader) -> EngineResult<usize> {
         } else if entry.kind == AssetKind::Skeleton {
             decode_skeleton(payload)?;
         } else if entry.kind == AssetKind::Animation {
-            decode_animation_with_interpolation(payload)?;
+            decode_animation(payload)?;
         } else if entry.name == "scene.blueprint.json" {
             validate_blueprint(payload)?;
         }
