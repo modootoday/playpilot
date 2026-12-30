@@ -54,6 +54,9 @@ pub(crate) fn neutral(atmosphere: AtmosphereParams) -> SceneLightingParams {
     }
 }
 
+/// Wall segments along the sunlit side of the hall.
+const HALL_BAYS: usize = 10;
+
 /// Renderer, output folder, and shared floor of all sheets.
 pub(crate) struct Lookdev<'a> {
     renderer: GpuSceneRenderer,
@@ -288,6 +291,50 @@ impl<'a> Lookdev<'a> {
         }
         Ok(())
     }
+
+    /// Sun falling through the gaps of a roofed hall, without and with sun shafts.
+    fn sun_shafts(&mut self) -> EngineResult<()> {
+        let mut draws = vec![self.floor];
+        let mut block = |half_extents: Vec3, at: Vec3| -> EngineResult<()> {
+            let stone = build_box_mesh(half_extents, [0.40, 0.37, 0.34, 1.0], 0.9, 0.0, [0.0; 3]);
+            let mesh = self.renderer.upload_mesh(&stone)?;
+            draws.push(
+                SceneDrawItem::new(mesh, Mat4::from_translation(at))
+                    .with_material(MaterialAtlasId::WeatheredStone as u32),
+            );
+            Ok(())
+        };
+        for bay in 0..HALL_BAYS {
+            let z = 6.0 - 4.0 * bay as f32;
+            block(Vec3::new(0.3, 3.5, 1.3), Vec3::new(4.5, 3.5, z))?;
+        }
+        block(Vec3::new(0.3, 3.5, 24.0), Vec3::new(-4.5, 3.5, -10.0))?;
+        block(Vec3::new(5.0, 0.3, 24.0), Vec3::new(0.0, 7.3, -10.0))?;
+        block(Vec3::new(5.0, 3.5, 0.3), Vec3::new(0.0, 3.5, -30.0))?;
+        let atmosphere = AtmosphereParams {
+            sun_direction: Vec3::new(0.66, 0.42, -0.62).normalize(),
+            sun_intensity: 7.0,
+            ambient_intensity: 0.12,
+            fog_density: 0.020,
+            ..AtmosphereParams::from_mood(EnvironmentMood::Twilight)
+        };
+        for (name, enable_god_rays) in [("off", false), ("on", true)] {
+            self.shoot(
+                &format!("god_rays_{name}.png"),
+                &format!("bays={HALL_BAYS} god_rays={enable_god_rays}"),
+                &SceneFrameInput {
+                    camera: camera(Vec3::new(-2.6, 1.8, 7.0), Vec3::new(1.2, 2.9, -8.0), 58.0),
+                    lighting: SceneLightingParams {
+                        enable_god_rays,
+                        ..neutral(atmosphere)
+                    },
+                    draw_items: &draws,
+                    ..SceneFrameInput::default()
+                },
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Terrain rising from flat ground to a near-vertical wall.
@@ -346,7 +393,8 @@ pub(crate) fn render_lookdev(out_dir: &str) -> EngineResult<()> {
     lookdev.triplanar()?;
     lookdev.effects()?;
     lookdev.tonemappers()?;
-    lookdev.hours()
+    lookdev.hours()?;
+    lookdev.sun_shafts()
 }
 
 #[cfg(test)]
