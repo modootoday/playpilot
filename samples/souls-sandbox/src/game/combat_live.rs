@@ -2512,7 +2512,7 @@ impl AshenGameState {
 
             let dist = s.position.distance(self.player_pos);
             let melee_range = if s.is_captain { 2.95 } else { 2.25 };
-            let aggro_range = if s.is_captain { 13.5 } else { 11.5 };
+            let aggro_range = if s.is_captain { 13.5 } else { 9.5 };
             if s.fighter.action == CombatAction::StanceBroken {
                 s.speed = 0.0;
                 s.pose_kind = CombatAnimPoseKind::Staggered;
@@ -3003,6 +3003,8 @@ impl AshenGameState {
 
     fn respawn_at_grace(&mut self) {
         self.player_dead = false;
+        self.fog_gate_traversed = false;
+        self.set_fog_gate_sealed(!self.boss.defeated);
         let gy = self.terrain.height_at(SPAWN_POS.x, SPAWN_POS.z);
         self.player_pos = Vec3::new(SPAWN_POS.x, gy, SPAWN_POS.z);
         self.player_yaw = 0.0;
@@ -4042,19 +4044,34 @@ mod tests {
     fn respawn_at_grace_resets_camera_and_avoids_flame() -> EngineResult<()> {
         let mut state = make_headless_state()?;
         state.setup_editor_shot();
+        assert!(state.fog_gate_traversed);
         // Simulate arbitrary lock-on camera yaw pointing across the grace site.
         state.camera_rig.yaw = 0.0;
         state.camera_rig.pitch = 0.05;
         state.player_dead = true;
         state.respawn_timer = 0.01;
         let idle = LiveFrameInput::default();
-        for _ in 0..30 {
+        for _ in 0..60 {
             state.update_frame(FIXED_STEP_DT, &idle, 16.67);
         }
         assert!(!state.player_dead);
+        assert!(!state.fog_gate_traversed);
         assert!(state.camera_rig.locked_target_id.is_none());
         assert!((state.camera_rig.yaw - PI).abs() < 1e-4);
         assert_eq!(state.player_flash_timer, 0.0);
+        assert!(
+            (state.player_pos.x - SPAWN_POS.x).abs() < 1.0
+                && (state.player_pos.z - SPAWN_POS.z).abs() < 1.0,
+            "player {} drifted away from spawn {} after respawn",
+            state.player_pos,
+            SPAWN_POS
+        );
+        assert!(
+            state.camera_pos.distance(FOG_GATE_POS) > 10.0,
+            "camera {} remained near fog gate {} after respawn",
+            state.camera_pos,
+            FOG_GATE_POS
+        );
 
         let grace_flame = Vec3::new(
             GRACE_POS.x,

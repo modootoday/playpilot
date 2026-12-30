@@ -628,6 +628,14 @@ fn cook_glb_and_png_into_pppak_is_deterministic_and_round_trips() {
     assert_eq!(report_a, report_b);
     assert_eq!(report_a.entry_count, 4);
     assert_eq!(
+        report_a.texture_mip_counts["textures/stone_albedo.pptex"],
+        3
+    );
+    assert_eq!(
+        report_a.texture_mip_counts["textures/stone_normal.pptex"],
+        2
+    );
+    assert_eq!(
         fs::read(&out_a).expect("read a"),
         fs::read(&out_b).expect("read b")
     );
@@ -793,4 +801,66 @@ fn gltf_fingerprint_follows_sibling_content_across_relocations() {
     let changed = cook("second", &bin);
     assert_ne!(original.0, changed.0);
     assert_ne!(original.1, changed.1);
+}
+
+#[test]
+fn grid_lods_match_pack_and_repeat_exactly() {
+    let dir = TempDir::new("grid_lods");
+    let src = dir.path().join("src");
+    let mut bin = Vec::new();
+    for z in 0..9 {
+        for x in 0..9 {
+            for f in [x as f32, 0., z as f32] {
+                bin.extend(f.to_le_bytes());
+            }
+        }
+    }
+    for z in 0..8u32 {
+        for x in 0..8 {
+            let a = z * 9 + x;
+            for i in [a, a + 9, a + 10, a, a + 10, a + 1] {
+                bin.extend(i.to_le_bytes());
+            }
+        }
+    }
+    let doc = serde_json::json!({
+    "asset":{"version":"2.0"},
+    "buffers":[{"byteLength":bin.len(),"uri":format!("data:application/octet-stream;base64,{}",encode_base64(&bin))}],
+    "bufferViews":[{"buffer":0,"byteLength":972},{"buffer":0,"byteOffset":972,"byteLength":1536}],
+    "accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":81,"min":[0,0,0],"max":[8,0,8]},
+    {"bufferView":1,"componentType":5125,"type":"SCALAR","count":384}],
+    "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]
+    });
+    write_file(&src, "grid.gltf", doc.to_string().as_bytes());
+    let out = dir.path().join("grid.pppak");
+    let other = dir.path().join("repeat.pppak");
+    let report = cook_directory(&CookConfig::new(&src, &out)).unwrap();
+    assert_eq!(
+        report,
+        cook_directory(&CookConfig::new(&src, &other)).unwrap()
+    );
+    assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(other).unwrap());
+    verify_pak_file(&out).unwrap();
+    let reader = PakReader::open_file(&out).unwrap();
+    let info = &report.mesh_info["grid.ppmesh"];
+    assert!(info.generated_tangents);
+    let counts = &info.triangles_per_level;
+    assert_eq!(counts[0], 128);
+    assert!(counts.len() > 1 && counts.windows(2).all(|w| w[0] > w[1]));
+    assert_eq!(report.entry_count, counts.len());
+    for (n, count) in counts.iter().enumerate() {
+        let suffix = if n == 0 {
+            String::new()
+        } else {
+            format!(".lod{n}")
+        };
+        let id = AssetId::from_path(&format!("grid{suffix}.ppmesh"));
+        assert_eq!(
+            decode_mesh(reader.read_bytes(id).unwrap())
+                .unwrap()
+                .indices
+                .len(),
+            3 * count
+        );
+    }
 }

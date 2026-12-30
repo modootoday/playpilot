@@ -12,7 +12,8 @@ use pp_assets::{
 };
 use pp_base::{EngineError, EngineResult, fnv1a_32};
 
-use crate::gltf_cook::{cook_gltf_bytes, cook_png_bytes};
+use crate::gltf_cook::{cook_png_bytes, cook_primitives};
+use crate::lod::MeshBuildInfo;
 use crate::manifest::{CookManifest, validate_logical_path};
 
 /// Configuration for [`cook_directory`].
@@ -44,6 +45,10 @@ pub struct CookReport {
     pub checksum: u32,
     pub heightfields_cooked: usize,
     pub manifests_validated: usize,
+    /// Keyed by base mesh path. Level n is stored as stem.lodN.ppmesh.
+    pub mesh_info: BTreeMap<String, MeshBuildInfo>,
+    /// Generated PNG mip counts, including the base image, by output path.
+    pub texture_mip_counts: BTreeMap<String, usize>,
 }
 
 /// Summary returned after verifying a `.pppak` container.
@@ -95,6 +100,8 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
     let mut referenced_paths: Vec<(String, String)> = Vec::new();
     let mut heightfields_cooked = 0usize;
     let mut manifests_validated = 0usize;
+    let mut mesh_info = BTreeMap::new();
+    let mut texture_mip_counts = BTreeMap::new();
 
     for (logical_path, fs_path) in source_files {
         let raw_bytes = fs::read(&fs_path)?;
@@ -128,17 +135,23 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
             vec![(logical_path, AssetKind::Heightfield, raw_bytes)]
         } else if has_extension_ci(&logical_path, "glb") || has_extension_ci(&logical_path, "gltf")
         {
-            let chunks = cook_gltf_bytes(&raw_bytes, &logical_path)?;
+            let (chunks, generated) = cook_primitives(&raw_bytes, &logical_path)?;
             let stem = strip_extension(&logical_path);
             let single = chunks.len() == 1;
             let mut out = Vec::with_capacity(chunks.len());
-            for (idx, chunk) in chunks.into_iter().enumerate() {
+            for (idx, (chunk, tangents)) in chunks.into_iter().zip(generated).enumerate() {
                 let encoded = encode_mesh(&chunk)?;
                 let out_path = if single {
                     format!("{stem}.ppmesh")
                 } else {
                     format!("{stem}_{idx}.ppmesh")
                 };
+                let (info, levels) = MeshBuildInfo::build(&chunk, tangents)?;
+                mesh_info.insert(out_path.clone(), info);
+                for (i, level) in levels.iter().enumerate() {
+                    let path = format!("{}.lod{}.ppmesh", strip_extension(&out_path), i + 1);
+                    out.push((path, AssetKind::Mesh, encode_mesh(level)?));
+                }
                 out.push((out_path, AssetKind::Mesh, encoded));
             }
             out
@@ -151,7 +164,9 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
             let tex = cook_png_bytes(&raw_bytes, srgb)?;
             let encoded = encode_texture(&tex)?;
             let stem = strip_extension(&logical_path);
-            vec![(format!("{stem}.pptex"), AssetKind::Texture, encoded)]
+            let path = format!("{stem}.pptex");
+            texture_mip_counts.insert(path.clone(), tex.mips.len());
+            vec![(path, AssetKind::Texture, encoded)]
         } else if has_extension_ci(&logical_path, "pptex") {
             decode_texture(&raw_bytes)
                 .map_err(|err| EngineError::CorruptData(format!("{logical_path}: {err}")))?;
@@ -217,6 +232,8 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
         checksum,
         heightfields_cooked,
         manifests_validated,
+        mesh_info,
+        texture_mip_counts,
     })
 }
 

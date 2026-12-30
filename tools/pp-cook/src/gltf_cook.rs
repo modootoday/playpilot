@@ -34,12 +34,18 @@ pub struct CookedTextureAsset {
 pub struct CookedGltfScene {
     /// Cooked static and skinned triangle mesh primitives (`PPMH` v1).
     pub meshes: Vec<MeshAssetChunk>,
+    /// Additional levels in descending detail, indexed by source primitive.
+    pub mesh_lods: Vec<Vec<MeshAssetChunk>>,
+    /// LOD counts and tangent provenance for each primitive.
+    pub mesh_info: Vec<crate::lod::MeshBuildInfo>,
     /// Cooked mipmapped PBR PNG textures (`PPTX` v1).
     pub textures: Vec<CookedTextureAsset>,
     /// Cooked skeletal hierarchies (`PPSK` v1).
     pub skeletons: Vec<SkeletonAssetChunk>,
     /// Cooked TRS animation clips (`PPAN` v1).
     pub animations: Vec<AnimationClipChunk>,
+    /// Skeleton index for each animation in document order.
+    pub animation_skins: Vec<usize>,
 }
 
 /// Decodes a `.glb` or self-contained `.gltf` buffer strictly in memory (zero
@@ -47,6 +53,13 @@ pub struct CookedGltfScene {
 /// [`MeshAssetChunk`]s with normals, tangents, normalized skinning weights,
 /// and bounding spheres.
 pub fn cook_gltf_bytes(bytes: &[u8], logical_name: &str) -> EngineResult<Vec<MeshAssetChunk>> {
+    cook_primitives(bytes, logical_name).map(|(meshes, _)| meshes)
+}
+
+pub(crate) fn cook_primitives(
+    bytes: &[u8],
+    logical_name: &str,
+) -> EngineResult<(Vec<MeshAssetChunk>, Vec<bool>)> {
     let gltf = gltf::Gltf::from_slice(bytes).map_err(|err| {
         EngineError::InvalidArgument(format!("failed to parse glTF '{logical_name}': {err}"))
     })?;
@@ -72,7 +85,7 @@ pub fn cook_gltf_file_with_hash(path: &Path) -> EngineResult<(CookedGltfScene, u
         .and_then(|s| s.to_str())
         .unwrap_or("asset.gltf");
     let mut digest = append_input(
-        pp_base::fnv1a_64(b"pp-cook/gltf/1"),
+        pp_base::fnv1a_64(b"pp-cook/gltf/2"),
         logical_name.as_bytes(),
     );
     digest = append_input(digest, &raw_bytes);
@@ -93,17 +106,28 @@ pub fn cook_gltf_file_with_hash(path: &Path) -> EngineResult<(CookedGltfScene, u
 
     validate_layout(&gltf.document)?;
     let buffers = resolve_sandboxed_buffers(&gltf, &canon_base, logical_name, &mut digest)?;
-    let meshes = extract_meshes(&gltf, &buffers, logical_name)?;
+    let (meshes, generated) = extract_meshes(&gltf, &buffers, logical_name)?;
+    let mut mesh_lods = Vec::new();
+    let mut mesh_info = Vec::new();
+    for (mesh, tangents) in meshes.iter().zip(generated) {
+        let (info, levels) = crate::lod::MeshBuildInfo::build(mesh, tangents)?;
+        mesh_info.push(info);
+        mesh_lods.push(levels);
+    }
     let textures = extract_png_textures(&gltf, &buffers, &canon_base, logical_name, &mut digest)?;
     let (skeletons, node_to_joint) = extract_skeletons(&gltf, &buffers, logical_name)?;
-    let animations = extract_animations(&gltf, &buffers, &node_to_joint, logical_name)?;
+    let (animations, animation_skins) =
+        extract_animations(&gltf, &buffers, &node_to_joint, &skeletons, logical_name)?;
 
     Ok((
         CookedGltfScene {
             meshes,
+            mesh_lods,
+            mesh_info,
             textures,
             skeletons,
             animations,
+            animation_skins,
         },
         digest,
     ))
@@ -199,7 +223,8 @@ fn extract_meshes(
     gltf: &gltf::Gltf,
     buffers: &[Vec<u8>],
     logical_name: &str,
-) -> EngineResult<Vec<MeshAssetChunk>> {
+) -> EngineResult<(Vec<MeshAssetChunk>, Vec<bool>)> {
+    let mut generated = Vec::new();
     let mesh_count = gltf.document.meshes().len();
     let base_stem = logical_stem(logical_name);
     let mut chunks = Vec::new();
@@ -333,7 +358,9 @@ fn extract_meshes(
                 None => vec![[1.0, 1.0, 1.0, 1.0]; vertex_count],
             };
 
-            let tangents = match reader.read_tangents() {
+            let supplied = reader.read_tangents();
+            generated.push(supplied.is_none());
+            let tangents = match supplied {
                 Some(iter) => {
                     let raw: Vec<[f32; 4]> = iter.collect();
                     if raw.len() != vertex_count {
@@ -433,7 +460,7 @@ fn extract_meshes(
         )));
     }
 
-    Ok(chunks)
+    Ok((chunks, generated))
 }
 
 /// Decodes an 8-bit PNG (RGB, RGBA, Grayscale, GrayscaleAlpha, or Indexed via
@@ -1281,8 +1308,10 @@ fn extract_animations(
     gltf: &gltf::Gltf,
     buffers: &[Vec<u8>],
     node_to_joint: &NodeJointMap,
+    skeletons: &[SkeletonAssetChunk],
     logical_name: &str,
-) -> EngineResult<Vec<AnimationClipChunk>> {
+) -> EngineResult<(Vec<AnimationClipChunk>, Vec<usize>)> {
+    let mut skins = Vec::new();
     let mut clips = Vec::new();
     for anim in gltf.document.animations() {
         let mut by_joint: BTreeMap<u16, JointAnimChannel> = BTreeMap::new();
@@ -1290,6 +1319,9 @@ fn extract_animations(
         let mut target_skin = None;
 
         for channel in anim.channels() {
+            if channel.target().property() == gltf::animation::Property::MorphTargetWeights {
+                continue;
+            }
             let target_node = channel.target().node().index();
             let Some(&(skin_idx, joint_idx)) = node_to_joint.get(&target_node) else {
                 continue;
@@ -1303,14 +1335,15 @@ fn extract_animations(
                 ));
             }
             let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
-            let Some(inputs) = reader.read_inputs() else {
-                continue;
+            let malformed = || {
+                EngineError::InvalidArgument(format!(
+                    "glTF '{logical_name}' invalid or duplicate TRS track on node {target_node}"
+                ))
             };
-            let times: Vec<f32> = inputs
-                .map(|t| if t.is_finite() && t >= 0.0 { t } else { 0.0 })
-                .collect();
-            if times.is_empty() {
-                continue;
+            let inputs = reader.read_inputs().ok_or_else(malformed)?;
+            let times: Vec<f32> = inputs.collect();
+            if times.is_empty() || channel.sampler().output().count() != times.len() {
+                return Err(malformed());
             }
             if let Some(&last_t) = times.last() {
                 duration_sec = duration_sec.max(last_t);
@@ -1328,37 +1361,21 @@ fn extract_animations(
                     scales: Vec::new(),
                 });
 
-            if let Some(outputs) = reader.read_outputs() {
-                match outputs {
-                    gltf::animation::util::ReadOutputs::Translations(iter) => {
-                        let vals: Vec<[f32; 3]> = iter.collect();
-                        if vals.len() == times.len()
-                            && vals.iter().all(|v| v.iter().all(|c| c.is_finite()))
-                        {
-                            entry.translation_times = normalize_monotonic(times);
-                            entry.translations = vals;
-                        }
-                    }
-                    gltf::animation::util::ReadOutputs::Rotations(iter) => {
-                        let vals: Vec<[f32; 4]> = iter.into_f32().collect();
-                        if vals.len() == times.len()
-                            && vals.iter().all(|v| v.iter().all(|c| c.is_finite()))
-                        {
-                            entry.rotation_times = normalize_monotonic(times);
-                            entry.rotations = vals;
-                        }
-                    }
-                    gltf::animation::util::ReadOutputs::Scales(iter) => {
-                        let vals: Vec<[f32; 3]> = iter.collect();
-                        if vals.len() == times.len()
-                            && vals.iter().all(|v| v.iter().all(|c| c.is_finite()))
-                        {
-                            entry.scale_times = normalize_monotonic(times);
-                            entry.scales = vals;
-                        }
-                    }
-                    gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => {}
+            use gltf::animation::util::ReadOutputs;
+            match reader.read_outputs().ok_or_else(malformed)? {
+                ReadOutputs::Translations(iter) if entry.translation_times.is_empty() => {
+                    entry.translation_times = times;
+                    entry.translations = iter.collect();
                 }
+                ReadOutputs::Rotations(iter) if entry.rotation_times.is_empty() => {
+                    entry.rotation_times = times;
+                    entry.rotations = iter.into_f32().collect();
+                }
+                ReadOutputs::Scales(iter) if entry.scale_times.is_empty() => {
+                    entry.scale_times = times;
+                    entry.scales = iter.collect();
+                }
+                _ => return Err(malformed()),
             }
         }
 
@@ -1383,21 +1400,16 @@ fn extract_animations(
             duration_sec,
             channels: by_joint.into_values().collect(),
         };
-        pp_assets::validate_animation(&clip)?;
+        let skin = target_skin
+            .ok_or_else(|| EngineError::InvalidArgument("animation without skin".into()))?;
+        let rig = skeletons
+            .get(skin)
+            .ok_or_else(|| EngineError::InvalidArgument("missing animation skin".into()))?;
+        crate::validate_clip_binding(rig, &clip)?;
+        skins.push(skin);
         clips.push(clip);
     }
-    Ok(clips)
-}
-
-fn normalize_monotonic(mut times: Vec<f32>) -> Vec<f32> {
-    let mut prev = 0.0_f32;
-    for t in &mut times {
-        if *t < prev {
-            *t = prev;
-        }
-        prev = *t;
-    }
-    times
+    Ok((clips, skins))
 }
 
 #[cfg(test)]
