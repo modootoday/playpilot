@@ -149,8 +149,11 @@ impl FootLocker {
         let animated = legs.ankles.map(|ankle| player.joint_position(ankle));
         if let Some(stance) = self.stance(animated, legs.standing_height, root, dt_sec, ground) {
             player.shift_joint(legs.pelvis, stance.pelvis_offset)?;
-            for (ankle, target) in legs.ankles.into_iter().zip(stance.ankles) {
-                player.reach(ankle, target, None)?;
+            for (index, target) in stance.ankles.into_iter().enumerate() {
+                if !player.reach(legs.ankles[index], target, None)? {
+                    // Holding on would straighten the leg and pull the foot off the ground.
+                    self.feet[index].planted = None;
+                }
             }
         }
         Ok(())
@@ -196,7 +199,9 @@ impl FootLocker {
                 }
             } else {
                 foot.offset *= decay;
-                if touching && factor >= 1.0 {
+                // Planting again before the offset is gone would keep a dragged foot behind.
+                let settled = foot.offset.length() < config.max_stretch * scale * 0.1;
+                if touching && settled && factor >= 1.0 {
                     foot.planted = Some(world + foot.offset);
                 }
             }

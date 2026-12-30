@@ -804,9 +804,17 @@ mod tests {
         Ok(())
     }
 
-    /// Walks over flat ground and returns how far, in meters, both feet move for each frame in
-    /// which a [`FootLocker`] keeps them planted: without it, and with it.
-    fn walk_slip(rig: &Arc<Rig>) -> [f32; 2] {
+    /// What a [`FootLocker`] does to someone walking over flat ground, in meters.
+    struct WalkReceipt {
+        /// Movement of a foot for each frame in which it is planted, without and with the locker.
+        slip: [f32; 2],
+        /// Most that a foot is lifted above its animation.
+        lift: f32,
+        /// Most that the shift of a foot against its animation changes in one frame.
+        jump: f32,
+    }
+
+    fn walk_locked(rig: &Arc<Rig>) -> WalkReceipt {
         const DT: f32 = 1.0 / 60.0;
         let legs = RigLegs::new(rig, "DEF-hips", ["DEF-foot.L", "DEF-foot.R"]).expect("legs");
         let mut locker = FootLocker::default();
@@ -815,7 +823,7 @@ mod tests {
         player.play(clip, RigPlayback::default()).expect("clip");
         let mut last = [[Vec3::ZERO; 2]; 2];
         let mut slip = [0.0; 2];
-        let mut frames = 0;
+        let (mut frames, mut lift, mut jump) = (0, 0.0_f32, 0.0_f32);
         for frame in 0..240 {
             // A bit faster than the steps of the clip, as gameplay often is.
             let root = Mat4::from_translation(Vec3::Z * (1.3 * DT * frame as f32));
@@ -832,6 +840,9 @@ mod tests {
                 .expect("legs of this rig");
             let now = [free, ankles(&player)];
             for foot in 0..2 {
+                let shift = |ankles: &[[Vec3; 2]; 2]| ankles[1][foot] - ankles[0][foot];
+                lift = lift.max(shift(&now).y);
+                jump = jump.max((shift(&now) - shift(&last)).length());
                 if before[foot] && locker.planted()[foot] {
                     frames += 1;
                     for (slip, (now, last)) in slip.iter_mut().zip(now.iter().zip(&last)) {
@@ -841,16 +852,25 @@ mod tests {
             }
             last = now;
         }
-        assert!(frames > 120, "{frames} planted frames");
-        slip.map(|slip| slip / frames as f32)
+        assert!(frames > 90, "{frames} planted frames");
+        WalkReceipt {
+            slip: slip.map(|slip| slip / frames as f32),
+            lift,
+            jump,
+        }
     }
 
     #[test]
     fn a_cooked_rig_plants_its_feet_and_swings_its_chains() {
         let rig = cooked_person("pp-plant");
-        let [free, locked] = walk_slip(&rig);
-        eprintln!("slip per planted frame: free {free:.5} m, locked {locked:.5} m");
+        let WalkReceipt { slip, lift, jump } = walk_locked(&rig);
+        let [free, locked] = slip;
+        eprintln!(
+            "slip per planted frame: free {free:.5} m, locked {locked:.5} m, lift {lift:.4} m, jump {jump:.4} m"
+        );
         assert!(locked < free * 0.1, "{locked} against {free}");
+        assert!(lift < 0.01, "a planted foot is lifted by {lift}");
+        assert!(jump < 0.02, "a foot jumps by {jump} when it is released");
 
         // Standing across a ledge, with an arm that hangs loose in the wind.
         const DT: f32 = 1.0 / 60.0;
