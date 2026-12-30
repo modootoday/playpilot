@@ -677,6 +677,79 @@ mod tests {
     }
 
     #[test]
+    fn repeated_cancelled_batches_preserve_pins_budget_and_replay() -> EngineResult<()> {
+        use std::task::{Context, Poll, Waker};
+        let pinned = AssetId(0);
+        let mut expected = StreamingLoader::new(24);
+        let mut actual = StreamingLoader::new(24);
+        for loader in [&mut expected, &mut actual] {
+            loader.enqueue(pinned, 0, 8);
+            loader.step(1, |_| Ok(8));
+            loader.acquire(pinned)?;
+        }
+        let fetch = |id: AssetId| {
+            if id.0.is_multiple_of(17) {
+                Err(EngineError::Io("fixture".into()))
+            } else {
+                Ok(1 + (id.0 % 7) as u64)
+            }
+        };
+        for tick in 0..512u128 {
+            let ids = std::array::from_fn::<_, 4, _>(|i| AssetId(4 * tick + i as u128 + 1));
+            for loader in [&mut expected, &mut actual] {
+                for (index, id) in ids.into_iter().enumerate() {
+                    loader.enqueue(id, (index % 2) as i32, 4);
+                    loader.enqueue(id, 2, 4);
+                    loader.enqueue(id, 1, 4);
+                }
+            }
+            let before = actual.budget().used_bytes();
+            let before_loaded = actual.loaded_count();
+            // Cancel after a different number of completed reads on each tick.
+            let mut calls = 0;
+            {
+                let mut task = std::pin::pin!(actual.step_async(4, |id| {
+                    let suspend = calls == (tick % 4) as usize;
+                    calls += 1;
+                    async move {
+                        if suspend {
+                            std::future::pending::<()>().await;
+                        }
+                        fetch(id)
+                    }
+                }));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(matches!(task.as_mut().poll(&mut cx), Poll::Pending));
+            }
+            assert_eq!(calls, (tick % 4) as usize + 1);
+            assert_eq!(actual.pending_count(), 4);
+            assert_eq!(actual.loaded_count(), before_loaded);
+            assert_eq!(actual.budget().used_bytes(), before);
+            assert_eq!(actual.ref_count(pinned), 1);
+            assert_eq!(actual.generation(pinned), Some(1));
+            assert!(actual.queue.len() <= actual.pending_count() * 2 + 64);
+            let expected_report = expected.step(4, fetch);
+            let actual_report = {
+                let mut task =
+                    std::pin::pin!(actual.step_async(4, |id| std::future::ready(fetch(id))));
+                let mut cx = Context::from_waker(Waker::noop());
+                let Poll::Ready(report) = task.as_mut().poll(&mut cx) else {
+                    return Err(EngineError::Io("ready batch did not finish".into()));
+                };
+                report?
+            };
+            assert_eq!(actual_report, expected_report);
+            assert_eq!(actual.pending_count(), 0);
+            assert_eq!(actual.loaded_count(), expected.loaded_count());
+            assert_eq!(actual.budget().used_bytes(), expected.budget().used_bytes());
+            assert!(actual.budget().used_bytes() <= 24);
+            assert_eq!(actual.budget().size_of(pinned), Some(8));
+        }
+        assert_eq!(actual.release(pinned)?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn async_soak_matches_sync_failure_and_eviction_replay() -> EngineResult<()> {
         use std::task::{Context, Poll, Waker};
         let mut sync = StreamingLoader::new(64);
