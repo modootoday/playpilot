@@ -7,13 +7,20 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bridge;
 #[cfg(feature = "egui-overlay")]
 pub mod egui_overlay;
 pub mod gizmo;
 pub mod panels;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod project;
 pub mod scene;
 pub mod studio;
 
+pub use bridge::{
+    STUDIO_BRIDGE_VERSION, StudioBridgeRequest, StudioBridgeResponse, dispatch_bridge_json,
+    dispatch_bridge_request, request_mutates_document,
+};
 #[cfg(feature = "egui-overlay")]
 pub use egui_overlay::{EguiOverlayRenderer, GameHudFrame, StudioPanelActions, StudioPanelState};
 pub use gizmo::{
@@ -27,6 +34,11 @@ pub use panels::{
 };
 pub use pp_base::{DQuat, DVec3, EngineError, EngineResult, FrameStats, Vec3, WorldTransform};
 pub use pp_ecs::{EntityId, LocalTransform, Parent, World};
+#[cfg(not(target_arch = "wasm32"))]
+pub use project::{
+    DEFAULT_ENTRY_SCENE, DEFAULT_STARTER_SCRIPT, PROJECT_MANIFEST_FILENAME, StudioProject,
+    validate_project_relative_path,
+};
 pub use scene::{EditorSession, SCENE_BLUEPRINT_VERSION, SceneBlueprint, SceneEntityEntry};
 pub use studio::{
     AI_STUDIO_COMMAND_JSON_SCHEMA, AiStudioBatchReceipt, AiStudioCommand, AiStudioCommandBatch,
