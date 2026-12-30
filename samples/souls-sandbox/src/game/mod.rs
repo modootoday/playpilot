@@ -1,6 +1,7 @@
 //! Live window runner (`PlayPilot: Ashen Gate`) for native desktop and browser
 //! WebGPU + WASM, plus native offscreen screenshot/benchmark exporters.
 
+pub mod cape;
 pub mod combat_live;
 pub mod renderer_bridge;
 pub mod systems;

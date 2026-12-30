@@ -9,8 +9,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use pp_anim::{
-    CombatAnimPoseKind, FootLocker, HumanoidPose, PoseInertializer, SpringBoneChain,
-    SpringBoneConfig, evaluate_humanoid_pose, gait_cycles_per_second,
+    CombatAnimPoseKind, FootLocker, HumanoidPose, PoseInertializer, evaluate_humanoid_pose,
+    gait_cycles_per_second,
 };
 use pp_audio::ProceduralSfxKind;
 use pp_base::{DVec3, EngineResult, FrameStats, Mat4, Quat, SeededRng, Vec3};
@@ -33,6 +33,8 @@ use pp_world::{
     BloodstainPlayer, BloodstainRecorder, BloodstainTrace, FogGate, GraceSite, HeightmapTerrain,
     SaveManager, SaveSlotId, TerrainBrush, TerrainBrushMode, WorldStateManager,
 };
+
+use crate::game::cape::{SimulatedCape, character_root};
 
 #[cfg(target_arch = "wasm32")]
 type ActiveSaveStorage = crate::game::web_storage::WebLocalStorage;
@@ -349,7 +351,7 @@ pub struct SentinelState {
     pub nav_agent: Option<AgentHandle>,
     pub nav_repath_timer: f32,
     pub active_path: Vec<Vec3>,
-    pub cape: SpringBoneChain,
+    pub cape: SimulatedCape,
     pub pose_kind: CombatAnimPoseKind,
     pub pose_t: f32,
     pub alive: bool,
@@ -367,7 +369,7 @@ pub struct BossState {
     pub speed: f32,
     pub fighter: FighterState,
     pub body: BodyHandle,
-    pub cape: SpringBoneChain,
+    pub cape: SimulatedCape,
     pub pose_kind: CombatAnimPoseKind,
     pub pose_t: f32,
     pub prev_pose_kind: CombatAnimPoseKind,
@@ -429,7 +431,7 @@ pub struct AshenGameState {
     pub player_speed: f32,
     pub player_fighter: FighterState,
     pub player_body: BodyHandle,
-    pub player_cape: SpringBoneChain,
+    pub player_cape: SimulatedCape,
     pub player_pose_kind: CombatAnimPoseKind,
     pub player_pose_t: f32,
     pub player_prev_pose_kind: CombatAnimPoseKind,
@@ -626,7 +628,12 @@ impl AshenGameState {
                 nav_agent: s0_agent,
                 nav_repath_timer: 0.0,
                 active_path: Vec::new(),
-                cape: make_cape_chain(s0_pos, 4, 0.24)?,
+                cape: {
+                    let idle =
+                        evaluate_humanoid_pose(CombatAnimPoseKind::Idle, 0.0, 0.0, 0.0, [0.0; 2]);
+                    let root = character_root(s0_pos, PI, 1.0, &idle);
+                    SimulatedCape::new(&idle, root, PI, 1.0, Vec3::new(1.2, 0.2, 0.6))?
+                },
                 pose_kind: CombatAnimPoseKind::Idle,
                 pose_t: 0.0,
                 alive: true,
@@ -653,7 +660,12 @@ impl AshenGameState {
                 nav_agent: s1_agent,
                 nav_repath_timer: 0.0,
                 active_path: Vec::new(),
-                cape: make_cape_chain(s1_pos, 4, 0.24)?,
+                cape: {
+                    let idle =
+                        evaluate_humanoid_pose(CombatAnimPoseKind::Idle, 0.0, 0.0, 0.0, [0.0; 2]);
+                    let root = character_root(s1_pos, PI * 0.9, 1.02, &idle);
+                    SimulatedCape::new(&idle, root, PI * 0.9, 1.02, Vec3::new(1.2, 0.2, 0.6))?
+                },
                 pose_kind: CombatAnimPoseKind::Idle,
                 pose_t: 0.0,
                 alive: true,
@@ -680,7 +692,12 @@ impl AshenGameState {
                 nav_agent: cap_agent,
                 nav_repath_timer: 0.0,
                 active_path: Vec::new(),
-                cape: make_cape_chain(cap_pos, 5, 0.28)?,
+                cape: {
+                    let idle =
+                        evaluate_humanoid_pose(CombatAnimPoseKind::Idle, 0.0, 0.0, 0.0, [0.0; 2]);
+                    let root = character_root(cap_pos, 0.0, CAPTAIN_SCALE, &idle);
+                    SimulatedCape::new(&idle, root, 0.0, CAPTAIN_SCALE, Vec3::new(1.4, 0.2, 0.8))?
+                },
                 pose_kind: CombatAnimPoseKind::Idle,
                 pose_t: 0.0,
                 alive: true,
@@ -812,7 +829,12 @@ impl AshenGameState {
             speed: 0.0,
             fighter: FighterState::new(boss_hp_max, 220.0, 95.0, 160.0, EquipLoadTier::Heavy),
             body: boss_body,
-            cape: make_cape_chain(boss_spawn, 5, 0.34)?,
+            cape: {
+                let idle =
+                    evaluate_humanoid_pose(CombatAnimPoseKind::Idle, 0.0, 0.0, 0.0, [0.0; 2]);
+                let root = character_root(boss_spawn, PI, BOSS_SCALE, &idle);
+                SimulatedCape::new(&idle, root, PI, BOSS_SCALE, Vec3::new(1.8, 0.2, 1.0))?
+            },
             pose_kind: CombatAnimPoseKind::Idle,
             pose_t: 0.0,
             prev_pose_kind: CombatAnimPoseKind::Idle,
@@ -882,7 +904,12 @@ impl AshenGameState {
                 EquipLoadTier::Medium,
             ),
             player_body,
-            player_cape: make_cape_chain(player_pos, 5, 0.22)?,
+            player_cape: {
+                let idle =
+                    evaluate_humanoid_pose(CombatAnimPoseKind::Idle, 0.0, 0.0, 0.0, [0.0; 2]);
+                let root = character_root(player_pos, 0.0, 1.0, &idle);
+                SimulatedCape::new(&idle, root, 0.0, 1.0, Vec3::new(1.4, 0.2, 0.8))?
+            },
             player_pose_kind: CombatAnimPoseKind::Idle,
             player_pose_t: 0.0,
             player_prev_pose_kind: CombatAnimPoseKind::Idle,
@@ -967,17 +994,19 @@ impl AshenGameState {
         self.player_pose_kind = CombatAnimPoseKind::Idle;
         self.player_pose_t = 0.22;
         self.reset_anim_state();
-        let cape_root =
-            self.player_pos + Quat::from_rotation_y(self.player_yaw) * Vec3::new(0.0, 1.38, 0.12);
-        self.player_cape
-            .reset(cape_root, Quat::from_rotation_y(self.player_yaw));
-        self.player_cape.config_mut().wind = Vec3::new(1.0, -0.4, 1.6);
-        for _ in 0..18 {
-            self.player_cape.update(
-                cape_root,
-                Quat::from_rotation_y(self.player_yaw),
+        let p_pose = self.eval_player_pose();
+        let p_root = character_root(self.player_pos, self.player_yaw, 1.0, &p_pose);
+        let p_wind = Vec3::new(1.0, -0.4, 1.6);
+        let p_ground = self.player_pos.y + 0.06;
+        self.player_cape.reset(&p_pose, p_root, self.player_yaw);
+        for _ in 0..32 {
+            self.player_cape.step(
+                &p_pose,
+                p_root,
+                self.player_yaw,
+                p_wind,
                 FIXED_STEP_DT,
-                &[],
+                p_ground,
             );
         }
         self.hide_boss_bar_override = true;
@@ -1086,29 +1115,32 @@ impl AshenGameState {
         self.bloom_intensity = 0.22;
         self.sim_time = 6.8;
 
-        let p_root =
-            self.player_pos + Quat::from_rotation_y(self.player_yaw) * Vec3::new(0.0, 1.38, 0.12);
-        let b_root = self.boss.position
-            + Quat::from_rotation_y(self.boss.yaw) * Vec3::new(0.0, 1.36 * BOSS_SCALE, 0.18);
-        self.player_cape
-            .reset(p_root, Quat::from_rotation_y(self.player_yaw));
-        self.boss
-            .cape
-            .reset(b_root, Quat::from_rotation_y(self.boss.yaw));
-        self.player_cape.config_mut().wind = Vec3::new(0.6, -0.5, 1.4);
-        self.boss.cape.config_mut().wind = Vec3::new(0.6, -0.5, -1.5);
-        for _ in 0..16 {
-            self.boss.cape.update(
+        let p_pose = self.eval_player_pose();
+        let b_pose = self.eval_boss_pose();
+        let p_root = character_root(self.player_pos, self.player_yaw, 1.0, &p_pose);
+        let b_root = character_root(self.boss.position, self.boss.yaw, BOSS_SCALE, &b_pose);
+        let p_wind = Vec3::new(0.6, -0.5, 1.4);
+        let b_wind = Vec3::new(0.6, -0.5, -1.5);
+        let p_ground = self.player_pos.y + 0.06;
+        let b_ground = self.boss.position.y + 0.06;
+        self.player_cape.reset(&p_pose, p_root, self.player_yaw);
+        self.boss.cape.reset(&b_pose, b_root, self.boss.yaw);
+        for _ in 0..32 {
+            self.boss.cape.step(
+                &b_pose,
                 b_root,
-                Quat::from_rotation_y(self.boss.yaw),
+                self.boss.yaw,
+                b_wind,
                 FIXED_STEP_DT,
-                &[],
+                b_ground,
             );
-            self.player_cape.update(
+            self.player_cape.step(
+                &p_pose,
                 p_root,
-                Quat::from_rotation_y(self.player_yaw),
+                self.player_yaw,
+                p_wind,
                 FIXED_STEP_DT,
-                &[],
+                p_ground,
             );
         }
 
@@ -1185,29 +1217,32 @@ impl AshenGameState {
         self.player_pose_t = 0.80;
         self.reset_anim_state();
         // Re-anchor both capes cleanly after repositioning for Phase 2 shot.
-        let p_root =
-            self.player_pos + Quat::from_rotation_y(self.player_yaw) * Vec3::new(0.0, 1.38, 0.12);
-        let b_root = self.boss.position
-            + Quat::from_rotation_y(self.boss.yaw) * Vec3::new(0.0, 1.36 * BOSS_SCALE, 0.18);
-        self.player_cape
-            .reset(p_root, Quat::from_rotation_y(self.player_yaw));
-        self.boss
-            .cape
-            .reset(b_root, Quat::from_rotation_y(self.boss.yaw));
-        self.player_cape.config_mut().wind = Vec3::new(0.8, -0.45, 1.4);
-        self.boss.cape.config_mut().wind = Vec3::new(0.9, -0.45, -1.7);
-        for _ in 0..16 {
-            self.boss.cape.update(
+        let p_pose = self.eval_player_pose();
+        let b_pose = self.eval_boss_pose();
+        let p_root = character_root(self.player_pos, self.player_yaw, 1.0, &p_pose);
+        let b_root = character_root(self.boss.position, self.boss.yaw, BOSS_SCALE, &b_pose);
+        let p_wind = Vec3::new(0.8, -0.45, 1.4);
+        let b_wind = Vec3::new(0.9, -0.45, -1.7);
+        let p_ground = self.player_pos.y + 0.06;
+        let b_ground = self.boss.position.y + 0.06;
+        self.player_cape.reset(&p_pose, p_root, self.player_yaw);
+        self.boss.cape.reset(&b_pose, b_root, self.boss.yaw);
+        for _ in 0..32 {
+            self.boss.cape.step(
+                &b_pose,
                 b_root,
-                Quat::from_rotation_y(self.boss.yaw),
+                self.boss.yaw,
+                b_wind,
                 FIXED_STEP_DT,
-                &[],
+                b_ground,
             );
-            self.player_cape.update(
+            self.player_cape.step(
+                &p_pose,
                 p_root,
-                Quat::from_rotation_y(self.player_yaw),
+                self.player_yaw,
+                p_wind,
                 FIXED_STEP_DT,
-                &[],
+                p_ground,
             );
         }
         self.player_fighter.hp = 392.0;
@@ -1913,31 +1948,47 @@ impl AshenGameState {
             }
         }
 
-        // Update Verlet capes with wind + movement inertia!
+        // Update simulated pleated cloth capes with wind + movement inertia.
         let wind_base = Vec3::new(
             (self.sim_time as f32 * 0.85).sin() * 2.8 + 1.6,
             0.25,
             (self.sim_time as f32 * 1.1).cos() * 1.4,
         );
-        self.player_cape.config_mut().wind = wind_base;
-        let p_cape_root =
-            self.player_pos + Quat::from_rotation_y(self.player_yaw) * Vec3::new(0.0, 1.38, 0.12);
-        self.player_cape
-            .update(p_cape_root, Quat::from_rotation_y(self.player_yaw), dt, &[]);
+        let p_pose = self.eval_player_pose();
+        let p_root = character_root(self.player_pos, self.player_yaw, 1.0, &p_pose);
+        self.player_cape.step(
+            &p_pose,
+            p_root,
+            self.player_yaw,
+            wind_base,
+            dt,
+            self.player_pos.y + 0.06,
+        );
 
         if !self.boss.defeated {
-            self.boss.cape.config_mut().wind = wind_base * 1.5;
-            let b_cape_root = self.boss.position
-                + Quat::from_rotation_y(self.boss.yaw) * Vec3::new(0.0, 1.36 * BOSS_SCALE, 0.18);
-            self.boss
-                .cape
-                .update(b_cape_root, Quat::from_rotation_y(self.boss.yaw), dt, &[]);
+            let b_pose = self.eval_boss_pose();
+            let b_root = character_root(self.boss.position, self.boss.yaw, BOSS_SCALE, &b_pose);
+            self.boss.cape.step(
+                &b_pose,
+                b_root,
+                self.boss.yaw,
+                wind_base * 1.5,
+                dt,
+                self.boss.position.y + 0.06,
+            );
         }
         for s in &mut self.sentinels {
             if s.alive {
-                s.cape.config_mut().wind = wind_base * 0.9;
-                let s_root = s.position + Quat::from_rotation_y(s.yaw) * Vec3::new(0.0, 1.40, 0.14);
-                s.cape.update(s_root, Quat::from_rotation_y(s.yaw), dt, &[]);
+                let s_pose = evaluate_humanoid_pose(s.pose_kind, s.pose_t, s.speed, 0.0, [0.0; 2]);
+                let s_root = character_root(s.position, s.yaw, s.scale, &s_pose);
+                s.cape.step(
+                    &s_pose,
+                    s_root,
+                    s.yaw,
+                    wind_base * 0.9,
+                    dt,
+                    s.position.y + 0.06,
+                );
             }
         }
 
@@ -3033,12 +3084,21 @@ impl AshenGameState {
             self.phase2_sky_blend = 0.0;
         }
         self.reset_anim_state();
+        let p_pose = self.eval_player_pose();
+        let p_root = character_root(self.player_pos, self.player_yaw, 1.0, &p_pose);
+        self.player_cape.reset(&p_pose, p_root, self.player_yaw);
+        if !self.boss.defeated {
+            let b_pose = self.eval_boss_pose();
+            let b_root = character_root(self.boss.position, self.boss.yaw, BOSS_SCALE, &b_pose);
+            self.boss.cape.reset(&b_pose, b_root, self.boss.yaw);
+        }
         self.respawn_sentinels();
         self.bloodstain_recorder.clear();
         self.audio.set_tension(0.12);
     }
 
     fn respawn_sentinels(&mut self) {
+        let idle = evaluate_humanoid_pose(CombatAnimPoseKind::Idle, 0.0, 0.0, 0.0, [0.0; 2]);
         for s in &mut self.sentinels {
             s.alive = true;
             s.position = s.spawn_pos;
@@ -3046,6 +3106,8 @@ impl AshenGameState {
             s.pose_kind = CombatAnimPoseKind::Idle;
             s.pose_t = 0.0;
             s.death_timer = 0.0;
+            let s_root = character_root(s.position, s.yaw, s.scale, &idle);
+            s.cape.reset(&idle, s_root, s.yaw);
         }
     }
 
@@ -3847,27 +3909,6 @@ fn compute_weapon_segment_world(
         weapon_mat.transform_point3(Vec3::new(0.0, blade_base_y, 0.0)),
         weapon_mat.transform_point3(Vec3::new(0.0, blade_tip_y, 0.0)),
     )
-}
-
-fn make_cape_chain(
-    anchor_pos: Vec3,
-    segments: usize,
-    seg_len: f32,
-) -> EngineResult<SpringBoneChain> {
-    let mut rest = Vec::with_capacity(segments + 1);
-    for i in 0..=segments {
-        rest.push(anchor_pos + Vec3::new(0.0, -(i as f32) * seg_len, (i as f32) * seg_len * 0.22));
-    }
-    let cfg = SpringBoneConfig {
-        stiffness: 38.0,
-        damping: 0.16,
-        gravity: Vec3::new(0.0, -9.81, 0.0),
-        wind: Vec3::new(1.8, 0.2, 0.8),
-        max_bend_angle_rad: 1.35,
-        point_radius: 0.04,
-        substeps: 3,
-    };
-    SpringBoneChain::new(rest, cfg)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

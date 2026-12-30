@@ -3,14 +3,15 @@
 
 use core::f32::consts::TAU;
 
-use pp_anim::{HumanoidPose, SpringBoneChain, evaluate_humanoid_pose};
-use pp_base::{Mat4, Quat, Vec3, Vec4};
+use pp_anim::{HumanoidPose, evaluate_humanoid_pose};
+use pp_base::{Mat4, Quat, Vec3};
 use pp_editor::GameHudFrame;
 use pp_render::{
     DebugLineBatch, HUMANOID_BONE_COUNT, MaterialAtlasId, ParticleGpu, PointLightGpu, RenderCamera,
     RibbonVertex, SceneDrawItem, SceneLightingParams, SkinnedDrawItem,
 };
 
+use crate::game::cape::{CAPE_BONE_COUNT, SimulatedCape, character_root};
 use crate::game::combat_live::{AshenGameState, WeaponRibbonTrail};
 use crate::game::systems::WeaponKind;
 use crate::game::world_builder::{
@@ -753,14 +754,10 @@ fn push_character(
     bones_out: &mut Vec<Mat4>,
     meshes: &CharacterMeshSet,
     pose: &HumanoidPose,
-    cape: Option<&SpringBoneChain>,
+    cape: Option<&SimulatedCape>,
     params: &CharDrawParams,
 ) {
-    let root = Mat4::from_scale_rotation_translation(
-        Vec3::splat(params.scale),
-        Quat::from_rotation_y(params.yaw),
-        params.world_pos + pose.root_offset * params.scale,
-    );
+    let root = character_root(params.world_pos, params.yaw, params.scale, pose);
 
     let bone_offset = append_pose_bones(bones_out, pose, &meshes.bind_pose_inv);
     skinned_out.push(SkinnedDrawItem {
@@ -792,75 +789,22 @@ fn push_character(
         });
     }
 
-    // Grounded Verlet cape ribbon anchored directly onto the torso shoulder/back collar.
-    if let Some(chain) = cape {
-        let nodes = chain.positions();
-        let collar_world = (root * pose.torso).transform_point3(Vec3::new(0.0, 0.42, 0.185));
-        let back_hint = Quat::from_rotation_y(params.yaw) * Vec3::Z;
-        let ground_y = params.world_pos.y + 0.08;
-        let count = nodes.len();
-        let mut anchored = Vec::with_capacity(count);
-        for (i, &n) in nodes.iter().enumerate() {
-            if i == 0 {
-                anchored.push(collar_world);
-            } else {
-                // Blend each hanging node smoothly behind the torso collar to eliminate floating gaps.
-                let delta_from_orig = n - nodes[0];
-                let mut p = collar_world + delta_from_orig;
-                p.y = p.y.max(ground_y);
-                anchored.push(p);
-            }
-        }
-        for (idx, pair) in anchored.windows(2).enumerate() {
-            let a = pair[0];
-            let b = pair[1];
-            let mid = (a + b) * 0.5;
-            let delta = b - a;
-            let len = delta.length().max(0.08);
-            let dir = delta / len;
-            let rot = align_neg_y(dir, back_hint);
-            let t = idx as f32 / (count.saturating_sub(2).max(1)) as f32;
-            let flare = 0.78 + t * 0.42;
-            let model = Mat4::from_scale_rotation_translation(
-                Vec3::new(
-                    flare * params.scale * 0.88,
-                    (len / 0.28).clamp(0.55, 2.0),
-                    1.0,
-                ),
-                rot,
-                mid,
-            );
-            out.push(SceneDrawItem {
-                mesh: meshes.cape_segment,
-                model,
-                tint: params.tint,
-                emissive_override: params.emissive,
-                casts_shadow: params.casts_shadow,
-                material_id: meshes.cape_material_id,
-            });
-        }
-    }
-}
-
-fn align_neg_y(dir: Vec3, back_hint: Vec3) -> Quat {
-    let down = if dir.length_squared() > 1e-6 && dir.is_finite() {
-        dir.normalize()
-    } else {
-        Vec3::NEG_Y
-    };
-    let up = -down;
-    let mut right = up.cross(back_hint);
-    if right.length_squared() < 1e-6 {
-        right = up.cross(Vec3::X);
-    }
-    let right = right.normalize_or(Vec3::X);
-    let back = right.cross(up).normalize_or(Vec3::Z);
-    let m = Mat4::from_cols(right.extend(0.0), up.extend(0.0), back.extend(0.0), Vec4::W);
-    let q = Quat::from_mat4(&m);
-    if q.is_finite() && q.length_squared() > 1e-6 {
-        q.normalize()
-    } else {
-        Quat::IDENTITY
+    // Single two-sided pleated cloth cape skinned over simulated Verlet strands.
+    if let Some(cape) = cape {
+        let origin = root.w_axis.truncate();
+        let ground_y = params.world_pos.y + 0.06;
+        let cape_bones = cape.bones(origin, ground_y);
+        let cape_bone_offset = bones_out.len() as u32;
+        bones_out.extend(cape_bones);
+        skinned_out.push(SkinnedDrawItem {
+            mesh: meshes.cape_mesh,
+            model: Mat4::from_translation(origin),
+            bone_offset: cape_bone_offset,
+            bone_count: CAPE_BONE_COUNT as u32,
+            material_id: meshes.cape_material_id,
+            color_tint: params.tint,
+            emissive_boost: params.emissive.unwrap_or([0.0; 3]),
+        });
     }
 }
 
