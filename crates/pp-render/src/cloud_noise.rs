@@ -5,8 +5,9 @@ use pp_base::Vec3;
 /// Edge length of the volume returned by [`generate_cloud_noise`].
 pub const CLOUD_NOISE_SIZE: u32 = 48;
 
-fn hash(cell: [i32; 3], period: i32, salt: u32) -> u32 {
-    let mut h = salt.wrapping_mul(0x9e37_79b9);
+/// Scrambles a wrapped lattice cell; `layer` decorrelates noise layers sharing a period.
+fn hash(cell: [i32; 3], period: i32, layer: u32) -> u32 {
+    let mut h = layer.wrapping_mul(0x9e37_79b9);
     for axis in cell {
         h = (h ^ axis.rem_euclid(period) as u32).wrapping_mul(0x85eb_ca6b);
         h = (h ^ (h >> 15)).wrapping_mul(0xc2b2_ae35);
@@ -19,13 +20,13 @@ fn unit(bits: u32) -> f32 {
 }
 
 /// Gradient noise in roughly `[-1, 1]` repeating every `period` cells.
-fn perlin(p: Vec3, period: i32, salt: u32) -> f32 {
+fn perlin(p: Vec3, period: i32, layer: u32) -> f32 {
     let base = p.floor();
     let f = p - base;
     let fade = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
     let corner = |dx: i32, dy: i32, dz: i32| {
         let cell = [base.x as i32 + dx, base.y as i32 + dy, base.z as i32 + dz];
-        let h = hash(cell, period, salt);
+        let h = hash(cell, period, layer);
         let gradient = Vec3::new(
             unit(h) * 2.0 - 1.0,
             unit(h >> 8) * 2.0 - 1.0,
@@ -45,7 +46,7 @@ fn perlin(p: Vec3, period: i32, salt: u32) -> f32 {
 }
 
 /// Inverted cellular noise in `[0, 1]`, one at feature points, repeating every `period` cells.
-fn worley(p: Vec3, period: i32, salt: u32) -> f32 {
+fn worley(p: Vec3, period: i32, layer: u32) -> f32 {
     let base = p.floor();
     let f = p - base;
     let mut nearest = 1.0_f32;
@@ -53,7 +54,7 @@ fn worley(p: Vec3, period: i32, salt: u32) -> f32 {
         for dy in -1..=1 {
             for dx in -1..=1 {
                 let cell = [base.x as i32 + dx, base.y as i32 + dy, base.z as i32 + dz];
-                let h = hash(cell, period, salt);
+                let h = hash(cell, period, layer);
                 let point = Vec3::new(dx as f32, dy as f32, dz as f32)
                     + Vec3::new(unit(h), unit(h >> 8), unit(h >> 16));
                 nearest = nearest.min((point - f).length_squared());
