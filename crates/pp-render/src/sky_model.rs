@@ -15,8 +15,10 @@ const MIE_SCALE_HEIGHT: f32 = 1_200.0;
 const OZONE_ABSORPTION: Vec3 = Vec3::new(0.650e-6, 1.881e-6, 0.085e-6);
 /// Top-of-atmosphere solar irradiance in renderer radiance units.
 const SUN_IRRADIANCE: f32 = 7.0;
-/// Moonlight relative to sunlight, raised far above reality to stay readable.
-const MOON_RATIO: f32 = 0.012;
+/// Direct moonlight relative to sunlight, raised far above reality to stay readable.
+const MOON_RATIO: f32 = 0.16;
+/// Ambient multiplier added at full night, standing in for eyes adapted to the dark.
+const NIGHT_ADAPTATION: f32 = 0.84;
 
 /// Extinction coefficients and scattering densities at an altitude.
 struct Medium {
@@ -124,7 +126,7 @@ pub fn atmosphere_at_time(hour: f32) -> AtmosphereParams {
     let sun_dir = sun_direction_at(hour);
     let ground = Vec3::new(0.0, PLANET_RADIUS + 50.0, 0.0);
     let night_zenith = Vec3::new(0.0030, 0.0050, 0.0115);
-    let night_horizon = Vec3::new(0.0085, 0.0120, 0.0210);
+    let night_horizon = Vec3::new(0.0120, 0.0170, 0.0295);
 
     let zenith = sky_radiance(Vec3::Y, sun_dir) + night_zenith;
     let mut horizon = azimuth_average(0.10, sun_dir) + night_horizon;
@@ -134,7 +136,7 @@ pub fn atmosphere_at_time(hour: f32) -> AtmosphereParams {
 
     // Crossfade the key light to the moon once direct sunlight has died out.
     let sun_strength = sunlight.max_element();
-    let moonlight = Vec3::new(0.62, 0.74, 1.0) * (SUN_IRRADIANCE * 0.5 * MOON_RATIO * 9.0);
+    let moonlight = Vec3::new(0.62, 0.74, 1.0) * (SUN_IRRADIANCE * 0.5 * MOON_RATIO);
     let (key_dir, key) = if sun_strength > moonlight.max_element() {
         (sun_dir, sunlight)
     } else {
@@ -145,6 +147,7 @@ pub fn atmosphere_at_time(hour: f32) -> AtmosphereParams {
     };
     let intensity = key.max_element().max(1e-4);
     let daylight = (sun_strength / (SUN_IRRADIANCE * 0.5)).clamp(0.0, 1.0);
+    let night = ((-sun_dir.y - 0.05) / 0.25).clamp(0.0, 1.0);
     let fog_color = horizon * 0.85 + zenith * 0.10;
     AtmosphereParams {
         zenith_color: zenith,
@@ -157,7 +160,7 @@ pub fn atmosphere_at_time(hour: f32) -> AtmosphereParams {
         fog_density: 0.0070 - 0.0040 * daylight,
         fog_start: 18.0 + 22.0 * daylight,
         fog_end: 260.0 + 190.0 * daylight,
-        ambient_intensity: 0.34 + 0.10 * daylight,
+        ambient_intensity: 0.34 + 0.10 * daylight + NIGHT_ADAPTATION * night,
     }
 }
 
