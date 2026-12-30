@@ -349,5 +349,188 @@ fn cc0_gitlink_assets_cook_deterministically_and_evaluate_skin_poses() {
             "{}: non-deterministic pak bytes",
             case.id
         );
+        if matches!(case.id, "lantern" | "toy-car") {
+            drop(scene);
+            verify_real_node_assembly(&asset_path, case.id);
+        }
     }
+}
+
+/// Reference multiplication uses the source glTF's own local matrix accessor
+/// and a separate scalar column/row multiply, not the cooker hierarchy helper.
+fn reference_world(doc: &gltf::Document, index: usize) -> [f64; 16] {
+    let mut parents = vec![None; doc.nodes().len()];
+    for node in doc.nodes() {
+        for child in node.children() {
+            parents[child.index()] = Some(node.index());
+        }
+    }
+    let mut chain = vec![index];
+    while let Some(parent) = parents[*chain.last().unwrap()] {
+        chain.push(parent);
+    }
+    let mut world = [
+        1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+    ];
+    for idx in chain.into_iter().rev() {
+        let local = doc.nodes().nth(idx).unwrap().transform().matrix();
+        world = std::array::from_fn(|i| {
+            let column = i / 4;
+            let row = i % 4;
+            (0..4)
+                .map(|k| world[k * 4 + row] * f64::from(local[column][k]))
+                .sum()
+        });
+    }
+    world
+}
+
+fn transformed_bounds(
+    matrix: &[f64; 16],
+    mesh: &pp_assets::MeshAssetChunk,
+) -> ([f64; 3], [f64; 3]) {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for vertex in &mesh.vertices {
+        let p = vertex.pos.map(f64::from);
+        for axis in 0..3 {
+            let v = matrix[axis] * p[0]
+                + matrix[4 + axis] * p[1]
+                + matrix[8 + axis] * p[2]
+                + matrix[12 + axis];
+            min[axis] = min[axis].min(v);
+            max[axis] = max[axis].max(v);
+        }
+    }
+    (min, max)
+}
+
+struct OwnedFixture(PathBuf);
+impl Drop for OwnedFixture {
+    fn drop(&mut self) {
+        if let (Ok(path), Ok(root)) = (self.0.canonicalize(), std::env::temp_dir().canonicalize())
+            && path.parent() == Some(root.as_path())
+            && path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("playpilot_node_world_"))
+        {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn verify_real_node_assembly(asset_path: &Path, id: &str) {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "playpilot_node_world_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    fs::create_dir(&dir).expect("fresh fixture");
+    let fixture = OwnedFixture(dir);
+    let input = fixture.0.join("src");
+    fs::create_dir(&input).unwrap();
+    let name = asset_path.file_name().unwrap();
+    fs::copy(asset_path, input.join(name)).unwrap();
+    let output = fixture.0.join("scene.pppak");
+    pp_cook::cook_directory(&pp_cook::CookConfig::new(&input, &output)).expect("cook actual model");
+    pp_cook::verify_pak_file(&output).expect("verify actual pack");
+    let bundle = pp_assets::PakSceneBundle::open_file(&output).unwrap();
+    let binding_id = AssetId::from_path(&format!("{}.ppbindings", name.to_string_lossy()));
+    let bindings = bundle.bindings_with_transforms(binding_id).unwrap();
+    let source = gltf::Gltf::open(asset_path).unwrap();
+    let mesh_nodes: Vec<_> = source
+        .document
+        .nodes()
+        .filter(|node| node.mesh().is_some())
+        .collect();
+    assert_eq!(mesh_nodes.len(), 3);
+    assert_eq!(bindings.bindings.nodes.len(), mesh_nodes.len());
+    let mut max_matrix_error = 0.0f64;
+    let mut max_bound_error = 0.0f64;
+    let mut translations = Vec::new();
+    let mut assembly_differs = false;
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-5 * a.abs().max(b.abs()).max(1.0);
+    let identity = [
+        1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+    ];
+    for instance in bindings.node_instances() {
+        let node_index = instance.binding.node_index as usize;
+        let source_node = source.document.nodes().nth(node_index).unwrap();
+        let expected = reference_world(&source.document, node_index);
+        let actual = instance
+            .world_transform
+            .expect("newly cooked PPSB v2 matrix");
+        for (&a, &b) in actual.iter().zip(&expected) {
+            assert!(
+                close(a, b),
+                "{id} node {node_index}: {actual:?} != {expected:?}"
+            );
+            max_matrix_error = max_matrix_error.max((a - b).abs());
+        }
+        let source_mesh = source_node.mesh().expect("mesh node");
+        assert_eq!(
+            instance.binding.meshes.len(),
+            source_mesh.primitives().len()
+        );
+        let stem = Path::new(name).file_stem().unwrap().to_string_lossy();
+        let first_index: usize = source
+            .document
+            .meshes()
+            .take(source_mesh.index())
+            .map(|m| m.primitives().len())
+            .sum();
+        for (primitive, &mesh_id) in instance.binding.meshes.iter().enumerate() {
+            assert_eq!(
+                mesh_id,
+                AssetId::from_path(&format!("{stem}_{}.ppmesh", first_index + primitive))
+            );
+            let pp_assets::CookedAsset::Mesh(mesh) = bundle.decode(mesh_id).unwrap() else {
+                panic!("expected mesh");
+            };
+            let (actual_min, actual_max) = transformed_bounds(actual, &mesh);
+            let (expected_min, expected_max) = transformed_bounds(&expected, &mesh);
+            let (identity_min, identity_max) = transformed_bounds(&identity, &mesh);
+            for (a, b) in actual_min
+                .into_iter()
+                .chain(actual_max)
+                .zip(expected_min.into_iter().chain(expected_max))
+            {
+                assert!(close(a, b), "independent world geometry bounds");
+                max_bound_error = max_bound_error.max((a - b).abs());
+            }
+            assembly_differs |= actual_min
+                .into_iter()
+                .chain(actual_max)
+                .zip(identity_min.into_iter().chain(identity_max))
+                .any(|(a, b)| !close(a, b));
+        }
+        translations.push([actual[12], actual[13], actual[14]]);
+        if id == "toy-car" {
+            assert!((actual[0] - 1e-4).abs() < 1e-8);
+            assert!((actual[6] - 1e-4).abs() < 1e-8);
+            assert!((actual[9] + 1e-4).abs() < 1e-8);
+            assert!(actual[5].abs() < 1e-8 && actual[10].abs() < 1e-8);
+        }
+    }
+    assert!(
+        assembly_differs,
+        "legacy identity geometry must differ for {id}"
+    );
+    if id == "lantern" {
+        for (p, expected) in translations.iter().zip([
+            [3.82315421, 13.01603, 0.],
+            [9.582001, 21.0378723, 0.],
+            [9.582007, 18.0091515, 0.],
+        ]) {
+            assert!(p.iter().copied().zip(expected).all(|(a, b)| close(a, b)));
+        }
+    }
+    eprintln!(
+        "{id} PPSB v2 pack: {} mesh nodes, max matrix error {max_matrix_error:.9}, max world-bound error {max_bound_error:.9}, translation {translations:?}",
+        mesh_nodes.len()
+    );
 }

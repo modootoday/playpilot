@@ -12,7 +12,8 @@ use crate::{
 pub const MATERIAL_MAGIC: [u8; 4] = *b"PPMT";
 pub const BINDINGS_MAGIC: [u8; 4] = *b"PPSB";
 pub const MATERIAL_VERSION: u32 = 1;
-pub const BINDINGS_VERSION: u32 = 1;
+pub const LEGACY_BINDINGS_VERSION: u32 = 1;
+pub const BINDINGS_VERSION: u32 = 2;
 pub const MAX_ASSET_BINDINGS: usize = 65_536;
 pub const MAX_LOD_LEVELS: usize = 16;
 
@@ -161,6 +162,55 @@ pub struct SceneAssetBindings {
     pub nodes: Vec<SceneNodeBinding>,
     pub skeletons: Vec<AssetId>,
     pub animations: Vec<AnimationAssetBinding>,
+}
+
+/// Column-major affine source-scene world matrix (parent * local), with
+/// double-precision world coordinates. Translation is at indices 12..=14.
+/// No decomposition is performed: nonuniform/negative scale and shear survive.
+pub type NodeWorldTransform = [f64; 16];
+
+/// Transform-bearing view of a mesh node. None explicitly means legacy PPSB
+/// v1 did not store a transform; it is not evidence of an identity transform.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneNodeInstance<'a> {
+    pub binding: &'a SceneNodeBinding,
+    pub world_transform: Option<&'a NodeWorldTransform>,
+}
+
+/// PPSB v1/v2 decoded data with explicit transform availability.
+/// The legacy binding struct remains unchanged for existing consumers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneAssetBindingsWithTransforms {
+    pub bindings: SceneAssetBindings,
+    pub node_world_transforms: Option<BTreeMap<u32, NodeWorldTransform>>,
+}
+
+impl SceneAssetBindingsWithTransforms {
+    pub fn node_world_transform(&self, node_index: u32) -> Option<&NodeWorldTransform> {
+        self.node_world_transforms.as_ref()?.get(&node_index)
+    }
+    pub fn node_instances(&self) -> impl Iterator<Item = SceneNodeInstance<'_>> {
+        self.bindings.nodes.iter().map(|binding| SceneNodeInstance {
+            binding,
+            world_transform: self.node_world_transform(binding.node_index),
+        })
+    }
+}
+
+/// Reject nonfinite or projective transforms. Singular affine matrices (zero
+/// scale) are representable; consumers requiring an inverse must validate it.
+pub fn validate_node_world_transform(matrix: &NodeWorldTransform) -> EngineResult<()> {
+    if !matrix.iter().all(|v| v.is_finite())
+        || matrix[3] != 0.0
+        || matrix[7] != 0.0
+        || matrix[11] != 0.0
+        || matrix[15] != 1.0
+    {
+        return Err(EngineError::InvalidArgument(
+            "invalid affine node world transform".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl SceneAssetBindings {
@@ -354,6 +404,9 @@ impl<'a> Decoder<'a> {
     fn u32(&mut self) -> EngineResult<u32> {
         Ok(u32::from_le_bytes(self.take()?))
     }
+    fn f64(&mut self) -> EngineResult<f64> {
+        Ok(f64::from_le_bytes(self.take()?))
+    }
     fn f32(&mut self) -> EngineResult<f32> {
         Ok(f32::from_le_bytes(self.take()?))
     }
@@ -456,9 +509,45 @@ pub fn decode_material(bytes: &[u8]) -> EngineResult<MaterialAssetChunk> {
     Ok(material)
 }
 
+/// Legacy writer: emits PPSB v1 without transforms for existing callers.
 pub fn encode_scene_bindings(bindings: &SceneAssetBindings) -> EngineResult<Vec<u8>> {
+    encode_bindings(bindings, None)
+}
+
+/// Canonical PPSB v2 writer: requires one finite affine matrix per mesh node.
+/// The matrix is written inline directly after that node's mesh ID list.
+pub fn encode_scene_bindings_with_transforms(
+    bindings: &SceneAssetBindings,
+    transforms: &BTreeMap<u32, NodeWorldTransform>,
+) -> EngineResult<Vec<u8>> {
+    encode_bindings(bindings, Some(transforms))
+}
+
+fn encode_bindings(
+    bindings: &SceneAssetBindings,
+    transforms: Option<&BTreeMap<u32, NodeWorldTransform>>,
+) -> EngineResult<Vec<u8>> {
     bindings.validate()?;
-    let mut out = begin(BINDINGS_MAGIC, BINDINGS_VERSION);
+    if let Some(transforms) = transforms {
+        if transforms.len() != bindings.nodes.len() {
+            return Err(invalid_binding());
+        }
+        for node in &bindings.nodes {
+            validate_node_world_transform(
+                transforms
+                    .get(&node.node_index)
+                    .ok_or_else(invalid_binding)?,
+            )?;
+        }
+    }
+    let mut out = begin(
+        BINDINGS_MAGIC,
+        if transforms.is_some() {
+            BINDINGS_VERSION
+        } else {
+            LEGACY_BINDINGS_VERSION
+        },
+    );
     put_count(&mut out, bindings.meshes.len());
     for m in &bindings.meshes {
         put_id(&mut out, m.mesh);
@@ -476,6 +565,11 @@ pub fn encode_scene_bindings(bindings: &SceneAssetBindings) -> EngineResult<Vec<
         for &id in &n.meshes {
             put_id(&mut out, id);
         }
+        if let Some(transforms) = transforms {
+            for value in transforms[&n.node_index] {
+                out.extend(value.to_le_bytes());
+            }
+        }
     }
     put_count(&mut out, bindings.skeletons.len());
     for &id in &bindings.skeletons {
@@ -489,8 +583,28 @@ pub fn encode_scene_bindings(bindings: &SceneAssetBindings) -> EngineResult<Vec<
     Ok(finish(out))
 }
 
+/// Legacy projection: accepts either PPSB version and validates all stored
+/// transforms before returning the original mesh/node/rig/clip binding shape.
+/// Call decode_scene_bindings_with_transforms to consume the node matrices.
 pub fn decode_scene_bindings(bytes: &[u8]) -> EngineResult<SceneAssetBindings> {
-    let mut d = Decoder::new(bytes, BINDINGS_MAGIC, BINDINGS_VERSION)?;
+    Ok(decode_scene_bindings_with_transforms(bytes)?.bindings)
+}
+
+pub fn decode_scene_bindings_with_transforms(
+    bytes: &[u8],
+) -> EngineResult<SceneAssetBindingsWithTransforms> {
+    let version = u32::from_le_bytes(
+        bytes
+            .get(4..8)
+            .ok_or_else(corrupt)?
+            .try_into()
+            .map_err(|_| corrupt())?,
+    );
+    if !matches!(version, LEGACY_BINDINGS_VERSION | BINDINGS_VERSION) {
+        return Err(corrupt());
+    }
+    let mut d = Decoder::new(bytes, BINDINGS_MAGIC, version)?;
+    let mut transforms = (version == BINDINGS_VERSION).then(BTreeMap::new);
     let nm = d.count(MAX_ASSET_BINDINGS, 36)?;
     let meshes = (0..nm)
         .map(|_| {
@@ -501,14 +615,28 @@ pub fn decode_scene_bindings(bytes: &[u8]) -> EngineResult<SceneAssetBindings> {
             })
         })
         .collect::<EngineResult<Vec<_>>>()?;
-    let nn = d.count(MAX_ASSET_BINDINGS, 9)?;
+    let nn = d.count(
+        MAX_ASSET_BINDINGS,
+        if transforms.is_some() { 9 + 16 * 8 } else { 9 },
+    )?;
     let nodes = (0..nn)
         .map(|_| {
-            Ok(SceneNodeBinding {
+            let node = SceneNodeBinding {
                 node_index: d.u32()?,
                 skeleton: d.optional()?,
                 meshes: d.ids(MAX_ASSET_BINDINGS)?,
-            })
+            };
+            if let Some(world) = &mut transforms {
+                let mut matrix = [0.0; 16];
+                for value in &mut matrix {
+                    *value = d.f64()?;
+                }
+                validate_node_world_transform(&matrix).map_err(|_| corrupt())?;
+                if world.insert(node.node_index, matrix).is_some() {
+                    return Err(corrupt());
+                }
+            }
+            Ok(node)
         })
         .collect::<EngineResult<Vec<_>>>()?;
     let skeletons = d.ids(MAX_ASSET_BINDINGS)?;
@@ -529,7 +657,10 @@ pub fn decode_scene_bindings(bytes: &[u8]) -> EngineResult<SceneAssetBindings> {
         animations,
     };
     result.validate().map_err(|_| corrupt())?;
-    Ok(result)
+    Ok(SceneAssetBindingsWithTransforms {
+        bindings: result,
+        node_world_transforms: transforms,
+    })
 }
 
 #[cfg(test)]
@@ -670,5 +801,110 @@ mod tests {
             mat.verify_references(&pack(AssetKind::Texture, srgb))
                 .is_ok()
         );
+    }
+    #[test]
+    fn ppsb_v2_inline_world_matrices_and_legacy_unavailable_round_trip() {
+        let bindings = SceneAssetBindings {
+            meshes: vec![MeshAssetBinding {
+                mesh: AssetId(1),
+                material: AssetId(2),
+                lods: vec![],
+            }],
+            nodes: vec![SceneNodeBinding {
+                node_index: 7,
+                meshes: vec![AssetId(1)],
+                skeleton: None,
+            }],
+            ..Default::default()
+        };
+        // Independent v1 golden wire record: no matrix bytes, trailing FNV.
+        let mut golden = b"PPSB".to_vec();
+        golden.extend(1u32.to_le_bytes());
+        golden.extend(1u32.to_le_bytes());
+        golden.extend(1u128.to_le_bytes());
+        golden.extend(2u128.to_le_bytes());
+        golden.extend(0u32.to_le_bytes());
+        golden.extend(1u32.to_le_bytes());
+        golden.extend(7u32.to_le_bytes());
+        golden.push(0);
+        golden.extend(1u32.to_le_bytes());
+        golden.extend(1u128.to_le_bytes());
+        golden.extend(0u32.to_le_bytes());
+        golden.extend(0u32.to_le_bytes());
+        golden.extend(fnv1a_32(&golden).to_le_bytes());
+        assert_eq!(encode_scene_bindings(&bindings).unwrap(), golden);
+        let legacy = decode_scene_bindings_with_transforms(&golden).unwrap();
+        assert_eq!(legacy.bindings, bindings);
+        assert_eq!(legacy.node_world_transforms, None);
+        assert_eq!(
+            legacy.node_instances().next().unwrap().world_transform,
+            None
+        );
+        let matrix = [
+            0., 2., 0., 0., -3., 1., 0., 0., 0., 0., -4., 0., 250000.001, 26., 14., 1.,
+        ];
+        let transforms = BTreeMap::from([(7, matrix)]);
+        let encoded = encode_scene_bindings_with_transforms(&bindings, &transforms).unwrap();
+        assert_eq!(&encoded[4..8], &2u32.to_le_bytes());
+        assert_eq!(decode_scene_bindings(&encoded).unwrap(), bindings);
+        let decoded = decode_scene_bindings_with_transforms(&encoded).unwrap();
+        assert_eq!(decoded.node_world_transform(7), Some(&matrix));
+        assert_eq!(
+            decoded.node_instances().next().unwrap().world_transform,
+            Some(&matrix)
+        );
+        assert_eq!(encoded.len(), golden.len() + 128);
+        assert!(encode_scene_bindings_with_transforms(&bindings, &BTreeMap::new()).is_err());
+        assert!(
+            encode_scene_bindings_with_transforms(&bindings, &BTreeMap::from([(8, matrix)]))
+                .is_err()
+        );
+        for (index, value) in [(0, f64::NAN), (12, f64::INFINITY), (3, 0.5), (15, 0.0)] {
+            let mut invalid = matrix;
+            invalid[index] = value;
+            assert!(
+                encode_scene_bindings_with_transforms(&bindings, &BTreeMap::from([(7, invalid)]))
+                    .is_err()
+            );
+            // Independent byte corruption and reseal: matrix starts at v2 byte 77.
+            let mut corrupted = encoded.clone();
+            corrupted[77 + index * 8..77 + (index + 1) * 8].copy_from_slice(&value.to_le_bytes());
+            rehash(&mut corrupted);
+            assert!(decode_scene_bindings(&corrupted).is_err());
+        }
+        let mut corrupted = encoded.clone();
+        corrupted[77] ^= 1;
+        assert!(decode_scene_bindings_with_transforms(&corrupted).is_err());
+        let mut version = encoded.clone();
+        version[4..8].copy_from_slice(&3u32.to_le_bytes());
+        rehash(&mut version);
+        assert!(decode_scene_bindings(&version).is_err());
+        for n in 0..encoded.len() {
+            assert!(decode_scene_bindings_with_transforms(&encoded[..n]).is_err());
+        }
+        // C2 bundle keeps the legacy projection while exposing the new transform reader.
+        for (bytes, expected) in [(golden, None), (encoded, Some(matrix))] {
+            let mut writer = PakWriter::new();
+            writer
+                .add_entry(AssetId(1), AssetKind::Mesh, "mesh.ppmesh", vec![])
+                .unwrap();
+            writer
+                .add_entry(AssetId(2), AssetKind::Material, "mat.ppmat", vec![])
+                .unwrap();
+            writer
+                .add_entry(AssetId(3), AssetKind::Scene, "model.ppbindings", bytes)
+                .unwrap();
+            let bundle =
+                crate::PakSceneBundle::from_bytes(Arc::from(writer.finish().unwrap())).unwrap();
+            assert_eq!(bundle.bindings().next().unwrap().1, &bindings);
+            assert_eq!(
+                bundle
+                    .bindings_with_transforms(AssetId(3))
+                    .unwrap()
+                    .node_world_transform(7)
+                    .copied(),
+                expected
+            );
+        }
     }
 }
