@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::BTreeMap;
 
 use wgpu::{BindingResource, ShaderStages, TextureFormat, VertexAttribute, VertexStepMode};
 
@@ -11,6 +10,7 @@ use super::{
     RIBBON_VERTEX_FLOATS,
 };
 use crate::mesh::PBR_VERTEX_BYTES;
+use crate::pipeline_cache::{PipelineCache, PipelineCacheStats};
 use crate::skinning::SKINNED_VERTEX_BYTES;
 
 /// Linear HDR scene color format shared by every scene-space pass.
@@ -218,7 +218,7 @@ const COMPARISON: wgpu::BindingType =
 
 /// Bind group layouts shared between pipelines, render targets, and per-frame bindings.
 pub(super) struct BindLayouts {
-    /// Frame uniforms, cascade shadow maps, and the comparison sampler.
+    /// Frame uniforms, cascade shadow maps, the comparison sampler, and the material table.
     pub(super) frame: wgpu::BindGroupLayout,
     /// One vertex-visible uniform block (shadow cascade or depth prepass).
     pub(super) view_uniform: wgpu::BindGroupLayout,
@@ -257,6 +257,7 @@ impl BindLayouts {
                     layout_entry(0, ShaderStages::VERTEX_FRAGMENT, UNIFORM),
                     layout_entry(1, ShaderStages::VERTEX_FRAGMENT, DEPTH_ARRAY),
                     layout_entry(2, ShaderStages::VERTEX_FRAGMENT, COMPARISON),
+                    layout_entry(3, fs, STORAGE),
                 ],
             ),
             view_uniform: create("pp-view-uniform-bgl", &[layout_entry(0, vs, UNIFORM)]),
@@ -418,7 +419,7 @@ const ADDITIVE_ALPHA_WEIGHTED: wgpu::BlendState =
     blend(wgpu::BlendFactor::SrcAlpha, wgpu::BlendFactor::Zero);
 
 /// Depth attachment behavior of a pipeline.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct DepthMode {
     write: bool,
     compare: wgpu::CompareFunction,
@@ -455,14 +456,21 @@ const DEPTH_SHADOW: DepthMode = DepthMode {
 /// Color target format and blending, if a pipeline writes color.
 type ColorTarget = Option<(TextureFormat, Option<wgpu::BlendState>)>;
 
-/// Everything that varies between the renderer's pipelines.
-struct PipelineSpec<'a> {
-    label: &'static str,
+/// Pipeline layout and the unique name that identifies it across rebuilds.
+struct NamedLayout {
+    name: &'static str,
+    layout: wgpu::PipelineLayout,
+}
+
+/// Everything that varies between the renderer's pipelines, which also identifies them.
+#[derive(Clone, PartialEq)]
+struct PipelineSpec {
+    layout: &'static str,
     shader: SceneShader,
-    vertex_entry: &'a str,
+    vertex_entry: &'static str,
     /// `None` writes depth without running a fragment shader.
-    fragment_entry: Option<&'a str>,
-    buffers: &'a [VertexLayout],
+    fragment_entry: Option<&'static str>,
+    buffers: &'static [VertexLayout],
     /// Color target format and blending; `None` leaves only the depth attachment.
     target: ColorTarget,
     topology: wgpu::PrimitiveTopology,
@@ -470,15 +478,16 @@ struct PipelineSpec<'a> {
     depth: Option<DepthMode>,
 }
 
-/// Creates pipelines, taking over those of a previous set that an edit leaves unchanged.
+/// Pipelines by everything that shapes them, kept while shaders are edited.
+type SceneCache = PipelineCache<PipelineSpec, wgpu::RenderPipeline>;
+
+/// Creates pipelines that the cache does not hold yet.
 struct PipelineBuilder<'a> {
     device: &'a wgpu::Device,
     sources: &'a ShaderSources,
-    /// Pipelines to take over, except those using the edited shader.
-    previous: Option<(&'a PipelineCache, SceneShader)>,
-    /// Shader modules compiled on first use, since reused pipelines need none.
+    /// Shader modules compiled on first use, since cached pipelines need none.
     modules: [OnceCell<wgpu::ShaderModule>; SceneShader::ALL.len()],
-    built: RefCell<PipelineCache>,
+    cache: RefCell<SceneCache>,
 }
 
 impl PipelineBuilder<'_> {
@@ -494,26 +503,26 @@ impl PipelineBuilder<'_> {
 
     fn pipeline(
         &self,
-        layout: &wgpu::PipelineLayout,
-        spec: &PipelineSpec<'_>,
+        label: &str,
+        layout: &NamedLayout,
+        spec: PipelineSpec,
     ) -> wgpu::RenderPipeline {
-        let pipeline = self
-            .previous
-            .filter(|(_, edited)| *edited != spec.shader)
-            .and_then(|(cache, _)| cache.get(spec.label).cloned())
-            .unwrap_or_else(|| {
-                create_pipeline(self.device, self.module(spec.shader), layout, spec)
-            });
-        self.built.borrow_mut().insert(spec.label, pipeline.clone());
-        pipeline
+        let mut cache = self.cache.borrow_mut();
+        cache.lookup(&spec).unwrap_or_else(|| {
+            let module = self.module(spec.shader);
+            let pipeline = create_pipeline(self.device, label, module, &layout.layout, &spec);
+            cache.insert(spec, pipeline.clone());
+            pipeline
+        })
     }
 }
 
 fn create_pipeline(
     device: &wgpu::Device,
+    label: &str,
     module: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
-    spec: &PipelineSpec<'_>,
+    spec: &PipelineSpec,
 ) -> wgpu::RenderPipeline {
     let target = spec.target.map(|(format, blend)| {
         Some(wgpu::ColorTargetState {
@@ -523,7 +532,7 @@ fn create_pipeline(
         })
     });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(spec.label),
+        label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module,
@@ -555,9 +564,6 @@ fn create_pipeline(
     })
 }
 
-/// Render pipelines by their unique label.
-type PipelineCache = BTreeMap<&'static str, wgpu::RenderPipeline>;
-
 /// Pipelines drawing the same vertices as solid surfaces or as cutouts.
 pub(super) struct SurfacePipelines {
     /// Single-sided surface without holes.
@@ -568,8 +574,7 @@ pub(super) struct SurfacePipelines {
 
 /// Compiled render pipelines for every pass of the forward renderer.
 pub(super) struct Pipelines {
-    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
-    cache: PipelineCache,
+    cache: SceneCache,
     pub(super) sky: wgpu::RenderPipeline,
     pub(super) shadow_static: SurfacePipelines,
     pub(super) shadow_skinned: SurfacePipelines,
@@ -603,7 +608,7 @@ impl Pipelines {
         output_format: TextureFormat,
         sources: &ShaderSources,
     ) -> Self {
-        Self::build(device, layouts, output_format, sources, None)
+        Self::build(device, layouts, output_format, sources, SceneCache::new())
     }
 
     /// Compiles only the pipelines that use the `edited` shader and shares the others.
@@ -616,8 +621,14 @@ impl Pipelines {
         sources: &ShaderSources,
         edited: SceneShader,
     ) -> Self {
-        let previous = Some((&self.cache, edited));
-        Self::build(device, layouts, output_format, sources, previous)
+        let mut cache = self.cache.clone();
+        cache.remove_where(|spec| spec.shader == edited);
+        Self::build(device, layouts, output_format, sources, cache)
+    }
+
+    /// Lookup counters since the renderer was created.
+    pub(super) fn cache_stats(&self) -> PipelineCacheStats {
+        self.cache.stats()
     }
 
     fn build(
@@ -625,22 +636,22 @@ impl Pipelines {
         layouts: &BindLayouts,
         output_format: TextureFormat,
         sources: &ShaderSources,
-        previous: Option<(&PipelineCache, SceneShader)>,
+        cache: SceneCache,
     ) -> Self {
         let builder = PipelineBuilder {
             device,
             sources,
-            previous,
             modules: std::array::from_fn(|_| OnceCell::new()),
-            built: RefCell::default(),
+            cache: RefCell::new(cache),
         };
-        let layout = |label: &str, groups: &[&wgpu::BindGroupLayout]| {
+        let layout = |name, groups: &[&wgpu::BindGroupLayout]| {
             let groups: Vec<_> = groups.iter().copied().map(Some).collect();
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(name),
                 bind_group_layouts: &groups,
                 immediate_size: 0,
-            })
+            });
+            NamedLayout { name, layout }
         };
 
         let frame_layout = layout("pp-frame-layout", &[&layouts.frame]);
@@ -660,31 +671,33 @@ impl Pipelines {
 
         let hdr = Some((HDR_FORMAT, None));
         let hdr_blended = Some((HDR_FORMAT, Some(wgpu::BlendState::ALPHA_BLENDING)));
-        let static_buffers = [PBR_VERTEX, DRAW_INSTANCE];
-        let skinned_buffers = [SKINNED_VERTEX, SKINNED_INSTANCE];
-        let foliage_buffers = [PBR_VERTEX, FOLIAGE_INSTANCE];
+        let static_buffers: &'static [VertexLayout] = &[PBR_VERTEX, DRAW_INSTANCE];
+        let skinned_buffers: &'static [VertexLayout] = &[SKINNED_VERTEX, SKINNED_INSTANCE];
+        let foliage_buffers: &'static [VertexLayout] = &[PBR_VERTEX, FOLIAGE_INSTANCE];
 
-        let fullscreen_entry = |label, layout, shader, fragment_entry, target, depth| {
-            builder.pipeline(
-                layout,
-                &PipelineSpec {
+        let fullscreen_entry =
+            |label, layout: &NamedLayout, shader, fragment_entry, target, depth| {
+                builder.pipeline(
                     label,
-                    shader,
-                    vertex_entry: "vs_fullscreen",
-                    fragment_entry: Some(fragment_entry),
-                    buffers: &[],
-                    target: Some(target),
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_back: false,
-                    depth,
-                },
-            )
-        };
+                    layout,
+                    PipelineSpec {
+                        layout: layout.name,
+                        shader,
+                        vertex_entry: "vs_fullscreen",
+                        fragment_entry: Some(fragment_entry),
+                        buffers: &[],
+                        target: Some(target),
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        cull_back: false,
+                        depth,
+                    },
+                )
+            };
         let fullscreen = |label, layout, shader, target, depth| {
             fullscreen_entry(label, layout, shader, "fs_main", target, depth)
         };
         let mesh = |label,
-                    layout,
+                    layout: &NamedLayout,
                     shader,
                     vertex_entry,
                     buffers,
@@ -692,9 +705,10 @@ impl Pipelines {
                     cull_back,
                     depth| {
             builder.pipeline(
+                label,
                 layout,
-                &PipelineSpec {
-                    label,
+                PipelineSpec {
+                    layout: layout.name,
                     shader,
                     vertex_entry,
                     fragment_entry: target.map(|_| "fs_main"),
@@ -710,11 +724,12 @@ impl Pipelines {
             "pp-cutout-depth-layout",
             &[&layouts.view_uniform, &layouts.material],
         );
-        let cutout = |label, layout, shader, vertex_entry, buffers, target, depth| {
+        let cutout = |label, layout: &NamedLayout, shader, vertex_entry, buffers, target, depth| {
             builder.pipeline(
+                label,
                 layout,
-                &PipelineSpec {
-                    label,
+                PipelineSpec {
+                    layout: layout.name,
                     shader,
                     vertex_entry,
                     fragment_entry: Some("fs_cutout"),
@@ -728,9 +743,10 @@ impl Pipelines {
         };
         let effect = |label, shader, buffers, blend, topology| {
             builder.pipeline(
+                label,
                 &effect_layout,
-                &PipelineSpec {
-                    label,
+                PipelineSpec {
+                    layout: effect_layout.name,
                     shader,
                     vertex_entry: "vs_main",
                     fragment_entry: Some("fs_main"),
@@ -758,7 +774,7 @@ impl Pipelines {
                     &view_layout,
                     SceneShader::Shadow,
                     "vs_static",
-                    &static_buffers,
+                    static_buffers,
                     None,
                     true,
                     DEPTH_SHADOW,
@@ -768,7 +784,7 @@ impl Pipelines {
                     &cutout_layout,
                     SceneShader::Shadow,
                     "vs_static_cutout",
-                    &static_buffers,
+                    static_buffers,
                     None,
                     DEPTH_SHADOW,
                 ),
@@ -779,7 +795,7 @@ impl Pipelines {
                     &view_bones_layout,
                     SceneShader::Shadow,
                     "vs_skinned",
-                    &skinned_buffers,
+                    skinned_buffers,
                     None,
                     true,
                     DEPTH_SHADOW,
@@ -789,7 +805,7 @@ impl Pipelines {
                     &cutout_layout,
                     SceneShader::Shadow,
                     "vs_skinned_cutout",
-                    &skinned_buffers,
+                    skinned_buffers,
                     None,
                     DEPTH_SHADOW,
                 ),
@@ -799,7 +815,7 @@ impl Pipelines {
                 &view_layout,
                 SceneShader::Shadow,
                 "vs_foliage",
-                &foliage_buffers,
+                foliage_buffers,
                 None,
                 false,
                 DEPTH_SHADOW,
@@ -810,7 +826,7 @@ impl Pipelines {
                     &view_layout,
                     SceneShader::DepthPrepass,
                     "vs_static",
-                    &static_buffers,
+                    static_buffers,
                     None,
                     true,
                     DEPTH_WRITE,
@@ -820,7 +836,7 @@ impl Pipelines {
                     &cutout_layout,
                     SceneShader::DepthPrepass,
                     "vs_static_cutout",
-                    &static_buffers,
+                    static_buffers,
                     None,
                     DEPTH_WRITE,
                 ),
@@ -831,7 +847,7 @@ impl Pipelines {
                     &view_bones_layout,
                     SceneShader::DepthPrepass,
                     "vs_skinned",
-                    &skinned_buffers,
+                    skinned_buffers,
                     None,
                     true,
                     DEPTH_WRITE,
@@ -841,7 +857,7 @@ impl Pipelines {
                     &cutout_layout,
                     SceneShader::DepthPrepass,
                     "vs_skinned_cutout",
-                    &skinned_buffers,
+                    skinned_buffers,
                     None,
                     DEPTH_WRITE,
                 ),
@@ -880,7 +896,7 @@ impl Pipelines {
                     &pbr_layout,
                     SceneShader::PbrScene,
                     "vs_main",
-                    &static_buffers,
+                    static_buffers,
                     hdr,
                     true,
                     DEPTH_TEST,
@@ -890,7 +906,7 @@ impl Pipelines {
                     &pbr_layout,
                     SceneShader::PbrScene,
                     "vs_main",
-                    &static_buffers,
+                    static_buffers,
                     hdr_blended,
                     DEPTH_TEST,
                 ),
@@ -901,7 +917,7 @@ impl Pipelines {
                     &pbr_layout,
                     SceneShader::PbrScene,
                     "vs_skinned",
-                    &skinned_buffers,
+                    skinned_buffers,
                     hdr,
                     true,
                     DEPTH_TEST,
@@ -911,7 +927,7 @@ impl Pipelines {
                     &pbr_layout,
                     SceneShader::PbrScene,
                     "vs_skinned",
-                    &skinned_buffers,
+                    skinned_buffers,
                     hdr_blended,
                     DEPTH_TEST,
                 ),
@@ -921,7 +937,7 @@ impl Pipelines {
                 &frame_layout,
                 SceneShader::Foliage,
                 "vs_main",
-                &foliage_buffers,
+                foliage_buffers,
                 hdr,
                 false,
                 DEPTH_WRITE,
@@ -999,8 +1015,7 @@ impl Pipelines {
                 None,
             ),
             // Evaluated last, once every pipeline above is recorded.
-            #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
-            cache: builder.built.into_inner(),
+            cache: builder.cache.into_inner(),
         }
     }
 }
@@ -1013,28 +1028,33 @@ mod tests {
     #[test]
     fn shader_reload_rebuilds_only_the_pipelines_that_use_it() {
         let mut renderer = GpuSceneRenderer::new_headless(64, 64).expect("headless renderer");
-        let before = renderer.pipelines.cache.clone();
-        for (shader, users) in [
-            (
-                SceneShader::Bloom,
-                &["pp-bloom-downsample", "pp-bloom-upsample"][..],
-            ),
-            (SceneShader::Tonemap, &["pp-tonemap"][..]),
-        ] {
-            let previous = renderer.pipelines.cache.clone();
+        let first = renderer.pipeline_cache_stats();
+        // Every pipeline is distinct, so nothing was shared yet.
+        assert_eq!(
+            first,
+            PipelineCacheStats {
+                hits: 0,
+                misses: 29
+            }
+        );
+        let mut expected = first;
+        for (shader, users) in [(SceneShader::Bloom, 2), (SceneShader::Tonemap, 1)] {
+            let before = renderer.pipelines.fxaa.clone();
             renderer
                 .reload_shader(shader, shader.builtin_source())
                 .expect("reload");
-            let cache = &renderer.pipelines.cache;
-            assert_eq!(cache.len(), before.len());
-            let rebuilt: Vec<&str> = cache
-                .iter()
-                .filter(|(label, pipeline)| previous[*label] != **pipeline)
-                .map(|(label, _)| *label)
-                .collect();
-            assert_eq!(rebuilt, users);
+            expected.misses += users;
+            expected.hits += 29 - users;
+            assert_eq!(renderer.pipeline_cache_stats(), expected);
+            assert_eq!(renderer.pipelines.cache.len(), 29);
+            assert_eq!(
+                renderer.pipelines.fxaa, before,
+                "unrelated pipeline is kept"
+            );
         }
-        // One entry per pipeline, so no two pipelines share a label.
-        assert_eq!(before.len(), 29);
+        renderer
+            .reload_shader(SceneShader::Bloom, "fn not wgsl")
+            .expect_err("broken shader");
+        assert_eq!(renderer.pipeline_cache_stats(), expected);
     }
 }

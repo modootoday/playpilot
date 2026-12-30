@@ -3,11 +3,133 @@
 use pp_assets::{TextureAssetChunk, TexturePixelFormat, full_mip_count};
 use pp_base::{EngineError, EngineResult};
 use wgpu::BindingResource;
+use wgpu::util::DeviceExt;
 
 use super::DEFAULT_ATLAS_SIZE;
 use super::pipelines::{BindLayouts, bind_group};
-use super::types::MaterialTextures;
+use super::types::{MaterialTextures, PbrMaterial};
 use crate::textures::generate_pbr_texture_atlas;
+
+/// Texels of maps that a material leaves out.
+const NEUTRAL_COLOR: [u8; 4] = [255; 4];
+const NEUTRAL_NORMAL: [u8; 4] = [128, 128, 255, 255];
+const NEUTRAL_EMISSIVE: [u8; 4] = [0; 4];
+
+/// Floats per row of the shader's material table.
+const MATERIAL_ROW_FLOATS: usize = 12;
+
+/// Factors of one row of the shader's material table. Mirrors `MaterialFactors` in
+/// `pbr_scene.wgsl`.
+#[derive(Clone, Copy)]
+pub(super) struct MaterialRow {
+    base_color: [f32; 3],
+    metallic: f32,
+    /// Emission added on top of the map.
+    emissive: [f32; 3],
+    roughness: f32,
+    /// Factor of the emissive map.
+    emissive_map: [f32; 3],
+}
+
+impl MaterialRow {
+    /// Row for draws without a material.
+    pub(super) const NEUTRAL: Self = Self {
+        base_color: [1.0; 3],
+        metallic: 1.0,
+        emissive: [0.0; 3],
+        roughness: 1.0,
+        emissive_map: [1.0; 3],
+    };
+
+    /// Row of `material`, whose emission goes through the emissive map if it has one.
+    pub(super) fn new(material: &PbrMaterial, has_emissive_map: bool) -> Self {
+        let (emissive, emissive_map) = if has_emissive_map {
+            ([0.0; 3], material.emissive)
+        } else {
+            (material.emissive, [0.0; 3])
+        };
+        Self {
+            base_color: material.base_color,
+            metallic: material.metallic,
+            emissive,
+            roughness: material.roughness,
+            emissive_map,
+        }
+    }
+
+    fn to_raw(self) -> [f32; MATERIAL_ROW_FLOATS] {
+        let [r, g, b] = self.base_color;
+        let [er, eg, eb] = self.emissive;
+        let [mr, mg, mb] = self.emissive_map;
+        [
+            r,
+            g,
+            b,
+            self.metallic,
+            er,
+            eg,
+            eb,
+            self.roughness,
+            mr,
+            mg,
+            mb,
+            0.0,
+        ]
+    }
+}
+
+/// The shader's material table, whose first row is always [`MaterialRow::NEUTRAL`].
+pub(super) struct MaterialTable {
+    buffer: wgpu::Buffer,
+}
+
+impl MaterialTable {
+    /// Creates a table with only the neutral row.
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        Self {
+            buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("pp-material-table"),
+                contents: bytemuck::cast_slice(&MaterialRow::NEUTRAL.to_raw()),
+                usage: Self::USAGE,
+            }),
+        }
+    }
+
+    const USAGE: wgpu::BufferUsages =
+        wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST);
+
+    pub(super) fn binding(&self) -> BindingResource<'_> {
+        self.buffer.as_entire_binding()
+    }
+
+    /// Writes the rows after the neutral one. Returns whether the table moved to a larger
+    /// buffer, which has to be bound again.
+    pub(super) fn write(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rows: impl Iterator<Item = MaterialRow>,
+    ) -> bool {
+        let raw: Vec<_> = std::iter::once(MaterialRow::NEUTRAL)
+            .chain(rows)
+            .map(MaterialRow::to_raw)
+            .collect();
+        let bytes: &[u8] = bytemuck::cast_slice(&raw);
+        let grows = bytes.len() as u64 > self.buffer.size();
+        if grows {
+            let rows = raw.len().next_power_of_two();
+            let larger = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pp-material-table"),
+                size: (rows * size_of_val(&MaterialRow::NEUTRAL.to_raw())) as u64,
+                usage: Self::USAGE,
+                mapped_at_creation: false,
+            });
+            std::mem::replace(&mut self.buffer, larger).destroy();
+        }
+        queue.write_buffer(&self.buffer, 0, bytes);
+        grows
+    }
+}
 
 /// Views of one material: base color, normal, occlusion-roughness-metallic, and emissive.
 pub(super) struct MaterialMaps {
@@ -42,9 +164,19 @@ impl MaterialMaps {
                 wgpu::TextureFormat::Rgba8Unorm,
                 &data.orm_mips,
             ),
-            emissive: upload_constant(device, queue, [0; 4]),
+            emissive: upload_constant(device, queue, NEUTRAL_EMISSIVE),
         };
         Ok((maps, data.size))
+    }
+
+    /// Maps that leave the factors of a material unchanged.
+    pub(super) fn neutral(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        Self {
+            base_color: upload_constant(device, queue, NEUTRAL_COLOR),
+            normal: upload_constant(device, queue, NEUTRAL_NORMAL),
+            orm: upload_constant(device, queue, NEUTRAL_COLOR),
+            emissive: upload_constant(device, queue, NEUTRAL_EMISSIVE),
+        }
     }
 
     /// Uploads authored maps, replacing missing ones with neutral constants.
@@ -77,11 +209,34 @@ impl MaterialMaps {
             }
         };
         Ok(Self {
-            base_color: upload(Some(textures.base_color), [255; 4])?,
-            normal: upload(textures.normal, [128, 128, 255, 255])?,
-            orm: upload(textures.occlusion_roughness_metallic, [255; 4])?,
-            emissive: upload(textures.emissive, [0; 4])?,
+            base_color: upload(Some(textures.base_color), NEUTRAL_COLOR)?,
+            normal: upload(textures.normal, NEUTRAL_NORMAL)?,
+            orm: upload(textures.occlusion_roughness_metallic, NEUTRAL_COLOR)?,
+            emissive: upload(textures.emissive, NEUTRAL_EMISSIVE)?,
         })
+    }
+
+    fn textures(&self) -> [&wgpu::Texture; 4] {
+        [&self.base_color, &self.normal, &self.orm, &self.emissive].map(wgpu::TextureView::texture)
+    }
+
+    /// Texel bytes of all maps, including mips.
+    pub(super) fn bytes(&self) -> u64 {
+        let texels = |texture: &wgpu::Texture| {
+            let size = (texture.width(), texture.height());
+            let mips = (0..texture.mip_level_count()).map(|level| {
+                let (width, height) = mip_size(size, level);
+                u64::from(width) * u64::from(height)
+            });
+            mips.sum::<u64>() * u64::from(texture.depth_or_array_layers())
+        };
+        // Every map has four bytes per texel.
+        self.textures().into_iter().map(texels).sum::<u64>() * 4
+    }
+
+    /// Frees the texture memory now; browsers would otherwise wait for garbage collection.
+    pub(super) fn destroy(&self) {
+        self.textures().into_iter().for_each(wgpu::Texture::destroy);
     }
 
     /// Binds these maps together with the resources every material shares.

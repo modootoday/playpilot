@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::time::Instant;
 
+use pp_anim::{RigPlayback, RigTransition};
 use pp_base::{EngineResult, Mat4, Vec3};
 use pp_render::{
     AtmosphereParams, ColorGradingPreset, EnvironmentMood, GpuMeshId, GpuSceneRenderer,
@@ -255,7 +256,8 @@ impl std::fmt::Display for LumaStats {
     }
 }
 
-/// Renders the textured human at `model` into `out_dir` and times its animated close-up.
+/// Renders the textured human at `model` into `out_dir` and times it while its
+/// clips change through blended transitions.
 pub(crate) fn render_character(model: &str, out_dir: &str) -> EngineResult<()> {
     const TIMED_FRAMES: u32 = 240;
     let out_dir = Path::new(out_dir);
@@ -265,17 +267,17 @@ pub(crate) fn render_character(model: &str, out_dir: &str) -> EngineResult<()> {
     studio.lighting.atmosphere.sun_intensity = 2.2;
     let person = Character::load_person(&mut renderer, Path::new(model))?;
     let details = format!("joints={} tris={}", person.joints(), person.triangles);
+    let stand = |yaw| Placement {
+        base: Vec3::ZERO,
+        yaw,
+        height: 1.80,
+    };
     let pose = |clip, time, yaw| -> EngineResult<FrameDraws> {
         let mut frame = FrameDraws {
             items: vec![studio.floor()],
             ..FrameDraws::default()
         };
-        let placement = Placement {
-            base: Vec3::ZERO,
-            yaw,
-            height: 1.80,
-        };
-        person.draw(clip, time, placement, &mut frame)?;
+        person.draw(clip, time, stand(yaw), &mut frame)?;
         Ok(frame)
     };
     for (file, yaw, eye, target, fov_deg) in [
@@ -304,11 +306,35 @@ pub(crate) fn render_character(model: &str, out_dir: &str) -> EngineResult<()> {
         .shot("character_walk.png")
         .render(&mut renderer, &studio, out_dir, &details)?;
 
+    let mut player = person.player();
+    let transitions = [
+        ("Idle_Loop", RigTransition::Cut),
+        ("Walk_Loop", RigTransition::Crossfade { duration_sec: 0.25 }),
+        (
+            "Jog_Fwd_Loop",
+            RigTransition::Inertialize {
+                half_life_sec: 0.08,
+            },
+        ),
+        ("Idle_Loop", RigTransition::Crossfade { duration_sec: 0.4 }),
+    ];
     let mut times_ms = Vec::with_capacity(TIMED_FRAMES as usize);
     for index in 0..TIMED_FRAMES + 30 {
         let start = Instant::now();
-        let time = index as f32 / 60.0;
-        let frame = pose("Walk_Loop", time, 0.35)?;
+        if index % 60 == 0 {
+            let (clip, transition) = transitions[index as usize / 60 % transitions.len()];
+            let playback = RigPlayback {
+                transition,
+                ..RigPlayback::default()
+            };
+            player.play(person.clip(clip)?, playback)?;
+        }
+        player.advance(1.0 / 60.0);
+        let mut frame = FrameDraws {
+            items: vec![studio.floor()],
+            ..FrameDraws::default()
+        };
+        person.draw_pose(&player, stand(0.35), &mut frame);
         let (eye, target) = (Vec3::new(0.0, 1.5, 2.4), Vec3::new(0.0, 1.2, 0.0));
         renderer.render_frame_to_rgba8(&frame.view("", eye, target, 30.0).input(&studio))?;
         if index >= 30 {

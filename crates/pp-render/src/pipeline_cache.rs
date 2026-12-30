@@ -14,22 +14,70 @@ pub struct PipelineCacheStats {
     pub misses: u64,
 }
 
-/// Returns one shared [`PipelineHandle`] per distinct pipeline descriptor.
+/// Returns one shared pipeline per distinct descriptor.
 ///
-/// A renderer holds a few dozen pipelines, so entries are compared field by field in
+/// By default it holds [`pp_rhi`] handles, which [`get_or_create`](Self::get_or_create) compiles
+/// and [`destroy_all`](Self::destroy_all) frees. `GpuSceneRenderer` keeps its reference-counted
+/// pipelines in the same cache. A renderer holds a few dozen pipelines, so entries are compared field by field in
 /// insertion order. That rules out hash collisions returning the wrong pipeline.
-#[derive(Default)]
-pub struct PipelineCache {
-    entries: Vec<(RhiPipelineDesc, PipelineHandle)>,
+#[derive(Clone)]
+pub struct PipelineCache<K = RhiPipelineDesc, P = PipelineHandle> {
+    entries: Vec<(K, P)>,
     stats: PipelineCacheStats,
 }
 
-impl PipelineCache {
+impl<K, P> Default for PipelineCache<K, P> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            stats: PipelineCacheStats::default(),
+        }
+    }
+}
+
+impl<K: PartialEq, P: Clone> PipelineCache<K, P> {
     /// Creates an empty cache.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Returns the pipeline stored for `key` and counts a hit if there is one.
+    pub(crate) fn lookup(&mut self, key: &K) -> Option<P> {
+        let (_, pipeline) = self.entries.iter().find(|(cached, _)| cached == key)?;
+        self.stats.hits += 1;
+        Some(pipeline.clone())
+    }
+
+    /// Stores a pipeline compiled after a failed [`lookup`](Self::lookup) and counts the miss.
+    pub(crate) fn insert(&mut self, key: K, pipeline: P) {
+        self.stats.misses += 1;
+        self.entries.push((key, pipeline));
+    }
+
+    /// Takes out every entry whose key matches.
+    pub(crate) fn remove_where(&mut self, matches: impl Fn(&K) -> bool) -> Vec<(K, P)> {
+        self.entries
+            .extract_if(.., |(key, _)| matches(key))
+            .collect()
+    }
+
+    /// Number of live cached pipelines.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no pipeline is cached.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Hit and miss counters since creation.
+    pub fn stats(&self) -> PipelineCacheStats {
+        self.stats
+    }
+}
+
+impl PipelineCache {
     /// Returns the pipeline matching `desc`, compiling it on first use.
     ///
     /// Descriptors with a valid `compute_shader` build compute pipelines. A failed
@@ -39,17 +87,15 @@ impl PipelineCache {
         desc: &RhiPipelineDesc,
         device: &mut dyn RhiDevice,
     ) -> EngineResult<PipelineHandle> {
-        if let Some((_, handle)) = self.entries.iter().find(|(cached, _)| cached == desc) {
-            self.stats.hits += 1;
-            return Ok(*handle);
+        if let Some(handle) = self.lookup(desc) {
+            return Ok(handle);
         }
         let handle = if desc.compute_shader == RhiRawHandle::INVALID {
             device.create_render_pipeline(desc)?
         } else {
             device.create_compute_pipeline(desc)?
         };
-        self.stats.misses += 1;
-        self.entries.push((*desc, handle));
+        self.insert(*desc, handle);
         Ok(handle)
     }
 
@@ -77,31 +123,13 @@ impl PipelineCache {
         self.destroy_where(device, |_| true)
     }
 
-    /// Number of live cached pipelines.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns `true` when no pipeline is cached.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Hit and miss counters since creation.
-    pub fn stats(&self) -> PipelineCacheStats {
-        self.stats
-    }
-
     /// Removes matching entries, attempting every destroy before returning the first error.
     fn destroy_where(
         &mut self,
         device: &mut dyn RhiDevice,
         matches: impl Fn(&RhiPipelineDesc) -> bool,
     ) -> EngineResult<usize> {
-        let (removed, kept) = std::mem::take(&mut self.entries)
-            .into_iter()
-            .partition::<Vec<_>, _>(|(desc, _)| matches(desc));
-        self.entries = kept;
+        let removed = self.remove_where(matches);
         let mut result = Ok(removed.len());
         for (_, handle) in removed {
             if let Err(err) = device.destroy_pipeline(handle)

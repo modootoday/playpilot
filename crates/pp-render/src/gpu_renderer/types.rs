@@ -1,21 +1,25 @@
 //! Public scene description types consumed by the GPU renderer.
 
 use pp_assets::TextureAssetChunk;
-use pp_base::{Mat4, Vec3, Vec4};
+use pp_base::{Handle, Mat4, Vec3, Vec4};
 
-use super::MAX_INTERACTORS;
+use super::{GpuMesh, MAX_INTERACTORS, TextureSet};
 use crate::atmosphere::AtmosphereParams;
 use crate::csm::look_to_rh;
 use crate::mesh::DebugLineBatch;
 use crate::post::{ColorGradingPreset, Tonemapper};
 
 /// Opaque handle referencing a mesh uploaded into [`super::GpuSceneRenderer`].
+///
+/// A released handle never refers to a later upload. Draws that still use it are skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GpuMeshId(pub usize);
+pub struct GpuMeshId(pub(super) Handle<GpuMesh>);
 
 /// Opaque handle referencing a skinned mesh uploaded into [`super::GpuSceneRenderer`].
+///
+/// A released handle never refers to a later upload. Draws that still use it are skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GpuSkinnedMeshId(pub usize);
+pub struct GpuSkinnedMeshId(pub(super) Handle<GpuMesh>);
 
 /// One GPU-skinned mesh draw instance referencing a slice of `bone_matrices`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -28,7 +32,8 @@ pub struct SkinnedDrawItem {
     pub bone_offset: u32,
     /// Number of bones belonging to this character/rig starting at `bone_offset`.
     pub bone_count: u32,
-    /// Optional atlas layer override (`0` keeps per-vertex material layer).
+    /// Optional atlas layer override (`0` keeps per-vertex material layer), with the choices of
+    /// [`Self::with_lobe`] and [`Self::with_pbr_material`] in the bits above.
     pub material_id: u32,
     /// Multiplicative RGBA color tint.
     pub color_tint: [f32; 4],
@@ -48,6 +53,14 @@ impl SkinnedDrawItem {
             color_tint: [1.0, 1.0, 1.0, 1.0],
             emissive_boost: [0.0; 3],
         }
+    }
+
+    /// Builder helper shading with an entry of the renderer's [`PbrMaterial`] list.
+    ///
+    /// The mesh keeps its own look if the list has no such entry.
+    pub fn with_pbr_material(mut self, index: u32) -> Self {
+        self.material_id = with_material_bits(self.material_id, index);
+        self
     }
 
     /// Builder helper selecting the shading lobe layered over the per-vertex material.
@@ -129,7 +142,8 @@ pub struct SceneDrawItem {
     pub emissive_override: Option<[f32; 3]>,
     /// Whether this item casts directional shadows.
     pub casts_shadow: bool,
-    /// PBR texture atlas layer (`0..=5`, maps [`crate::textures::MaterialAtlasId`]).
+    /// PBR texture atlas layer (`0..=5`, maps [`crate::textures::MaterialAtlasId`]), with the
+    /// choices of [`Self::with_lobe`] and [`Self::with_pbr_material`] in the bits above.
     pub material_id: u32,
 }
 
@@ -153,6 +167,14 @@ impl SceneDrawItem {
     pub fn with_material(mut self, material_id: u32) -> Self {
         self.material_id =
             (self.material_id & !MATERIAL_LAYER_MASK) | material_id.min(MATERIAL_LAYER_MASK);
+        self
+    }
+
+    /// Builder helper shading with an entry of the renderer's [`PbrMaterial`] list.
+    ///
+    /// The mesh keeps its own look if the list has no such entry.
+    pub fn with_pbr_material(mut self, index: u32) -> Self {
+        self.material_id = with_material_bits(self.material_id, index);
         self
     }
 
@@ -338,8 +360,29 @@ impl Default for RenderSettings {
 }
 
 /// Handle returned by [`super::GpuSceneRenderer::upload_texture_set`].
+///
+/// A released handle never refers to a later upload. Meshes that still use it show the
+/// procedural atlas again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GpuTextureSetId(pub(super) usize);
+pub struct GpuTextureSetId(pub(super) Handle<TextureSet>);
+
+/// Live uploads of a [`super::GpuSceneRenderer`] and the GPU memory they hold.
+///
+/// Fixed costs such as render targets and the procedural atlas are left out, so a scene that
+/// released everything it uploaded is back at the default value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GpuResourceUsage {
+    /// Static meshes.
+    pub meshes: usize,
+    /// Skinned meshes.
+    pub skinned_meshes: usize,
+    /// Authored texture sets.
+    pub texture_sets: usize,
+    /// Vertex and index buffer bytes of all meshes.
+    pub mesh_bytes: u64,
+    /// Texel bytes of all texture sets, including mips.
+    pub texture_bytes: u64,
+}
 
 /// Authored maps of one material in glTF conventions, multiplied with per-vertex factors.
 #[derive(Debug, Clone, Copy)]
@@ -357,8 +400,51 @@ pub struct MaterialTextures<'a> {
     pub cutout: bool,
 }
 
+/// Metallic-roughness material of one or more draws, in glTF conventions.
+///
+/// Install a list with [`super::GpuSceneRenderer::set_materials`] and pick an entry with
+/// [`SceneDrawItem::with_pbr_material`]. Factors multiply the maps and the per-vertex material,
+/// so meshes made for these materials have white, fully rough, and fully metallic vertices.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PbrMaterial {
+    /// Linear RGB base color factor.
+    pub base_color: [f32; 3],
+    /// Metalness factor.
+    pub metallic: f32,
+    /// Roughness factor.
+    pub roughness: f32,
+    /// Linear HDR emission, multiplied with the emissive map if there is one.
+    pub emissive: [f32; 3],
+    /// Maps that replace those of the mesh; `None` shades with the factors alone.
+    pub textures: Option<GpuTextureSetId>,
+}
+
+impl Default for PbrMaterial {
+    /// White, fully rough, and fully metallic without emission, as in glTF.
+    fn default() -> Self {
+        Self {
+            base_color: [1.0; 3],
+            metallic: 1.0,
+            roughness: 1.0,
+            emissive: [0.0; 3],
+            textures: None,
+        }
+    }
+}
+
+impl PbrMaterial {
+    /// Whether every factor is finite and not negative.
+    pub(super) fn is_valid(&self) -> bool {
+        let factors = [self.metallic, self.roughness];
+        let colors = self.base_color.iter().chain(&self.emissive);
+        colors.chain(&factors).all(|f| f.is_finite() && *f >= 0.0)
+    }
+}
+
 /// Shader flag marking draws that use an authored texture set.
 const TEXTURED_FLAG: u32 = 4;
+/// Position of the material table row above the shader flags.
+const MATERIAL_ROW_SHIFT: u32 = 4;
 
 /// Shading lobe layered on top of the base metallic-roughness material.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -376,19 +462,40 @@ pub enum SurfaceLobe {
 
 const MATERIAL_LAYER_MASK: u32 = 0xff;
 const MATERIAL_LOBE_SHIFT: u32 = 8;
+const MATERIAL_LOBE_MASK: u32 = 3 << MATERIAL_LOBE_SHIFT;
+/// Position of the one-based [`PbrMaterial`] index above the atlas layer and the lobe.
+const MATERIAL_INDEX_SHIFT: u32 = 10;
+/// Longest material list; shader flags and row then stay exact in one `f32`.
+pub(super) const MAX_MATERIALS: usize = 0xffff;
 
 /// Packs a lobe above the atlas layer bits of a draw item's `material_id`.
 const fn with_lobe_bits(material_id: u32, lobe: SurfaceLobe) -> u32 {
-    (material_id & MATERIAL_LAYER_MASK) | ((lobe as u32) << MATERIAL_LOBE_SHIFT)
+    (material_id & !MATERIAL_LOBE_MASK) | ((lobe as u32) << MATERIAL_LOBE_SHIFT)
+}
+
+/// Packs a material index above the lobe. Indices past the longest list match no material.
+fn with_material_bits(material_id: u32, index: u32) -> u32 {
+    let row = index.min(MAX_MATERIALS as u32) + 1;
+    (material_id & (MATERIAL_LAYER_MASK | MATERIAL_LOBE_MASK)) | (row << MATERIAL_INDEX_SHIFT)
+}
+
+/// Index into the material list, if the draw picked one.
+pub(super) fn material_index(material_id: u32) -> Option<usize> {
+    (material_id >> MATERIAL_INDEX_SHIFT)
+        .checked_sub(1)
+        .map(|index| index as usize)
 }
 
 /// Splits a packed `material_id` into its clamped atlas layer and shader surface flags.
-pub(super) fn unpack_material_id(material_id: u32, textured: bool) -> (f32, f32) {
+///
+/// `row` is the entry of the shader's material table, where zero changes nothing.
+pub(super) fn unpack_material_id(material_id: u32, textured: bool, row: u32) -> (f32, f32) {
     let max_layer = crate::textures::MATERIAL_ATLAS_LAYERS as u32 - 1;
+    let lobe = (material_id & MATERIAL_LOBE_MASK) >> MATERIAL_LOBE_SHIFT;
+    let texture_flag = if textured { TEXTURED_FLAG } else { 0 };
     (
         (material_id & MATERIAL_LAYER_MASK).min(max_layer) as f32,
-        (((material_id >> MATERIAL_LOBE_SHIFT) & 3) | if textured { TEXTURED_FLAG } else { 0 })
-            as f32,
+        (lobe | texture_flag | (row << MATERIAL_ROW_SHIFT)) as f32,
     )
 }
 
@@ -412,16 +519,29 @@ mod tests {
 
     #[test]
     fn material_and_lobe_builders_pack_independently_of_call_order() {
-        let base = SceneDrawItem::new(GpuMeshId(0), Mat4::IDENTITY);
+        let base = SceneDrawItem::new(GpuMeshId(Handle::NULL), Mat4::IDENTITY);
         let a = base.with_material(4).with_lobe(SurfaceLobe::Clearcoat);
         let b = base.with_lobe(SurfaceLobe::Clearcoat).with_material(4);
         assert_eq!(a.material_id, b.material_id);
-        assert_eq!(unpack_material_id(a.material_id, false), (4.0, 2.0));
-        assert_eq!(unpack_material_id(a.material_id, true), (4.0, 6.0));
+        assert_eq!(unpack_material_id(a.material_id, false, 0), (4.0, 2.0));
+        assert_eq!(unpack_material_id(a.material_id, true, 3), (4.0, 54.0));
         assert_eq!(
-            unpack_material_id(base.with_material(99).material_id, false),
+            unpack_material_id(base.with_material(99).material_id, false, 0),
             (5.0, 0.0)
         );
+        assert_eq!(material_index(a.material_id), None);
+
+        let c = a.with_pbr_material(7);
+        let d = base
+            .with_pbr_material(2)
+            .with_pbr_material(7)
+            .with_material(4)
+            .with_lobe(SurfaceLobe::Clearcoat);
+        assert_eq!(c.material_id, d.material_id);
+        assert_eq!(material_index(c.material_id), Some(7));
+        assert_eq!(unpack_material_id(c.material_id, false, 0), (4.0, 2.0));
+        let beyond = base.with_pbr_material(u32::MAX);
+        assert_eq!(material_index(beyond.material_id), Some(MAX_MATERIALS));
     }
 
     #[test]

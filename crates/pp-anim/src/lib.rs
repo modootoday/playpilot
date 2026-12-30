@@ -1,7 +1,7 @@
 //! PlayPilot animation subsystem: state-machine animation graph with layered
 //! crossfades and loop-crossing events, root-motion extraction and motor,
 //! analytic/iterative inverse kinematics, foot planting, inertialized pose blending,
-//! and substepped Verlet spring bones with gusting wind.
+//! clip playback for skeletons of any shape, and substepped Verlet spring bones with gusting wind.
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +10,7 @@ pub mod foot_lock;
 pub mod graph;
 pub mod ik;
 pub mod pose;
+pub mod rig;
 pub mod root_motion;
 pub mod spring_bone;
 
@@ -25,6 +26,9 @@ pub use ik::{
 pub use pose::{
     CombatAnimPoseKind, HUMANOID_JOINT_COUNT, HumanoidPose, evaluate_humanoid_pose,
     gait_cycles_per_second,
+};
+pub use rig::{
+    JointPose, Rig, RigChannel, RigClip, RigJoint, RigPlayback, RigTransition, RiggedSkeletonPlayer,
 };
 pub use root_motion::{
     RootMotionCurve, RootMotionKey, RootMotionMotor, compute_foot_lock_factor,

@@ -794,11 +794,8 @@ fn authored_texture_sets_shade_only_their_mesh_and_reject_bad_input() {
         cutout: false,
     };
     assert!(renderer.upload_texture_set(&bad).is_err());
-    assert!(
-        renderer
-            .set_mesh_textures(GpuMeshId(99), Some(set))
-            .is_err()
-    );
+    renderer.release_mesh(plain).expect("live mesh");
+    assert!(renderer.set_mesh_textures(plain, Some(set)).is_err());
 }
 
 #[test]
@@ -1404,4 +1401,255 @@ fn cutout_textures_open_holes_in_the_surface_and_its_shadow() {
             "skinned {is_skinned}: floor through the hole {through}, directly {lit}"
         );
     }
+}
+
+#[test]
+fn released_uploads_free_their_memory_and_their_handles_stay_dead() {
+    use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+    use pp_render::{GpuResourceUsage, MaterialTextures};
+
+    let mut renderer = GpuSceneRenderer::new_headless(96, 64).expect("headless renderer");
+    let empty = renderer
+        .render_frame_to_rgba8(&SceneFrameInput::default())
+        .expect("empty frame");
+    let sphere = build_sphere_mesh(1.0, 96, 128, [1.0; 4], 0.8, 0.0, [0.0; 3]);
+    let body = build_skinned_humanoid_mesh(HumanoidMeshConfig::default());
+    let bones = vec![Mat4::IDENTITY; HUMANOID_BONE_COUNT];
+    let map = TextureAssetChunk {
+        width: 512,
+        height: 512,
+        format: TexturePixelFormat::Rgba8UnormSrgb,
+        mips: vec![vec![200; 512 * 512 * 4]],
+    };
+
+    // Bytes the driver reports as handed out, once the GPU is done with every frame.
+    let allocated = |renderer: &GpuSceneRenderer| {
+        renderer
+            .device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .expect("device idles");
+        let report = renderer.device().generate_allocator_report();
+        report.map(|report| report.total_allocated_bytes)
+    };
+    let mut baseline = None;
+    let mut previous = None;
+    for cycle in 0..24 {
+        let mesh = renderer.upload_mesh(&sphere).expect("mesh");
+        let skinned = renderer.upload_skinned_mesh(&body).expect("skinned mesh");
+        let set = renderer
+            .upload_texture_set(&MaterialTextures {
+                base_color: &map,
+                normal: None,
+                occlusion_roughness_metallic: None,
+                emissive: None,
+                cutout: false,
+            })
+            .expect("texture set");
+        renderer
+            .set_mesh_textures(mesh, Some(set))
+            .expect("live handles");
+        let usage = renderer.resource_usage();
+        assert_eq!(
+            (usage.meshes, usage.skinned_meshes, usage.texture_sets),
+            (1, 1, 1)
+        );
+        // The authored map and three single-texel constants.
+        assert_eq!(usage.texture_bytes, 512 * 512 * 4 + 12);
+        assert!(usage.mesh_bytes > 400_000);
+
+        let draws = [SceneDrawItem::new(mesh, Mat4::IDENTITY)];
+        let skinned_draws = [SkinnedDrawItem::new(skinned, Mat4::IDENTITY)];
+        let input = SceneFrameInput {
+            draw_items: &draws,
+            skinned_draws: &skinned_draws,
+            bone_matrices: &bones,
+            foliage_mesh: Some(mesh),
+            ..SceneFrameInput::default()
+        };
+        let drawn = renderer.render_frame_to_rgba8(&input).expect("frame");
+        assert!(count_diff_pixels(&drawn, &empty, 12) > 100);
+
+        // A mesh outlives its textures.
+        renderer.release_texture_set(set).expect("first release");
+        renderer.render_frame_to_rgba8(&input).expect("atlas frame");
+        renderer.release_mesh(mesh).expect("first release");
+        renderer
+            .release_skinned_mesh(skinned)
+            .expect("first release");
+        assert_eq!(renderer.resource_usage(), GpuResourceUsage::default());
+
+        assert!(renderer.release_texture_set(set).is_err());
+        assert!(renderer.release_mesh(mesh).is_err());
+        assert!(renderer.release_skinned_mesh(skinned).is_err());
+        assert!(renderer.replace_mesh(mesh, &sphere).is_err());
+        let gone = renderer.render_frame_to_rgba8(&input).expect("empty frame");
+        assert_eq!(gone, empty, "released meshes are no longer drawn");
+
+        assert_ne!(previous, Some(mesh), "a reused slot gets a new handle");
+        previous = Some(mesh);
+        // The first cycles grow buffers that the renderer keeps.
+        match cycle {
+            2 => baseline = allocated(&renderer),
+            23 => {
+                let last = allocated(&renderer);
+                eprintln!("allocated bytes after cycle 3: {baseline:?}, after 24: {last:?}");
+                if let (Some(first), Some(last)) = (baseline, last) {
+                    assert!(last <= first, "GPU memory grew from {first} to {last}");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn draws_of_one_mesh_shade_with_their_own_material() {
+    use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+    use pp_render::{MaterialTextures, PbrMaterial};
+
+    let (w, h) = (320_u32, 128_u32);
+    let mut renderer = GpuSceneRenderer::new_headless(w, h).expect("headless renderer");
+    let sphere = build_sphere_mesh(1.0, 24, 32, [1.0; 4], 1.0, 1.0, [0.0; 3]);
+    let sphere = renderer.upload_mesh(&sphere).expect("sphere");
+    let solid = |texel: [u8; 4]| TextureAssetChunk {
+        width: 1,
+        height: 1,
+        format: TexturePixelFormat::Rgba8UnormSrgb,
+        mips: vec![texel.to_vec()],
+    };
+    let (green, glow) = (solid([20, 220, 20, 255]), solid([255; 4]));
+    let set = renderer
+        .upload_texture_set(&MaterialTextures {
+            base_color: &green,
+            normal: None,
+            occlusion_roughness_metallic: None,
+            emissive: Some(&glow),
+            cutout: false,
+        })
+        .expect("texture set");
+
+    let matte = PbrMaterial {
+        metallic: 0.0,
+        ..PbrMaterial::default()
+    };
+    let red = PbrMaterial {
+        base_color: [0.8, 0.03, 0.03],
+        ..matte
+    };
+    let blue_light = PbrMaterial {
+        base_color: [0.0; 3],
+        emissive: [0.0, 0.0, 0.8],
+        ..matte
+    };
+    let leaves = PbrMaterial {
+        textures: Some(set),
+        ..matte
+    };
+    let place = |x: f32| {
+        SceneDrawItem::new(sphere, Mat4::from_translation(Vec3::new(x, 0.0, 0.0)))
+            .with_lobe(SurfaceLobe::Standard)
+    };
+    let draws = [
+        place(-3.6).with_pbr_material(0),
+        place(-1.2).with_pbr_material(1),
+        place(1.2).with_pbr_material(2),
+        place(3.6),
+    ];
+    let shoot = |renderer: &mut GpuSceneRenderer, draws: &[SceneDrawItem]| {
+        let rgba = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, 0.0, 9.0),
+                    target: Vec3::ZERO,
+                    fov_y_rad: 30.0_f32.to_radians(),
+                    ..RenderCamera::default()
+                },
+                lighting: uniform_furnace_lighting(0.5),
+                draw_items: draws,
+                ..SceneFrameInput::default()
+            })
+            .expect("frame");
+        // 64 px cover tan(15 deg) * 9 m.
+        [-3.6_f32, -1.2, 1.2, 3.6].map(|x| {
+            let column = (160.0 + x * 64.0 / (9.0 * 15.0_f32.to_radians().tan())) as usize;
+            let at = (64 * w as usize + column) * 4;
+            [rgba[at], rgba[at + 1], rgba[at + 2]].map(i32::from)
+        })
+    };
+
+    let bare = shoot(&mut renderer, &draws);
+    assert_eq!(
+        bare,
+        shoot(
+            &mut renderer,
+            &[place(-3.6), place(-1.2), place(1.2), place(3.6)]
+        )
+    );
+
+    renderer
+        .set_materials(&[red, blue_light, leaves])
+        .expect("valid materials");
+    let shaded = shoot(&mut renderer, &draws);
+    eprintln!("materials: {shaded:?}, without: {bare:?}");
+    let [[r, g, b], [er, eg, eb], [lr, lg, lb], plain] = shaded;
+    assert!(r > g + 60 && r > b + 60, "red factor");
+    assert!(eb > er + 60 && eb > eg + 60, "blue emission without a map");
+    assert!(lg > lr + 40 && lg > lb + 40, "green map");
+    assert_eq!(plain, bare[3], "draws without a material keep their look");
+
+    // Emission multiplies the emissive map, and a released set leaves only the factors.
+    let lit_leaves = PbrMaterial {
+        emissive: [0.9, 0.0, 0.0],
+        ..leaves
+    };
+    renderer
+        .set_materials(&[red, blue_light, lit_leaves])
+        .expect("valid materials");
+    assert!(shoot(&mut renderer, &draws)[2][0] > lr + 60);
+    renderer.release_texture_set(set).expect("live set");
+    let [_, _, [r, g, b], _] = shoot(&mut renderer, &draws);
+    assert!(
+        r > g + 20 && (g - b).abs() < 25,
+        "white and red: {r} {g} {b}"
+    );
+
+    // Skinned draws pick from the same list.
+    let body = build_skinned_humanoid_mesh(HumanoidMeshConfig::default());
+    let body = renderer.upload_skinned_mesh(&body).expect("body");
+    let mut chest = |draw: SkinnedDrawItem| {
+        let rgba = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, 1.2, 3.0),
+                    target: Vec3::new(0.0, 1.2, 0.0),
+                    ..RenderCamera::default()
+                },
+                lighting: uniform_furnace_lighting(0.5),
+                skinned_draws: &[draw],
+                bone_matrices: &[Mat4::IDENTITY; HUMANOID_BONE_COUNT],
+                ..SceneFrameInput::default()
+            })
+            .expect("frame");
+        let at = ((h / 2 * w + w / 2) * 4) as usize;
+        i32::from(rgba[at + 2]) - i32::from(rgba[at])
+    };
+    let draw = SkinnedDrawItem::new(body, Mat4::IDENTITY);
+    let (own, lit) = (chest(draw), chest(draw.with_pbr_material(1)));
+    assert!(lit > own + 60, "skinned emission: {own} to {lit}");
+
+    let before = shoot(&mut renderer, &draws);
+    let broken = PbrMaterial {
+        roughness: f32::NAN,
+        ..matte
+    };
+    assert!(renderer.set_materials(&[broken]).is_err());
+    assert!(renderer.set_materials(&[leaves]).is_err());
+    assert_eq!(
+        shoot(&mut renderer, &draws),
+        before,
+        "a rejected list changes nothing"
+    );
 }
