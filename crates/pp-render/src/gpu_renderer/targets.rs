@@ -5,9 +5,7 @@ use wgpu::{BindingResource, TextureFormat, TextureUsages};
 use super::pipelines::{
     BindLayouts, DEPTH_FORMAT, HDR_FORMAT, LDR_FORMAT, SSAO_FORMAT, bind_group,
 };
-
-/// Most levels the bloom pyramid uses, starting at half resolution.
-const MAX_BLOOM_LEVELS: u32 = 6;
+use crate::frame_plan::{FrameLayout, FrameTexture};
 
 /// One bloom pyramid level and the bind group that samples it.
 pub(super) struct BloomLevel {
@@ -17,6 +15,7 @@ pub(super) struct BloomLevel {
 
 /// Offscreen textures sized to the current viewport.
 pub(super) struct RenderTargets {
+    pub(super) layout: FrameLayout,
     pub(super) hdr_view: wgpu::TextureView,
     pub(super) depth_view: wgpu::TextureView,
     pub(super) ssao_raw_view: wgpu::TextureView,
@@ -77,20 +76,29 @@ impl RenderTargets {
         width: u32,
         height: u32,
     ) -> Self {
-        let full = (width.max(1), height.max(1));
-        let half = ((width / 2).max(1), (height / 2).max(1));
-        let sampled = |label: &str, size: (u32, u32), format: TextureFormat| {
+        let layout = FrameLayout::new(width, height);
+        let sampled = |label: &str, texture: FrameTexture| {
+            let format = match texture {
+                FrameTexture::Depth => DEPTH_FORMAT,
+                FrameTexture::SsaoRaw | FrameTexture::Ssao => SSAO_FORMAT,
+                FrameTexture::Ldr => LDR_FORMAT,
+                FrameTexture::GodRays
+                | FrameTexture::Clouds
+                | FrameTexture::Hdr
+                | FrameTexture::Bloom(_) => HDR_FORMAT,
+            };
+            let size = layout.size(texture);
             create_target(device, label, size, format, TextureUsages::TEXTURE_BINDING)
                 .create_view(&wgpu::TextureViewDescriptor::default())
         };
 
-        let hdr_view = sampled("pp-hdr-color", full, HDR_FORMAT);
-        let depth_view = sampled("pp-scene-depth", full, DEPTH_FORMAT);
-        let ssao_raw_view = sampled("pp-ssao-raw", half, SSAO_FORMAT);
-        let ssao_view = sampled("pp-ssao-blurred", half, SSAO_FORMAT);
-        let godrays_view = sampled("pp-godrays", half, HDR_FORMAT);
-        let clouds_view = sampled("pp-clouds", half, HDR_FORMAT);
-        let ldr_view = sampled("pp-ldr-color", full, LDR_FORMAT);
+        let hdr_view = sampled("pp-hdr-color", FrameTexture::Hdr);
+        let depth_view = sampled("pp-scene-depth", FrameTexture::Depth);
+        let ssao_raw_view = sampled("pp-ssao-raw", FrameTexture::SsaoRaw);
+        let ssao_view = sampled("pp-ssao-blurred", FrameTexture::Ssao);
+        let godrays_view = sampled("pp-godrays", FrameTexture::GodRays);
+        let clouds_view = sampled("pp-clouds", FrameTexture::Clouds);
+        let ldr_view = sampled("pp-ldr-color", FrameTexture::Ldr);
 
         let layouts = inputs.layouts;
         let sampler = BindingResource::Sampler(inputs.linear_sampler);
@@ -155,12 +163,19 @@ impl RenderTargets {
         let post_bind_group = post_input("pp-post-bg", &hdr_view);
         let fxaa_bind_group = post_input("pp-fxaa-bg", &ldr_view);
 
-        // Stop before levels get so small that their blur flickers with camera motion.
-        let level_count = half.0.min(half.1).ilog2().saturating_sub(2);
-        let bloom_levels = (0..level_count.clamp(1, MAX_BLOOM_LEVELS))
+        let bloom_levels = (0..layout.bloom_levels())
             .map(|level| {
-                let size = ((half.0 >> level).max(1), (half.1 >> level).max(1));
-                let view = sampled("pp-bloom-level", size, HDR_FORMAT);
+                let texture = FrameTexture::Bloom(level);
+                let shared = [
+                    (FrameTexture::Clouds, &clouds_view),
+                    (FrameTexture::GodRays, &godrays_view),
+                ]
+                .into_iter()
+                .find(|(donor, _)| layout.shares_storage(*donor, texture));
+                let view = shared.map_or_else(
+                    || sampled("pp-bloom-level", texture),
+                    |(_, view)| view.clone(),
+                );
                 let bind_group = bind_group(
                     device,
                     "pp-bloom-level-bg",
@@ -175,6 +190,7 @@ impl RenderTargets {
             .collect();
 
         Self {
+            layout,
             hdr_view,
             depth_view,
             ssao_raw_view,

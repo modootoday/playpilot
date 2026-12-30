@@ -22,6 +22,9 @@ use wgpu::BindingResource;
 use wgpu::util::DeviceExt;
 
 use crate::cloud_noise::{CLOUD_NOISE_SIZE, generate_cloud_noise};
+use crate::frame_plan::{
+    FRAME_CASCADES as CASCADE_COUNT, FRAME_SHADOW_SIZE as SHADOW_MAP_SIZE, FrameFeatures, FramePass,
+};
 use crate::mesh::MeshData;
 use crate::post::{
     COLOR_LUT_SIZE, ColorGradingPreset, Tonemapper, build_color_lut, color_grading_params,
@@ -40,8 +43,6 @@ pub use types::{
     SceneFrameInput, SceneLightingParams, SkinnedDrawItem, SurfaceLobe,
 };
 
-const SHADOW_MAP_SIZE: u32 = 2048;
-const CASCADE_COUNT: usize = 3;
 const FRAME_UNIFORM_FLOATS: usize = 324;
 const SHADOW_UNIFORM_FLOATS: usize = 36;
 const POST_UNIFORM_FLOATS: usize = 8;
@@ -132,6 +133,8 @@ pub struct GpuSceneRenderer {
     #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     shader_sources: ShaderSources,
     targets: RenderTargets,
+    /// Pass order of the last frame, reused until its effects or the viewport size change.
+    schedule: Option<(FrameFeatures, Vec<FramePass>)>,
     /// Readback image of headless renders, created on first use and kept while its size fits.
     #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     offscreen: Option<wgpu::Texture>,
@@ -486,6 +489,7 @@ impl GpuSceneRenderer {
             #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
             shader_sources: ShaderSources::builtin(),
             targets,
+            schedule: None,
             #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
             offscreen: None,
             linear_sampler,
@@ -531,6 +535,7 @@ impl GpuSceneRenderer {
             ctx.config.height = h;
             ctx.surface.configure(&self.device, &ctx.config);
         }
+        self.schedule = None;
         self.targets = RenderTargets::new(
             &self.device,
             &TargetInputs {
