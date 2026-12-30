@@ -5,12 +5,14 @@
 //! [`RhiCommand`], opaque generational handles, and `#[repr(C)]` descriptors
 //! without depending on concrete GPU backend types.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "c-abi-plugin"), forbid(unsafe_code))]
 
 pub mod abi;
 pub mod device;
 pub mod handles;
 pub mod null_backend;
+#[cfg(all(feature = "c-abi-plugin", not(target_arch = "wasm32")))]
+pub mod plugin;
 #[cfg(any(feature = "wgpu-backend", feature = "webgpu"))]
 pub mod wgpu_backend;
 
@@ -30,5 +32,7 @@ pub use handles::{
     to_raw_handle,
 };
 pub use null_backend::NullRhiBackend;
+#[cfg(all(feature = "c-abi-plugin", not(target_arch = "wasm32")))]
+pub use plugin::{CAbiRhiPlugin, RHI_PLUGIN_CREATE_SYMBOL, RhiPluginCreateFn};
 #[cfg(any(feature = "wgpu-backend", feature = "webgpu"))]
 pub use wgpu_backend::WgpuRhiBackend;

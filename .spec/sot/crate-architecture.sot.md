@@ -66,6 +66,7 @@ Default `cargo test --workspace` MUST remain strictly headless with zero window,
 | Crate | Feature | Enables |
 |-------|---------|---------|
 | `pp-rhi` | `wgpu-backend` | Live `WgpuRhiBackend` (`wgpu` + `pollster`, zero `wgpu` leakage in `RhiDevice`) |
+| `pp-rhi` | `c-abi-plugin` | Dynamic OS shared-library loader (`CAbiRhiPlugin`) implementing `RhiDevice` over `RhiCAbiVTable` (scoped `unsafe` FFI isolated to `plugin.rs` with `// SAFETY:` comments; default build stays `#![forbid(unsafe_code)]`) |
 | `pp-physics` | `rapier-backend` | Optional `Rapier3D` backend behind `PhysicsBackend` |
 | `pp-physics` | `c-abi-plugin` | Dynamic OS shared-library loader (`CAbiPhysicsPlugin`) implementing `PhysicsBackend` over `PhysicsCAbiVTable` (scoped `unsafe` FFI isolated to `plugin.rs` with `// SAFETY:` comments; default build stays `#![forbid(unsafe_code)]`) |
 | `pp-render` | `gpu-renderer` | Live `GpuSceneRenderer` (`wgpu` HDR forward PBR, 2-cascade PCF shadows, sky, foliage, particles, bloom + ACES, PNG export) |
