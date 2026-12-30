@@ -3,6 +3,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -11,8 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use pp_assets::{
     AssetId, AssetKind, MaterialAssetChunk, MeshAssetBinding, MeshAssetChunk, MeshVertex,
-    PakWriter, SceneAssetBindings, SceneNodeBinding, TextureAssetChunk, TexturePixelFormat,
-    encode_heightfield, encode_material, encode_mesh, encode_scene_bindings, encode_texture,
+    NodeWorldTransform, PakWriter, SceneAssetBindings, SceneNodeBinding, TextureAssetChunk,
+    TexturePixelFormat, encode_heightfield, encode_material, encode_mesh, encode_scene_bindings,
+    encode_scene_bindings_with_transforms, encode_texture,
 };
 use pp_base::{DVec3, EngineError, EngineResult, WorldTransform};
 use pp_editor::{
@@ -596,6 +598,8 @@ end
     assert_eq!(run_a.cooked_scenes_decoded, 1);
     assert_eq!(run_a.cooked_parts_decoded, 1);
     assert_eq!(run_a.cooked_materials_decoded, 1);
+    assert_eq!(run_a.cooked_node_instances, 1);
+    assert_eq!(run_a.cooked_world_transforms_verified, 0);
     assert_eq!(run_a.world_chunks_loaded, 1);
     assert!(run_a.streamed_assets_resident >= 3);
     assert!(run_a.stream_used_bytes > 0);
@@ -636,5 +640,197 @@ end
     assert_eq!(cli_json["world_chunks_loaded"], 1);
     assert_eq!(cli_json["world_flags_set"], 1);
     assert_eq!(cli_json["rhi_leaks"], 0);
+    Ok(())
+}
+
+#[test]
+fn project_runtime_validates_ppsb_v2_world_transforms_and_cook_cli_e2e() -> EngineResult<()> {
+    let temp = TempDirGuard::new("ppsb_v2_e2e")?;
+    let pak_path = temp.path.join("scene_v2.pppak");
+    let corrupt_pak_path = temp.path.join("scene_v2_corrupt.pppak");
+
+    let mesh_id = AssetId::from_path("meshes/part.ppmesh");
+    let mat_id = AssetId::from_path("materials/part.ppmat");
+    let bind_id = AssetId::from_path("scenes/assembly.ppbindings");
+
+    let mesh_bytes = encode_mesh(&MeshAssetChunk {
+        name: "part".to_owned(),
+        vertices: vec![
+            MeshVertex {
+                pos: [0.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                ..MeshVertex::default()
+            },
+            MeshVertex {
+                pos: [1.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                ..MeshVertex::default()
+            },
+            MeshVertex {
+                pos: [0.0, 1.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                ..MeshVertex::default()
+            },
+        ],
+        indices: vec![0, 1, 2],
+        material_index: 0,
+        bounds_center: [0.3, 0.3, 0.0],
+        bounds_radius: 1.0,
+        skinned: false,
+    })?;
+    let mat_bytes = encode_material(&MaterialAssetChunk::default())?;
+    let bindings = SceneAssetBindings {
+        meshes: vec![MeshAssetBinding {
+            mesh: mesh_id,
+            material: mat_id,
+            lods: Vec::new(),
+        }],
+        nodes: vec![
+            SceneNodeBinding {
+                node_index: 0,
+                meshes: vec![mesh_id],
+                skeleton: None,
+            },
+            SceneNodeBinding {
+                node_index: 1,
+                meshes: vec![mesh_id],
+                skeleton: None,
+            },
+        ],
+        skeletons: Vec::new(),
+        animations: Vec::new(),
+    };
+    let mut transforms: BTreeMap<u32, NodeWorldTransform> = BTreeMap::new();
+    // Node 0: translation + nonuniform scale.
+    transforms.insert(
+        0,
+        [
+            2.0, 0.0, 0.0, 0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 10.25, 3.0, -4.5, 1.0,
+        ],
+    );
+    // Node 1: translation + shear.
+    transforms.insert(
+        1,
+        [
+            1.0, 0.0, 0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -6.0, 1.5, 8.75, 1.0,
+        ],
+    );
+    let bind_bytes = encode_scene_bindings_with_transforms(&bindings, &transforms)?;
+
+    let mut writer = PakWriter::new();
+    writer.add_entry(
+        mesh_id,
+        AssetKind::Mesh,
+        "meshes/part.ppmesh",
+        mesh_bytes.clone(),
+    )?;
+    writer.add_entry(
+        mat_id,
+        AssetKind::Material,
+        "materials/part.ppmat",
+        mat_bytes.clone(),
+    )?;
+    writer.add_entry(
+        bind_id,
+        AssetKind::Scene,
+        "scenes/assembly.ppbindings",
+        bind_bytes.clone(),
+    )?;
+    fs::write(&pak_path, writer.finish()?).map_err(|err| EngineError::Io(err.to_string()))?;
+
+    let cfg = ProjectRunConfig {
+        ticks: 5,
+        render_frames: 1,
+        ..ProjectRunConfig::default()
+    };
+    let run_a = ProjectRuntime::run_pak_file(&pak_path, &cfg)?;
+    let run_b = ProjectRuntime::run_pak_file(&pak_path, &cfg)?;
+    assert!(run_a.passed);
+    assert_eq!(run_a.cooked_scenes_decoded, 1);
+    assert_eq!(run_a.cooked_node_instances, 2);
+    assert_eq!(run_a.cooked_world_transforms_verified, 2);
+    assert_eq!(run_a.rhi_leaks, 0);
+    assert_eq!(run_a.state_digest, run_b.state_digest);
+
+    // Corrupt a byte inside the PPSB v2 payload and confirm runtime rejects it cleanly.
+    let mut bad_bytes = bind_bytes;
+    let last = bad_bytes.len().saturating_sub(1);
+    bad_bytes[last] ^= 0xFF;
+    let mut bad_writer = PakWriter::new();
+    bad_writer.add_entry(mesh_id, AssetKind::Mesh, "meshes/part.ppmesh", mesh_bytes)?;
+    bad_writer.add_entry(
+        mat_id,
+        AssetKind::Material,
+        "materials/part.ppmat",
+        mat_bytes,
+    )?;
+    bad_writer.add_entry(
+        bind_id,
+        AssetKind::Scene,
+        "scenes/assembly.ppbindings",
+        bad_bytes,
+    )?;
+    fs::write(&corrupt_pak_path, bad_writer.finish()?)
+        .map_err(|err| EngineError::Io(err.to_string()))?;
+    assert!(ProjectRuntime::run_pak_file(&corrupt_pak_path, &cfg).is_err());
+
+    // Exercise `playpilot cook` missing-cooker error path cleanly.
+    let proj_dir = temp.path.join("cook_proj");
+    let cooked_out = temp.path.join("cooked_proj.pppak");
+    let _ = StudioProject::scaffold(&proj_dir, "cook-proj", "Cook Project")?;
+    let bin = env!("CARGO_BIN_EXE_playpilot");
+    let missing_cook = Command::new(bin)
+        .args([
+            "cook",
+            &proj_dir.to_string_lossy(),
+            "--output",
+            &cooked_out.to_string_lossy(),
+            "--cooker",
+            &temp.path.join("no_such_pp_cook.exe").to_string_lossy(),
+        ])
+        .output()
+        .map_err(|err| EngineError::Io(err.to_string()))?;
+    assert!(!missing_cook.status.success());
+
+    // If sibling `pp-cook` binary exists alongside `playpilot`, run full `cook -> run` E2E.
+    let cooker_name = if cfg!(windows) {
+        "pp-cook.exe"
+    } else {
+        "pp-cook"
+    };
+    if let Some(dir) = std::path::Path::new(bin).parent() {
+        let cooker = dir.join(cooker_name);
+        if cooker.is_file() {
+            let cook_out = Command::new(bin)
+                .args([
+                    "cook",
+                    &proj_dir.to_string_lossy(),
+                    "--output",
+                    &cooked_out.to_string_lossy(),
+                    "--cooker",
+                    &cooker.to_string_lossy(),
+                ])
+                .output()
+                .map_err(|err| EngineError::Io(err.to_string()))?;
+            assert!(
+                cook_out.status.success(),
+                "playpilot cook failed: {}",
+                String::from_utf8_lossy(&cook_out.stderr)
+            );
+            let run_out = Command::new(bin)
+                .args(["run", &cooked_out.to_string_lossy(), "--ticks", "5"])
+                .output()
+                .map_err(|err| EngineError::Io(err.to_string()))?;
+            assert!(
+                run_out.status.success(),
+                "playpilot run on cooked pak failed: {}",
+                String::from_utf8_lossy(&run_out.stderr)
+            );
+            let run_json: serde_json::Value = serde_json::from_slice(&run_out.stdout)
+                .map_err(|err| EngineError::CorruptData(err.to_string()))?;
+            assert_eq!(run_json["passed"], true);
+            assert_eq!(run_json["source_kind"], "pppak");
+        }
+    }
     Ok(())
 }
