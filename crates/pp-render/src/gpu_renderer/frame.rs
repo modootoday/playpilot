@@ -1,0 +1,672 @@
+//! Per-frame uniform packing, instance uploads, and render pass encoding.
+
+use pp_base::{EngineResult, Mat4, Vec3, Vec4};
+
+use super::pipelines::bind_group;
+use super::types::unpack_material_id;
+use super::{
+    CASCADE_COUNT, DEBUG_LINE_FLOATS, DRAW_INSTANCE_FLOATS, FRAME_UNIFORM_FLOATS, GpuSceneRenderer,
+    INITIAL_BONE_CAPACITY, MAX_INTERACTORS, MAX_POINT_LIGHTS, PARTICLE_INSTANCE_FLOATS,
+    POST_UNIFORM_FLOATS, ParticleGpu, RIBBON_VERTEX_FLOATS, RibbonVertex, SHADOW_MAP_SIZE,
+    SHADOW_UNIFORM_FLOATS, SceneDrawItem, SceneFrameInput, SkinnedDrawItem, create_bone_buffer,
+};
+use crate::csm::{CsmConfig, CsmSplit, compute_csm_splits, unit_or};
+use crate::mesh::DebugLineBatch;
+use crate::post::color_grading_params;
+
+/// Farthest view depth that receives sun shadows, in meters.
+const SHADOW_DISTANCE: f32 = 95.0;
+const SHADOW_SPLIT_LAMBDA: f32 = 0.72;
+/// Cascades that render instanced foliage; blades are sub-texel in the last one.
+const FOLIAGE_CASCADES: usize = 2;
+
+/// Sequential writer for uniform blocks composed of matrices and `vec4`s.
+struct UniformWriter<const N: usize> {
+    data: [f32; N],
+    len: usize,
+}
+
+impl<const N: usize> UniformWriter<N> {
+    const fn new() -> Self {
+        Self {
+            data: [0.0; N],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, values: &[f32]) {
+        self.data[self.len..self.len + values.len()].copy_from_slice(values);
+        self.len += values.len();
+    }
+
+    fn mat(&mut self, m: &Mat4) {
+        self.push(&m.to_cols_array());
+    }
+
+    fn vec(&mut self, v: Vec3, w: f32) {
+        self.push(&[v.x, v.y, v.z, w]);
+    }
+
+    fn finish(self) -> [f32; N] {
+        debug_assert_eq!(self.len, N, "uniform block size mismatch");
+        self.data
+    }
+}
+
+/// Camera and light transforms derived once per frame.
+struct FrameView {
+    view: Mat4,
+    proj: Mat4,
+    view_proj: Mat4,
+    sun_dir: Vec3,
+    /// Sun position in UV space and its visibility weight.
+    sun_screen: [f32; 3],
+    cascades: Vec<CsmSplit>,
+}
+
+impl FrameView {
+    fn new(input: &SceneFrameInput<'_>, aspect: f32) -> EngineResult<Self> {
+        let camera = &input.camera;
+        let view = camera.view_matrix();
+        let proj = camera.proj_matrix(aspect);
+        let view_proj = proj * view;
+        let sun_dir = unit_or(
+            input.lighting.atmosphere.sun_direction,
+            Vec3::new(0.4, 0.5, -0.6),
+        );
+        let (near, far) = camera.clip_planes();
+        let cascades = compute_csm_splits(
+            &CsmConfig {
+                cascades: CASCADE_COUNT as u32,
+                near,
+                max_far: SHADOW_DISTANCE.min(far),
+                split_lambda: SHADOW_SPLIT_LAMBDA,
+                shadow_map_size: SHADOW_MAP_SIZE,
+            },
+            camera.clamped_fov_y(),
+            aspect.max(0.1),
+            view.inverse(),
+            sun_dir,
+        )?;
+        Ok(Self {
+            view,
+            proj,
+            view_proj,
+            sun_dir,
+            sun_screen: project_sun(&view_proj, camera.position, sun_dir),
+            cascades,
+        })
+    }
+}
+
+/// Projects the sun disc to UV space, fading its weight as it leaves the frame.
+fn project_sun(view_proj: &Mat4, eye: Vec3, sun_dir: Vec3) -> [f32; 3] {
+    let clip = *view_proj * (eye + sun_dir * 500.0).extend(1.0);
+    if clip.w <= 0.01 {
+        return [0.5, 0.5, 0.0];
+    }
+    let u = clip.x / clip.w * 0.5 + 0.5;
+    let v = 0.5 - clip.y / clip.w * 0.5;
+    let off_x = ((u - 0.5).abs() - 0.5).max(0.0);
+    let off_y = ((v - 0.5).abs() - 0.5).max(0.0);
+    let fade = (1.0 - off_x.hypot(off_y) / 0.85).clamp(0.0, 1.0);
+    let elevation = sun_dir.y.clamp(0.0, 1.0).powf(0.35).max(0.18);
+    [u, v, fade * fade * elevation]
+}
+
+/// Culling volume bounded by the side and far planes of a clip-space transform.
+///
+/// The near plane is ignored because shadow casters behind it still matter.
+struct CullVolume {
+    planes: [Vec4; 5],
+}
+
+impl CullVolume {
+    fn new(view_proj: &Mat4) -> Self {
+        let [x, y, z, w] = [0, 1, 2, 3].map(|i| view_proj.row(i));
+        Self {
+            planes: [w + x, w - x, w + y, w - y, w - z],
+        }
+    }
+
+    fn contains_sphere(&self, center: Vec3, radius: f32) -> bool {
+        self.planes.iter().all(|p| {
+            let normal = p.truncate();
+            normal.dot(center) + p.w >= -radius * normal.length()
+        })
+    }
+}
+
+/// Largest axis scale of an affine transform, used to grow bounding spheres.
+fn max_scale(m: &Mat4) -> f32 {
+    m.x_axis
+        .truncate()
+        .length_squared()
+        .max(m.y_axis.truncate().length_squared())
+        .max(m.z_axis.truncate().length_squared())
+        .sqrt()
+}
+
+const fn flag(enabled: bool) -> f32 {
+    if enabled { 1.0 } else { 0.0 }
+}
+
+fn color_attachment(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+    Some(wgpu::RenderPassColorAttachment {
+        view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            store: wgpu::StoreOp::Store,
+        },
+    })
+}
+
+fn depth_attachment(
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<f32>,
+) -> Option<wgpu::RenderPassDepthStencilAttachment<'_>> {
+    Some(wgpu::RenderPassDepthStencilAttachment {
+        view,
+        depth_ops: Some(wgpu::Operations {
+            load,
+            store: wgpu::StoreOp::Store,
+        }),
+        stencil_ops: None,
+    })
+}
+
+/// Encodes one fullscreen triangle pass writing `target`.
+fn fullscreen_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    target: &wgpu::TextureView,
+    pipeline: &wgpu::RenderPipeline,
+    bindings: &wgpu::BindGroup,
+) {
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[color_attachment(target)],
+        ..Default::default()
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bindings, &[]);
+    pass.draw(0..3, 0..1);
+}
+
+/// Instance ranges and vertex counts of this frame's transient geometry.
+struct EffectCounts {
+    alpha_particles: u32,
+    particles: u32,
+    ribbon_vertices: u32,
+    debug_vertices: u32,
+}
+
+impl GpuSceneRenderer {
+    /// Uploads frame data and encodes every pass, ending with graded color in `output`.
+    pub(super) fn encode_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &SceneFrameInput<'_>,
+        output: &wgpu::TextureView,
+    ) -> EngineResult<()> {
+        let frame = FrameView::new(input, self.width as f32 / self.height as f32)?;
+        self.upload_uniforms(input, &frame);
+        self.upload_bone_matrices(input.bone_matrices);
+        self.upload_draw_instances(input.draw_items);
+        self.upload_skinned_instances(input.skinned_draws);
+        let alpha_particles = self.upload_particles(input.particles);
+        let counts = EffectCounts {
+            alpha_particles,
+            particles: u32::try_from(input.particles.len()).unwrap_or(u32::MAX),
+            ribbon_vertices: self.upload_ribbon_vertices(input.ribbon_vertices),
+            debug_vertices: self.upload_debug_lines(input.debug_lines),
+        };
+
+        let lighting = &input.lighting;
+        let ssao_active = lighting.enable_ssao && lighting.ssao_strength > 0.001;
+        let godrays_active = lighting.enable_god_rays
+            && lighting.god_ray_intensity > 0.001
+            && frame.sun_screen[2] > 0.001;
+
+        self.encode_shadows(encoder, input, &frame);
+        self.encode_depth_prepass(encoder, input, &frame);
+        if ssao_active {
+            fullscreen_pass(
+                encoder,
+                "pp-ssao-pass",
+                &self.targets.ssao_raw_view,
+                &self.pipelines.ssao,
+                &self.targets.depth_effect_bind_group,
+            );
+            fullscreen_pass(
+                encoder,
+                "pp-ssao-blur-pass",
+                &self.targets.ssao_view,
+                &self.pipelines.ssao_blur,
+                &self.targets.ssao_blur_bind_group,
+            );
+        }
+        if godrays_active {
+            fullscreen_pass(
+                encoder,
+                "pp-godrays-pass",
+                &self.targets.godrays_view,
+                &self.pipelines.godrays,
+                &self.targets.depth_effect_bind_group,
+            );
+        }
+        self.encode_scene(encoder, input, &frame, &counts, godrays_active);
+        fullscreen_pass(
+            encoder,
+            "pp-post-pass",
+            output,
+            &self.pipelines.post,
+            &self.targets.post_bind_group,
+        );
+        Ok(())
+    }
+
+    fn encode_shadows(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &SceneFrameInput<'_>,
+        frame: &FrameView,
+    ) {
+        for (index, cascade) in frame.cascades.iter().enumerate() {
+            let volume = CullVolume::new(&(cascade.light_proj * cascade.light_view));
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pp-shadow-cascade"),
+                depth_stencil_attachment: depth_attachment(
+                    &self.shadow_layer_views[index],
+                    wgpu::LoadOp::Clear(1.0),
+                ),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.shadow_bind_groups[index], &[]);
+            pass.set_pipeline(&self.pipelines.shadow_static);
+            self.draw_static(&mut pass, input.draw_items, &volume, |item| {
+                item.casts_shadow
+            });
+            if !input.skinned_draws.is_empty() {
+                pass.set_pipeline(&self.pipelines.shadow_skinned);
+                pass.set_bind_group(1, &self.bones_bind_group, &[]);
+                self.draw_skinned(&mut pass, input.skinned_draws);
+            }
+            if index < FOLIAGE_CASCADES {
+                self.draw_foliage(&mut pass, input, &self.pipelines.shadow_foliage);
+            }
+        }
+    }
+
+    fn encode_depth_prepass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &SceneFrameInput<'_>,
+        frame: &FrameView,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pp-depth-prepass"),
+            depth_stencil_attachment: depth_attachment(
+                &self.targets.depth_view,
+                wgpu::LoadOp::Clear(1.0),
+            ),
+            ..Default::default()
+        });
+        pass.set_bind_group(0, &self.prepass_bind_group, &[]);
+        pass.set_pipeline(&self.pipelines.prepass_static);
+        let volume = CullVolume::new(&frame.view_proj);
+        self.draw_static(&mut pass, input.draw_items, &volume, |_| true);
+        if !input.skinned_draws.is_empty() {
+            pass.set_pipeline(&self.pipelines.prepass_skinned);
+            pass.set_bind_group(1, &self.bones_bind_group, &[]);
+            self.draw_skinned(&mut pass, input.skinned_draws);
+        }
+    }
+
+    fn encode_scene(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &SceneFrameInput<'_>,
+        frame: &FrameView,
+        counts: &EffectCounts,
+        godrays_active: bool,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pp-hdr-scene-pass"),
+            color_attachments: &[color_attachment(&self.targets.hdr_view)],
+            depth_stencil_attachment: depth_attachment(
+                &self.targets.depth_view,
+                wgpu::LoadOp::Load,
+            ),
+            ..Default::default()
+        });
+        pass.set_bind_group(0, &self.frame_bind_group, &[]);
+
+        // The sky only survives where the prepass left the depth buffer cleared.
+        pass.set_pipeline(&self.pipelines.sky);
+        pass.draw(0..3, 0..1);
+
+        pass.set_bind_group(1, &self.material_bind_group, &[]);
+        pass.set_pipeline(&self.pipelines.pbr_static);
+        let volume = CullVolume::new(&frame.view_proj);
+        self.draw_static(&mut pass, input.draw_items, &volume, |_| true);
+        if !input.skinned_draws.is_empty() {
+            pass.set_pipeline(&self.pipelines.pbr_skinned);
+            self.draw_skinned(&mut pass, input.skinned_draws);
+        }
+        self.draw_foliage(&mut pass, input, &self.pipelines.foliage);
+
+        if godrays_active {
+            pass.set_pipeline(&self.pipelines.godrays_composite);
+            pass.set_bind_group(0, &self.targets.godrays_composite_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+            pass.set_bind_group(0, &self.frame_bind_group, &[]);
+        }
+
+        pass.set_vertex_buffer(0, self.particle_instances.buffer.slice(..));
+        if counts.alpha_particles > 0 {
+            pass.set_pipeline(&self.pipelines.particle_alpha);
+            pass.draw(0..6, 0..counts.alpha_particles);
+        }
+        if counts.particles > counts.alpha_particles {
+            pass.set_pipeline(&self.pipelines.particle_additive);
+            pass.draw(0..6, counts.alpha_particles..counts.particles);
+        }
+        if counts.ribbon_vertices > 0 {
+            pass.set_pipeline(&self.pipelines.ribbon);
+            pass.set_vertex_buffer(0, self.ribbon_vertices.buffer.slice(..));
+            pass.draw(0..counts.ribbon_vertices, 0..1);
+        }
+        if counts.debug_vertices > 0 {
+            pass.set_pipeline(&self.pipelines.debug_line);
+            pass.set_vertex_buffer(0, self.debug_lines.buffer.slice(..));
+            pass.draw(0..counts.debug_vertices, 0..1);
+        }
+    }
+
+    /// Draws accepted items inside `volume`, merging runs that share a mesh into instanced draws.
+    fn draw_static(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        items: &[SceneDrawItem],
+        volume: &CullVolume,
+        accept: impl Fn(&SceneDrawItem) -> bool,
+    ) {
+        let visible = |item: &SceneDrawItem| {
+            self.meshes
+                .get(item.mesh.0)
+                .filter(|mesh| mesh.index_count > 0 && accept(item))
+                .filter(|mesh| {
+                    let center = item.model.transform_point3(mesh.bounds_center);
+                    volume.contains_sphere(center, mesh.bounds_radius * max_scale(&item.model))
+                })
+        };
+        pass.set_vertex_buffer(1, self.draw_instances.buffer.slice(..));
+        let mut start = 0;
+        while start < items.len() {
+            let Some(mesh) = visible(&items[start]) else {
+                start += 1;
+                continue;
+            };
+            let mut end = start + 1;
+            while end < items.len()
+                && items[end].mesh == items[start].mesh
+                && visible(&items[end]).is_some()
+            {
+                end += 1;
+            }
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, start as u32..end as u32);
+            start = end;
+        }
+    }
+
+    /// Draws every skinned item; animated bounds are unknown here, so none are culled.
+    fn draw_skinned(&self, pass: &mut wgpu::RenderPass<'_>, items: &[SkinnedDrawItem]) {
+        pass.set_vertex_buffer(1, self.skinned_instances.buffer.slice(..));
+        for (index, item) in (0_u32..).zip(items) {
+            if let Some(mesh) = self.skinned_meshes.get(item.mesh.0)
+                && mesh.index_count > 0
+            {
+                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, index..index + 1);
+            }
+        }
+    }
+
+    fn draw_foliage(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        input: &SceneFrameInput<'_>,
+        pipeline: &wgpu::RenderPipeline,
+    ) {
+        if self.foliage_instance_count > 0
+            && let Some(mesh) = input.foliage_mesh.and_then(|id| self.meshes.get(id.0))
+            && mesh.index_count > 0
+        {
+            pass.set_pipeline(pipeline);
+            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(1, self.foliage_instances.buffer.slice(..));
+            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.index_count, 0, 0..self.foliage_instance_count);
+        }
+    }
+
+    fn upload_uniforms(&self, input: &SceneFrameInput<'_>, frame: &FrameView) {
+        let lighting = &input.lighting;
+        let atm = &lighting.atmosphere;
+        let light_count = input.point_lights.len().min(MAX_POINT_LIGHTS);
+        let interactor_count = lighting.interactor_count.min(MAX_INTERACTORS) as f32;
+
+        // Field order mirrors `FrameUniforms` in `frame_common.wgsl`.
+        let mut w = UniformWriter::<FRAME_UNIFORM_FLOATS>::new();
+        w.mat(&frame.view_proj);
+        w.mat(&frame.view_proj.inverse());
+        for cascade in &frame.cascades {
+            w.mat(&(cascade.light_proj * cascade.light_view));
+        }
+        w.mat(&frame.view);
+        w.mat(&frame.proj);
+        w.mat(&frame.proj.inverse());
+        w.vec(input.camera.position, lighting.time_sec);
+        w.vec(frame.sun_dir, atm.sun_intensity);
+        w.vec(atm.sun_color, atm.ambient_intensity);
+        w.vec(atm.zenith_color, atm.fog_density);
+        w.vec(atm.horizon_color, atm.fog_start);
+        w.vec(atm.ground_color, atm.fog_end);
+        w.vec(atm.fog_color, lighting.height_fog_falloff);
+        for cascade in &frame.cascades {
+            w.push(&[cascade.far]);
+        }
+        w.push(&[1.0 / SHADOW_MAP_SIZE as f32]);
+        for cascade in &frame.cascades {
+            w.push(&[cascade.ortho_extents.world_units_per_texel]);
+        }
+        w.push(&[0.0]);
+        w.push(&[light_count as f32, interactor_count, 0.0, 0.0]);
+        w.push(&[
+            flag(lighting.enable_ssao),
+            flag(lighting.enable_god_rays),
+            flag(lighting.enable_normal_maps),
+            lighting.ssao_strength.clamp(0.0, 1.5),
+        ]);
+        w.push(&[
+            self.width as f32,
+            self.height as f32,
+            lighting.god_ray_intensity.clamp(0.0, 2.0),
+            0.0,
+        ]);
+        w.vec(Vec3::from_array(frame.sun_screen), 0.0);
+        w.push(lighting.interactors.as_flattened());
+        for i in 0..MAX_POINT_LIGHTS {
+            let raw = input.point_lights.get(i).map_or([0.0; 8], |light| {
+                let (p, c) = (light.position, light.color);
+                [
+                    p.x,
+                    p.y,
+                    p.z,
+                    light.radius,
+                    c[0],
+                    c[1],
+                    c[2],
+                    light.intensity,
+                ]
+            });
+            w.push(&raw);
+        }
+        self.queue
+            .write_buffer(&self.frame_uniforms, 0, bytemuck::cast_slice(&w.finish()));
+
+        for (cascade, buffer) in frame.cascades.iter().zip(&self.shadow_uniforms) {
+            let mut s = UniformWriter::<SHADOW_UNIFORM_FLOATS>::new();
+            s.mat(&(cascade.light_proj * cascade.light_view));
+            s.push(&[lighting.time_sec, interactor_count, 0.0, 0.0]);
+            s.push(lighting.interactors.as_flattened());
+            self.queue
+                .write_buffer(buffer, 0, bytemuck::cast_slice(&s.finish()));
+        }
+
+        let grading = color_grading_params(lighting.color_grading);
+        let mut p = UniformWriter::<POST_UNIFORM_FLOATS>::new();
+        p.push(&[
+            1.0 / self.width as f32,
+            1.0 / self.height as f32,
+            lighting.bloom_threshold,
+            lighting.bloom_intensity,
+        ]);
+        p.push(&[
+            grading.exposure.exp2(),
+            grading.contrast,
+            grading.saturation,
+            grading.vignette_strength,
+        ]);
+        p.vec(grading.shadow_tint, flag(!self.output_format.is_srgb()));
+        p.vec(grading.highlight_tint, 0.0);
+        self.queue
+            .write_buffer(&self.post_uniforms, 0, bytemuck::cast_slice(&p.finish()));
+    }
+
+    fn upload_draw_instances(&mut self, items: &[SceneDrawItem]) {
+        let mut raw = Vec::with_capacity(items.len() * DRAW_INSTANCE_FLOATS);
+        for item in items {
+            raw.extend_from_slice(&item.model.to_cols_array());
+            raw.extend_from_slice(&item.tint);
+            let emissive = item
+                .emissive_override
+                .map_or([0.0; 4], |em| [em[0], em[1], em[2], 1.0]);
+            raw.extend_from_slice(&emissive);
+            let (layer, lobe) = unpack_material_id(item.material_id);
+            raw.extend_from_slice(&[layer, 0.0, 0.0, lobe]);
+        }
+        self.draw_instances.upload(&self.device, &self.queue, &raw);
+    }
+
+    fn upload_skinned_instances(&mut self, items: &[SkinnedDrawItem]) {
+        let mut raw = Vec::with_capacity(items.len() * DRAW_INSTANCE_FLOATS);
+        for item in items {
+            raw.extend_from_slice(&item.model.to_cols_array());
+            raw.extend_from_slice(&item.color_tint);
+            let boost = item.emissive_boost;
+            raw.extend_from_slice(&[boost[0], boost[1], boost[2], 0.0]);
+            let (layer, lobe) = unpack_material_id(item.material_id);
+            raw.extend_from_slice(&[
+                layer,
+                item.bone_offset as f32,
+                item.bone_count.max(1) as f32,
+                lobe,
+            ]);
+        }
+        self.skinned_instances
+            .upload(&self.device, &self.queue, &raw);
+    }
+
+    fn upload_bone_matrices(&mut self, mats: &[Mat4]) {
+        if mats.is_empty() {
+            return;
+        }
+        if mats.len() > self.bone_capacity {
+            self.bone_capacity = mats.len().next_power_of_two().max(INITIAL_BONE_CAPACITY);
+            self.bone_buffer = create_bone_buffer(&self.device, self.bone_capacity);
+            self.bones_bind_group = bind_group(
+                &self.device,
+                "pp-bones-bg",
+                &self.layouts.bones,
+                &[self.bone_buffer.as_entire_binding()],
+            );
+            self.rebuild_material_bind_group();
+        }
+        let raw: Vec<[f32; 16]> = mats.iter().map(Mat4::to_cols_array).collect();
+        self.queue
+            .write_buffer(&self.bone_buffer, 0, bytemuck::cast_slice(&raw));
+    }
+
+    /// Uploads alpha-blended particles followed by additive ones and returns the alpha count.
+    fn upload_particles(&mut self, particles: &[ParticleGpu]) -> u32 {
+        let mut raw = Vec::with_capacity(particles.len() * PARTICLE_INSTANCE_FLOATS);
+        for additive in [false, true] {
+            for p in particles.iter().filter(|p| p.additive == additive) {
+                raw.extend_from_slice(&[
+                    p.position.x,
+                    p.position.y,
+                    p.position.z,
+                    p.size.max(0.01),
+                ]);
+                raw.extend_from_slice(&p.color);
+                raw.extend_from_slice(&[flag(additive), p.softness.max(0.5), p.rotation, 0.0]);
+            }
+        }
+        self.particle_instances
+            .upload(&self.device, &self.queue, &raw);
+        let alpha = particles.iter().filter(|p| !p.additive).count();
+        u32::try_from(alpha).unwrap_or(u32::MAX)
+    }
+
+    /// Uploads whole ribbon triangles and returns the vertex count.
+    fn upload_ribbon_vertices(&mut self, vertices: &[RibbonVertex]) -> u32 {
+        let usable = vertices.len() - vertices.len() % 3;
+        let mut raw = Vec::with_capacity(usable * RIBBON_VERTEX_FLOATS);
+        for v in &vertices[..usable] {
+            raw.extend_from_slice(&v.to_raw());
+        }
+        self.ribbon_vertices.upload(&self.device, &self.queue, &raw);
+        u32::try_from(usable).unwrap_or(u32::MAX)
+    }
+
+    /// Uploads whole debug line segments and returns the vertex count.
+    fn upload_debug_lines(&mut self, batch: Option<&DebugLineBatch>) -> u32 {
+        let raw = batch
+            .map(DebugLineBatch::packed_vertices)
+            .unwrap_or_default();
+        self.debug_lines.upload(&self.device, &self.queue, &raw);
+        let count = raw.len() / DEBUG_LINE_FLOATS;
+        u32::try_from(count - count % 2).unwrap_or(u32::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cull_volume_keeps_casters_behind_near_plane_but_rejects_side_and_far() {
+        let input = SceneFrameInput::default();
+        let view_proj = input.camera.proj_matrix(1.5) * input.camera.view_matrix();
+        let volume = CullVolume::new(&view_proj);
+        assert!(volume.contains_sphere(input.camera.target, 0.5));
+        assert!(volume.contains_sphere(input.camera.position, 1.0));
+        assert!(!volume.contains_sphere(Vec3::new(400.0, 0.0, 0.0), 1.0));
+        assert!(!volume.contains_sphere(Vec3::new(0.0, 0.0, -2000.0), 1.0));
+    }
+
+    #[test]
+    fn frame_view_fits_three_contiguous_cascades() {
+        let frame = FrameView::new(&SceneFrameInput::default(), 16.0 / 9.0).expect("frame view");
+        assert_eq!(frame.cascades.len(), CASCADE_COUNT);
+        assert!((frame.cascades[2].far - SHADOW_DISTANCE).abs() < 1e-3);
+        assert!(frame.cascades[0].far < 16.0);
+    }
+}

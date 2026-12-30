@@ -29,7 +29,7 @@ pub use csm::{CsmConfig, CsmSplit, OrthoExtents, compute_csm_splits};
 pub use gpu_renderer::{
     FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, ParticleGpu, PointLightGpu,
     RenderCamera, RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams,
-    SkinnedDrawItem,
+    SkinnedDrawItem, SurfaceLobe,
 };
 pub use graph::{
     AliasingAssignment, AliasingStats, CompiledBarrier, CompiledGraph, CompiledPass,

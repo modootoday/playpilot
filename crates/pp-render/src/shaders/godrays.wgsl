@@ -1,62 +1,8 @@
-struct PointLightData {
-    pos_radius: vec4<f32>,
-    color_intensity: vec4<f32>,
-};
-
-struct FrameUniforms {
-    view_proj: mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    light_vp_0: mat4x4<f32>,
-    light_vp_1: mat4x4<f32>,
-    camera_pos_time: vec4<f32>,
-    sun_dir_intensity: vec4<f32>,
-    sun_color_ambient: vec4<f32>,
-    zenith_fog_density: vec4<f32>,
-    horizon_fog_start: vec4<f32>,
-    ground_fog_end: vec4<f32>,
-    fog_color_falloff: vec4<f32>,
-    shadow_params: vec4<f32>,
-    counts_exposure: vec4<f32>,
-    interactors: array<vec4<f32>, 4>,
-    point_lights: array<PointLightData, 16>,
-    view: mat4x4<f32>,
-    proj: mat4x4<f32>,
-    inv_proj: mat4x4<f32>,
-    feature_params: vec4<f32>,
-    render_params: vec4<f32>,
-    sun_screen: vec4<f32>,
-};
-
-@group(0) @binding(0)
-var<uniform> frame: FrameUniforms;
 @group(0) @binding(1)
 var depth_tex: texture_depth_2d;
 
-struct VsOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-    var pos = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    var out: VsOut;
-    let p = pos[vid];
-    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
-    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    return out;
-}
-
-fn interleaved_gradient_noise(pix: vec2<f32>) -> f32 {
-    return fract(52.9829189 * fract(dot(pix, vec2<f32>(0.06711056, 0.00583715))));
-}
-
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
     let enabled = frame.feature_params.y;
     let intensity = frame.render_params.z;
     let sun_vis = frame.sun_screen.z;

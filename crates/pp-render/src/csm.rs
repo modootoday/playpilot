@@ -247,9 +247,20 @@ fn slice_frustum_corners_world(
     world
 }
 
-fn look_to_rh(eye: Vec3, dir: Vec3, up: Vec3) -> Mat4 {
-    let f = dir.normalize();
-    let s = f.cross(up).normalize();
+/// Normalizes `v`, returning `fallback` when it is degenerate or non-finite.
+pub(crate) fn unit_or(v: Vec3, fallback: Vec3) -> Vec3 {
+    let len_sq = v.length_squared();
+    if len_sq > 1e-8 && len_sq.is_finite() {
+        v / len_sq.sqrt()
+    } else {
+        fallback
+    }
+}
+
+/// Right-handed view matrix looking from `eye` along `dir`.
+pub(crate) fn look_to_rh(eye: Vec3, dir: Vec3, up: Vec3) -> Mat4 {
+    let f = unit_or(dir, Vec3::NEG_Z);
+    let s = unit_or(f.cross(up), Vec3::X);
     let u = s.cross(f);
     Mat4::from_cols(
         Vec4::new(s.x, u.x, -f.x, 0.0),

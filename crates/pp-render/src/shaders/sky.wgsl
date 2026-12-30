@@ -1,52 +1,7 @@
-struct PointLightData {
-    pos_radius: vec4<f32>,
-    color_intensity: vec4<f32>,
-};
-
-struct FrameUniforms {
-    view_proj: mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    light_vp_0: mat4x4<f32>,
-    light_vp_1: mat4x4<f32>,
-    camera_pos_time: vec4<f32>,
-    sun_dir_intensity: vec4<f32>,
-    sun_color_ambient: vec4<f32>,
-    zenith_fog_density: vec4<f32>,
-    horizon_fog_start: vec4<f32>,
-    ground_fog_end: vec4<f32>,
-    fog_color_falloff: vec4<f32>,
-    shadow_params: vec4<f32>,
-    counts_exposure: vec4<f32>,
-    interactors: array<vec4<f32>, 4>,
-    point_lights: array<PointLightData, 16>,
-};
-
-@group(0) @binding(0)
-var<uniform> frame: FrameUniforms;
-
-struct VsOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) ndc: vec2<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-    var pos = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    var out: VsOut;
-    let p = pos[vid];
-    out.clip_pos = vec4<f32>(p, 1.0, 1.0);
-    out.ndc = p;
-    return out;
-}
-
 fn hash21(p: vec2<f32>) -> f32 {
-    let q = fract(p * vec2<f32>(123.34, 456.21));
-    let r = q + dot(q, q + 45.32);
-    return fract(r.x * r.y);
+    var q = fract(vec3<f32>(p.xyx) * 0.1031);
+    q = q + dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
 }
 
 fn noise2(p: vec2<f32>) -> f32 {
@@ -74,8 +29,8 @@ fn fbm_clouds(p: vec2<f32>, octaves: i32) -> f32 {
 }
 
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let far_w = frame.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
+    let far_w = frame.inv_view_proj * vec4<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, 1.0, 1.0);
     let far_pos = far_w.xyz / max(far_w.w, 1e-5);
     let dir = normalize(far_pos - frame.camera_pos_time.xyz);
     let sun_dir = normalize(frame.sun_dir_intensity.xyz);

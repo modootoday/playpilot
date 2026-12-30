@@ -12,25 +12,6 @@ var hdr_sampler: sampler;
 @group(0) @binding(2)
 var<uniform> post: PostParams;
 
-struct VsOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-    var pos = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    var out: VsOut;
-    let p = pos[vid];
-    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
-    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    return out;
-}
-
 fn bright_extract(c: vec3<f32>, thresh: f32) -> vec3<f32> {
     let luma = dot(max(c, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
     let soft_knee = thresh + 0.18;
@@ -58,7 +39,7 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
     let texel = post.texel_bloom.xy;
     let bloom_thresh = post.texel_bloom.z;
     let bloom_int = post.texel_bloom.w;
@@ -101,10 +82,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let tint = mix(shadow_tint, highlight_tint, smoothstep(0.18, 0.85, luma));
     mapped = mapped * tint;
 
-    // Gentle contrast around a lower pivot so shadows keep atmospheric slate detail.
-    let pivot = 0.42;
+    // Power contrast around middle grey deepens shadows without clipping them to black.
+    let pivot = 0.18;
     let soft_contrast = mix(1.0, contrast, 0.65);
-    mapped = clamp((mapped - pivot) * soft_contrast + pivot, vec3<f32>(0.0), vec3<f32>(1.0));
+    mapped = clamp(pow(max(mapped, vec3<f32>(0.0)) / pivot, vec3<f32>(soft_contrast)) * pivot, vec3<f32>(0.0), vec3<f32>(1.0));
     let l2 = dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722));
     mapped = clamp(mix(vec3<f32>(l2), mapped, saturation), vec3<f32>(0.0), vec3<f32>(1.0));
 

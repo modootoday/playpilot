@@ -1,0 +1,1020 @@
+//! Live `wgpu` forward PBR scene renderer: frame-fitted three-cascade shadows,
+//! ground-truth ambient occlusion, multi-scatter GGX with analytic image-based
+//! lighting, procedural sky, wind-swept foliage, HDR particles, and filmic grading.
+
+mod frame;
+mod pipelines;
+mod targets;
+mod types;
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+use std::fs::{self, File};
+#[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+use std::io::BufWriter;
+#[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+use std::path::Path;
+#[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+use std::sync::mpsc;
+
+use pp_base::{EngineError, EngineResult, Mat4, Vec3};
+use wgpu::BindingResource;
+use wgpu::util::DeviceExt;
+
+use crate::mesh::MeshData;
+use crate::skinning::SkinnedMeshData;
+use crate::textures::{PbrTextureAtlasData, generate_pbr_texture_atlas};
+use pipelines::{BindLayouts, DEPTH_FORMAT, Pipelines, bind_group};
+#[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+use targets::create_target;
+use targets::{RenderTargets, TargetInputs};
+
+pub use types::{
+    FoliageInstanceGpu, GpuMeshId, GpuSkinnedMeshId, ParticleGpu, PointLightGpu, RenderCamera,
+    RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams, SkinnedDrawItem,
+    SurfaceLobe,
+};
+
+const SHADOW_MAP_SIZE: u32 = 2048;
+const CASCADE_COUNT: usize = 3;
+const FRAME_UNIFORM_FLOATS: usize = 324;
+const SHADOW_UNIFORM_FLOATS: usize = 36;
+const POST_UNIFORM_FLOATS: usize = 16;
+const DRAW_INSTANCE_FLOATS: usize = 28;
+const FOLIAGE_INSTANCE_FLOATS: usize = 12;
+const PARTICLE_INSTANCE_FLOATS: usize = 12;
+const RIBBON_VERTEX_FLOATS: usize = 9;
+const DEBUG_LINE_FLOATS: usize = 7;
+const MAX_POINT_LIGHTS: usize = 16;
+const MAX_INTERACTORS: usize = 4;
+const INITIAL_BONE_CAPACITY: usize = 64;
+const DEFAULT_ATLAS_SIZE: u32 = 512;
+
+struct GpuMesh {
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    index_count: u32,
+    /// Local-space bounding sphere used for frustum and cascade culling.
+    bounds_center: Vec3,
+    bounds_radius: f32,
+}
+
+struct SurfaceContext {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+}
+
+/// Growable vertex buffer rewritten every frame.
+struct DynamicVertexBuffer {
+    label: &'static str,
+    buffer: wgpu::Buffer,
+    capacity_bytes: usize,
+}
+
+impl DynamicVertexBuffer {
+    fn new(device: &wgpu::Device, label: &'static str, floats: usize) -> Self {
+        let capacity_bytes = (floats * core::mem::size_of::<f32>()).max(16);
+        Self {
+            label,
+            buffer: Self::allocate(device, label, capacity_bytes),
+            capacity_bytes,
+        }
+    }
+
+    fn allocate(device: &wgpu::Device, label: &str, size: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: size as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[f32]) {
+        if data.is_empty() {
+            return;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(data);
+        if bytes.len() > self.capacity_bytes {
+            self.capacity_bytes = bytes.len().next_power_of_two();
+            self.buffer = Self::allocate(device, self.label, self.capacity_bytes);
+        }
+        queue.write_buffer(&self.buffer, 0, bytes);
+    }
+}
+
+/// Atlas texture views and sampler backing the shared material bind group.
+struct MaterialAtlas {
+    albedo: wgpu::TextureView,
+    normal: wgpu::TextureView,
+    orm: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    size: u32,
+    init_ms: f64,
+}
+
+/// Hardware-accelerated `wgpu` forward PBR scene renderer.
+pub struct GpuSceneRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    surface_ctx: Option<SurfaceContext>,
+    output_format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+    adapter_name: String,
+    backend_name: String,
+
+    layouts: BindLayouts,
+    pipelines: Pipelines,
+    targets: RenderTargets,
+    /// Readback image of headless renders, created on first use and kept while its size fits.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    offscreen: Option<wgpu::Texture>,
+    linear_sampler: wgpu::Sampler,
+    atlas: MaterialAtlas,
+
+    frame_uniforms: wgpu::Buffer,
+    shadow_uniforms: [wgpu::Buffer; CASCADE_COUNT],
+    post_uniforms: wgpu::Buffer,
+    frame_bind_group: wgpu::BindGroup,
+    prepass_bind_group: wgpu::BindGroup,
+    shadow_bind_groups: [wgpu::BindGroup; CASCADE_COUNT],
+    shadow_layer_views: [wgpu::TextureView; CASCADE_COUNT],
+    material_bind_group: wgpu::BindGroup,
+    bones_bind_group: wgpu::BindGroup,
+    bone_buffer: wgpu::Buffer,
+    bone_capacity: usize,
+
+    meshes: Vec<GpuMesh>,
+    skinned_meshes: Vec<GpuMesh>,
+    foliage_instance_count: u32,
+    foliage_instances: DynamicVertexBuffer,
+    draw_instances: DynamicVertexBuffer,
+    skinned_instances: DynamicVertexBuffer,
+    particle_instances: DynamicVertexBuffer,
+    ribbon_vertices: DynamicVertexBuffer,
+    debug_lines: DynamicVertexBuffer,
+}
+
+impl GpuSceneRenderer {
+    /// Creates a headless renderer targeting an offscreen `Rgba8UnormSrgb` texture.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    pub fn new_headless(width: u32, height: u32) -> EngineResult<Self> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|err| EngineError::Internal(format!("failed to request GPU adapter: {err}")))?;
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("pp-render-headless-device"),
+            ..Default::default()
+        }))
+        .map_err(|err| EngineError::Internal(format!("failed to request GPU device: {err}")))?;
+
+        Self::init_internal(
+            adapter,
+            device,
+            queue,
+            None,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            w,
+            h,
+        )
+    }
+
+    /// Creates a renderer bound to a pre-created [`wgpu::Surface`] and device/queue.
+    pub fn new_for_surface(
+        _instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        surface: wgpu::Surface<'static>,
+        width: u32,
+        height: u32,
+    ) -> EngineResult<Self> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| {
+                EngineError::Internal("surface reports zero supported formats".into())
+            })?;
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::AutoVsync) {
+            wgpu::PresentMode::AutoVsync
+        } else {
+            caps.present_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::PresentMode::Fifo)
+        };
+        let alpha_mode = caps
+            .alpha_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Auto);
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::default(),
+            width: w,
+            height: h,
+            present_mode,
+            alpha_mode,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        Self::init_internal(
+            adapter,
+            device,
+            queue,
+            Some(SurfaceContext { surface, config }),
+            format,
+            w,
+            h,
+        )
+    }
+
+    /// Asynchronously creates a renderer directly from a window/display target.
+    pub async fn new_for_window_async(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+    ) -> EngineResult<Self> {
+        #[cfg(target_arch = "wasm32")]
+        let instance_desc = wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::BROWSER_WEBGPU,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+
+        let instance = wgpu::Instance::new(instance_desc);
+        let surface = instance.create_surface(target).map_err(|err| {
+            EngineError::Internal(format!("failed to create wgpu surface: {err}"))
+        })?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: Some(&surface),
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(|err| {
+                EngineError::Internal(format!("failed to request GPU adapter: {err}"))
+            })?;
+
+        #[cfg(target_arch = "wasm32")]
+        let required_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        #[cfg(not(target_arch = "wasm32"))]
+        let required_limits = wgpu::Limits::default();
+
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("pp-render-window-device"),
+                required_limits,
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| EngineError::Internal(format!("failed to request GPU device: {err}")))?;
+
+        Self::new_for_surface(instance, adapter, device, queue, surface, width, height)
+    }
+
+    /// Convenience helper creating a renderer directly from a window/display target.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    pub fn new_for_window(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+    ) -> EngineResult<Self> {
+        pollster::block_on(Self::new_for_window_async(target, width, height))
+    }
+
+    fn init_internal(
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        surface_ctx: Option<SurfaceContext>,
+        output_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> EngineResult<Self> {
+        let info = adapter.get_info();
+        let layouts = BindLayouts::new(&device);
+        let pipelines = Pipelines::new(&device, &layouts, output_format);
+
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pp-csm-shadow-map"),
+            size: wgpu::Extent3d {
+                width: SHADOW_MAP_SIZE,
+                height: SHADOW_MAP_SIZE,
+                depth_or_array_layers: CASCADE_COUNT as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_array_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("pp-csm-array-view"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let shadow_layer_views = core::array::from_fn(|layer| {
+            shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("pp-csm-layer-view"),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: layer as u32,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        });
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pp-shadow-compare-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pp-linear-clamp-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        let frame_uniforms =
+            create_uniform_buffer(&device, "pp-frame-uniforms", FRAME_UNIFORM_FLOATS);
+        let shadow_uniforms: [wgpu::Buffer; CASCADE_COUNT] = core::array::from_fn(|_| {
+            create_uniform_buffer(&device, "pp-shadow-uniforms", SHADOW_UNIFORM_FLOATS)
+        });
+        let post_uniforms = create_uniform_buffer(&device, "pp-post-uniforms", POST_UNIFORM_FLOATS);
+
+        let frame_bind_group = bind_group(
+            &device,
+            "pp-frame-bg",
+            &layouts.frame,
+            &[
+                frame_uniforms.as_entire_binding(),
+                BindingResource::TextureView(&shadow_array_view),
+                BindingResource::Sampler(&shadow_sampler),
+            ],
+        );
+        let prepass_bind_group = bind_group(
+            &device,
+            "pp-prepass-bg",
+            &layouts.view_uniform,
+            &[frame_uniforms.as_entire_binding()],
+        );
+        let shadow_bind_groups = core::array::from_fn(|cascade| {
+            bind_group(
+                &device,
+                "pp-shadow-bg",
+                &layouts.view_uniform,
+                &[shadow_uniforms[cascade].as_entire_binding()],
+            )
+        });
+
+        let atlas = MaterialAtlas::new(&device, &queue)?;
+        let bone_buffer = create_bone_buffer(&device, INITIAL_BONE_CAPACITY);
+        let bones_bind_group = bind_group(
+            &device,
+            "pp-bones-bg",
+            &layouts.bones,
+            &[bone_buffer.as_entire_binding()],
+        );
+        let targets = RenderTargets::new(
+            &device,
+            &TargetInputs {
+                layouts: &layouts,
+                frame_uniforms: &frame_uniforms,
+                post_uniforms: &post_uniforms,
+                linear_sampler: &linear_sampler,
+            },
+            width,
+            height,
+        );
+        let material_bind_group =
+            create_material_bind_group(&device, &layouts, &atlas, &bone_buffer, &targets.ssao_view);
+        let vertices = |label, floats| DynamicVertexBuffer::new(&device, label, floats);
+
+        Ok(Self {
+            foliage_instances: vertices("pp-foliage-instances", 4096 * FOLIAGE_INSTANCE_FLOATS),
+            draw_instances: vertices("pp-draw-instances", 256 * DRAW_INSTANCE_FLOATS),
+            skinned_instances: vertices("pp-skinned-instances", 64 * DRAW_INSTANCE_FLOATS),
+            particle_instances: vertices("pp-particle-instances", 512 * PARTICLE_INSTANCE_FLOATS),
+            ribbon_vertices: vertices("pp-ribbon-vertices", 512 * RIBBON_VERTEX_FLOATS),
+            debug_lines: vertices("pp-debug-lines", 1024 * DEBUG_LINE_FLOATS),
+            device,
+            queue,
+            surface_ctx,
+            output_format,
+            width,
+            height,
+            adapter_name: info.name,
+            backend_name: format!("{:?}", info.backend),
+            layouts,
+            pipelines,
+            targets,
+            #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+            offscreen: None,
+            linear_sampler,
+            atlas,
+            frame_uniforms,
+            shadow_uniforms,
+            post_uniforms,
+            frame_bind_group,
+            prepass_bind_group,
+            shadow_bind_groups,
+            shadow_layer_views,
+            material_bind_group,
+            bones_bind_group,
+            bone_buffer,
+            bone_capacity: INITIAL_BONE_CAPACITY,
+            meshes: Vec::new(),
+            skinned_meshes: Vec::new(),
+            foliage_instance_count: 0,
+        })
+    }
+
+    /// Resizes the render targets and swapchain surface (if present).
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if w == self.width && h == self.height {
+            return;
+        }
+        self.width = w;
+        self.height = h;
+        if let Some(ctx) = &mut self.surface_ctx {
+            ctx.config.width = w;
+            ctx.config.height = h;
+            ctx.surface.configure(&self.device, &ctx.config);
+        }
+        self.targets = RenderTargets::new(
+            &self.device,
+            &TargetInputs {
+                layouts: &self.layouts,
+                frame_uniforms: &self.frame_uniforms,
+                post_uniforms: &self.post_uniforms,
+                linear_sampler: &self.linear_sampler,
+            },
+            w,
+            h,
+        );
+        self.rebuild_material_bind_group();
+    }
+
+    fn rebuild_material_bind_group(&mut self) {
+        self.material_bind_group = create_material_bind_group(
+            &self.device,
+            &self.layouts,
+            &self.atlas,
+            &self.bone_buffer,
+            &self.targets.ssao_view,
+        );
+    }
+
+    /// Uploads a validated [`MeshData`] to GPU buffers and returns its handle.
+    pub fn upload_mesh(&mut self, mesh: &MeshData) -> EngineResult<GpuMeshId> {
+        let gpu = upload_mesh_buffers(&self.device, mesh)?;
+        let id = GpuMeshId(self.meshes.len());
+        self.meshes.push(gpu);
+        Ok(id)
+    }
+
+    /// Uploads a validated [`SkinnedMeshData`] to GPU buffers and returns its handle.
+    pub fn upload_skinned_mesh(
+        &mut self,
+        mesh: &SkinnedMeshData,
+    ) -> EngineResult<GpuSkinnedMeshId> {
+        self.upload_skinned_mesh_with_bones(mesh, crate::skinning::HUMANOID_BONE_COUNT)
+    }
+
+    /// Uploads a [`SkinnedMeshData`] validated against an arbitrary skeleton bone count
+    /// (for imported glTF rigs with more or fewer than 14 joints).
+    pub fn upload_skinned_mesh_with_bones(
+        &mut self,
+        mesh: &SkinnedMeshData,
+        bone_count: usize,
+    ) -> EngineResult<GpuSkinnedMeshId> {
+        let gpu = upload_skinned_mesh_buffers(&self.device, mesh, bone_count)?;
+        let id = GpuSkinnedMeshId(self.skinned_meshes.len());
+        self.skinned_meshes.push(gpu);
+        Ok(id)
+    }
+
+    /// Replaces the GPU vertex/index buffers of an existing mesh handle.
+    pub fn replace_mesh(&mut self, id: GpuMeshId, mesh: &MeshData) -> EngineResult<()> {
+        let slot = self
+            .meshes
+            .get_mut(id.0)
+            .ok_or_else(|| EngineError::InvalidArgument(format!("unknown GpuMeshId({})", id.0)))?;
+        *slot = upload_mesh_buffers(&self.device, mesh)?;
+        Ok(())
+    }
+
+    /// Uploads or replaces the persistent GPU-instanced foliage array.
+    pub fn update_foliage_instances(&mut self, instances: &[FoliageInstanceGpu]) {
+        self.foliage_instance_count = u32::try_from(instances.len()).unwrap_or(u32::MAX);
+        let mut raw = Vec::with_capacity(instances.len() * FOLIAGE_INSTANCE_FLOATS);
+        for inst in instances {
+            raw.extend_from_slice(&[
+                inst.position.x,
+                inst.position.y,
+                inst.position.z,
+                inst.scale.max(0.05),
+                inst.yaw,
+                inst.height_mul.max(0.1),
+                inst.phase,
+                1.0,
+                inst.color[0],
+                inst.color[1],
+                inst.color[2],
+                inst.tip_boost,
+            ]);
+        }
+        self.foliage_instances
+            .upload(&self.device, &self.queue, &raw);
+    }
+
+    /// Returns the readback image for the current size, recreating it after a resize.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    fn offscreen_texture(&mut self) -> EngineResult<wgpu::Texture> {
+        if self.surface_ctx.is_some() {
+            return Err(EngineError::InvalidArgument(
+                "render_frame_to_rgba8 requires a headless renderer".into(),
+            ));
+        }
+        if let Some(texture) = &self.offscreen
+            && (texture.width(), texture.height()) == (self.width, self.height)
+        {
+            return Ok(texture.clone());
+        }
+        let texture = create_target(
+            &self.device,
+            "pp-offscreen-output",
+            (self.width, self.height),
+            self.output_format,
+            wgpu::TextureUsages::COPY_SRC,
+        );
+        self.offscreen = Some(texture.clone());
+        Ok(texture)
+    }
+
+    /// Renders a frame to the offscreen target and reads back packed RGBA8 pixels.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    pub fn render_frame_to_rgba8(&mut self, input: &SceneFrameInput<'_>) -> EngineResult<Vec<u8>> {
+        let offscreen = self.offscreen_texture()?;
+        let output_view = offscreen.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pp-headless-frame-encoder"),
+            });
+        self.encode_frame(&mut encoder, input, &output_view)?;
+
+        let bytes_per_pixel = 4_u32;
+        let unpadded_row = self.width * bytes_per_pixel;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row = unpadded_row.div_ceil(align) * align;
+        let readback_size = u64::from(padded_row) * u64::from(self.height);
+
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pp-readback-buffer"),
+            size: readback_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &offscreen,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv()
+            .map_err(|_| EngineError::Internal("readback channel closed prematurely".into()))?
+            .map_err(|err| {
+                EngineError::Internal(format!("failed to map readback buffer: {err}"))
+            })?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|err| EngineError::Internal(format!("failed to view mapped buffer: {err}")))?;
+        let mut rgba = Vec::with_capacity((unpadded_row * self.height) as usize);
+        for row in 0..self.height as usize {
+            let start = row * padded_row as usize;
+            let end = start + unpadded_row as usize;
+            rgba.extend_from_slice(&mapped[start..end]);
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok(rgba)
+    }
+
+    /// Renders a frame to the configured swapchain surface and invokes `overlay_cb` before present.
+    pub fn render_frame_to_surface<F>(
+        &mut self,
+        input: &SceneFrameInput<'_>,
+        overlay_cb: F,
+    ) -> EngineResult<()>
+    where
+        F: FnOnce(&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder, &wgpu::TextureView),
+    {
+        let surface_tex = {
+            let ctx = self.surface_ctx.as_ref().ok_or_else(|| {
+                EngineError::InvalidArgument(
+                    "render_frame_to_surface requires a surface-backed renderer".into(),
+                )
+            })?;
+            match ctx.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(tex)
+                | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                    ctx.surface.configure(&self.device, &ctx.config);
+                    return Ok(());
+                }
+                wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                    return Ok(());
+                }
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    return Err(EngineError::Internal(
+                        "surface validation error acquiring swapchain texture".into(),
+                    ));
+                }
+            }
+        };
+
+        let view = surface_tex
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pp-surface-frame-encoder"),
+            });
+        self.encode_frame(&mut encoder, input, &view)?;
+        overlay_cb(&self.device, &self.queue, &mut encoder, &view);
+        self.queue.submit(Some(encoder.finish()));
+        self.queue.present(surface_tex);
+        Ok(())
+    }
+    /// Returns a reference to the underlying [`wgpu::Device`].
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// Returns a reference to the underlying [`wgpu::Queue`].
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    /// Returns the active output texture format.
+    pub fn surface_format(&self) -> wgpu::TextureFormat {
+        self.output_format
+    }
+
+    /// Returns the current render viewport dimensions `(width, height)`.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Returns the selected GPU adapter name.
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    /// Returns the selected GPU backend name (e.g. `Dx12`, `Vulkan`).
+    pub fn backend_name(&self) -> &str {
+        &self.backend_name
+    }
+
+    /// Returns the base resolution of the uploaded 6-layer PBR texture atlas.
+    pub fn atlas_size(&self) -> u32 {
+        self.atlas.size
+    }
+
+    /// Returns the CPU generation + GPU upload time in milliseconds for the PBR texture atlas.
+    pub fn atlas_init_ms(&self) -> f64 {
+        self.atlas.init_ms
+    }
+
+    /// Encodes and saves a packed RGBA8 image buffer as a PNG file.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    pub fn save_rgba8_png(
+        path: impl AsRef<Path>,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> EngineResult<()> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| EngineError::InvalidArgument("PNG dimensions overflow".into()))?;
+        if rgba.len() != expected {
+            return Err(EngineError::InvalidArgument(format!(
+                "RGBA8 buffer length {} does not match {width}x{height}*4 ({expected})",
+                rgba.len()
+            )));
+        }
+        let path_ref = path.as_ref();
+        if let Some(parent) = path_ref.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| {
+                EngineError::Io(format!("failed to create PNG parent dir: {err}"))
+            })?;
+        }
+        let file = File::create(path_ref)
+            .map_err(|err| EngineError::Io(format!("failed to create PNG file: {err}")))?;
+        let writer = BufWriter::new(file);
+        let mut encoder = png::Encoder::new(writer, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut png_writer = encoder
+            .write_header()
+            .map_err(|err| EngineError::Io(format!("failed to write PNG header: {err}")))?;
+        png_writer
+            .write_image_data(rgba)
+            .map_err(|err| EngineError::Io(format!("failed to write PNG pixels: {err}")))?;
+        Ok(())
+    }
+}
+
+impl MaterialAtlas {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> EngineResult<Self> {
+        let start = web_time::Instant::now();
+        let data = generate_pbr_texture_atlas(DEFAULT_ATLAS_SIZE)?;
+        let upload = |label: &str, format, mips: &[Vec<Vec<u8>>]| {
+            upload_texture_array_mips(device, queue, label, format, &data, mips)
+        };
+        let albedo = upload(
+            "pp-atlas-albedo",
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &data.albedo_mips,
+        );
+        let normal = upload(
+            "pp-atlas-normal",
+            wgpu::TextureFormat::Rgba8Unorm,
+            &data.normal_mips,
+        );
+        let orm = upload(
+            "pp-atlas-orm",
+            wgpu::TextureFormat::Rgba8Unorm,
+            &data.orm_mips,
+        );
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pp-material-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
+        Ok(Self {
+            albedo,
+            normal,
+            orm,
+            sampler,
+            size: data.size,
+            init_ms: start.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+}
+
+fn create_material_bind_group(
+    device: &wgpu::Device,
+    layouts: &BindLayouts,
+    atlas: &MaterialAtlas,
+    bone_buffer: &wgpu::Buffer,
+    ssao_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    bind_group(
+        device,
+        "pp-material-bg",
+        &layouts.material,
+        &[
+            BindingResource::TextureView(&atlas.albedo),
+            BindingResource::TextureView(&atlas.normal),
+            BindingResource::TextureView(&atlas.orm),
+            BindingResource::Sampler(&atlas.sampler),
+            bone_buffer.as_entire_binding(),
+            BindingResource::TextureView(ssao_view),
+        ],
+    )
+}
+
+/// Smallest sphere centered on the bounding box that contains every position.
+fn bounding_sphere(positions: impl Iterator<Item = [f32; 3]> + Clone) -> (Vec3, f32) {
+    let mut lo = Vec3::splat(f32::MAX);
+    let mut hi = Vec3::splat(f32::MIN);
+    for p in positions.clone() {
+        lo = lo.min(Vec3::from_array(p));
+        hi = hi.max(Vec3::from_array(p));
+    }
+    if lo.x > hi.x {
+        return (Vec3::ZERO, 0.0);
+    }
+    let center = (lo + hi) * 0.5;
+    let radius_sq = positions.fold(0.0_f32, |acc, p| {
+        acc.max((Vec3::from_array(p) - center).length_squared())
+    });
+    (center, radius_sq.sqrt())
+}
+
+fn create_mesh_buffers(
+    device: &wgpu::Device,
+    label: &str,
+    vertex_bytes: &[u8],
+    indices: &[u32],
+    (bounds_center, bounds_radius): (Vec3, f32),
+) -> GpuMesh {
+    // Zero-sized buffers cannot be bound, so empty meshes keep one unused word.
+    let non_empty = |bytes: &[u8]| {
+        if bytes.is_empty() {
+            vec![0_u8; 4]
+        } else {
+            bytes.to_vec()
+        }
+    };
+    let create = |contents: &[u8], usage| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: &non_empty(contents),
+            usage,
+        })
+    };
+    GpuMesh {
+        vertex_buffer: create(vertex_bytes, wgpu::BufferUsages::VERTEX),
+        index_buffer: create(bytemuck::cast_slice(indices), wgpu::BufferUsages::INDEX),
+        index_count: u32::try_from(indices.len()).unwrap_or(0),
+        bounds_center,
+        bounds_radius,
+    }
+}
+
+fn upload_mesh_buffers(device: &wgpu::Device, mesh: &MeshData) -> EngineResult<GpuMesh> {
+    if !mesh.is_valid() {
+        return Err(EngineError::InvalidArgument(
+            "mesh failed validity check before GPU upload".into(),
+        ));
+    }
+    Ok(create_mesh_buffers(
+        device,
+        "pp-mesh",
+        bytemuck::cast_slice(&mesh.packed_vertices()),
+        &mesh.indices,
+        bounding_sphere(mesh.vertices.iter().map(|v| v.pos)),
+    ))
+}
+
+fn upload_skinned_mesh_buffers(
+    device: &wgpu::Device,
+    mesh: &SkinnedMeshData,
+    bone_count: usize,
+) -> EngineResult<GpuMesh> {
+    if !mesh.is_valid_for_bone_count(bone_count) {
+        return Err(EngineError::InvalidArgument(format!(
+            "skinned mesh failed validity check for {bone_count} bones before GPU upload"
+        )));
+    }
+    Ok(create_mesh_buffers(
+        device,
+        "pp-skinned-mesh",
+        bytemuck::cast_slice(&mesh.packed_words()),
+        &mesh.indices,
+        bounding_sphere(mesh.vertices.iter().map(|v| v.pos)),
+    ))
+}
+
+fn create_uniform_buffer(device: &wgpu::Device, label: &str, floats: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (floats * core::mem::size_of::<f32>()) as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn upload_texture_array_mips(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    format: wgpu::TextureFormat,
+    atlas: &PbrTextureAtlasData,
+    layer_mips: &[Vec<Vec<u8>>],
+) -> wgpu::TextureView {
+    let mip_count = atlas.mip_count().max(1) as u32;
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: atlas.size,
+            height: atlas.size,
+            depth_or_array_layers: atlas.layers as u32,
+        },
+        mip_level_count: mip_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (layer, chain) in layer_mips.iter().enumerate() {
+        let mut w = atlas.size;
+        let mut h = atlas.size;
+        for (mip_idx, pixels) in chain.iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: mip_idx as u32,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+    }
+    tex.create_view(&wgpu::TextureViewDescriptor {
+        label: Some(label),
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        base_array_layer: 0,
+        array_layer_count: Some(atlas.layers as u32),
+        ..Default::default()
+    })
+}
+
+fn create_bone_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    let mut init = Vec::with_capacity(capacity * 16);
+    let id = Mat4::IDENTITY.to_cols_array();
+    for _ in 0..capacity {
+        init.extend_from_slice(&id);
+    }
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("pp-bone-matrices"),
+        contents: bytemuck::cast_slice(&init),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    })
+}

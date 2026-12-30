@@ -1,162 +1,85 @@
-struct PointLightData {
-    pos_radius: vec4<f32>,
-    color_intensity: vec4<f32>,
-};
+// Half-resolution ground-truth ambient occlusion: two horizon slices per pixel
+// integrated against the cosine lobe. Writes visibility and linear view depth.
 
-struct FrameUniforms {
-    view_proj: mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    light_vp_0: mat4x4<f32>,
-    light_vp_1: mat4x4<f32>,
-    camera_pos_time: vec4<f32>,
-    sun_dir_intensity: vec4<f32>,
-    sun_color_ambient: vec4<f32>,
-    zenith_fog_density: vec4<f32>,
-    horizon_fog_start: vec4<f32>,
-    ground_fog_end: vec4<f32>,
-    fog_color_falloff: vec4<f32>,
-    shadow_params: vec4<f32>,
-    counts_exposure: vec4<f32>,
-    interactors: array<vec4<f32>, 4>,
-    point_lights: array<PointLightData, 16>,
-    view: mat4x4<f32>,
-    proj: mat4x4<f32>,
-    inv_proj: mat4x4<f32>,
-    feature_params: vec4<f32>,
-    render_params: vec4<f32>,
-    sun_screen: vec4<f32>,
-};
-
-@group(0) @binding(0)
-var<uniform> frame: FrameUniforms;
 @group(0) @binding(1)
 var depth_tex: texture_depth_2d;
 
-struct VsOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
+const SLICES: i32 = 2;
+const STEPS: i32 = 5;
 
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-    var pos = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
-    );
-    var out: VsOut;
-    let p = pos[vid];
-    out.clip_pos = vec4<f32>(p, 0.0, 1.0);
-    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    return out;
-}
-
-fn load_depth_uv(uv: vec2<f32>, dims: vec2<i32>) -> f32 {
-    let clamped_uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(0.99999));
-    let coord = clamp(vec2<i32>(clamped_uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
-    return textureLoad(depth_tex, coord, 0);
-}
-
-fn reconstruct_view_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-    let vp = frame.inv_proj * ndc;
+fn view_position(coord: vec2<i32>, dims: vec2<i32>) -> vec3<f32> {
+    let c = clamp(coord, vec2<i32>(0), dims - vec2<i32>(1));
+    let uv = (vec2<f32>(c) + vec2<f32>(0.5)) / vec2<f32>(dims);
+    let vp = frame.inv_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, textureLoad(depth_tex, c, 0), 1.0);
     return vp.xyz / max(vp.w, 1e-6);
 }
 
-fn interleaved_gradient_noise(pix: vec2<f32>) -> f32 {
-    return fract(52.9829189 * fract(dot(pix, vec2<f32>(0.06711056, 0.00583715))));
+// Reconstructs the face normal from whichever neighbor lies on the same surface.
+fn view_normal(coord: vec2<i32>, dims: vec2<i32>, p: vec3<f32>) -> vec3<f32> {
+    let right = view_position(coord + vec2<i32>(1, 0), dims) - p;
+    let left = p - view_position(coord - vec2<i32>(1, 0), dims);
+    let down = view_position(coord + vec2<i32>(0, 1), dims) - p;
+    let up = p - view_position(coord - vec2<i32>(0, 1), dims);
+    let dx = select(left, right, abs(right.z) < abs(left.z));
+    let dy = select(up, down, abs(down.z) < abs(up.z));
+    return safe_normalize(cross(dy, dx), vec3<f32>(0.0, 0.0, 1.0));
+}
+
+fn horizon_arc(h: f32, n: f32) -> f32 {
+    return 0.25 * (cos(n) + 2.0 * h * sin(n) - cos(2.0 * h - n));
 }
 
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    if (frame.feature_params.x < 0.5) {
-        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
-    }
-
+fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(textureDimensions(depth_tex));
-    let full_texel = 1.0 / max(vec2<f32>(dims), vec2<f32>(1.0));
-    let d_c = load_depth_uv(in.uv, dims);
-    if (d_c >= 0.9999) {
-        return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    let coord = min(vec2<i32>(in.clip_pos.xy) * 2, dims - vec2<i32>(1));
+    if (textureLoad(depth_tex, coord, 0) >= 0.99999) {
+        return vec4<f32>(1.0, 60000.0, 0.0, 1.0);
     }
 
-    let p_c = reconstruct_view_pos(in.uv, d_c);
-    let d_l = load_depth_uv(in.uv - vec2<f32>(full_texel.x, 0.0), dims);
-    let d_r = load_depth_uv(in.uv + vec2<f32>(full_texel.x, 0.0), dims);
-    let d_u = load_depth_uv(in.uv - vec2<f32>(0.0, full_texel.y), dims);
-    let d_d = load_depth_uv(in.uv + vec2<f32>(0.0, full_texel.y), dims);
+    let raw_p = view_position(coord, dims);
+    let n = view_normal(coord, dims, raw_p);
+    let depth = -raw_p.z;
+    let v = safe_normalize(-raw_p, vec3<f32>(0.0, 0.0, 1.0));
+    // Lift the origin so reconstruction error on flat ground does not self-occlude.
+    let p = raw_p + n * (0.004 + depth * 0.0015);
 
-    let p_l = reconstruct_view_pos(in.uv - vec2<f32>(full_texel.x, 0.0), d_l);
-    let p_r = reconstruct_view_pos(in.uv + vec2<f32>(full_texel.x, 0.0), d_r);
-    let p_u = reconstruct_view_pos(in.uv - vec2<f32>(0.0, full_texel.y), d_u);
-    let p_d = reconstruct_view_pos(in.uv + vec2<f32>(0.0, full_texel.y), d_d);
+    let radius = 0.75 + min(depth * 0.02, 0.9);
+    let radius_px = clamp(radius * frame.proj[1][1] * 0.5 * f32(dims.y) / max(depth, 0.05), 4.0, 140.0);
+    let noise = interleaved_gradient_noise(in.clip_pos.xy);
+    let step_noise = fract(noise * 7.13 + 0.37);
 
-    let dx_r = p_r - p_c;
-    let dx_l = p_c - p_l;
-    let dx = select(dx_l, dx_r, abs(dx_r.z) < abs(dx_l.z));
-    let dy_d = p_d - p_c;
-    let dy_u = p_c - p_u;
-    let dy = select(dy_u, dy_d, abs(dy_d.z) < abs(dy_u.z));
+    var visibility = 0.0;
+    for (var s = 0; s < SLICES; s = s + 1) {
+        let phi = (f32(s) + noise) * PI / f32(SLICES);
+        let dir = vec2<f32>(cos(phi), sin(phi));
+        let dir_v = vec3<f32>(dir, 0.0);
+        let ortho = dir_v - v * dot(dir_v, v);
+        let axis = safe_normalize(cross(ortho, v), vec3<f32>(1.0, 0.0, 0.0));
+        let proj_n = n - axis * dot(n, axis);
+        let proj_len = max(length(proj_n), 1e-4);
+        let cos_n = clamp(dot(proj_n, v) / proj_len, -1.0, 1.0);
+        let gamma = select(-1.0, 1.0, dot(ortho, proj_n) >= 0.0) * acos(cos_n);
 
-    let n_raw = cross(dy, dx);
-    let n_len = length(n_raw);
-    let view_n = n_raw / max(n_len, 1e-6);
-
-    // Build rotated tangent frame from interleaved gradient noise.
-    let angle = interleaved_gradient_noise(in.clip_pos.xy) * 6.2831853;
-    let rvec = vec3<f32>(cos(angle), sin(angle), 0.0);
-    let tangent_raw = rvec - view_n * dot(rvec, view_n);
-    let t_len = length(tangent_raw);
-    let tangent = tangent_raw / max(t_len, 1e-5);
-    let bitangent = cross(view_n, tangent);
-    let tbn = mat3x3<f32>(tangent, bitangent, view_n);
-
-    // 12-tap hemisphere kernel distributed from tight contact crevices to wider grounding.
-    var kernel = array<vec3<f32>, 12>(
-        vec3<f32>(0.092, 0.036, 0.140),
-        vec3<f32>(-0.118, 0.088, 0.165),
-        vec3<f32>(0.045, -0.175, 0.180),
-        vec3<f32>(-0.185, -0.110, 0.240),
-        vec3<f32>(0.265, 0.135, 0.260),
-        vec3<f32>(-0.065, 0.310, 0.290),
-        vec3<f32>(0.320, -0.215, 0.340),
-        vec3<f32>(-0.370, 0.145, 0.360),
-        vec3<f32>(0.115, 0.440, 0.420),
-        vec3<f32>(-0.285, -0.415, 0.450),
-        vec3<f32>(0.530, 0.080, 0.510),
-        vec3<f32>(-0.490, 0.390, 0.560),
-    );
-
-    let view_dist = max(-p_c.z, 0.1);
-    let radius = clamp(0.65 + view_dist * 0.018, 0.65, 1.55);
-    let bias = 0.045 + view_dist * 0.0025;
-    let dist_fade = 1.0 - smoothstep(42.0, 125.0, view_dist);
-
-    var occlusion = 0.0;
-    for (var i = 0; i < 12; i = i + 1) {
-        let sample_dir = tbn * kernel[i];
-        let sample_pos = p_c + sample_dir * radius;
-        let offset = frame.proj * vec4<f32>(sample_pos, 1.0);
-        if (offset.w <= 1e-5) {
-            continue;
+        let low = vec2<f32>(cos(gamma + PI * 0.5), cos(gamma - PI * 0.5));
+        var horizon = low;
+        for (var i = 0; i < STEPS; i = i + 1) {
+            let t = (f32(i) + step_noise) / f32(STEPS);
+            // Screen-space Y points down while view-space Y points up.
+            let off = vec2<i32>(round(vec2<f32>(dir.x, -dir.y) * (t * t * radius_px + 1.5)));
+            let d0 = view_position(coord + off, dims) - p;
+            let d1 = view_position(coord - off, dims) - p;
+            let len = max(vec2<f32>(length(d0), length(d1)), vec2<f32>(1e-4));
+            let weight = clamp(vec2<f32>(1.6) - 1.6 * len / radius, vec2<f32>(0.0), vec2<f32>(1.0));
+            let cosines = vec2<f32>(dot(d0, v), dot(d1, v)) / len;
+            horizon = max(horizon, mix(low, cosines, weight));
         }
-        let s_ndc = offset.xy / offset.w;
-        let s_uv = vec2<f32>(s_ndc.x * 0.5 + 0.5, 0.5 - s_ndc.y * 0.5);
-        if (s_uv.x < 0.0 || s_uv.x > 1.0 || s_uv.y < 0.0 || s_uv.y > 1.0) {
-            continue;
-        }
-        let s_depth = load_depth_uv(s_uv, dims);
-        if (s_depth >= 0.9999) {
-            continue;
-        }
-        let scene_pos = reconstruct_view_pos(s_uv, s_depth);
-        let range_check = smoothstep(0.0, 1.0, radius / max(abs(p_c.z - scene_pos.z), 1e-4));
-        if (scene_pos.z >= sample_pos.z + bias) {
-            occlusion = occlusion + range_check;
-        }
+        let h0 = -acos(clamp(horizon.y, -1.0, 1.0));
+        let h1 = acos(clamp(horizon.x, -1.0, 1.0));
+        visibility = visibility + proj_len * (horizon_arc(h0, gamma) + horizon_arc(h1, gamma));
     }
 
-    let raw_ao = 1.0 - (occlusion / 12.0) * dist_fade;
-    let ao = clamp(raw_ao, 0.25, 1.0);
-    return vec4<f32>(ao, ao, ao, 1.0);
+    let fade = smoothstep(60.0, 130.0, depth);
+    let ao = mix(clamp(visibility / f32(SLICES), 0.03, 1.0), 1.0, fade);
+    return vec4<f32>(ao, depth, 0.0, 1.0);
 }

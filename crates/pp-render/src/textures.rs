@@ -63,11 +63,11 @@ pub struct PbrTextureAtlasData {
     pub size: u32,
     /// Number of material layers (`MATERIAL_ATLAS_LAYERS`).
     pub layers: usize,
-    /// Linearized sRGB albedo RGBA8 mip chains per layer.
+    /// sRGB-encoded albedo RGBA8 mip chains per layer.
     pub albedo_mips: Vec<Vec<Vec<u8>>>,
     /// Tangent-space normal RGBA8 mip chains per layer (`(n * 0.5 + 0.5) * 255`).
     pub normal_mips: Vec<Vec<Vec<u8>>>,
-    /// Packed ORM RGBA8 mip chains per layer (`R=AO, G=Roughness, B=Metallic, A=255`).
+    /// Packed ORM RGBA8 mip chains per layer (`R=AO, G=Roughness, B=Metallic, A=Height`).
     pub orm_mips: Vec<Vec<Vec<u8>>>,
 }
 
@@ -151,15 +151,15 @@ fn generate_layer_base(layer: MaterialAtlasId, size: u32) -> (Vec<u8>, Vec<u8>, 
             let idx = y * side + x;
             heights[idx] = sample.height.clamp(0.0, 1.0);
             let p = idx * 4;
-            albedo[p] = to_u8(sample.albedo[0]);
-            albedo[p + 1] = to_u8(sample.albedo[1]);
-            albedo[p + 2] = to_u8(sample.albedo[2]);
+            for (channel, linear) in sample.albedo.into_iter().enumerate() {
+                albedo[p + channel] = to_u8(linear_to_srgb(linear));
+            }
             albedo[p + 3] = 255;
 
             orm[p] = to_u8(sample.ao);
             orm[p + 1] = to_u8(sample.roughness);
             orm[p + 2] = to_u8(sample.metallic);
-            orm[p + 3] = 255;
+            orm[p + 3] = to_u8(heights[idx]);
         }
     }
 
@@ -187,8 +187,10 @@ fn sample_weathered_stone(u: f32, v: f32) -> MaterialSample {
     let macro_n = periodic_fbm(u, v, 6, 37);
     let micro_n = periodic_fbm(u, v, 24, 59);
     let crack_field = (periodic_fbm(u, v, 12, 71) - 0.5).abs();
-    let crack = smoothstep(0.012, 0.045, crack_field);
-    let crack_depth = 1.0 - crack;
+    // Hairline cracks open only in weathered patches instead of tracing every noise contour.
+    let weathering = smoothstep(0.50, 0.64, periodic_fbm(u, v, 5, 83));
+    let crack_depth = (1.0 - smoothstep(0.003, 0.018, crack_field)) * weathering;
+    let crack = 1.0 - crack_depth;
 
     let tone = 0.78 + cell_seed * 0.28 + (macro_n - 0.5) * 0.16 + (micro_n - 0.5) * 0.10;
     let mut r = 0.44 * tone;
@@ -202,7 +204,7 @@ fn sample_weathered_stone(u: f32, v: f32) -> MaterialSample {
     b = lerp(b, 0.16, moss);
 
     // Mortar darkening and crack darkening.
-    let seam_shade = lerp(0.44, 1.0, block_mask) * lerp(0.55, 1.0, crack);
+    let seam_shade = lerp(0.60, 1.0, block_mask) * lerp(0.62, 1.0, crack);
     r *= seam_shade;
     g *= seam_shade;
     b *= seam_shade;
@@ -254,13 +256,15 @@ fn sample_moss_earth(u: f32, v: f32) -> MaterialSample {
 }
 
 fn sample_slate_cliff(u: f32, v: f32) -> MaterialSample {
-    let warp = (periodic_fbm(u, v, 4, 211) - 0.5) * 0.10;
+    let warp =
+        (periodic_fbm(u, v, 3, 211) - 0.5) * 0.30 + (periodic_fbm(u, v, 9, 223) - 0.5) * 0.09;
     let strata_coord = (v + warp).rem_euclid(1.0);
     let strata_a = (strata_coord * core::f32::consts::TAU * 6.0).sin() * 0.5 + 0.5;
     let strata_b = (strata_coord * core::f32::consts::TAU * 13.0 + 1.4).sin() * 0.5 + 0.5;
     let strata = strata_a * 0.65 + strata_b * 0.35;
 
-    let ledge = smoothstep(0.18, 0.52, strata);
+    let breakup = periodic_fbm(u, v, 7, 251);
+    let ledge = smoothstep(0.18, 0.62, strata * 0.70 + breakup * 0.34);
     let fissure_v = smoothstep(0.03, 0.14, strata_a);
     let fine_n = periodic_fbm(u, v, 20, 239);
     let vein = smoothstep(0.76, 0.90, periodic_fbm(u, v, 8, 263));
@@ -275,7 +279,7 @@ fn sample_slate_cliff(u: f32, v: f32) -> MaterialSample {
     g = lerp(g, 0.32, vein * 0.20);
     b = lerp(b, 0.28, vein * 0.16);
 
-    let shade = lerp(0.45, 1.0, fissure_v);
+    let shade = lerp(0.62, 1.0, fissure_v.max(breakup));
     r *= shade;
     g *= shade;
     b *= shade;
@@ -562,6 +566,17 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 #[inline]
 fn clamp01(x: f32) -> f32 {
     x.clamp(0.0, 1.0)
+}
+
+/// Encodes a linear reflectance with the sRGB transfer curve the GPU decodes on sampling.
+#[inline]
+fn linear_to_srgb(x: f32) -> f32 {
+    let c = clamp01(x);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 #[inline]
