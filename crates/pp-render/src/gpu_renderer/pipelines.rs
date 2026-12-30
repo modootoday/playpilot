@@ -1,5 +1,7 @@
 //! Bind group layouts, vertex layouts, and render pipelines for the forward renderer.
 
+use std::borrow::Cow;
+
 use wgpu::{BindingResource, ShaderStages, TextureFormat, VertexAttribute, VertexStepMode};
 
 use super::{
@@ -22,32 +24,106 @@ macro_rules! wgsl {
     };
 }
 
-const SKY_WGSL: &str = wgsl!("frame_common", "fullscreen", "sky");
-const SHADOW_WGSL: &str = wgsl!("skin_blend", "foliage_wind", "shadow");
-const DEPTH_PREPASS_WGSL: &str = wgsl!("frame_common", "skin_blend", "depth_prepass");
-const SSAO_WGSL: &str = wgsl!("frame_common", "fullscreen", "ssao");
-const SSAO_BLUR_WGSL: &str = wgsl!("fullscreen", "ssao_blur");
-const GODRAYS_WGSL: &str = wgsl!("frame_common", "fullscreen", "godrays");
-const GODRAYS_COMPOSITE_WGSL: &str = wgsl!("fullscreen", "godrays_composite");
-const PBR_SCENE_WGSL: &str = wgsl!(
-    "frame_common",
-    "environment",
-    "shadow_sampling",
-    "brdf",
-    "skin_blend",
-    "pbr_scene",
-);
-const FOLIAGE_WGSL: &str = wgsl!(
-    "frame_common",
-    "environment",
-    "shadow_sampling",
-    "foliage_wind",
-    "foliage",
-);
-const PARTICLES_WGSL: &str = wgsl!("frame_common", "particles");
-const RIBBON_WGSL: &str = wgsl!("frame_common", "ribbon");
-const DEBUG_LINES_WGSL: &str = wgsl!("frame_common", "debug_lines");
-const POST_WGSL: &str = wgsl!("fullscreen", "post_bloom_aces");
+/// WGSL program that can be replaced at runtime with `GpuSceneRenderer::reload_shader`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SceneShader {
+    /// Procedural sky dome.
+    Sky,
+    /// Cascade shadow map depth.
+    Shadow,
+    /// Scene depth prepass.
+    DepthPrepass,
+    /// Half-resolution ambient occlusion.
+    Ssao,
+    /// Depth-aware occlusion blur.
+    SsaoBlur,
+    /// Half-resolution light shafts.
+    GodRays,
+    /// Additive light shaft composite.
+    GodRaysComposite,
+    /// Static and skinned surface shading.
+    PbrScene,
+    /// Wind-animated instanced foliage.
+    Foliage,
+    /// Billboard particles.
+    Particles,
+    /// Weapon trail ribbons.
+    Ribbon,
+    /// Debug line overlay.
+    DebugLines,
+    /// Bloom, tonemapping, and grading.
+    Post,
+}
+
+impl SceneShader {
+    const ALL: [Self; 13] = [
+        Self::Sky,
+        Self::Shadow,
+        Self::DepthPrepass,
+        Self::Ssao,
+        Self::SsaoBlur,
+        Self::GodRays,
+        Self::GodRaysComposite,
+        Self::PbrScene,
+        Self::Foliage,
+        Self::Particles,
+        Self::Ribbon,
+        Self::DebugLines,
+        Self::Post,
+    ];
+
+    /// Complete WGSL source compiled into the crate, including every shared snippet.
+    ///
+    /// Edit this text and pass it to `GpuSceneRenderer::reload_shader` to iterate live.
+    pub const fn builtin_source(self) -> &'static str {
+        match self {
+            Self::Sky => wgsl!("frame_common", "fullscreen", "sky"),
+            Self::Shadow => wgsl!("skin_blend", "foliage_wind", "shadow"),
+            Self::DepthPrepass => wgsl!("frame_common", "skin_blend", "depth_prepass"),
+            Self::Ssao => wgsl!("frame_common", "fullscreen", "ssao"),
+            Self::SsaoBlur => wgsl!("fullscreen", "ssao_blur"),
+            Self::GodRays => wgsl!("frame_common", "fullscreen", "godrays"),
+            Self::GodRaysComposite => wgsl!("fullscreen", "godrays_composite"),
+            Self::PbrScene => wgsl!(
+                "frame_common",
+                "environment",
+                "shadow_sampling",
+                "brdf",
+                "skin_blend",
+                "pbr_scene",
+            ),
+            Self::Foliage => wgsl!(
+                "frame_common",
+                "environment",
+                "shadow_sampling",
+                "foliage_wind",
+                "foliage",
+            ),
+            Self::Particles => wgsl!("frame_common", "particles"),
+            Self::Ribbon => wgsl!("frame_common", "ribbon"),
+            Self::DebugLines => wgsl!("frame_common", "debug_lines"),
+            Self::Post => wgsl!("fullscreen", "post_bloom_aces"),
+        }
+    }
+}
+
+/// Current WGSL source of every [`SceneShader`].
+#[derive(Clone)]
+pub(super) struct ShaderSources([Cow<'static, str>; SceneShader::ALL.len()]);
+
+impl ShaderSources {
+    pub(super) fn builtin() -> Self {
+        Self(SceneShader::ALL.map(|shader| Cow::Borrowed(shader.builtin_source())))
+    }
+
+    /// Returns a copy with one program replaced.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    pub(super) fn with(&self, shader: SceneShader, wgsl: &str) -> Self {
+        let mut sources = self.clone();
+        sources.0[shader as usize] = Cow::Owned(wgsl.to_owned());
+        sources
+    }
+}
 
 fn layout_entry(
     binding: u32,
@@ -403,13 +479,15 @@ impl Pipelines {
         device: &wgpu::Device,
         layouts: &BindLayouts,
         output_format: TextureFormat,
+        sources: &ShaderSources,
     ) -> Self {
-        let module = |label: &str, source: &'static str| {
+        let modules = SceneShader::ALL.map(|shader| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
+                label: Some(&format!("pp-{shader:?}-wgsl")),
+                source: wgpu::ShaderSource::Wgsl(sources.0[shader as usize].clone()),
             })
-        };
+        });
+        let module = |shader: SceneShader| &modules[shader as usize];
         let layout = |label: &str, groups: &[&wgpu::BindGroupLayout]| {
             let groups: Vec<_> = groups.iter().copied().map(Some).collect();
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -429,20 +507,6 @@ impl Pipelines {
         let depth_effect_layout = layout("pp-depth-effect-layout", &[&layouts.depth_effect]);
         let color_input_layout = layout("pp-color-input-layout", &[&layouts.color_input]);
         let post_layout = layout("pp-post-layout", &[&layouts.post]);
-
-        let sky = module("pp-sky-wgsl", SKY_WGSL);
-        let shadow = module("pp-shadow-wgsl", SHADOW_WGSL);
-        let prepass = module("pp-depth-prepass-wgsl", DEPTH_PREPASS_WGSL);
-        let ssao = module("pp-ssao-wgsl", SSAO_WGSL);
-        let ssao_blur = module("pp-ssao-blur-wgsl", SSAO_BLUR_WGSL);
-        let godrays = module("pp-godrays-wgsl", GODRAYS_WGSL);
-        let composite = module("pp-godrays-composite-wgsl", GODRAYS_COMPOSITE_WGSL);
-        let pbr = module("pp-pbr-scene-wgsl", PBR_SCENE_WGSL);
-        let foliage = module("pp-foliage-wgsl", FOLIAGE_WGSL);
-        let particles = module("pp-particles-wgsl", PARTICLES_WGSL);
-        let ribbon = module("pp-ribbon-wgsl", RIBBON_WGSL);
-        let debug_lines = module("pp-debug-lines-wgsl", DEBUG_LINES_WGSL);
-        let post = module("pp-post-wgsl", POST_WGSL);
 
         let hdr = Some((HDR_FORMAT, None));
         let static_buffers = [PBR_VERTEX, DRAW_INSTANCE];
@@ -503,14 +567,14 @@ impl Pipelines {
             sky: fullscreen(
                 "pp-sky",
                 &frame_layout,
-                &sky,
+                module(SceneShader::Sky),
                 (HDR_FORMAT, None),
                 Some(DEPTH_TEST),
             ),
             shadow_static: mesh(
                 "pp-shadow-static",
                 &view_layout,
-                &shadow,
+                module(SceneShader::Shadow),
                 "vs_static",
                 &static_buffers,
                 None,
@@ -520,7 +584,7 @@ impl Pipelines {
             shadow_skinned: mesh(
                 "pp-shadow-skinned",
                 &view_bones_layout,
-                &shadow,
+                module(SceneShader::Shadow),
                 "vs_skinned",
                 &skinned_buffers,
                 None,
@@ -530,7 +594,7 @@ impl Pipelines {
             shadow_foliage: mesh(
                 "pp-shadow-foliage",
                 &view_layout,
-                &shadow,
+                module(SceneShader::Shadow),
                 "vs_foliage",
                 &foliage_buffers,
                 None,
@@ -540,7 +604,7 @@ impl Pipelines {
             prepass_static: mesh(
                 "pp-prepass-static",
                 &view_layout,
-                &prepass,
+                module(SceneShader::DepthPrepass),
                 "vs_static",
                 &static_buffers,
                 None,
@@ -550,7 +614,7 @@ impl Pipelines {
             prepass_skinned: mesh(
                 "pp-prepass-skinned",
                 &view_bones_layout,
-                &prepass,
+                module(SceneShader::DepthPrepass),
                 "vs_skinned",
                 &skinned_buffers,
                 None,
@@ -560,35 +624,35 @@ impl Pipelines {
             ssao: fullscreen(
                 "pp-ssao",
                 &depth_effect_layout,
-                &ssao,
+                module(SceneShader::Ssao),
                 (SSAO_FORMAT, None),
                 None,
             ),
             ssao_blur: fullscreen(
                 "pp-ssao-blur",
                 &color_input_layout,
-                &ssao_blur,
+                module(SceneShader::SsaoBlur),
                 (SSAO_FORMAT, None),
                 None,
             ),
             godrays: fullscreen(
                 "pp-godrays",
                 &depth_effect_layout,
-                &godrays,
+                module(SceneShader::GodRays),
                 (HDR_FORMAT, None),
                 None,
             ),
             godrays_composite: fullscreen(
                 "pp-godrays-composite",
                 &color_input_layout,
-                &composite,
+                module(SceneShader::GodRaysComposite),
                 (HDR_FORMAT, Some(ADDITIVE)),
                 Some(DEPTH_IGNORE),
             ),
             pbr_static: mesh(
                 "pp-pbr-static",
                 &pbr_layout,
-                &pbr,
+                module(SceneShader::PbrScene),
                 "vs_main",
                 &static_buffers,
                 hdr,
@@ -598,7 +662,7 @@ impl Pipelines {
             pbr_skinned: mesh(
                 "pp-pbr-skinned",
                 &pbr_layout,
-                &pbr,
+                module(SceneShader::PbrScene),
                 "vs_skinned",
                 &skinned_buffers,
                 hdr,
@@ -608,7 +672,7 @@ impl Pipelines {
             foliage: mesh(
                 "pp-foliage",
                 &frame_layout,
-                &foliage,
+                module(SceneShader::Foliage),
                 "vs_main",
                 &foliage_buffers,
                 hdr,
@@ -617,33 +681,39 @@ impl Pipelines {
             ),
             particle_additive: effect(
                 "pp-particles-additive",
-                &particles,
+                module(SceneShader::Particles),
                 &[PARTICLE_INSTANCE],
                 ADDITIVE,
                 triangles,
             ),
             particle_alpha: effect(
                 "pp-particles-alpha",
-                &particles,
+                module(SceneShader::Particles),
                 &[PARTICLE_INSTANCE],
                 wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
                 triangles,
             ),
             ribbon: effect(
                 "pp-ribbon",
-                &ribbon,
+                module(SceneShader::Ribbon),
                 &[RIBBON_VERTEX],
                 ADDITIVE_ALPHA_WEIGHTED,
                 triangles,
             ),
             debug_line: effect(
                 "pp-debug-lines",
-                &debug_lines,
+                module(SceneShader::DebugLines),
                 &[DEBUG_LINE_VERTEX],
                 wgpu::BlendState::ALPHA_BLENDING,
                 wgpu::PrimitiveTopology::LineList,
             ),
-            post: fullscreen("pp-post", &post_layout, &post, (output_format, None), None),
+            post: fullscreen(
+                "pp-post",
+                &post_layout,
+                module(SceneShader::Post),
+                (output_format, None),
+                None,
+            ),
         }
     }
 }

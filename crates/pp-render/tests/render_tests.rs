@@ -544,7 +544,31 @@ fn aaa_frame_graph_compiles_aliases_and_executes_without_leaks() {
     let stats = execute(&compiled, &mut backend).expect("execute AAA frame graph");
     assert_eq!(stats.passes_executed, 9);
     assert_eq!(stats.passes_culled, 0);
-    assert!(stats.barriers_emitted >= 8);
+    // Every hazard is recorded, while each pass submits at most its distinct barrier commands.
+    assert!(compiled.barriers.len() >= 8);
+    assert!(stats.barriers_emitted > 0 && stats.barriers_emitted <= compiled.barriers.len());
+
+    // No pool can be smaller than the bytes alive at the busiest pass.
+    let busiest = (0..compiled.passes.len())
+        .map(|pass| {
+            compiled
+                .aliasing
+                .iter()
+                .filter(|a| a.first_use <= pass && pass <= a.last_use)
+                .map(|a| a.size_bytes)
+                .sum::<u64>()
+        })
+        .max()
+        .expect("passes");
+    eprintln!(
+        "AAA graph: unaliased={} pool={} busiest_pass={busiest} hazards={} barrier_commands={}",
+        stats.unaliased_bytes,
+        stats.peak_aliased_bytes,
+        compiled.barriers.len(),
+        stats.barriers_emitted
+    );
+    assert!(stats.peak_aliased_bytes >= busiest);
+    assert!(stats.peak_aliased_bytes as f64 <= busiest as f64 * 1.05);
     assert!(stats.commands_submitted > 0);
     assert!(stats.transient_textures_created > 0);
     assert!(stats.transient_buffers_created == 2);

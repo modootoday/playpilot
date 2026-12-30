@@ -7,7 +7,7 @@ use pp_base::{Mat4, Quat, Vec3};
 use pp_render::{
     AtmosphereParams, ColorGradingPreset, EnvironmentMood, FoliageInstanceGpu, GpuSceneRenderer,
     HUMANOID_BONE_COUNT, HumanoidMeshConfig, MaterialAtlasId, ParticleGpu, PointLightGpu,
-    RenderCamera, RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams,
+    RenderCamera, RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams, SceneShader,
     SkinnedDrawItem, SurfaceLobe, build_box_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
     build_skinned_humanoid_mesh, build_spectral_tree_mesh, build_sphere_mesh, build_terrain_mesh,
     canonical_bind_positions,
@@ -633,4 +633,34 @@ fn every_surface_lobe_changes_the_shaded_result() {
             "{lobe:?} barely differs from Standard: {diff} px"
         );
     }
+}
+
+#[test]
+fn rejected_shader_reload_keeps_rendering_with_the_previous_pipelines() {
+    let mut renderer = GpuSceneRenderer::new_headless(96, 64).expect("init headless renderer");
+    let input = SceneFrameInput::default();
+    let before = renderer.render_frame_to_rgba8(&input).expect("render");
+
+    let source = SceneShader::Post.builtin_source();
+    let missing_entry = source.replace("fn fs_main", "fn fs_renamed");
+    for broken in ["fn not wgsl", missing_entry.as_str()] {
+        let err = renderer
+            .reload_shader(SceneShader::Post, broken)
+            .expect_err("broken shader must be rejected");
+        assert!(err.to_string().contains("Post"));
+        assert_eq!(
+            renderer.render_frame_to_rgba8(&input).expect("render"),
+            before
+        );
+    }
+
+    let solid = format!(
+        "{}\n@fragment fn fs_main() -> @location(0) vec4<f32> {{ return vec4<f32>(1.0, 0.0, 0.0, 1.0); }}",
+        missing_entry
+    );
+    renderer
+        .reload_shader(SceneShader::Post, &solid)
+        .expect("valid shader is accepted");
+    let after = renderer.render_frame_to_rgba8(&input).expect("render");
+    assert_eq!(after[..4], [255, 0, 0, 255]);
 }

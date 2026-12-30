@@ -130,17 +130,24 @@ impl ShaderRegistry {
     }
 
     /// Compiles all uncompiled shaders in deterministic order.
+    ///
+    /// A broken shader does not stop the others from compiling; the first error is returned
+    /// once every entry was attempted.
     pub fn compile_all(&mut self, device: &mut dyn RhiDevice) -> EngineResult<usize> {
         let mut compiled = 0usize;
-        for entry in self.entries.values_mut() {
-            if entry.handle.is_none() {
-                let handle =
-                    compile_wgsl(device, entry.stage, &entry.wgsl_source, &entry.entry_point)?;
-                entry.handle = Some(handle);
-                compiled += 1;
+        let mut first_error: Option<EngineError> = None;
+        for entry in self.entries.values_mut().filter(|e| e.handle.is_none()) {
+            match compile_wgsl(device, entry.stage, &entry.wgsl_source, &entry.entry_point) {
+                Ok(handle) => {
+                    entry.handle = Some(handle);
+                    compiled += 1;
+                }
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                }
             }
         }
-        Ok(compiled)
+        first_error.map_or(Ok(compiled), Err)
     }
 
     /// Transactionally hot-reloads a registered shader on `device`.

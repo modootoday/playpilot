@@ -4,7 +4,7 @@
 //! `pp-render` provides an automatic transient-aliasing render graph DAG,
 //! atmospheric mood and volumetric fog math, texel-snapped cascaded shadow
 //! maps, GPU compute particle descriptors, ACES color grading presets, and
-//! transactional shader hot reload.
+//! transactional shader hot reload backed by a deduplicating pipeline cache.
 
 #![forbid(unsafe_code)]
 
@@ -16,6 +16,7 @@ pub mod graph;
 pub mod mesh;
 pub mod particles;
 pub mod pipeline;
+pub mod pipeline_cache;
 pub mod post;
 pub mod shader_registry;
 pub mod skinning;
@@ -28,11 +29,11 @@ pub use csm::{CsmConfig, CsmSplit, OrthoExtents, compute_csm_splits};
 #[cfg(any(feature = "gpu-renderer", feature = "webgpu"))]
 pub use gpu_renderer::{
     FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, ParticleGpu, PointLightGpu,
-    RenderCamera, RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams,
+    RenderCamera, RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams, SceneShader,
     SkinnedDrawItem, SurfaceLobe,
 };
 pub use graph::{
-    AliasingAssignment, AliasingStats, CompiledBarrier, CompiledGraph, CompiledPass,
+    AliasingAssignment, AliasingStats, BarrierHazard, CompiledBarrier, CompiledGraph, CompiledPass,
     GraphExecStats, GraphResourceId, PassAccess, PassKind, PassResourceAccess, RenderGraph,
     ResourceDesc, ResourceKind, ResourceLifetime, ResourceStorage, execute,
 };
@@ -46,6 +47,7 @@ pub use particles::{
     GpuParticleConfig, PARTICLE_STATE_STRIDE_BYTES, ParticleBufferDesc, compute_particle_dispatch,
 };
 pub use pipeline::{FrameRenderConfig, build_aaa_frame_graph};
+pub use pipeline_cache::{PipelineCache, PipelineCacheStats};
 pub use post::{
     BloomParams, ColorGradingParams, ColorGradingPreset, aces_tonemap, aces_tonemap_scalar,
     color_grading_params,

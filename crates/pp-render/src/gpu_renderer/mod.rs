@@ -23,7 +23,8 @@ use wgpu::util::DeviceExt;
 use crate::mesh::MeshData;
 use crate::skinning::SkinnedMeshData;
 use crate::textures::{PbrTextureAtlasData, generate_pbr_texture_atlas};
-use pipelines::{BindLayouts, DEPTH_FORMAT, Pipelines, bind_group};
+pub use pipelines::SceneShader;
+use pipelines::{BindLayouts, DEPTH_FORMAT, Pipelines, ShaderSources, bind_group};
 #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
 use targets::create_target;
 use targets::{RenderTargets, TargetInputs};
@@ -125,6 +126,8 @@ pub struct GpuSceneRenderer {
 
     layouts: BindLayouts,
     pipelines: Pipelines,
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    shader_sources: ShaderSources,
     targets: RenderTargets,
     /// Readback image of headless renders, created on first use and kept while its size fits.
     #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
@@ -315,7 +318,7 @@ impl GpuSceneRenderer {
     ) -> EngineResult<Self> {
         let info = adapter.get_info();
         let layouts = BindLayouts::new(&device);
-        let pipelines = Pipelines::new(&device, &layouts, output_format);
+        let pipelines = Pipelines::new(&device, &layouts, output_format, &ShaderSources::builtin());
 
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("pp-csm-shadow-map"),
@@ -431,6 +434,8 @@ impl GpuSceneRenderer {
             backend_name: format!("{:?}", info.backend),
             layouts,
             pipelines,
+            #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+            shader_sources: ShaderSources::builtin(),
             targets,
             #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
             offscreen: None,
@@ -552,6 +557,25 @@ impl GpuSceneRenderer {
         }
         self.foliage_instances
             .upload(&self.device, &self.queue, &raw);
+    }
+
+    /// Replaces one WGSL program and rebuilds the pipelines.
+    ///
+    /// Compilation runs inside a validation scope. If the source or any pipeline using it is
+    /// rejected, the error is returned and rendering continues with the previous pipelines.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    pub fn reload_shader(&mut self, shader: SceneShader, wgsl: &str) -> EngineResult<()> {
+        let sources = self.shader_sources.with(shader, wgsl);
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let pipelines = Pipelines::new(&self.device, &self.layouts, self.output_format, &sources);
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            return Err(EngineError::InvalidArgument(format!(
+                "{shader:?} shader reload rejected: {err}"
+            )));
+        }
+        self.pipelines = pipelines;
+        self.shader_sources = sources;
+        Ok(())
     }
 
     /// Returns the readback image for the current size, recreating it after a resize.
