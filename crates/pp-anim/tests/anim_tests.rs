@@ -681,3 +681,25 @@ fn legs_face_forward_and_knees_never_bend_backward() {
         }
     }
 }
+
+#[test]
+fn shield_stands_upright_and_turns_its_face_to_the_guard() {
+    let outward = |kind, phase| {
+        let socket = evaluate_humanoid_pose(kind, phase, 1.5, 0.0, [0.0; 2]).shield_socket;
+        let up = socket.y_axis.truncate().y;
+        assert!(up > 0.8, "{kind:?} at {phase} tips the shield over: {up}");
+        -socket.z_axis.truncate()
+    };
+    for step in 0..=10 {
+        let phase = step as f32 / 10.0;
+        for kind in [CombatAnimPoseKind::Idle, CombatAnimPoseKind::Walk] {
+            let face = outward(kind, phase);
+            assert!(
+                face.x < -0.4 && face.z < -0.3,
+                "{kind:?} at {phase}: {face}"
+            );
+        }
+    }
+    let guard = outward(CombatAnimPoseKind::ShieldRaise, 1.0);
+    assert!(guard.z < -0.9, "a raised shield faces the enemy: {guard}");
+}
