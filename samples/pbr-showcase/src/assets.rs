@@ -2,11 +2,10 @@
 
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use pp_assets::{
-    AnimationClipChunk, MeshAssetChunk, SkeletonAssetChunk, TextureAssetChunk,
-    evaluate_skin_matrices,
-};
+use pp_anim::{JointPose, Rig, RigChannel, RigClip, RigJoint, RigPlayback, RiggedSkeletonPlayer};
+use pp_assets::{AnimationClipChunk, MeshAssetChunk, SkeletonAssetChunk, TextureAssetChunk};
 use pp_base::{EngineError, EngineResult, Mat4, Quat, Vec3};
 use pp_cook::{CookedGltfScene, cook_gltf_file};
 use pp_render::{
@@ -277,12 +276,56 @@ fn helm_mesh() -> MeshData {
     }
 }
 
+/// Prepares a cooked skeleton and its clips for playback.
+fn cooked_rig(skeleton: &SkeletonAssetChunk, clips: &[AnimationClipChunk]) -> EngineResult<Rig> {
+    fn keys<const N: usize, T>(
+        times: &[f32],
+        values: &[[f32; N]],
+        convert: fn([f32; N]) -> T,
+    ) -> Vec<(f32, T)> {
+        let values = values.iter().map(|value| convert(*value));
+        times.iter().copied().zip(values).collect()
+    }
+    let joints = skeleton.joints.iter().map(|joint| RigJoint {
+        name: joint.name.clone(),
+        parent: joint.parent,
+        rest: JointPose {
+            translation: Vec3::from_array(joint.local_translation),
+            rotation: Quat::from_array(joint.local_rotation),
+            scale: Vec3::from_array(joint.local_scale),
+        },
+        inverse_bind: Mat4::from_cols_array(&joint.inverse_bind_matrix),
+    });
+    let clips = clips.iter().map(|clip| RigClip {
+        name: clip.name.clone(),
+        duration_sec: clip.duration_sec,
+        channels: clip
+            .channels
+            .iter()
+            .map(|channel| RigChannel {
+                joint: channel.joint_index,
+                translations: keys(
+                    &channel.translation_times,
+                    &channel.translations,
+                    Vec3::from_array,
+                ),
+                rotations: keys(
+                    &channel.rotation_times,
+                    &channel.rotations,
+                    Quat::from_array,
+                ),
+                scales: keys(&channel.scale_times, &channel.scales, Vec3::from_array),
+            })
+            .collect(),
+    });
+    Rig::new(joints.collect(), clips.collect())
+}
+
 /// Rigged glTF character with its animation clips.
 pub(crate) struct Character {
     /// One mesh and its shading lobe per glTF material.
     meshes: Vec<(GpuSkinnedMeshId, SurfaceLobe)>,
-    skeleton: SkeletonAssetChunk,
-    clips: Vec<AnimationClipChunk>,
+    rig: Arc<Rig>,
     bounds: Bounds,
     held: Vec<Held>,
     /// Total triangle count.
@@ -464,27 +507,23 @@ impl Character {
         }
         Ok(Self {
             meshes,
-            skeleton,
+            rig: Arc::new(cooked_rig(&skeleton, &scene.animations)?),
             bounds,
             held: Vec::new(),
             triangles,
-            clips: scene.animations,
         })
     }
 
     fn joint(&self, name: &str) -> EngineResult<usize> {
-        self.skeleton
-            .joints
-            .iter()
-            .position(|joint| joint.name == name)
+        self.rig
+            .joint_index(name)
             .ok_or_else(|| EngineError::InvalidArgument(format!("skeleton has no joint '{name}'")))
     }
 
     /// Bind-pose frame of a sword handle lying across the right palm, blade past the thumb.
     fn grip(&self) -> EngineResult<Mat4> {
         let bind = |name: &str| {
-            let joint = &self.skeleton.joints[self.joint(name)?];
-            let world = Mat4::from_cols_array(&joint.inverse_bind_matrix).inverse();
+            let world = self.rig.joints()[self.joint(name)?].inverse_bind.inverse();
             Ok::<_, EngineError>(world.w_axis.truncate())
         };
         let wrist = bind("DEF-hand.R")?;
@@ -504,18 +543,19 @@ impl Character {
 
     /// Number of joints in the skeleton.
     pub(crate) fn joints(&self) -> usize {
-        self.skeleton.joints.len()
+        self.rig.joints().len()
     }
 
     /// Length of the named clip in seconds.
     pub(crate) fn clip_duration(&self, name: &str) -> EngineResult<f32> {
-        self.clip(name).map(|clip| clip.duration_sec)
+        self.clip(name)
+            .map(|clip| self.rig.clips()[clip].duration_sec)
     }
 
-    fn clip(&self, name: &str) -> EngineResult<&AnimationClipChunk> {
-        self.clips
-            .iter()
-            .find(|clip| clip.name.eq_ignore_ascii_case(name))
+    /// Index of the named clip.
+    pub(crate) fn clip(&self, name: &str) -> EngineResult<usize> {
+        self.rig
+            .clip_index(name)
             .ok_or_else(|| EngineError::InvalidArgument(format!("unknown animation clip '{name}'")))
     }
 
@@ -527,7 +567,30 @@ impl Character {
         placement: Placement,
         frame: &mut FrameDraws,
     ) -> EngineResult<()> {
-        let matrices = evaluate_skin_matrices(&self.skeleton, Some(self.clip(clip)?), time_sec)?;
+        let mut player = self.player();
+        let playback = RigPlayback {
+            start_sec: time_sec,
+            ..RigPlayback::default()
+        };
+        player.play(self.clip(clip)?, playback)?;
+        player.advance(0.0);
+        self.draw_pose(&player, placement, frame);
+        Ok(())
+    }
+
+    /// Creates a player for the clips of this character.
+    pub(crate) fn player(&self) -> RiggedSkeletonPlayer {
+        RiggedSkeletonPlayer::new(Arc::clone(&self.rig))
+    }
+
+    /// Adds the character to `frame` in the current pose of `player`.
+    pub(crate) fn draw_pose(
+        &self,
+        player: &RiggedSkeletonPlayer,
+        placement: Placement,
+        frame: &mut FrameDraws,
+    ) {
+        let matrices = player.skin_matrices();
         let model = self
             .bounds
             .stand(placement.base, placement.yaw, placement.height);
@@ -544,8 +607,7 @@ impl Character {
             draw.bone_count = matrices.len() as u32;
             frame.skinned.push(draw);
         }
-        frame.bones.extend(matrices);
-        Ok(())
+        frame.bones.extend_from_slice(matrices);
     }
 }
 
@@ -558,4 +620,58 @@ pub(crate) struct Placement {
     pub(crate) yaw: f32,
     /// Bind-pose height in meters.
     pub(crate) height: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pp_assets::{
+        decode_animation, decode_skeleton, encode_animation, encode_skeleton,
+        evaluate_skin_matrices,
+    };
+
+    #[test]
+    fn rig_player_matches_the_reference_pose_of_every_cooked_clip() {
+        for model in [MANNEQUIN, "cc0-rigged-characters/GLB/blocky_03_knight.glb"] {
+            let path = third_party(model).expect("workspace root");
+            let scene = cook_gltf_file(&path).expect("pinned model cooks");
+            // Go through the PPSK and PPAN bytes that a game would load.
+            let bytes = encode_skeleton(&scene.skeletons[0]).expect("encode skeleton");
+            let skeleton = decode_skeleton(&bytes).expect("decode skeleton");
+            let clips: Vec<_> = scene
+                .animations
+                .iter()
+                .map(|clip| encode_animation(clip).and_then(|bytes| decode_animation(&bytes)))
+                .collect::<EngineResult<_>>()
+                .expect("clips survive their codec");
+            let rig = Arc::new(cooked_rig(&skeleton, &clips).expect("valid rig"));
+            let mut player = RiggedSkeletonPlayer::new(rig);
+            let mut largest = 0.0_f32;
+            for (index, clip) in clips.iter().enumerate() {
+                for part in [0.0, 0.31, 0.77] {
+                    let time = clip.duration_sec * part;
+                    let playback = RigPlayback {
+                        start_sec: time,
+                        ..RigPlayback::default()
+                    };
+                    player.play(index, playback).expect("known clip");
+                    player.advance(0.0);
+                    let reference =
+                        evaluate_skin_matrices(&skeleton, Some(clip), time).expect("reference");
+                    assert_eq!(player.skin_matrices().len(), reference.len());
+                    for (ours, theirs) in player.skin_matrices().iter().zip(&reference) {
+                        for (a, b) in ours.to_cols_array().iter().zip(theirs.to_cols_array()) {
+                            largest = largest.max((a - b).abs());
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "{model}: joints={} clips={} largest difference {largest:e}",
+                skeleton.joints.len(),
+                clips.len()
+            );
+            assert!(largest < 1e-4, "{model} differs by {largest}");
+        }
+    }
 }
