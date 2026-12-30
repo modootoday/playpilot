@@ -1,0 +1,287 @@
+//! PlayPilot project and AI-Native Studio CLI (`new`, `inspect`, `apply`, `playtest`, `studio-stdio`, `schemas`).
+
+#![forbid(unsafe_code)]
+
+#[cfg(not(target_arch = "wasm32"))]
+mod cli {
+    use std::env;
+    use std::fs;
+    use std::io::{self, BufRead, Write};
+    use std::process::ExitCode;
+
+    use pp_base::{EngineError, EngineResult};
+    use pp_editor::{
+        AI_STUDIO_COMMAND_JSON_SCHEMA, AiStudioCommandBatch, PROJECT_MANIFEST_JSON_SCHEMA,
+        StudioBridgeRequest, StudioPlaytestConfig, StudioProject, dispatch_bridge_request,
+        request_mutates_document,
+    };
+    use serde_json::json;
+
+    const USAGE: &str = "\
+PlayPilot CLI (project & AI Studio bridge)
+
+Usage:
+  playpilot new <dir> --id <slug> --name <display-name>
+  playpilot inspect <dir>
+  playpilot apply <dir> <batch.json>
+  playpilot playtest <dir> [--seed <u64>] [--ticks <u32>] [--target-fps <f64>]
+  playpilot studio-stdio <dir>
+  playpilot schemas
+  playpilot --help
+";
+
+    pub fn run() -> ExitCode {
+        let args: Vec<String> = env::args().skip(1).collect();
+        match dispatch(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "error: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    fn dispatch(args: &[String]) -> EngineResult<()> {
+        let Some(cmd) = args.first().map(String::as_str) else {
+            return Err(EngineError::InvalidArgument(format!(
+                "missing subcommand\n\n{USAGE}"
+            )));
+        };
+        match cmd {
+            "-h" | "--help" | "help" => {
+                print_stdout(USAGE)?;
+                Ok(())
+            }
+            "new" => cmd_new(&args[1..]),
+            "inspect" => cmd_inspect(&args[1..]),
+            "apply" => cmd_apply(&args[1..]),
+            "playtest" => cmd_playtest(&args[1..]),
+            "studio-stdio" => cmd_studio_stdio(&args[1..]),
+            "schemas" => cmd_schemas(&args[1..]),
+            other => Err(EngineError::InvalidArgument(format!(
+                "unknown subcommand '{other}'\n\n{USAGE}"
+            ))),
+        }
+    }
+
+    fn cmd_new(args: &[String]) -> EngineResult<()> {
+        let Some(dir) = args.first() else {
+            return Err(EngineError::InvalidArgument(
+                "usage: playpilot new <dir> --id <slug> --name <display-name>".to_owned(),
+            ));
+        };
+        let mut id: Option<String> = None;
+        let mut name: Option<String> = None;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--id" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --id".to_owned())
+                    })?;
+                    id = Some(val.clone());
+                    i += 2;
+                }
+                "--name" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --name".to_owned())
+                    })?;
+                    name = Some(val.clone());
+                    i += 2;
+                }
+                other => {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "unexpected argument '{other}' for 'new'"
+                    )));
+                }
+            }
+        }
+        let project_id = id.ok_or_else(|| {
+            EngineError::InvalidArgument("missing required flag --id <slug>".to_owned())
+        })?;
+        let display_name = name.ok_or_else(|| {
+            EngineError::InvalidArgument("missing required flag --name <display-name>".to_owned())
+        })?;
+
+        let project = StudioProject::scaffold(dir, &project_id, &display_name)?;
+        let out = serde_json::to_string_pretty(&json!({
+            "project_dir": dir,
+            "project_id": project.session().document().manifest.project_id,
+            "entry_scene": project.session().document().manifest.entry_scene,
+            "scripts": project.session().document().manifest.scripts,
+        }))
+        .map_err(|err| EngineError::Internal(format!("failed to serialize output: {err}")))?;
+        print_stdout(&format!("{out}\n"))
+    }
+
+    fn cmd_inspect(args: &[String]) -> EngineResult<()> {
+        let [dir] = args else {
+            return Err(EngineError::InvalidArgument(
+                "usage: playpilot inspect <dir>".to_owned(),
+            ));
+        };
+        let project = StudioProject::open(dir)?;
+        let doc_json = project.session().document().to_json()?;
+        print_stdout(&format!("{doc_json}\n"))
+    }
+
+    fn cmd_apply(args: &[String]) -> EngineResult<()> {
+        let [dir, batch_path] = args else {
+            return Err(EngineError::InvalidArgument(
+                "usage: playpilot apply <dir> <batch.json>".to_owned(),
+            ));
+        };
+        let mut project = StudioProject::open(dir)?;
+        let batch_json = fs::read_to_string(batch_path).map_err(|err| {
+            EngineError::Io(format!("failed to read batch '{batch_path}': {err}"))
+        })?;
+        let batch = AiStudioCommandBatch::from_json(&batch_json)?;
+        let receipt = project.execute_batch_and_save(&batch)?;
+        let out = serde_json::to_string_pretty(&receipt)
+            .map_err(|err| EngineError::Internal(format!("failed to serialize receipt: {err}")))?;
+        print_stdout(&format!("{out}\n"))
+    }
+
+    fn cmd_playtest(args: &[String]) -> EngineResult<()> {
+        let Some(dir) = args.first() else {
+            return Err(EngineError::InvalidArgument(
+                "usage: playpilot playtest <dir> [--seed <u64>] [--ticks <u32>] [--target-fps <f64>]"
+                    .to_owned(),
+            ));
+        };
+        let mut config = StudioPlaytestConfig {
+            seed: 0x504C_4159_5049_4C4F,
+            ticks: 120,
+            target_fps: 60.0,
+        };
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--seed" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --seed".to_owned())
+                    })?;
+                    config.seed = val.parse::<u64>().map_err(|err| {
+                        EngineError::InvalidArgument(format!("invalid --seed '{val}': {err}"))
+                    })?;
+                    i += 2;
+                }
+                "--ticks" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --ticks".to_owned())
+                    })?;
+                    config.ticks = val.parse::<u32>().map_err(|err| {
+                        EngineError::InvalidArgument(format!("invalid --ticks '{val}': {err}"))
+                    })?;
+                    i += 2;
+                }
+                "--target-fps" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --target-fps".to_owned())
+                    })?;
+                    config.target_fps = val.parse::<f64>().map_err(|err| {
+                        EngineError::InvalidArgument(format!("invalid --target-fps '{val}': {err}"))
+                    })?;
+                    i += 2;
+                }
+                other => {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "unexpected argument '{other}' for 'playtest'"
+                    )));
+                }
+            }
+        }
+
+        let project = StudioProject::open(dir)?;
+        let report = project.session().run_headless_playtest(&config)?;
+        let json = report.to_json()?;
+        print_stdout(&format!("{json}\n"))
+    }
+
+    fn cmd_studio_stdio(args: &[String]) -> EngineResult<()> {
+        let [dir] = args else {
+            return Err(EngineError::InvalidArgument(
+                "usage: playpilot studio-stdio <dir>".to_owned(),
+            ));
+        };
+        let mut project = StudioProject::open(dir)?;
+        let stdin = io::stdin();
+        let mut stdout = io::stdout();
+
+        for line_result in stdin.lock().lines() {
+            let line = line_result
+                .map_err(|err| EngineError::Io(format!("failed to read stdin line: {err}")))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let response = match serde_json::from_str::<StudioBridgeRequest>(&line) {
+                Ok(request) => {
+                    let should_save = request_mutates_document(&request);
+                    let resp = dispatch_bridge_request(project.session_mut(), request);
+                    if resp.ok && should_save {
+                        if let Err(err) = project.save() {
+                            serde_json::to_string(&json!({
+                                "version": resp.version,
+                                "ok": false,
+                                "error": format!("failed to persist project: {err}"),
+                                "payload": null,
+                            }))
+                        } else {
+                            serde_json::to_string(&resp)
+                        }
+                    } else {
+                        serde_json::to_string(&resp)
+                    }
+                }
+                Err(err) => serde_json::to_string(&pp_editor::dispatch_bridge_json(
+                    project.session_mut(),
+                    &format!("{{\"invalid\":{}}}", json!(err.to_string())),
+                )),
+            }
+            .map_err(|err| EngineError::Internal(format!("failed to encode response: {err}")))?;
+
+            writeln!(stdout, "{response}")
+                .map_err(|err| EngineError::Io(format!("failed to write stdout: {err}")))?;
+            stdout
+                .flush()
+                .map_err(|err| EngineError::Io(format!("failed to flush stdout: {err}")))?;
+        }
+        Ok(())
+    }
+
+    fn cmd_schemas(args: &[String]) -> EngineResult<()> {
+        if !args.is_empty() {
+            return Err(EngineError::InvalidArgument(
+                "usage: playpilot schemas".to_owned(),
+            ));
+        }
+        let manifest: serde_json::Value = serde_json::from_str(PROJECT_MANIFEST_JSON_SCHEMA)
+            .map_err(|err| EngineError::CorruptData(format!("invalid manifest schema: {err}")))?;
+        let command_batch: serde_json::Value = serde_json::from_str(AI_STUDIO_COMMAND_JSON_SCHEMA)
+            .map_err(|err| EngineError::CorruptData(format!("invalid command schema: {err}")))?;
+        let out = serde_json::to_string_pretty(&json!({
+            "project_manifest": manifest,
+            "command_batch": command_batch,
+        }))
+        .map_err(|err| EngineError::Internal(format!("failed to serialize schemas: {err}")))?;
+        print_stdout(&format!("{out}\n"))
+    }
+
+    fn print_stdout(text: &str) -> EngineResult<()> {
+        let mut stdout = io::stdout();
+        stdout
+            .write_all(text.as_bytes())
+            .map_err(|err| EngineError::Io(format!("failed to write stdout: {err}")))?;
+        stdout
+            .flush()
+            .map_err(|err| EngineError::Io(format!("failed to flush stdout: {err}")))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> std::process::ExitCode {
+    cli::run()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {}

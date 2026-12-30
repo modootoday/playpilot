@@ -702,7 +702,7 @@ impl AiStudioCommandBatch {
 }
 
 /// Receipt returned after an [`AiStudioCommandBatch`] commits atomically.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AiStudioBatchReceipt {
     /// Committed transaction label.
     pub label: String,
@@ -1061,6 +1061,20 @@ impl AiStudioSession {
             }
         }
         Ok(id_map)
+    }
+
+    /// Registers `script_id` inside `document.manifest.scripts` if not already present.
+    pub fn register_script_path(&mut self, script_id: &str) -> EngineResult<()> {
+        let trimmed = script_id.trim();
+        if trimmed.is_empty() {
+            return Err(EngineError::InvalidArgument(
+                "script path must not be empty".to_owned(),
+            ));
+        }
+        if !self.document.manifest.scripts.iter().any(|s| s == trimmed) {
+            self.document.manifest.scripts.push(trimmed.to_owned());
+        }
+        self.document.manifest.validate()
     }
 
     /// Runs a deterministic headless playtest against the active document state.
