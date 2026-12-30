@@ -27,6 +27,7 @@ use crate::frame_plan::{
     FRAME_CASCADES as CASCADE_COUNT, FRAME_SHADOW_SIZE as SHADOW_MAP_SIZE, FrameFeatures, FramePass,
 };
 use crate::mesh::MeshData;
+use crate::pipeline_cache::PipelineCacheStats;
 use crate::post::{
     COLOR_LUT_SIZE, ColorGradingPreset, Tonemapper, build_color_lut, color_grading_params,
 };
@@ -987,6 +988,11 @@ impl GpuSceneRenderer {
     /// Returns the selected GPU backend name (e.g. `Dx12`, `Vulkan`).
     pub fn backend_name(&self) -> &str {
         &self.backend_name
+    }
+
+    /// Returns how many pipelines were compiled and how many a shader reload could keep.
+    pub fn pipeline_cache_stats(&self) -> PipelineCacheStats {
+        self.pipelines.cache_stats()
     }
 
     /// Returns the base resolution of the uploaded 6-layer PBR texture atlas.
