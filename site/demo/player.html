@@ -314,11 +314,11 @@
       hudBarEl.classList.toggle("locked", locked);
     });
 
-    // Guard pointer lock requests inside embedded iframes so browsers reject cleanly
-    // without surfacing uncaught WrongDocumentError/SecurityError promise rejections.
-    if (typeof canvas.requestPointerLock === "function") {
-      const nativeRequestPointerLock = canvas.requestPointerLock.bind(canvas);
-      canvas.requestPointerLock = (options) => {
+    // Guard Element.prototype.requestPointerLock inside embedded iframes because
+    // wasm-bindgen invokes the prototype method directly, bypassing instance overrides.
+    if (typeof Element !== "undefined" && typeof Element.prototype.requestPointerLock === "function") {
+      const nativeRequestPointerLock = Element.prototype.requestPointerLock;
+      Element.prototype.requestPointerLock = function (...args) {
         if (window.self !== window.top) {
           try {
             window.focus();
@@ -328,7 +328,7 @@
           }
         }
         try {
-          const result = nativeRequestPointerLock(options);
+          const result = nativeRequestPointerLock.apply(this, args);
           if (result && typeof result.catch === "function") {
             return result.catch(() => {});
           }
@@ -338,6 +338,17 @@
         }
       };
     }
+
+    // Defense-in-depth for embedded webviews that still surface pointer-lock
+    // WrongDocumentError as an unhandled rejection.
+    window.addEventListener("unhandledrejection", (ev) => {
+      const reason = ev && ev.reason;
+      const name = reason && reason.name ? String(reason.name) : "";
+      const message = reason && reason.message ? String(reason.message) : String(reason || "");
+      if (name === "WrongDocumentError" && message.toLowerCase().includes("pointer lock")) {
+        ev.preventDefault();
+      }
+    });
 
     canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
     window.addEventListener("resize", syncCanvasSize);
