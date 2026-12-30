@@ -1,7 +1,7 @@
 //! Deterministic endpoint collapses for cooked triangle primitives.
 //! A level retains the source bounding sphere and original vertex attributes.
 
-use pp_assets::{MAX_MESH_INDICES, MAX_MESH_VERTICES, MeshAssetChunk};
+use pp_assets::{MAX_MESH_INDICES, MAX_MESH_NAME_BYTES, MAX_MESH_VERTICES, MeshAssetChunk};
 use pp_base::{DVec3, EngineError, EngineResult};
 
 const NONE: u32 = u32::MAX;
@@ -53,7 +53,11 @@ pub fn generate_mesh_lods(mesh: &MeshAssetChunk) -> EngineResult<Vec<MeshAssetCh
             "LOD mesh exceeds codec limits".into(),
         ));
     }
-    if !mesh.indices.len().is_multiple_of(3)
+    if mesh.name.len() > MAX_MESH_NAME_BYTES
+        || mesh.bounds_center.iter().any(|f| !f.is_finite())
+        || !mesh.bounds_radius.is_finite()
+        || mesh.bounds_radius < 0.0
+        || !mesh.indices.len().is_multiple_of(3)
         || mesh
             .indices
             .iter()
@@ -67,6 +71,7 @@ pub fn generate_mesh_lods(mesh: &MeshAssetChunk) -> EngineResult<Vec<MeshAssetCh
                 .chain(&v.weights)
                 .chain(&v.color)
                 .any(|f| !f.is_finite())
+                || v.weights.iter().any(|&weight| weight < 0.0)
         })
     {
         return Err(EngineError::InvalidArgument("invalid LOD mesh data".into()));
@@ -288,7 +293,8 @@ mod tests {
 
     #[test]
     fn levels_preserve_boundary_winding_and_material() -> EngineResult<()> {
-        let source = grid();
+        let mut source = grid();
+        source.name = "\u{00e9}".repeat(MAX_MESH_NAME_BYTES / 2);
         let levels = generate_mesh_lods(&source)?;
         assert!(!levels.is_empty());
         assert_eq!(levels, generate_mesh_lods(&source)?);
@@ -297,6 +303,9 @@ mod tests {
             assert!(level.indices.len() < count);
             count = level.indices.len();
             assert_eq!(level.material_index, source.material_index);
+            assert_eq!(level.name, source.name);
+            assert_eq!(level.bounds_center, source.bounds_center);
+            assert_eq!(level.bounds_radius, source.bounds_radius);
             for v in &source.vertices {
                 if [0.0, 8.0].contains(&v.pos[0]) || [0.0, 8.0].contains(&v.pos[2]) {
                     assert!(level.vertices.contains(v));
@@ -309,6 +318,42 @@ mod tests {
             assert_eq!(decode_mesh(&encode_mesh(&level)?)?, level);
         }
         Ok(())
+    }
+
+    #[test]
+    fn rejects_codec_invalid_metadata_before_simplification() {
+        type InvalidCase = (&'static str, fn(&mut MeshAssetChunk));
+        let cases: [InvalidCase; 6] = [
+            ("nonfinite center", |m| m.bounds_center[1] = f32::NAN),
+            ("infinite center", |m| m.bounds_center[0] = f32::INFINITY),
+            ("negative radius", |m| m.bounds_radius = -1.0),
+            ("nonfinite radius", |m| m.bounds_radius = f32::INFINITY),
+            ("oversize UTF-8 name", |m| {
+                m.name = "\u{00e9}".repeat(MAX_MESH_NAME_BYTES / 2 + 1);
+            }),
+            ("negative weight", |m| m.vertices[0].weights[0] = -0.5),
+        ];
+        let mut accepted = Vec::new();
+        for small in [false, true] {
+            for (label, mutate) in cases {
+                let mut mesh = grid();
+                if small {
+                    mesh.indices.truncate(3);
+                }
+                mutate(&mut mesh);
+                assert!(
+                    matches!(encode_mesh(&mesh), Err(EngineError::InvalidArgument(_))),
+                    "codec oracle rejected a different way: {label}"
+                );
+                if !matches!(
+                    generate_mesh_lods(&mesh),
+                    Err(EngineError::InvalidArgument(_))
+                ) {
+                    accepted.push((label, small));
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "invalid LOD cases: {accepted:?}");
     }
 
     #[test]
