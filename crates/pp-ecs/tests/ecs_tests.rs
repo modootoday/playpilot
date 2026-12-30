@@ -698,3 +698,199 @@ fn benchmark_100k_entities_headless_step() {
         total_start.elapsed()
     );
 }
+
+#[test]
+fn direct_and_batch_spawn_avoid_migrations_and_reject_duplicates() {
+    let mut world = World::new();
+    let e_single = world.spawn_with(Health(10)).unwrap();
+    assert_eq!(world.get::<Health>(e_single), Some(&Health(10)));
+    assert_eq!(world.archetype_count(), 2);
+
+    assert!(matches!(
+        world.spawn_pair(Health(1), Health(2)),
+        Err(EngineError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        world.spawn_triple(
+            Health(1),
+            Velocity {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0
+            },
+            Health(2)
+        ),
+        Err(EngineError::InvalidArgument(_))
+    ));
+
+    let e_pair = world
+        .spawn_pair(
+            Position {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+            Velocity {
+                x: 4.0,
+                y: 5.0,
+                z: 6.0,
+            },
+        )
+        .unwrap();
+    assert!(world.has::<Position>(e_pair));
+    assert!(world.has::<Velocity>(e_pair));
+    assert_eq!(world.archetype_count(), 3);
+
+    let batch_pair = world
+        .spawn_batch_pair((0..50).map(|i| {
+            (
+                Position {
+                    x: i as f64,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                Velocity {
+                    x: 1.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+            )
+        }))
+        .unwrap();
+    assert_eq!(batch_pair.len(), 50);
+    // Batch pair reuses the existing (Position, Velocity) archetype.
+    assert_eq!(world.archetype_count(), 3);
+
+    let e_triple = world
+        .spawn_triple(
+            Position {
+                x: 9.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            Velocity {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+            Health(77),
+        )
+        .unwrap();
+    let batch_triple = world
+        .spawn_batch_triple((0..25).map(|i| {
+            (
+                Position {
+                    x: i as f64,
+                    y: 1.0,
+                    z: 0.0,
+                },
+                Velocity {
+                    x: 0.5,
+                    y: 0.5,
+                    z: 0.0,
+                },
+                Health(i),
+            )
+        }))
+        .unwrap();
+    assert_eq!(batch_triple.len(), 25);
+    assert_eq!(world.get::<Health>(e_triple), Some(&Health(77)));
+    assert_eq!(world.archetype_count(), 4);
+}
+
+#[test]
+fn triple_changed_without_and_chunk_queries_work() {
+    let mut world = World::new();
+    let triples = world
+        .spawn_batch_triple((0..4).map(|i| {
+            (
+                Position {
+                    x: i as f64,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                Velocity {
+                    x: 1.0,
+                    y: 2.0,
+                    z: 3.0,
+                },
+                Health(10 + i),
+            )
+        }))
+        .unwrap();
+    let _pairs = world
+        .spawn_batch_pair((0..3).map(|i| {
+            (
+                Position {
+                    x: 100.0 + i as f64,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                Velocity {
+                    x: 2.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+            )
+        }))
+        .unwrap();
+
+    // query_without skips the archetype carrying Health.
+    let no_health: Vec<_> = world.query_without::<Position, Health>().collect();
+    assert_eq!(no_health.len(), 3);
+
+    // query_triple & query_triple_mut reject duplicate types.
+    assert!(matches!(
+        world.query_triple_mut::<Position, Velocity, Position>(),
+        Err(EngineError::InvalidArgument(_))
+    ));
+    assert_eq!(
+        world.query_triple::<Position, Velocity, Health>().count(),
+        4
+    );
+
+    let initial_tick = world.current_tick();
+    world.advance_tick();
+    for (_, pos, vel, hp) in world
+        .query_triple_mut::<Position, Velocity, Health>()
+        .unwrap()
+    {
+        pos.x += vel.x;
+        hp.0 += 5;
+    }
+    assert_eq!(world.query_changed::<Position>(initial_tick).count(), 4);
+    assert_eq!(world.query_changed::<Health>(initial_tick).count(), 4);
+    assert_eq!(world.get::<Health>(triples[0]), Some(&Health(15)));
+
+    let mut chunk_pair_count = 0usize;
+    world.for_each_chunk_pair::<Position, Velocity>(|entities, positions, velocities| {
+        assert_eq!(entities.len(), positions.len());
+        assert_eq!(entities.len(), velocities.len());
+        chunk_pair_count += entities.len();
+    });
+    assert_eq!(chunk_pair_count, 7);
+
+    world
+        .for_each_chunk_pair_mut::<Position, Velocity>(|_e, positions, velocities| {
+            for (p, v) in positions.iter_mut().zip(velocities.iter()) {
+                p.y += v.y;
+            }
+        })
+        .unwrap();
+    assert!((world.get::<Position>(triples[0]).unwrap().y - 2.0).abs() < 1e-12);
+
+    let mut chunk_triple_sum = 0i32;
+    world.for_each_chunk_triple::<Position, Velocity, Health>(|_e, _p, _v, hps| {
+        chunk_triple_sum += hps.iter().map(|h| h.0).sum::<i32>();
+    });
+    assert_eq!(chunk_triple_sum, 15 + 16 + 17 + 18);
+
+    world
+        .for_each_chunk_triple_mut::<Position, Velocity, Health>(|_e, _p, _v, hps| {
+            for hp in hps.iter_mut() {
+                hp.0 += 1;
+            }
+        })
+        .unwrap();
+    assert_eq!(world.get::<Health>(triples[0]), Some(&Health(16)));
+}

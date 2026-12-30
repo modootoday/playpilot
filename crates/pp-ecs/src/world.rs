@@ -49,6 +49,164 @@ impl World {
         }
     }
 
+    /// Spawns a new entity directly into the archetype matching `(A,)` with zero migrations.
+    pub fn spawn_with<A: Component>(&mut self, a: A) -> EngineResult<EntityId> {
+        let arch_id = self.get_or_create_archetype(
+            ComponentSet::from_type_ids(vec![TypeId::of::<A>()]),
+            || vec![Box::new(TypedColumn::<A>::new())],
+        )?;
+        let tick = self.current_tick;
+        let arch = self
+            .archetypes
+            .get_mut(arch_id)
+            .ok_or_else(|| EngineError::Internal("target archetype missing".to_owned()))?;
+        let row = arch.len();
+        let slot_handle = self.entities.insert(EntityMeta::new(arch_id, row, 0))?;
+        let entity = entity_from_slot(slot_handle);
+        if let Some(meta) = self.entities.get_mut(slot_handle) {
+            meta.set_generation(entity.generation());
+        }
+        let actual_row = arch.push_entity(entity);
+        if actual_row != row {
+            return Err(EngineError::Internal(
+                "archetype row mismatch during spawn_with".to_owned(),
+            ));
+        }
+        let col_a = arch
+            .column_mut::<A>()
+            .ok_or_else(|| EngineError::Internal("target archetype missing column A".to_owned()))?;
+        col_a.push(a, tick);
+        Ok(entity)
+    }
+
+    /// Spawns a new entity directly into the archetype matching `(A, B)` with zero migrations.
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `A` and `B` are the same type.
+    pub fn spawn_pair<A: Component, B: Component>(&mut self, a: A, b: B) -> EngineResult<EntityId> {
+        let mut ids = self.spawn_batch_pair(std::iter::once((a, b)))?;
+        ids.pop()
+            .ok_or_else(|| EngineError::Internal("spawn_pair produced no entity".to_owned()))
+    }
+
+    /// Spawns a new entity directly into the archetype matching `(A, B, C)` with zero migrations.
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if any two component types match.
+    pub fn spawn_triple<A: Component, B: Component, C: Component>(
+        &mut self,
+        a: A,
+        b: B,
+        c: C,
+    ) -> EngineResult<EntityId> {
+        let mut ids = self.spawn_batch_triple(std::iter::once((a, b, c)))?;
+        ids.pop()
+            .ok_or_else(|| EngineError::Internal("spawn_triple produced no entity".to_owned()))
+    }
+
+    /// Spawns a batch of entities directly into the `(A, B)` archetype with pre-reserved storage.
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if `A` and `B` are the same type.
+    pub fn spawn_batch_pair<A: Component, B: Component>(
+        &mut self,
+        items: impl IntoIterator<Item = (A, B)>,
+    ) -> EngineResult<Vec<EntityId>> {
+        let type_a = TypeId::of::<A>();
+        let type_b = TypeId::of::<B>();
+        if type_a == type_b {
+            return Err(EngineError::InvalidArgument(
+                "cannot spawn an entity with duplicate component types".to_owned(),
+            ));
+        }
+
+        let arch_id = self.get_or_create_archetype(
+            ComponentSet::from_type_ids(vec![type_a, type_b]),
+            || {
+                vec![
+                    Box::new(TypedColumn::<A>::new()),
+                    Box::new(TypedColumn::<B>::new()),
+                ]
+            },
+        )?;
+        let iter = items.into_iter();
+        let hint = iter.size_hint().0;
+        self.entities.reserve(hint);
+        let tick = self.current_tick;
+        let arch = self
+            .archetypes
+            .get_mut(arch_id)
+            .ok_or_else(|| EngineError::Internal("target archetype missing".to_owned()))?;
+        arch.reserve(hint);
+        let (entities, col_a, col_b) = arch.columns_pair_mut::<A, B>()?;
+
+        let mut spawned = Vec::with_capacity(hint);
+        for (a, b) in iter {
+            let row = entities.len();
+            let slot_handle = self.entities.insert(EntityMeta::new(arch_id, row, 0))?;
+            let entity = entity_from_slot(slot_handle);
+            if let Some(meta) = self.entities.get_mut(slot_handle) {
+                meta.set_generation(entity.generation());
+            }
+            entities.push(entity);
+            col_a.push(a, tick);
+            col_b.push(b, tick);
+            spawned.push(entity);
+        }
+        Ok(spawned)
+    }
+
+    /// Spawns a batch of entities directly into the `(A, B, C)` archetype with pre-reserved storage.
+    ///
+    /// Returns [`EngineError::InvalidArgument`] if any two component types match.
+    pub fn spawn_batch_triple<A: Component, B: Component, C: Component>(
+        &mut self,
+        items: impl IntoIterator<Item = (A, B, C)>,
+    ) -> EngineResult<Vec<EntityId>> {
+        let type_a = TypeId::of::<A>();
+        let type_b = TypeId::of::<B>();
+        let type_c = TypeId::of::<C>();
+        if type_a == type_b || type_a == type_c || type_b == type_c {
+            return Err(EngineError::InvalidArgument(
+                "cannot spawn an entity with duplicate component types".to_owned(),
+            ));
+        }
+
+        let arch_id = self.get_or_create_archetype(
+            ComponentSet::from_type_ids(vec![type_a, type_b, type_c]),
+            || {
+                vec![
+                    Box::new(TypedColumn::<A>::new()),
+                    Box::new(TypedColumn::<B>::new()),
+                    Box::new(TypedColumn::<C>::new()),
+                ]
+            },
+        )?;
+        let iter = items.into_iter();
+        let hint = iter.size_hint().0;
+        self.entities.reserve(hint);
+        let tick = self.current_tick;
+        let arch = self
+            .archetypes
+            .get_mut(arch_id)
+            .ok_or_else(|| EngineError::Internal("target archetype missing".to_owned()))?;
+        arch.reserve(hint);
+        let (entities, col_a, col_b, col_c) = arch.columns_triple_mut::<A, B, C>()?;
+
+        let mut spawned = Vec::with_capacity(hint);
+        for (a, b, c) in iter {
+            let row = entities.len();
+            let slot_handle = self.entities.insert(EntityMeta::new(arch_id, row, 0))?;
+            let entity = entity_from_slot(slot_handle);
+            if let Some(meta) = self.entities.get_mut(slot_handle) {
+                meta.set_generation(entity.generation());
+            }
+            entities.push(entity);
+            col_a.push(a, tick);
+            col_b.push(b, tick);
+            col_c.push(c, tick);
+            spawned.push(entity);
+        }
+        Ok(spawned)
+    }
+
     /// Creates a new live entity with no components.
     pub fn spawn(&mut self) -> EngineResult<EntityId> {
         let empty = self
@@ -395,6 +553,177 @@ impl World {
         Ok(chunks.into_iter().flatten())
     }
 
+    /// Iterates over all live entities carrying all three components `A`, `B`, and `C`.
+    pub fn query_triple<A: Component, B: Component, C: Component>(
+        &self,
+    ) -> impl Iterator<Item = (EntityId, &A, &B, &C)> {
+        self.archetypes
+            .iter()
+            .filter_map(|arch| {
+                let col_a = arch.column::<A>()?;
+                let col_b = arch.column::<B>()?;
+                let col_c = arch.column::<C>()?;
+                Some(
+                    arch.entities()
+                        .iter()
+                        .copied()
+                        .zip(col_a.values().iter())
+                        .zip(col_b.values().iter())
+                        .zip(col_c.values().iter())
+                        .map(|(((entity, a), b), c)| (entity, a, b, c)),
+                )
+            })
+            .flatten()
+    }
+
+    /// Iterates mutably over all live entities carrying distinct components `A`, `B`, and `C`.
+    ///
+    /// Stamps `changed_tick` for every matching archetype column. Returns
+    /// [`EngineError::InvalidArgument`] if any two component types match.
+    pub fn query_triple_mut<A: Component, B: Component, C: Component>(
+        &mut self,
+    ) -> EngineResult<impl Iterator<Item = (EntityId, &mut A, &mut B, &mut C)>> {
+        let type_a = TypeId::of::<A>();
+        let type_b = TypeId::of::<B>();
+        let type_c = TypeId::of::<C>();
+        if type_a == type_b || type_a == type_c || type_b == type_c {
+            return Err(EngineError::InvalidArgument(
+                "cannot mutably query the same component type twice".to_owned(),
+            ));
+        }
+        let tick = self.current_tick;
+        let mut chunks = Vec::new();
+        for arch in &mut self.archetypes {
+            if let Some((entities, values_a, values_b, values_c)) =
+                arch.query_triple_mut_parts::<A, B, C>(tick)?
+            {
+                chunks.push(
+                    entities
+                        .iter()
+                        .copied()
+                        .zip(values_a.iter_mut())
+                        .zip(values_b.iter_mut())
+                        .zip(values_c.iter_mut())
+                        .map(|(((entity, a), b), c)| (entity, a, b, c)),
+                );
+            }
+        }
+        Ok(chunks.into_iter().flatten())
+    }
+
+    /// Iterates over all live entities whose component `T` has `changed_tick > since_tick`.
+    pub fn query_changed<T: Component>(
+        &self,
+        since_tick: Tick,
+    ) -> impl Iterator<Item = (EntityId, &T)> {
+        self.archetypes
+            .iter()
+            .filter_map(move |arch| {
+                let col = arch.column::<T>()?;
+                Some(
+                    arch.entities()
+                        .iter()
+                        .copied()
+                        .zip(col.values().iter())
+                        .zip(col.changed_ticks().iter().copied())
+                        .filter_map(move |((entity, value), changed)| {
+                            (changed > since_tick).then_some((entity, value))
+                        }),
+                )
+            })
+            .flatten()
+    }
+
+    /// Iterates over all live entities carrying `T` while skipping archetypes containing `Excluded`.
+    pub fn query_without<T: Component, Excluded: Component>(
+        &self,
+    ) -> impl Iterator<Item = (EntityId, &T)> {
+        self.archetypes
+            .iter()
+            .filter_map(|arch| {
+                if arch.has_column::<Excluded>() {
+                    return None;
+                }
+                let col = arch.column::<T>()?;
+                Some(arch.entities().iter().copied().zip(col.values().iter()))
+            })
+            .flatten()
+    }
+
+    /// Visits contiguous SoA chunks for every archetype containing `(A, B)`.
+    pub fn for_each_chunk_pair<A: Component, B: Component>(
+        &self,
+        mut f: impl FnMut(&[EntityId], &[A], &[B]),
+    ) {
+        for arch in &self.archetypes {
+            if let (Some(col_a), Some(col_b)) = (arch.column::<A>(), arch.column::<B>()) {
+                f(arch.entities(), col_a.values(), col_b.values());
+            }
+        }
+    }
+
+    /// Mutably visits contiguous SoA chunks for every archetype containing distinct `(A, B)`.
+    pub fn for_each_chunk_pair_mut<A: Component, B: Component>(
+        &mut self,
+        mut f: impl FnMut(&[EntityId], &mut [A], &mut [B]),
+    ) -> EngineResult<()> {
+        if TypeId::of::<A>() == TypeId::of::<B>() {
+            return Err(EngineError::InvalidArgument(
+                "cannot mutably query the same component type twice".to_owned(),
+            ));
+        }
+        let tick = self.current_tick;
+        for arch in &mut self.archetypes {
+            if let Some((entities, values_a, values_b)) = arch.query_pair_mut_parts::<A, B>(tick)? {
+                f(entities, values_a, values_b);
+            }
+        }
+        Ok(())
+    }
+
+    /// Visits contiguous SoA chunks for every archetype containing `(A, B, C)`.
+    pub fn for_each_chunk_triple<A: Component, B: Component, C: Component>(
+        &self,
+        mut f: impl FnMut(&[EntityId], &[A], &[B], &[C]),
+    ) {
+        for arch in &self.archetypes {
+            if let (Some(col_a), Some(col_b), Some(col_c)) =
+                (arch.column::<A>(), arch.column::<B>(), arch.column::<C>())
+            {
+                f(
+                    arch.entities(),
+                    col_a.values(),
+                    col_b.values(),
+                    col_c.values(),
+                );
+            }
+        }
+    }
+
+    /// Mutably visits contiguous SoA chunks for every archetype containing distinct `(A, B, C)`.
+    pub fn for_each_chunk_triple_mut<A: Component, B: Component, C: Component>(
+        &mut self,
+        mut f: impl FnMut(&[EntityId], &mut [A], &mut [B], &mut [C]),
+    ) -> EngineResult<()> {
+        let type_a = TypeId::of::<A>();
+        let type_b = TypeId::of::<B>();
+        let type_c = TypeId::of::<C>();
+        if type_a == type_b || type_a == type_c || type_b == type_c {
+            return Err(EngineError::InvalidArgument(
+                "cannot mutably query the same component type twice".to_owned(),
+            ));
+        }
+        let tick = self.current_tick;
+        for arch in &mut self.archetypes {
+            if let Some((entities, values_a, values_b, values_c)) =
+                arch.query_triple_mut_parts::<A, B, C>(tick)?
+            {
+                f(entities, values_a, values_b, values_c);
+            }
+        }
+        Ok(())
+    }
+
     /// Advances the world change tick by one and returns the new tick value.
     #[inline]
     pub fn advance_tick(&mut self) -> Tick {
@@ -433,14 +762,35 @@ impl World {
             .flat_map(|arch| arch.entities().iter().copied())
     }
 
-    /// Returns the highest slot index ever allocated, useful for dense per-entity scratch arrays.
+    /// Returns the highest slot index ever allocated in O(1), useful for dense per-entity scratch arrays.
     #[inline]
     pub(crate) fn slot_upper_bound(&self) -> usize {
-        self.entities
-            .iter()
-            .map(|(h, _)| h.index() as usize + 1)
-            .max()
-            .unwrap_or(0)
+        self.entities.slot_len()
+    }
+
+    #[inline]
+    pub(crate) fn archetypes(&self) -> &[Archetype] {
+        &self.archetypes
+    }
+
+    #[inline]
+    pub(crate) fn archetypes_mut(&mut self) -> &mut [Archetype] {
+        &mut self.archetypes
+    }
+
+    fn get_or_create_archetype(
+        &mut self,
+        signature: ComponentSet,
+        create_columns: impl FnOnce() -> Vec<Box<dyn ComponentColumn>>,
+    ) -> EngineResult<ArchetypeId> {
+        if let Some(&existing_id) = self.signature_to_archetype.get(&signature) {
+            return Ok(existing_id);
+        }
+        let new_id = self.archetypes.len();
+        let new_arch = Archetype::new(new_id, signature.clone(), create_columns())?;
+        self.archetypes.push(new_arch);
+        self.signature_to_archetype.insert(signature, new_id);
+        Ok(new_id)
     }
 
     fn get_or_create_add_target<T: Component>(
