@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+mod armor;
 pub mod atmosphere;
 pub mod cloud_noise;
 pub mod csm;
@@ -22,7 +23,9 @@ pub mod post;
 pub mod shader_registry;
 pub mod skinning;
 pub mod sky_model;
+mod sweep;
 pub mod textures;
+pub mod tree;
 
 pub use atmosphere::{
     AtmosphereParams, EnvironmentMood, VolumetricFogParams, henyey_greenstein, interpolate_mood,
@@ -43,8 +46,8 @@ pub use graph::{
 pub use mesh::{
     DebugLineBatch, DebugLineVertex, MeshData, PBR_VERTEX_BYTES, PBR_VERTEX_FLOATS, PbrVertex,
     build_box_mesh, build_cylinder_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
-    build_heater_shield_mesh, build_ruin_arch_mesh, build_spectral_tree_mesh, build_sphere_mesh,
-    build_tapered_blade_mesh, build_terrain_mesh,
+    build_heater_shield_mesh, build_ruin_arch_mesh, build_sphere_mesh, build_tapered_blade_mesh,
+    build_terrain_mesh,
 };
 pub use particles::{
     GpuParticleConfig, PARTICLE_STATE_STRIDE_BYTES, ParticleBufferDesc, compute_particle_dispatch,
@@ -65,3 +68,4 @@ pub use sky_model::{atmosphere_at_time, sun_direction_at};
 pub use textures::{
     MATERIAL_ATLAS_LAYERS, MaterialAtlasId, PbrTextureAtlasData, generate_pbr_texture_atlas,
 };
+pub use tree::build_spectral_tree_mesh;
