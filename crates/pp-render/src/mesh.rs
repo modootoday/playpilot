@@ -782,238 +782,111 @@ pub fn build_heater_shield_mesh(
     let d = depth.abs().max(0.025);
     let mut m = MeshData::new();
 
-    // Main curved heater plate using tapered rows.
-    let rows = [
-        (hh, hw * 0.96, d * 0.15),
-        (hh * 0.35, hw, d * 0.35),
-        (-hh * 0.20, hw * 0.82, d * 0.28),
-        (-hh * 0.65, hw * 0.46, d * 0.18),
-        (-hh, 0.03, d * 0.05),
+    // Breakpoints put the rim and the bars of the cross on exact cell edges.
+    const COLUMNS: [f32; 13] = [
+        -1.0, -0.86, -0.64, -0.40, -0.13, -0.06, 0.0, 0.06, 0.13, 0.40, 0.64, 0.86, 1.0,
     ];
-    let cols = 6_usize;
-    for r in 0..(rows.len() - 1) {
-        let (y0, w0, curve0) = rows[r];
-        let (y1, w1, curve1) = rows[r + 1];
-        for c in 0..cols {
-            let u0 = c as f32 / cols as f32 * 2.0 - 1.0;
-            let u1 = (c + 1) as f32 / cols as f32 * 2.0 - 1.0;
-            let z00 = -curve0 * (1.0 - u0 * u0);
-            let z01 = -curve0 * (1.0 - u1 * u1);
-            let z10 = -curve1 * (1.0 - u0 * u0);
-            let z11 = -curve1 * (1.0 - u1 * u1);
-
-            let p00 = Vec3::new(u0 * w0, y0, z00 - d * 0.35);
-            let p01 = Vec3::new(u1 * w0, y0, z01 - d * 0.35);
-            let p10 = Vec3::new(u0 * w1, y1, z10 - d * 0.35);
-            let p11 = Vec3::new(u1 * w1, y1, z11 - d * 0.35);
-
-            let n_front = safe_normalize((p01 - p00).cross(p10 - p00), Vec3::NEG_Z).to_array();
-            let is_edge = c == 0 || c == cols - 1 || r == 0 || r == rows.len() - 2;
-            let is_cross_v = (c == 2 || c == 3) && r <= 2;
-            let is_cross_h = r == 1 && (1..=4).contains(&c);
-            let is_heraldry = is_cross_v || is_cross_h;
-            let (face_col, rough, met) = if is_edge {
+    const ROWS: [f32; 17] = [
+        0.0, 0.05, 0.14, 0.23, 0.30, 0.36, 0.42, 0.49, 0.56, 0.63, 0.70, 0.76, 0.82, 0.87, 0.91,
+        0.95, 1.0,
+    ];
+    // Straight shoulders run into two arcs that meet in a point.
+    let front = |u: f32, v: f32| {
+        let taper = ((v - 0.28) / 0.72).max(0.0);
+        let half = hw * (1.0 - taper * taper).max(0.012);
+        let bulge = (1.0 - u * u) * (0.35 + 0.65 * half / hw) + 0.5 * (v * PI).sin();
+        Vec3::new(u * half, hh * (1.0 - 2.0 * v), -d * (0.35 + 0.75 * bulge))
+    };
+    let normal_at = |u: f32, v: f32| {
+        let v = v.clamp(0.01, 0.98);
+        let across = front(u + 0.01, v) - front(u - 0.01, v);
+        let down = front(u, v + 0.01) - front(u, v - 0.01);
+        safe_normalize(across.cross(down), Vec3::NEG_Z)
+    };
+    let back_off = Vec3::new(0.0, 0.0, d * 0.45);
+    let iron = [0.09, 0.075, 0.065, 1.0];
+    let paint = [color[0] * 0.72, color[1] * 0.68, color[2] * 0.68, 1.0];
+    let gold = [
+        trim_color[0] * 0.92,
+        trim_color[1] * 0.88,
+        trim_color[2] * 0.78,
+        1.0,
+    ];
+    for row in ROWS.windows(2) {
+        let (v0, v1) = (row[0], row[1]);
+        for column in COLUMNS.windows(2) {
+            let (u0, u1) = (column[0], column[1]);
+            let (u, v) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+            let rim = u.abs() > 0.86 || !(0.05..=0.95).contains(&v);
+            let cross = u.abs() < 0.13 || (0.23..0.36).contains(&v);
+            let (face, rough, metal) = if rim {
                 (trim_color, 0.28, 0.92)
-            } else if is_heraldry {
-                let dark_gold = [
-                    trim_color[0] * 0.92,
-                    trim_color[1] * 0.88,
-                    trim_color[2] * 0.78,
-                    1.0,
-                ];
-                (dark_gold, 0.30, 0.90)
+            } else if cross {
+                (gold, 0.32, 0.90)
             } else {
-                // Solid deep-toned painted heraldic face (no washed-out sheen).
-                let rich_face = [color[0] * 0.72, color[1] * 0.68, color[2] * 0.68, 1.0];
-                (rich_face, 0.56, 0.48)
+                (paint, 0.52, 0.08)
             };
-
+            let outside = |u: f32, v: f32| {
+                PbrVertex::new(
+                    front(u, v).to_array(),
+                    normal_at(u, v).to_array(),
+                    face,
+                    [u * 0.5 + 0.5, 1.0 - v, rough, metal],
+                    [0.0; 3],
+                    1.0,
+                )
+            };
+            let inside = |u: f32, v: f32| {
+                PbrVertex::new(
+                    (front(u, v) + back_off).to_array(),
+                    (-normal_at(u, v)).to_array(),
+                    iron,
+                    [u * 0.5 + 0.5, v, 0.78, 0.22],
+                    [0.0; 3],
+                    0.82,
+                )
+            };
             m.push_quad(
-                PbrVertex::new(
-                    p00.to_array(),
-                    n_front,
-                    face_col,
-                    [u0 * 0.5 + 0.5, 1.0 - r as f32 * 0.25, rough, met],
-                    [0.0; 3],
-                    1.0,
-                ),
-                PbrVertex::new(
-                    p01.to_array(),
-                    n_front,
-                    face_col,
-                    [u1 * 0.5 + 0.5, 1.0 - r as f32 * 0.25, rough, met],
-                    [0.0; 3],
-                    1.0,
-                ),
-                PbrVertex::new(
-                    p11.to_array(),
-                    n_front,
-                    face_col,
-                    [u1 * 0.5 + 0.5, 0.75 - r as f32 * 0.25, rough, met],
-                    [0.0; 3],
-                    1.0,
-                ),
-                PbrVertex::new(
-                    p10.to_array(),
-                    n_front,
-                    face_col,
-                    [u0 * 0.5 + 0.5, 0.75 - r as f32 * 0.25, rough, met],
-                    [0.0; 3],
-                    1.0,
-                ),
+                outside(u0, v0),
+                outside(u1, v0),
+                outside(u1, v1),
+                outside(u0, v1),
             );
-
-            // Solid dark-iron back plate and beveled side thickness.
-            let back_off = Vec3::new(0.0, 0.0, d * 0.68);
-            let b00 = p00 + back_off;
-            let b01 = p01 + back_off;
-            let b10 = p10 + back_off;
-            let b11 = p11 + back_off;
-            let n_back = [-n_front[0], -n_front[1], -n_front[2]];
             m.push_quad(
-                PbrVertex::new(
-                    b00.to_array(),
-                    n_back,
-                    [0.09, 0.075, 0.065, 1.0],
-                    [0.0, 0.0, 0.78, 0.22],
-                    [0.0; 3],
-                    0.82,
-                ),
-                PbrVertex::new(
-                    b10.to_array(),
-                    n_back,
-                    [0.09, 0.075, 0.065, 1.0],
-                    [0.0, 1.0, 0.78, 0.22],
-                    [0.0; 3],
-                    0.82,
-                ),
-                PbrVertex::new(
-                    b11.to_array(),
-                    n_back,
-                    [0.09, 0.075, 0.065, 1.0],
-                    [1.0, 1.0, 0.78, 0.22],
-                    [0.0; 3],
-                    0.82,
-                ),
-                PbrVertex::new(
-                    b01.to_array(),
-                    n_back,
-                    [0.09, 0.075, 0.065, 1.0],
-                    [1.0, 0.0, 0.78, 0.22],
-                    [0.0; 3],
-                    0.82,
-                ),
+                inside(u0, v0),
+                inside(u0, v1),
+                inside(u1, v1),
+                inside(u1, v0),
             );
-            // Stitch beveled steel rim caps on outer edges.
-            if c == 0 {
-                m.push_quad(
-                    PbrVertex::new(
-                        p00.to_array(),
-                        [-1.0, 0.0, 0.0],
-                        trim_color,
-                        [0.0, 0.0, 0.30, 0.90],
-                        [0.0; 3],
-                        0.9,
-                    ),
-                    PbrVertex::new(
-                        p10.to_array(),
-                        [-1.0, 0.0, 0.0],
-                        trim_color,
-                        [0.0, 1.0, 0.30, 0.90],
-                        [0.0; 3],
-                        0.9,
-                    ),
-                    PbrVertex::new(
-                        b10.to_array(),
-                        [-1.0, 0.0, 0.0],
-                        trim_color,
-                        [1.0, 1.0, 0.30, 0.90],
-                        [0.0; 3],
-                        0.9,
-                    ),
-                    PbrVertex::new(
-                        b00.to_array(),
-                        [-1.0, 0.0, 0.0],
-                        trim_color,
-                        [1.0, 0.0, 0.30, 0.90],
-                        [0.0; 3],
-                        0.9,
-                    ),
-                );
-            }
-            if c == cols - 1 {
-                m.push_quad(
-                    PbrVertex::new(
-                        p01.to_array(),
-                        [1.0, 0.0, 0.0],
-                        trim_color,
-                        [0.0, 0.0, 0.30, 0.90],
-                        [0.0; 3],
-                        0.9,
-                    ),
-                    PbrVertex::new(
-                        b01.to_array(),
-                        [1.0, 0.0, 0.0],
-                        trim_color,
-                        [1.0, 0.0, 0.30, 0.90],
-                        [0.0; 3],
-                        0.9,
-                    ),
-                    PbrVertex::new(
-                        b11.to_array(),
-                        [1.0, 0.0, 0.0],
-                        trim_color,
-                        [1.0, 1.0, 0.30, 0.90],
-                        [0.0; 3],
-                        0.9,
-                    ),
-                    PbrVertex::new(
-                        p11.to_array(),
-                        [1.0, 0.0, 0.0],
-                        trim_color,
-                        [0.0, 1.0, 0.30, 0.90],
-                        [0.0; 3],
-                        0.9,
-                    ),
-                );
-            }
-            if r == 0 {
-                m.push_quad(
-                    PbrVertex::new(
-                        p00.to_array(),
-                        [0.0, 1.0, 0.0],
-                        trim_color,
-                        [0.0, 0.0, 0.30, 0.90],
-                        [0.0; 3],
-                        0.9,
-                    ),
-                    PbrVertex::new(
-                        b00.to_array(),
-                        [0.0, 1.0, 0.0],
-                        trim_color,
-                        [0.0, 1.0, 0.30, 0.90],
-                        [0.0; 3],
-                        0.9,
-                    ),
-                    PbrVertex::new(
-                        b01.to_array(),
-                        [0.0, 1.0, 0.0],
-                        trim_color,
-                        [1.0, 1.0, 0.30, 0.90],
-                        [0.0; 3],
-                        0.9,
-                    ),
-                    PbrVertex::new(
-                        p01.to_array(),
-                        [0.0, 1.0, 0.0],
-                        trim_color,
-                        [1.0, 0.0, 0.30, 0.90],
-                        [0.0; 3],
-                        0.9,
-                    ),
-                );
-            }
         }
+    }
+    // Rolled rim joining the front to the back along the outline.
+    let mut push_rim = |a: Vec3, b: Vec3| {
+        let normal = Vec3::Z.cross((b - a).normalize_or(Vec3::X)).to_array();
+        let vertex = |at: Vec3, uv: [f32; 2]| {
+            PbrVertex::new(
+                at.to_array(),
+                normal,
+                trim_color,
+                [uv[0], uv[1], 0.30, 0.90],
+                [0.0; 3],
+                0.9,
+            )
+        };
+        m.push_quad(
+            vertex(a, [0.0, 0.0]),
+            vertex(a + back_off, [1.0, 0.0]),
+            vertex(b + back_off, [1.0, 1.0]),
+            vertex(b, [0.0, 1.0]),
+        );
+    };
+    for row in ROWS.windows(2) {
+        push_rim(front(1.0, row[0]), front(1.0, row[1]));
+        push_rim(front(-1.0, row[1]), front(-1.0, row[0]));
+    }
+    for column in COLUMNS.windows(2) {
+        push_rim(front(column[0], 0.0), front(column[1], 0.0));
+        push_rim(front(column[1], 1.0), front(column[0], 1.0));
     }
 
     // Raised sculpted steel/brass central boss emblem & top rivet flange.
@@ -1030,7 +903,7 @@ pub fn build_heater_shield_mesh(
         &boss_ring,
         Mat4::from_rotation_translation(
             pp_base::Quat::from_rotation_x(PI * 0.5),
-            Vec3::new(0.0, hh * 0.18, -d * 0.62),
+            Vec3::new(0.0, hh * 0.41, -d * 1.42),
         ),
         None,
         None,
@@ -1041,7 +914,7 @@ pub fn build_heater_shield_mesh(
         Mat4::from_scale_rotation_translation(
             Vec3::new(1.0, 1.0, 0.52),
             pp_base::Quat::IDENTITY,
-            Vec3::new(0.0, hh * 0.18, -d * 0.80),
+            Vec3::new(0.0, hh * 0.41, -d * 1.58),
         ),
         None,
         None,
