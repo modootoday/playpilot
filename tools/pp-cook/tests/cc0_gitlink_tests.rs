@@ -262,10 +262,18 @@ fn cc0_gitlink_assets_cook_deterministically_and_evaluate_skin_poses() {
         }
 
         eprintln!(
-            "{}: {base_triangles} triangles -> {reduced_triangles}, {} clips",
+            "{}: {base_triangles} triangles -> {reduced_triangles}, {} clips, {} unsupported channels, {} approximate STEP channels",
             case.id,
-            scene.animations.len()
+            scene.animations.len(),
+            scene.unsupported_animation_channels,
+            scene.approximate_step_channels
         );
+        if case.id == "universal-animation-library" {
+            // Pinned fixture: preserve the established direct API clips and
+            // expose the non-exact STEP tracks instead of dropping them.
+            assert_eq!(scene.animations.len(), 46);
+            assert_eq!(scene.approximate_step_channels, 263);
+        }
         if case.expect_skinned {
             assert!(
                 scene.meshes.iter().any(|m| m.skinned),

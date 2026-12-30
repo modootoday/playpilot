@@ -19,7 +19,8 @@ pub use cooker::{
     verify_pak_file,
 };
 pub use gltf_cook::{
-    CookedGltfScene, CookedTextureAsset, cook_gltf_bytes, cook_gltf_file, cook_png_bytes,
+    CookedGltfScene, CookedNodeBinding, CookedTextureAsset, cook_gltf_bytes, cook_gltf_file,
+    cook_png_bytes,
 };
 pub use manifest::{
     AssetEntryManifest, BossManifest, CombatManifest, CookManifest, HeightfieldManifest,
