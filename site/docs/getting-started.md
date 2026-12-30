@@ -33,6 +33,8 @@ cargo test -p pp-audio --features c-abi-plugin
 cargo run -p pp-editor --bin playpilot -- new ./my-game --id my-game --name "My Game"
 cargo run -p pp-editor --bin playpilot -- cook ./my-game --output ./my-game.pppak
 cargo run -p pp-editor --bin playpilot -- run ./my-game.pppak --ticks 60
+cargo run -p pp-editor --features native-player --bin playpilot -- run ./my-game.pppak --windowed
+cargo run -p pp-editor --features native-player --bin playpilot -- edit ./my-game
 cargo run -p pp-editor --bin playpilot -- schemas
 ```
 

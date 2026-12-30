@@ -100,12 +100,15 @@ cargo run -p pp-editor --bin playpilot -- apply ./my-game ./batch.json
 cargo run -p pp-editor --bin playpilot -- stage ./my-game --output ./staging
 cargo run -p pp-editor --bin playpilot -- cook ./my-game --output ./my-game.pppak
 cargo run -p pp-editor --bin playpilot -- run ./my-game.pppak --ticks 60 --stream-budget-mb 64 --render-frames 2 --camera 0,2,6
+cargo run -p pp-editor --features native-player --bin playpilot -- run ./my-game.pppak --windowed
+cargo run -p pp-editor --features native-player --bin playpilot -- run ./my-game.pppak --render-screenshot preview.png --width 640 --height 360
+cargo run -p pp-editor --features native-player --bin playpilot -- edit ./my-game
 cargo run -p pp-editor --bin playpilot -- playtest ./my-game --seed 1 --ticks 60 --target-fps 60
 cargo run -p pp-editor --bin playpilot -- studio-stdio ./my-game
 cargo run -p pp-editor --bin playpilot -- schemas
 ```
 
-`playpilot run` currently executes headlessly (`ProjectRuntime` with `NullRhiBackend`, `NullAudioBackend`, `BuiltinPhysicsWorld`, `CookedScene`, `BakedWorldLoader`, and sandboxed Luau). Windowed GPU playback (`playpilot run --windowed`) and standalone `playpilot edit` GUI separation remain tracked follow-up milestones.
+Default `playpilot run` executes headlessly (`ProjectRuntime` with `NullRhiBackend`, `NullAudioBackend`, `BuiltinPhysicsWorld`, `CookedScene`, `BakedWorldLoader`, and sandboxed Luau). Enabling `--features native-player` on `pp-editor` activates live windowed GPU/audio playback (`playpilot run --windowed`), offscreen GPU PNG captures (`--render-screenshot`), and the standalone Studio GUI (`playpilot edit <project-dir>`).
 
 ## Playable 3D Demo: *PlayPilot: Ashen Gate*
 
@@ -201,7 +204,8 @@ cargo run -p souls-sandbox -- --playtest-telemetry
 On Windows MSVC (`rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `wgpu 30.0.1`, plus Chromium WebView WebGPU on `wasm32-unknown-unknown`; see [v0.1.0-rc.2 verification evidence](../.spec/evidence/20261230224000-v0-1-0-rc2-release-verification/index.evidence.md) and [v0.1.0-rc.1 evidence](../.spec/evidence/20261230100000-v0-1-0-rc1-release-verification/index.evidence.md)):
 
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p souls-sandbox --all-targets --features native-demo -- -D warnings`, `wasm32-unknown-unknown` WebGPU `clippy -D warnings`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`: **`0` warnings**.
-- `cargo test --workspace`: **`380 passed, 0 failed, 1 ignored`** (opt-in `PLAYPILOT_WORLD_ACCEPTANCE_PACK`) at `e8b8aa5` (up from `376` at RC2 tag `a394f3e`), plus:
+- `cargo test --workspace`: **`386 passed, 0 failed, 1 ignored`** (opt-in `PLAYPILOT_WORLD_ACCEPTANCE_PACK`) at `804fe4c` (up from `376` at RC2 tag `a394f3e`), plus:
+  - `cargo test -p pp-editor --features native-player`: **`27 passed, 0 failed, 0 ignored`** (live GPU PNG renders with `0` leaks)
   - `cargo test -p pp-script --no-default-features`: **`7 passed, 0 failed, 0 ignored`**
   - `cargo test -p pp-physics --features c-abi-plugin`: **`20 passed, 0 failed, 0 ignored`** (C11 `.dll`/`.so` dynamic swap `2/2`)
   - `cargo test -p pp-rhi --features c-abi-plugin`: **`15 passed, 0 failed, 0 ignored`** (C11 `.dll`/`.so` dynamic swap `2/2`)
@@ -213,7 +217,7 @@ On Windows MSVC (`rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `w
 - Optimized WASM SIMD128 bundle (`souls_sandbox_bg.wasm`): `6,339,087 bytes` (`6.05 MiB`) raw / **`1,940,206 bytes` (`1.85 MiB`) gzip-9**; live Chromium WebView at `https://playpilot.io/` (`0` console errors, `0` failed requests, `F1` Studio docked with zero overlap).
 - Supply chain & CI: `.github/workflows/ci.yml` runs `cargo deny check`, `specfold check/guard`, feature suites, prebuilt `pp-cook` E2E tests, and Ubuntu/Windows/macOS CI checks.
 
-Pending follow-up / owner `A2` items: glTF `STEP` keyframe interpolation (`pp-assets`, `pp-cook`, `pp-anim`), windowed GPU player (`playpilot run --windowed`), standalone `playpilot edit` GUI separation, optional C11 dynamic loaders for `pp-nav` and `pp-io`, cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, hit-flash bloom tuning), Binaryen `>= 119` `wasm-opt` pass, `v0.1.0` tag, and Ring `0 -> 4` `crates.io` publish (`publish = false` -> `true`).
+Pending follow-up / owner `A2` items: optional C11 dynamic loaders for `pp-nav` and `pp-io`, cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, hit-flash bloom tuning), Binaryen `>= 119` `wasm-opt` pass, `v0.1.0` tag, and Ring `0 -> 4` `crates.io` publish (`publish = false` -> `true`).
 
 ## Next Steps
 

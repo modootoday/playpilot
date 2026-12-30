@@ -11,10 +11,10 @@ PlayPilot enforces strict acyclic Ring `0 -> 4` dependencies across 14 engine cr
 | Ring | Crates | Responsibility |
 | --- | --- | --- |
 | Ring 0 | `pp-base` | Math (`f64` world / `f32` local), generational handles, arenas, deterministic PRNG, profiler seams |
-| Ring 1 | `pp-jobs`, `pp-ecs`, `pp-assets` | Work-stealing scheduler, DAG `JobGraph`, SoA archetype ECS, `.pppak` / `.ppfh` / `PPMT` / `PPSB v2` / `PPSK` / `PPAN` / `.ppworld` codecs, LRU streaming |
+| Ring 1 | `pp-jobs`, `pp-ecs`, `pp-assets` | Work-stealing scheduler, DAG `JobGraph`, SoA archetype ECS, `.pppak` / `.ppfh` / `PPMT` / `PPSB v2` / `PPSK` v1 / `PPAN` v2 (`LINEAR` & `STEP`) / `.ppworld` codecs, LRU streaming |
 | Ring 2 | `pp-rhi`, `pp-physics`, `pp-nav`, `pp-anim`, `pp-audio`, `pp-script`, `pp-io` | Swappable C-ABI seams, cooked rig graphs & limb IK (`pp-anim -> pp-assets`), spatial audio DSP, sandboxed Luau VM (`wasm_vm` parity), windowing and input action maps |
 | Ring 3 | `pp-render`, `pp-world` | Automatic render graph, PBR, SSAO, `GpuPakCache` sliced uploads, world streaming, floating origin, CDLOD terrain |
-| Ring 4 | `pp-editor`, `tools/pp-cook`, `samples/pbr-showcase`, `samples/souls-sandbox` | `StudioProject`, `ProjectRuntime`, `playpilot` CLI, embedded `egui` studio, offline glTF and pack cooker, PBR benchmark harness, full Souls-like vertical slice |
+| Ring 4 | `pp-editor`, `tools/pp-cook`, `samples/pbr-showcase`, `samples/souls-sandbox` | `StudioProject`, `ProjectRuntime`, `playpilot` CLI (`--features native-player` windowed player & `playpilot edit`), embedded `egui` studio, offline glTF and pack cooker, PBR benchmark harness, full Souls-like vertical slice |
 
 ## Swappable C-ABI Seams
 

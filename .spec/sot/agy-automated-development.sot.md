@@ -87,9 +87,10 @@ Before pushing any `<provider>/*` branch:
 
 ### 7. Public CI standard (`.github/workflows/ci.yml`)
 
-1. Public CI runs job **`ci / run`** on `runs-on: ubuntu-latest` with `timeout-minutes: 20`.
-2. Triggers on `pull_request: branches: [main]`, `push: branches: [main]`, and `workflow_dispatch:`.
-3. Mandatory steps inside `ci / run`: `specfold check`, `specfold guard`, `cargo fmt --all -- --check`, native `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy --target wasm32-unknown-unknown -p souls-sandbox --no-default-features --features web-demo --lib -- -D warnings`, `cargo test --workspace`, `cargo deny check licenses bans sources`, and headless smoke checks (`pbr-showcase`, `souls-sandbox`).
+1. Public CI runs job **`ci / run`** on `runs-on: ubuntu-latest` with `timeout-minutes: 25` alongside a parallel **`cross-platform`** matrix job (`ci / windows-latest`, `ci / macos-latest`, `timeout-minutes: 25`).
+2. Triggers on `pull_request: branches: [main]` and `workflow_dispatch:` (no duplicate `push: branches: [main]` trigger; `pages.yml` deploys `main`).
+3. Mandatory steps inside `ci / run`: `libasound2-dev` + `pkg-config`, `specfold check`, `specfold guard`, `cargo fmt --all -- --check`, native `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p souls-sandbox --all-targets --features native-demo -- -D warnings`, `cargo clippy --target wasm32-unknown-unknown -p souls-sandbox --no-default-features --features web-demo --lib -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, explicit `cargo build -p pp-cook`, `cargo test --workspace`, `cargo test -p pp-script --no-default-features`, three C11 `c-abi-plugin` swap suites (`pp-physics`, `pp-rhi`, `pp-audio`), full `cargo deny check`, and headless smoke checks (`pbr-showcase`, `souls-sandbox`, `--playtest-telemetry`).
+4. Mandatory steps inside `cross-platform` (`windows-latest`, `macos-latest`): explicit `cargo build -p pp-cook`, `cargo test --workspace`, `cargo test -p pp-script --no-default-features`, three C11 `c-abi-plugin` swap suites (`pp-physics`, `pp-rhi`, `pp-audio`), and headless smokes (`pbr-showcase`, `souls-sandbox`).
 
 ## Why
 
@@ -102,4 +103,4 @@ Manual:
 1. Every remote `<provider>/*` branch maps 1:1 to a PR targeting `main`.
 2. Every PR body contains `Summary`, `Parallel Lease` (with `Provider`), `Verification`, and `Class` sections.
 3. GitHub ruleset `30811006` matches Section 2 (`strict_required_status_checks_policy: true`, `bypass_actors: []`, required check `"ci / run"`).
-4. `.github/workflows/ci.yml` matches Section 7 (`ubuntu-latest`, `timeout-minutes: 20`, native + `wasm32` WebGPU clippy).
+4. `.github/workflows/ci.yml` matches Section 7 (`ubuntu-latest`, `timeout-minutes: 25`, PR-only + `workflow_dispatch` triggers, native/`native-demo`/`wasm32` clippy, `rustdoc`, `pp-cook` E2E, `wasm_vm`, 3x `c-abi-plugin`, full `cargo deny check`, and `windows-latest`/`macos-latest` matrix).
