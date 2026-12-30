@@ -14,6 +14,8 @@ pub mod gizmo;
 pub mod panels;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod runtime;
 pub mod scene;
 pub mod studio;
 
@@ -36,9 +38,11 @@ pub use pp_base::{DQuat, DVec3, EngineError, EngineResult, FrameStats, Vec3, Wor
 pub use pp_ecs::{EntityId, LocalTransform, Parent, World};
 #[cfg(not(target_arch = "wasm32"))]
 pub use project::{
-    DEFAULT_ENTRY_SCENE, DEFAULT_STARTER_SCRIPT, PROJECT_MANIFEST_FILENAME, StudioProject,
-    validate_project_relative_path,
+    CookStagingReport, DEFAULT_ENTRY_SCENE, DEFAULT_STARTER_SCRIPT, PROJECT_MANIFEST_FILENAME,
+    StudioProject, validate_project_relative_path,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use runtime::{ProjectRunConfig, ProjectRunReport, ProjectRuntime};
 pub use scene::{EditorSession, SCENE_BLUEPRINT_VERSION, SceneBlueprint, SceneEntityEntry};
 pub use studio::{
     AI_STUDIO_COMMAND_JSON_SCHEMA, AiStudioBatchReceipt, AiStudioCommand, AiStudioCommandBatch,

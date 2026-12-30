@@ -9,13 +9,14 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use pp_assets::{AssetId, AssetKind, PakWriter};
 use pp_base::{EngineError, EngineResult};
 use pp_editor::{
     AiStudioCommand, AiStudioCommandBatch, AiStudioSession, DEFAULT_ENTRY_SCENE,
-    DEFAULT_STARTER_SCRIPT, PROJECT_MANIFEST_FILENAME, ProjectManifest, STUDIO_BRIDGE_VERSION,
-    StudioBridgeRequest, StudioBridgeResponse, StudioPlaytestConfig, StudioProject,
-    StudioScriptAttachment, dispatch_bridge_json, dispatch_bridge_request,
-    validate_project_relative_path,
+    DEFAULT_STARTER_SCRIPT, PROJECT_MANIFEST_FILENAME, ProjectManifest, ProjectRunConfig,
+    ProjectRuntime, STUDIO_BRIDGE_VERSION, StudioBridgeRequest, StudioBridgeResponse,
+    StudioPlaytestConfig, StudioProject, StudioScriptAttachment, dispatch_bridge_json,
+    dispatch_bridge_request, validate_project_relative_path,
 };
 
 struct TempDirGuard {
@@ -328,5 +329,93 @@ fn playpilot_cli_end_to_end_new_apply_playtest_and_stdio() -> EngineResult<()> {
 
     let reopened = StudioProject::open(&project_dir)?;
     assert_eq!(reopened.session().document().blueprint.entities.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn project_stage_and_runtime_run_executes_real_luau_from_dir_and_pppak() -> EngineResult<()> {
+    let temp = TempDirGuard::new("runtime")?;
+    let project_dir = temp.path.join("ext_game");
+    let staging_dir = temp.path.join("staging");
+    let pak_path = temp.path.join("ext_game.pppak");
+
+    let project = StudioProject::scaffold(&project_dir, "ext-game", "External Game")?;
+    let cfg = ProjectRunConfig { ticks: 30 };
+
+    let dir_a = ProjectRuntime::run_project_dir(&project_dir, &cfg)?;
+    let dir_b = ProjectRuntime::run_project_dir(&project_dir, &cfg)?;
+    assert!(dir_a.passed);
+    assert_eq!(dir_a.source_kind, "project_dir");
+    assert_eq!(dir_a.ticks_executed, 30);
+    assert_eq!(dir_a.entities_spawned, 1);
+    assert_eq!(dir_a.scripts_loaded, 1);
+    assert_eq!(dir_a.active_scripts, 1);
+    assert_eq!(dir_a.quarantined_scripts, 0);
+    assert_eq!(dir_a.state_digest, dir_b.state_digest);
+
+    let staged = project.stage_for_cook(&staging_dir)?;
+    assert_eq!(staged.blueprint_entities, 1);
+    assert_eq!(staged.scripts_written, 1);
+    assert!(staging_dir.join("scene.blueprint.json").is_file());
+    assert!(staging_dir.join("scripts/main.luau").is_file());
+
+    // Reject staging inside project root.
+    assert!(
+        project
+            .stage_for_cook(project_dir.join("nested_stage"))
+            .is_err()
+    );
+
+    // Pack the staged blueprint + script into a real `.pppak` bundle.
+    let mut writer = PakWriter::new();
+    let bp_bytes = fs::read(staging_dir.join("scene.blueprint.json"))
+        .map_err(|err| EngineError::Io(err.to_string()))?;
+    let script_bytes = fs::read(staging_dir.join("scripts/main.luau"))
+        .map_err(|err| EngineError::Io(err.to_string()))?;
+    writer.add_entry(
+        AssetId::from_path("scene.blueprint.json"),
+        AssetKind::Scene,
+        "scene.blueprint.json",
+        bp_bytes,
+    )?;
+    writer.add_entry(
+        AssetId::from_path("scripts/main.luau"),
+        AssetKind::Script,
+        "scripts/main.luau",
+        script_bytes,
+    )?;
+    let pak_bytes = writer.finish()?;
+    fs::write(&pak_path, pak_bytes).map_err(|err| EngineError::Io(err.to_string()))?;
+
+    let pak_run = ProjectRuntime::run_pak_file(&pak_path, &cfg)?;
+    assert!(pak_run.passed);
+    assert_eq!(pak_run.source_kind, "pppak");
+    assert_eq!(pak_run.pak_entries, 2);
+    assert_eq!(pak_run.state_digest, dir_a.state_digest);
+
+    // Exercise `playpilot run` CLI against both project dir and `.pppak`.
+    let bin = env!("CARGO_BIN_EXE_playpilot");
+    let cli_dir = Command::new(bin)
+        .args(["run", &project_dir.to_string_lossy(), "--ticks", "30"])
+        .output()
+        .map_err(|err| EngineError::Io(err.to_string()))?;
+    assert!(
+        cli_dir.status.success(),
+        "playpilot run dir failed: {}",
+        String::from_utf8_lossy(&cli_dir.stderr)
+    );
+    let cli_pak = Command::new(bin)
+        .args(["run", &pak_path.to_string_lossy(), "--ticks", "30"])
+        .output()
+        .map_err(|err| EngineError::Io(err.to_string()))?;
+    assert!(
+        cli_pak.status.success(),
+        "playpilot run pppak failed: {}",
+        String::from_utf8_lossy(&cli_pak.stderr)
+    );
+    let cli_pak_json: serde_json::Value = serde_json::from_slice(&cli_pak.stdout)
+        .map_err(|err| EngineError::CorruptData(err.to_string()))?;
+    assert_eq!(cli_pak_json["passed"], true);
+    assert_eq!(cli_pak_json["state_digest"], dir_a.state_digest);
     Ok(())
 }

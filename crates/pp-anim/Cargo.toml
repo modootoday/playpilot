@@ -11,6 +11,7 @@ publish = false
 
 [dependencies]
 pp-base = { path = "../pp-base" }
+pp-assets = { path = "../pp-assets" }
 
 [dev-dependencies]
 proptest.workspace = true

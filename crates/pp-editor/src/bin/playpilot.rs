@@ -7,23 +7,29 @@ mod cli {
     use std::env;
     use std::fs;
     use std::io::{self, BufRead, Write};
-    use std::process::ExitCode;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, ExitCode};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
+    use pp_assets::PakReader;
     use pp_base::{EngineError, EngineResult};
     use pp_editor::{
         AI_STUDIO_COMMAND_JSON_SCHEMA, AiStudioCommandBatch, PROJECT_MANIFEST_JSON_SCHEMA,
-        StudioBridgeRequest, StudioPlaytestConfig, StudioProject, dispatch_bridge_request,
-        request_mutates_document,
+        ProjectRunConfig, ProjectRuntime, StudioBridgeRequest, StudioPlaytestConfig, StudioProject,
+        dispatch_bridge_request, request_mutates_document,
     };
     use serde_json::json;
 
     const USAGE: &str = "\
-PlayPilot CLI (project & AI Studio bridge)
+PlayPilot CLI (project, cooker & AI Studio bridge)
 
 Usage:
   playpilot new <dir> --id <slug> --name <display-name>
   playpilot inspect <dir>
   playpilot apply <dir> <batch.json>
+  playpilot stage <dir> --output <staging-dir>
+  playpilot cook <dir> --output <out.pppak> [--cooker <pp-cook-bin>]
+  playpilot run <dir-or-pppak> [--ticks <u32>]
   playpilot playtest <dir> [--seed <u64>] [--ticks <u32>] [--target-fps <f64>]
   playpilot studio-stdio <dir>
   playpilot schemas
@@ -55,6 +61,9 @@ Usage:
             "new" => cmd_new(&args[1..]),
             "inspect" => cmd_inspect(&args[1..]),
             "apply" => cmd_apply(&args[1..]),
+            "stage" => cmd_stage(&args[1..]),
+            "cook" => cmd_cook(&args[1..]),
+            "run" => cmd_run(&args[1..]),
             "playtest" => cmd_playtest(&args[1..]),
             "studio-stdio" => cmd_studio_stdio(&args[1..]),
             "schemas" => cmd_schemas(&args[1..]),
@@ -140,6 +149,197 @@ Usage:
         let out = serde_json::to_string_pretty(&receipt)
             .map_err(|err| EngineError::Internal(format!("failed to serialize receipt: {err}")))?;
         print_stdout(&format!("{out}\n"))
+    }
+
+    fn cmd_stage(args: &[String]) -> EngineResult<()> {
+        let Some(dir) = args.first() else {
+            return Err(EngineError::InvalidArgument(
+                "usage: playpilot stage <dir> --output <staging-dir>".to_owned(),
+            ));
+        };
+        let mut output: Option<String> = None;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--output" | "-o" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --output".to_owned())
+                    })?;
+                    output = Some(val.clone());
+                    i += 2;
+                }
+                other => {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "unexpected argument '{other}' for 'stage'"
+                    )));
+                }
+            }
+        }
+        let out_dir = output.ok_or_else(|| {
+            EngineError::InvalidArgument("missing required flag --output <staging-dir>".to_owned())
+        })?;
+        let project = StudioProject::open(dir)?;
+        let report = project.stage_for_cook(out_dir)?;
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|err| EngineError::Internal(format!("failed to serialize report: {err}")))?;
+        print_stdout(&format!("{out}\n"))
+    }
+
+    struct TempStageGuard {
+        path: PathBuf,
+    }
+
+    impl Drop for TempStageGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn resolve_cooker_binary(override_path: Option<&str>) -> PathBuf {
+        if let Some(p) = override_path {
+            return PathBuf::from(p);
+        }
+        let bin_name = if cfg!(windows) {
+            "pp-cook.exe"
+        } else {
+            "pp-cook"
+        };
+        if let Ok(exe) = env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sibling = dir.join(bin_name);
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+        PathBuf::from(bin_name)
+    }
+
+    fn cmd_cook(args: &[String]) -> EngineResult<()> {
+        let Some(dir) = args.first() else {
+            return Err(EngineError::InvalidArgument(
+                "usage: playpilot cook <dir> --output <out.pppak> [--cooker <pp-cook-bin>]"
+                    .to_owned(),
+            ));
+        };
+        let mut output: Option<String> = None;
+        let mut cooker_bin: Option<String> = None;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--output" | "-o" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --output".to_owned())
+                    })?;
+                    output = Some(val.clone());
+                    i += 2;
+                }
+                "--cooker" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --cooker".to_owned())
+                    })?;
+                    cooker_bin = Some(val.clone());
+                    i += 2;
+                }
+                other => {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "unexpected argument '{other}' for 'cook'"
+                    )));
+                }
+            }
+        }
+        let out_pak = output.ok_or_else(|| {
+            EngineError::InvalidArgument("missing required flag --output <out.pppak>".to_owned())
+        })?;
+        let project = StudioProject::open(dir)?;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let stage_path = env::temp_dir().join(format!(
+            "playpilot_cook_stage_{}_{nanos}",
+            std::process::id()
+        ));
+        let stage_guard = TempStageGuard { path: stage_path };
+        let staging = project.stage_for_cook(&stage_guard.path)?;
+
+        let cooker = resolve_cooker_binary(cooker_bin.as_deref());
+        let status = Command::new(&cooker)
+            .args([
+                "cook",
+                "--input",
+                &stage_guard.path.to_string_lossy(),
+                "--output",
+                &out_pak,
+                "--validate-refs",
+            ])
+            .status()
+            .map_err(|err| {
+                EngineError::Io(format!(
+                    "failed to execute cooker '{}': {err}",
+                    cooker.display()
+                ))
+            })?;
+        if !status.success() {
+            return Err(EngineError::Internal(format!(
+                "pp-cook exited with status {status}"
+            )));
+        }
+
+        let reader = PakReader::open_file(&out_pak)?;
+        let out = serde_json::to_string_pretty(&json!({
+            "output_pak": out_pak,
+            "pak_entries": reader.entry_count(),
+            "staging": staging,
+        }))
+        .map_err(|err| EngineError::Internal(format!("failed to serialize output: {err}")))?;
+        print_stdout(&format!("{out}\n"))
+    }
+
+    fn cmd_run(args: &[String]) -> EngineResult<()> {
+        let Some(target) = args.first() else {
+            return Err(EngineError::InvalidArgument(
+                "usage: playpilot run <dir-or-pppak> [--ticks <u32>]".to_owned(),
+            ));
+        };
+        let mut config = ProjectRunConfig::default();
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--ticks" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --ticks".to_owned())
+                    })?;
+                    config.ticks = val.parse::<u32>().map_err(|err| {
+                        EngineError::InvalidArgument(format!("invalid --ticks '{val}': {err}"))
+                    })?;
+                    i += 2;
+                }
+                other => {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "unexpected argument '{other}' for 'run'"
+                    )));
+                }
+            }
+        }
+
+        let path = Path::new(target);
+        let report = if path.is_dir() {
+            ProjectRuntime::run_project_dir(path, &config)?
+        } else {
+            ProjectRuntime::run_pak_file(path, &config)?
+        };
+        let out = serde_json::to_string_pretty(&report)
+            .map_err(|err| EngineError::Internal(format!("failed to serialize report: {err}")))?;
+        print_stdout(&format!("{out}\n"))?;
+        if !report.passed {
+            return Err(EngineError::Internal(format!(
+                "project run failed with {} quarantined script(s)",
+                report.quarantined_scripts
+            )));
+        }
+        Ok(())
     }
 
     fn cmd_playtest(args: &[String]) -> EngineResult<()> {
