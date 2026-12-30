@@ -372,21 +372,36 @@ pub(crate) fn render_gallery(out_dir: &str) -> EngineResult<()> {
         height: 1.85,
     };
     swordsman.draw("Sword_Idle", 0.4, hero, &mut frame)?;
-    Shot {
-        file: "cc0_swordsman.png",
-        eye: Vec3::new(0.0, 1.8, 4.3),
-        target: Vec3::new(0.0, 1.35, 0.0),
-        fov_deg: 36.0,
-        draws: &frame.items,
-        skinned: &frame.skinned,
-        bones: &frame.bones,
+    for (file, eye, target, fov_deg) in [
+        (
+            "cc0_swordsman.png",
+            Vec3::new(0.0, 1.8, 4.3),
+            Vec3::new(0.0, 1.35, 0.0),
+            36.0,
+        ),
+        (
+            "cc0_swordsman_closeup.png",
+            Vec3::new(0.55, 1.95, 2.1),
+            Vec3::new(0.05, 1.72, 0.0),
+            30.0,
+        ),
+    ] {
+        Shot {
+            file,
+            eye,
+            target,
+            fov_deg,
+            draws: &frame.items,
+            skinned: &frame.skinned,
+            bones: &frame.bones,
+        }
+        .render(
+            &mut renderer,
+            &studio,
+            out_dir,
+            &format!("{asset} clip=Sword_Idle"),
+        )?;
     }
-    .render(
-        &mut renderer,
-        &studio,
-        out_dir,
-        &format!("{asset} clip=Sword_Idle"),
-    )?;
     for (clip, part, file) in [
         ("Sword_Attack", 0.8, "cc0_swordsman_attack.png"),
         ("Sprint_Loop", 1.0, "cc0_swordsman_sprint.png"),

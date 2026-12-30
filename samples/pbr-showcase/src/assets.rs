@@ -17,6 +17,7 @@ use pp_render::{
 };
 
 use crate::knight::FrameDraws;
+use crate::plating::{Armor, paint_trim};
 use crate::refine::{SmoothNormals, refine};
 
 /// Texture name stem of every FlightHelmet material, in glTF material order.
@@ -42,17 +43,19 @@ struct Finish {
     rough_metal_layer: [f32; 3],
 }
 
-/// Steel for the body panels and cloth for the joints between them.
+/// Factors of the [`MANNEQUIN_ARMOR`] textures.
 const MANNEQUIN_FINISH: [Finish; 2] = [
     Finish {
-        color: [0.46, 0.48, 0.53, 1.0],
-        rough_metal_layer: [0.32, 0.92, MaterialAtlasId::HammeredSteel as u32 as f32],
+        color: [0.56, 0.58, 0.62, 1.0],
+        rough_metal_layer: [0.62, 1.0, 0.0],
     },
     Finish {
-        color: [0.16, 0.035, 0.035, 1.0],
-        rough_metal_layer: [0.82, 0.0, MaterialAtlasId::WovenCloth as u32 as f32],
+        color: [0.46, 0.45, 0.44, 1.0],
+        rough_metal_layer: [0.80, 1.0, 0.0],
     },
 ];
+/// Plates for the body panels and mail for the joints between them.
+const MANNEQUIN_ARMOR: [Armor; 2] = [Armor::Plate, Armor::Mail];
 
 /// Resolves a path inside the pinned `third_party` submodules.
 pub(crate) fn third_party(relative: &str) -> EngineResult<PathBuf> {
@@ -204,28 +207,28 @@ struct Held {
     grip: Mat4,
 }
 
-/// Helm of the procedural knight as a rigid mesh.
+/// Helm of the procedural knight as a rigid mesh for the plate textures.
 fn helm_mesh() -> MeshData {
     const HEAD: u32 = 2;
-    let body = build_skinned_humanoid_mesh(HumanoidMeshConfig {
+    let mut body = build_skinned_humanoid_mesh(HumanoidMeshConfig {
         primary_color: MANNEQUIN_FINISH[0].color,
         visor_emissive: [0.0; 3],
         ..HumanoidMeshConfig::default()
     });
-    let vertices = body.vertices.iter().map(|v| {
-        let [rough, metal, _, ao] = v.rough_metal_mat_ao;
-        let surface = [v.uv[0], v.uv[1], rough, metal];
-        PbrVertex::new(v.pos, v.normal, v.color, surface, v.emissive, ao)
-    });
     let on_head = |index: &u32| body.vertices[*index as usize].joints[0] == HEAD;
     let triangles = body.indices.as_chunks::<3>().0.iter();
+    let helm = triangles.filter(|triangle| triangle.iter().all(on_head));
+    body.indices = helm.flatten().copied().collect();
+    Armor::Plate.dress(&mut body);
+    let vertices = body.vertices.iter().map(|v| {
+        let [rough, metal, _, ao] = v.rough_metal_mat_ao;
+        // The textures multiply the roughness, so make up for their average.
+        let surface = [v.uv[0], v.uv[1], (rough * 1.9).min(1.0), metal];
+        PbrVertex::new(v.pos, v.normal, v.color, surface, v.emissive, ao)
+    });
     MeshData {
         vertices: vertices.collect(),
-        indices: triangles
-            .filter(|triangle| triangle.iter().all(on_head))
-            .flatten()
-            .copied()
-            .collect(),
+        indices: body.indices,
     }
 }
 
@@ -260,7 +263,7 @@ impl Character {
             color: [1.0; 4],
             rough_metal_layer: [CHARACTER_ROUGHNESS, 0.0, 0.0],
         };
-        let character = Self::upload(renderer, scene, &[finish], false)?;
+        let character = Self::upload(renderer, scene, &[finish], |mesh, _, _| mesh)?;
         for mesh in &character.meshes {
             renderer.set_skinned_mesh_textures(*mesh, Some(set))?;
         }
@@ -268,10 +271,30 @@ impl Character {
     }
 
     /// Cooks the human-proportioned mannequin with articulated fingers, rounds off its facets,
-    /// plates it in steel over dark cloth, and arms it with a sword, a shield, and a helm.
+    /// plates it in steel over chain mail, and arms it with a sword, a shield, and a helm.
     pub(crate) fn load_swordsman(renderer: &mut GpuSceneRenderer) -> EngineResult<Self> {
         let scene = cook_gltf_file(&third_party(MANNEQUIN)?)?;
-        let mut character = Self::upload(renderer, scene, &MANNEQUIN_FINISH, true)?;
+        let materials: Vec<usize> = scene
+            .meshes
+            .iter()
+            .map(|mesh| mesh.material_index as usize)
+            .collect();
+        let armored = |mesh: SkinnedMeshData, normals: &SmoothNormals, material: usize| {
+            let mut mesh = refine(&mesh, normals);
+            if MANNEQUIN_ARMOR[material] == Armor::Plate {
+                paint_trim(&mut mesh);
+            }
+            MANNEQUIN_ARMOR[material].dress(&mut mesh);
+            mesh
+        };
+        let mut character = Self::upload(renderer, scene, &MANNEQUIN_FINISH, armored)?;
+        let sets = [
+            MANNEQUIN_ARMOR[0].textures(renderer)?,
+            MANNEQUIN_ARMOR[1].textures(renderer)?,
+        ];
+        for (mesh, material) in character.meshes.iter().zip(materials) {
+            renderer.set_skinned_mesh_textures(*mesh, Some(sets[material]))?;
+        }
         let steel = [0.72, 0.74, 0.78, 1.0];
         let blade = build_tapered_blade_mesh(1.02, 0.07, 0.02, steel, [0.0; 3]);
         let shield = build_heater_shield_mesh(
@@ -294,27 +317,29 @@ impl Character {
             Quat::from_rotation_y(PI),
             Vec3::new(0.0, 0.145, -0.004),
         );
-        for (mesh, joint, grip) in [
-            (blade, "DEF-hand.R", character.grip()?),
-            (shield, "DEF-forearm.L", strapped),
-            (helm_mesh(), "DEF-head", worn),
+        for (mesh, joint, grip, textures) in [
+            (blade, "DEF-hand.R", character.grip()?, None),
+            (shield, "DEF-forearm.L", strapped, None),
+            (helm_mesh(), "DEF-head", worn, Some(sets[0])),
         ] {
+            let mesh = renderer.upload_mesh(&mesh)?;
+            renderer.set_mesh_textures(mesh, textures)?;
             character.held.push(Held {
                 joint: character.joint(joint)?,
-                mesh: renderer.upload_mesh(&mesh)?,
+                mesh,
                 grip,
             });
         }
         Ok(character)
     }
 
-    /// Uploads every mesh of `scene`, finished by its glTF material index and optionally
-    /// subdivided into a rounder surface.
+    /// Uploads every mesh of `scene`, finished by its glTF material index and then
+    /// passed through `shape` with the normals of the model and that index.
     fn upload(
         renderer: &mut GpuSceneRenderer,
         mut scene: CookedGltfScene,
         finishes: &[Finish],
-        rounded: bool,
+        shape: impl Fn(SkinnedMeshData, &SmoothNormals, usize) -> SkinnedMeshData,
     ) -> EngineResult<Self> {
         let missing = |part: &str| EngineError::InvalidArgument(format!("model has no {part}"));
         let skeleton = scene.skeletons.pop().ok_or_else(|| missing("skeleton"))?;
@@ -324,8 +349,9 @@ impl Character {
         let mut triangles = 0;
         let mut meshes = Vec::with_capacity(scene.meshes.len());
         for chunk in &scene.meshes {
+            let material = chunk.material_index as usize;
             let finish = finishes
-                .get(chunk.material_index as usize)
+                .get(material)
                 .ok_or_else(|| missing("finish for one of its materials"))?;
             let [rough, metal, layer] = finish.rough_metal_layer;
             let vertices = chunk.vertices.iter().map(|v| SkinnedVertex {
@@ -339,15 +365,13 @@ impl Character {
                 joints: v.joints.map(u32::from),
                 weights: v.weights,
             });
-            let mut data = SkinnedMeshData {
+            let data = SkinnedMeshData {
                 vertices: vertices.collect(),
                 indices: chunk.indices.clone(),
                 // Cooked skin matrices already include the inverse bind pose.
                 bind_pose_inv: [Mat4::IDENTITY; HUMANOID_BONE_COUNT],
             };
-            if rounded {
-                data = refine(&data, &normals);
-            }
+            let data = shape(data, &normals, material);
             triangles += data.indices.len() / 3;
             meshes.push(renderer.upload_skinned_mesh_with_bones(&data, skeleton.joints.len())?);
         }
