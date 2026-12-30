@@ -72,7 +72,12 @@ impl CookedTextures {
         let color = TexturePixelFormat::Rgba8UnormSrgb;
         let linear = TexturePixelFormat::Rgba8Unorm;
         let occlusion = map(material.occlusion, linear)?;
-        let metallic_roughness = map(material.metallic_roughness, linear)?;
+        // Sharing the texture lets it be used as it is instead of being joined with itself.
+        let metallic_roughness = if material.metallic_roughness == material.occlusion {
+            occlusion.clone()
+        } else {
+            map(material.metallic_roughness, linear)?
+        };
         let coverage = match material.alpha_mode {
             MaterialAlphaMode::Blend => SurfaceCoverage::Blended {
                 two_sided: material.double_sided,
@@ -308,7 +313,7 @@ fn read(pak: &PakReader, id: AssetId, kind: AssetKind) -> EngineResult<&[u8]> {
 }
 
 /// The part of a material that decides how its textures are prepared.
-fn texture_key(material: &MaterialAssetChunk) -> MaterialAssetChunk {
+pub(crate) fn texture_key(material: &MaterialAssetChunk) -> MaterialAssetChunk {
     let [.., alpha] = material.base_color_factor;
     MaterialAssetChunk {
         base_color_factor: [1.0, 1.0, 1.0, alpha],
@@ -507,11 +512,17 @@ mod tests {
             metallic_roughness: Some(AssetId(1)),
             ..MaterialAssetChunk::default()
         };
-        let maps = CookedTextures::of(&material, |_| Ok(Arc::clone(&shared)))
-            .expect("maps")
-            .expect("some");
-        let orm = maps.occlusion_roughness_metallic.expect("map");
-        assert!(Arc::ptr_eq(&orm, &shared));
+        // A loader that copies must not turn it into two maps either.
+        let mut loads = 0;
+        let maps = CookedTextures::of(&material, |_| {
+            loads += 1;
+            Ok(Arc::new(TextureAssetChunk::clone(&shared)))
+        });
+        let maps = maps.expect("maps").expect("some");
+        assert_eq!(
+            (maps.occlusion_roughness_metallic, loads),
+            (Some(shared), 1)
+        );
     }
 
     #[test]

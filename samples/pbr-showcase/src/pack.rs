@@ -4,12 +4,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use pp_anim::{RigPlayback, RiggedSkeletonPlayer};
-use pp_assets::{AssetId, AssetKind, PakReader};
+use pp_anim::{Rig, RigPlayback, RiggedSkeletonPlayer};
+use pp_assets::{
+    AssetId, AssetKind, CookedAsset, PakReader, PakSceneBundle, PakStreamingResolver, SelectedMesh,
+};
 use pp_base::{EngineError, EngineResult, Vec3};
-use pp_render::{CookedScene, GpuResourceUsage, GpuSceneRenderer};
+use pp_render::{CookedScene, GpuPakCache, GpuResourceUsage, GpuSceneRenderer};
 
-use crate::assets::{Bounds, cooked_rig};
+use crate::assets::Bounds;
 use crate::gallery::{HEIGHT, Studio, WIDTH, save_shot};
 use crate::knight::FrameDraws;
 
@@ -95,7 +97,7 @@ fn cycle_scene(
         };
         frame.items.extend(uploaded.static_draws(model, 0, 0));
         for (index, rig) in scene.rigs.iter().enumerate() {
-            let rig = Arc::new(cooked_rig(&rig.skeleton, &rig.clips)?);
+            let rig = Arc::new(Rig::from_cooked(&rig.skeleton, &rig.clips)?);
             let mut player = RiggedSkeletonPlayer::new(rig);
             if !player.rig().clips().is_empty() {
                 player.play(0, RigPlayback::default())?;
@@ -116,6 +118,175 @@ fn cycle_scene(
         receipt.allocated.extend(allocated_bytes(renderer)?);
     }
     Ok(receipt)
+}
+
+/// Distances in meters at which the coarser levels of a mesh take over.
+const LOD_DISTANCES: [f64; 8] = [4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0];
+
+/// Rounds over all scenes of a pack, each seen from another distance.
+const ROUNDS: [f64; 4] = [2.0, 10.0, 2.0, 100.0];
+
+/// What visiting the scenes of a pack in turn showed.
+#[derive(Debug)]
+struct StreamReceipt {
+    visits: usize,
+    /// Memory that the resolver may keep decoded, just enough for the largest scene.
+    budget_bytes: u64,
+    evictions: usize,
+    /// Most GPU memory in use at once by meshes and textures.
+    peak_gpu_bytes: u64,
+    slowest_sync_ms: f64,
+    /// Uploads left once the cache was cleared.
+    leaks: usize,
+    /// Pixels of the last visit to every scene, for each round.
+    shots: Vec<Vec<u8>>,
+}
+
+/// Meshes to draw for one scene at `distance`, and all assets that they need.
+fn view_scene(
+    bundle: &PakSceneBundle,
+    scene: AssetId,
+    distance: f64,
+) -> EngineResult<(Vec<SelectedMesh>, Vec<AssetId>)> {
+    let bindings = bundle.bindings().find(|(id, _)| *id == scene);
+    let (_, bindings) =
+        bindings.ok_or_else(|| EngineError::NotFound(format!("no scene {scene}")))?;
+    let mut meshes = Vec::new();
+    for mesh in &bindings.meshes {
+        let distances = LOD_DISTANCES
+            .get(..mesh.lods.len())
+            .ok_or_else(|| EngineError::OutOfCapacity("mesh has too many detail levels".into()))?;
+        meshes.push(bundle.select_mesh(mesh.mesh, distance, distances)?);
+    }
+    let clips = bindings.animations.iter().map(|animation| animation.clip);
+    let roots: Vec<_> = meshes.iter().map(|mesh| mesh.mesh).chain(clips).collect();
+    let needs = bundle.dependency_closure(&roots)?;
+    Ok((meshes, needs))
+}
+
+/// Visits every scene of a pack in turn while memory only suffices for one of them.
+fn stream_scenes(
+    renderer: &mut GpuSceneRenderer,
+    studio: &Studio,
+    open: impl Fn() -> EngineResult<PakSceneBundle>,
+) -> EngineResult<StreamReceipt> {
+    let empty = renderer.resource_usage();
+    let mut sizes = PakStreamingResolver::new(open()?, u64::MAX);
+    let scenes: Vec<_> = sizes.bundle().bindings().map(|(id, _)| id).collect();
+    let mut budget_bytes = 0;
+    for &scene in &scenes {
+        for distance in ROUNDS {
+            let (_, needs) = view_scene(sizes.bundle(), scene, distance)?;
+            sizes.transition_pins(&[], &needs)?;
+            budget_bytes = budget_bytes.max(sizes.used_bytes());
+            sizes.transition_pins(&needs, &[])?;
+            sizes.set_budget(0);
+            sizes.set_budget(u64::MAX);
+        }
+    }
+
+    let mut resolver = PakStreamingResolver::new(open()?, budget_bytes);
+    let mut cache = GpuPakCache::default();
+    let mut receipt = StreamReceipt {
+        visits: 0,
+        budget_bytes,
+        evictions: 0,
+        peak_gpu_bytes: 0,
+        slowest_sync_ms: 0.0,
+        leaks: 0,
+        shots: Vec::new(),
+    };
+    let mut pinned = Vec::new();
+    for distance in ROUNDS {
+        for &scene in &scenes {
+            let (meshes, needs) = view_scene(resolver.bundle(), scene, distance)?;
+            let report = resolver.transition_pins(&pinned, &needs)?;
+            pinned = needs;
+            receipt.evictions += report.evicted.len();
+            let start = Instant::now();
+            cache.sync(renderer, &resolver, &report)?;
+            let sync_ms = start.elapsed().as_secs_f64() * 1000.0;
+            receipt.slowest_sync_ms = receipt.slowest_sync_ms.max(sync_ms);
+            let usage = renderer.resource_usage();
+            let bytes = usage.mesh_bytes + usage.texture_bytes;
+            let empty_bytes = empty.mesh_bytes + empty.texture_bytes;
+            receipt.peak_gpu_bytes = receipt.peak_gpu_bytes.max(bytes - empty_bytes);
+
+            renderer.set_materials(cache.materials())?;
+            let frame = streamed_frame(studio, &resolver, &cache, scene, &meshes)?;
+            let (eye, target) = (Vec3::new(0.0, 1.3, 3.6), Vec3::new(0.0, 0.75, 0.0));
+            let shot = frame.view("", eye, target, 34.0);
+            let rgba = renderer.render_frame_to_rgba8(&shot.input(studio))?;
+            receipt.shots.push(rgba);
+            receipt.visits += 1;
+        }
+    }
+    cache.clear(renderer)?;
+    renderer.set_materials(&[])?;
+    receipt.leaks = live_uploads(renderer.resource_usage()) - live_uploads(empty);
+    Ok(receipt)
+}
+
+/// Stands the streamed `meshes` of `scene` on the studio floor, posed by its first clip.
+fn streamed_frame(
+    studio: &Studio,
+    resolver: &PakStreamingResolver,
+    cache: &GpuPakCache,
+    scene: AssetId,
+    meshes: &[SelectedMesh],
+) -> EngineResult<FrameDraws> {
+    let missing = || EngineError::Internal("a pinned asset was not streamed in".into());
+    let mut frame = FrameDraws {
+        items: vec![studio.floor()],
+        ..FrameDraws::default()
+    };
+    let chunks = meshes
+        .iter()
+        .filter_map(|mesh| match resolver.asset(mesh.mesh) {
+            Some(CookedAsset::Mesh(chunk)) => Some(chunk),
+            _ => None,
+        });
+    let model = Bounds::of(chunks)?.stand(Vec3::ZERO, 0.5, 1.5);
+    let mut bindings = resolver.bundle().bindings();
+    let (_, bindings) = bindings.find(|(id, _)| *id == scene).ok_or_else(missing)?;
+    for mesh in meshes {
+        let users = bindings
+            .nodes
+            .iter()
+            .filter(|node| node.meshes.contains(&mesh.base));
+        let mut skeletons: Vec<_> = users.filter_map(|node| node.skeleton).collect();
+        skeletons.sort_unstable();
+        skeletons.dedup();
+        if skeletons.is_empty() {
+            let draw = cache.static_draw(*mesh, model, 0);
+            frame.items.push(draw.ok_or_else(missing)?);
+        }
+        for id in skeletons {
+            let Some(CookedAsset::Skeleton(skeleton)) = resolver.asset(id) else {
+                return Err(missing());
+            };
+            let moving = bindings
+                .animations
+                .iter()
+                .filter(|clip| clip.skeleton == id);
+            let clips = moving.filter_map(|clip| match resolver.asset(clip.clip) {
+                Some(CookedAsset::Animation(clip)) => Some(clip),
+                _ => None,
+            });
+            let mut player =
+                RiggedSkeletonPlayer::new(Arc::new(Rig::from_cooked(skeleton, clips)?));
+            if !player.rig().clips().is_empty() {
+                player.play(0, RigPlayback::default())?;
+                player.advance(player.rig().clips()[0].duration_sec * 0.25);
+            }
+            let skin = player.skin_matrices();
+            let bones = (frame.bones.len() as u32, skin.len() as u32);
+            let draw = cache.skinned_draw(*mesh, model, bones, 0);
+            frame.skinned.push(draw.ok_or_else(missing)?);
+            frame.bones.extend_from_slice(skin);
+        }
+    }
+    Ok(frame)
 }
 
 /// Waits until freed memory is really gone and asks the driver allocator what is left.
@@ -161,6 +332,17 @@ pub(crate) fn render_pack(path: &str, out_dir: &str) -> EngineResult<()> {
     if count == 0 {
         return Err(EngineError::NotFound(format!("'{path}' has no scene")));
     }
+    let streamed = stream_scenes(&mut renderer, &studio, || PakSceneBundle::open_file(path))?;
+    println!(
+        "pack stream ok: visits={} budget_bytes={} evictions={} peak_gpu_bytes={} slowest_sync_ms={:.1} leaks={}",
+        streamed.visits,
+        streamed.budget_bytes,
+        streamed.evictions,
+        streamed.peak_gpu_bytes,
+        streamed.slowest_sync_ms,
+        streamed.leaks,
+    );
+    leaks += streamed.leaks;
     if leaks > 0 {
         return Err(EngineError::Internal(format!("{leaks} uploads leaked")));
     }
@@ -171,10 +353,12 @@ pub(crate) fn render_pack(path: &str, out_dir: &str) -> EngineResult<()> {
 mod tests {
     use super::*;
     use crate::assets::third_party;
+    use pp_assets::ResolverReport;
+    use pp_base::Mat4;
     use pp_cook::{CookConfig, cook_directory};
 
     /// Cooks pinned glTF sample models the way a project directory is cooked.
-    fn cook(models: &[&str], root: &Path) -> PakReader {
+    fn cook(models: &[&str], root: &Path) -> Vec<u8> {
         for model in models {
             let source = third_party(&format!("gltf-sample-assets/Models/{model}/glTF"))
                 .expect("workspace root");
@@ -187,15 +371,17 @@ mod tests {
         }
         let pack = root.with_extension("pppak");
         cook_directory(&CookConfig::new(root, &pack)).expect("project cooks");
-        PakReader::open_file(&pack).expect("readable pack")
+        let bytes = std::fs::read(&pack).expect("readable pack");
+        std::fs::remove_dir_all(root).expect("remove project");
+        std::fs::remove_file(pack).expect("remove pack");
+        bytes
     }
 
     #[test]
     fn cooked_scenes_load_draw_and_leave_nothing_behind() {
         let root = std::env::temp_dir().join(format!("pp-pack-{}", std::process::id()));
-        let pak = cook(&["BoomBox", "SimpleSkin"], &root);
-        std::fs::remove_dir_all(&root).expect("remove project");
-        std::fs::remove_file(root.with_extension("pppak")).expect("remove pack");
+        let bytes: Arc<[u8]> = cook(&["BoomBox", "SimpleSkin"], &root).into();
+        let pak = PakReader::from_bytes(Arc::clone(&bytes)).expect("valid pack");
 
         let mut renderer = GpuSceneRenderer::new_headless(WIDTH, HEIGHT).expect("renderer");
         let studio = Studio::new(&mut renderer).expect("studio");
@@ -239,5 +425,60 @@ mod tests {
         }
         assert_eq!(names.len(), 2, "{names:?}");
         assert_eq!(rigs, 1);
+
+        let open = || PakSceneBundle::from_bytes(Arc::clone(&bytes));
+        let streamed = stream_scenes(&mut renderer, &studio, open).expect("stream");
+        eprintln!(
+            "visits={} budget={} evictions={} peak={}",
+            streamed.visits, streamed.budget_bytes, streamed.evictions, streamed.peak_gpu_bytes
+        );
+        assert!(streamed.evictions >= streamed.visits);
+        assert_eq!(streamed.leaks, 0);
+        assert_eq!(renderer.resource_usage(), empty);
+        // Coming back to a scene shows it exactly as before it was evicted.
+        assert_eq!(streamed.shots[..2], streamed.shots[4..6]);
+        assert_ne!(streamed.shots[0], streamed.shots[1]);
+
+        // Assets that arrive one at a time show up once all that they need is there.
+        let mut resolver = PakStreamingResolver::new(open().expect("pack"), u64::MAX);
+        let mut cache = GpuPakCache::default();
+        let mut wanted = Vec::new();
+        let ids: Vec<_> = resolver.bundle().bindings().map(|(id, _)| id).collect();
+        for scene in ids {
+            let (meshes, needs) = view_scene(resolver.bundle(), scene, 2.0).expect("scene");
+            for id in needs {
+                resolver.request(id, 0).expect("known asset");
+            }
+            wanted.extend(meshes);
+        }
+        let ready = |cache: &GpuPakCache| {
+            let drawn = |mesh: &&SelectedMesh| {
+                cache.static_draw(**mesh, Mat4::IDENTITY, 0).is_some()
+                    || cache
+                        .skinned_draw(**mesh, Mat4::IDENTITY, (0, 2), 0)
+                        .is_some()
+            };
+            wanted.iter().filter(drawn).count()
+        };
+        let mut steps = Vec::new();
+        while resolver.pending_count() > 0 {
+            let report = resolver.step(1);
+            cache.sync(&mut renderer, &resolver, &report).expect("sync");
+            steps.push(ready(&cache));
+        }
+        assert_eq!(
+            (steps[0], steps.last()),
+            (0, Some(&wanted.len())),
+            "{steps:?}"
+        );
+        assert!(steps.is_sorted(), "{steps:?}");
+
+        // Even without the report of an eviction nothing stays on the GPU.
+        resolver.set_budget(0);
+        cache
+            .sync(&mut renderer, &resolver, &ResolverReport::default())
+            .expect("sync");
+        assert_eq!(ready(&cache), 0);
+        assert_eq!(renderer.resource_usage(), empty);
     }
 }
