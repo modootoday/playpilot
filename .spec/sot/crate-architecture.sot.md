@@ -74,6 +74,7 @@ Default `cargo test --workspace` MUST remain strictly headless with zero window,
 | `pp-audio` | `c-abi-plugin` | Dynamic OS shared-library loader (`CAbiAudioPlugin`) implementing `AudioBackend` over `AudioCAbiVTable` (scoped `unsafe` FFI isolated to `plugin.rs` with `// SAFETY:` comments; default build stays `#![forbid(unsafe_code)]`) |
 | `pp-io` | `windowed` | `winit` keyboard/mouse adapters feeding `ActionMap` / `InputBuffer` |
 | `pp-editor` | `egui-overlay` | Live `egui` + `egui-winit` + `egui-wgpu` generic HUD and studio overlay |
+| `pp-editor` | `native-player` | Live windowed `winit` + `GpuSceneRenderer` + `GpuPakCache` + `CpalAudioBackend` + `EguiOverlayRenderer` playback for `playpilot run --windowed` / `--render-screenshot` and standalone `playpilot edit <project_dir>` |
 | `samples/*` | `native-demo` | Interactive windowed demo + `--render-screenshot` offscreen GPU capture |
 
 ### 4. Opt-in WebGPU and WASM feature flags (`wasm32-unknown-unknown`)
