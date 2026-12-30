@@ -30,6 +30,7 @@ native-demo = [
 [dependencies]
 pp-base = { path = "../../crates/pp-base" }
 pp-assets = { path = "../../crates/pp-assets" }
+pp-anim = { path = "../../crates/pp-anim" }
 pp-rhi = { path = "../../crates/pp-rhi" }
 pp-render = { path = "../../crates/pp-render" }
 pp-io = { path = "../../crates/pp-io" }

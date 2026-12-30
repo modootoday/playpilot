@@ -68,7 +68,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Supply-chain check
-        run: cargo deny check licenses bans sources
+        run: cargo deny check
 
       - name: Headless smoke checks
         run: |
