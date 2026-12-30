@@ -71,6 +71,7 @@ Default `cargo test --workspace` MUST remain strictly headless with zero window,
 | `pp-physics` | `c-abi-plugin` | Dynamic OS shared-library loader (`CAbiPhysicsPlugin`) implementing `PhysicsBackend` over `PhysicsCAbiVTable` (scoped `unsafe` FFI isolated to `plugin.rs` with `// SAFETY:` comments; default build stays `#![forbid(unsafe_code)]`) |
 | `pp-render` | `gpu-renderer` | Live `GpuSceneRenderer` (`wgpu` HDR forward PBR, 2-cascade PCF shadows, sky, foliage, particles, bloom + ACES, PNG export) |
 | `pp-audio` | `native-audio` | Dedicated OS output stream via `cpal` driving `ProceduralSynth` + `AudioMixer` |
+| `pp-audio` | `c-abi-plugin` | Dynamic OS shared-library loader (`CAbiAudioPlugin`) implementing `AudioBackend` over `AudioCAbiVTable` (scoped `unsafe` FFI isolated to `plugin.rs` with `// SAFETY:` comments; default build stays `#![forbid(unsafe_code)]`) |
 | `pp-io` | `windowed` | `winit` keyboard/mouse adapters feeding `ActionMap` / `InputBuffer` |
 | `pp-editor` | `egui-overlay` | Live `egui` + `egui-winit` + `egui-wgpu` generic HUD and studio overlay |
 | `samples/*` | `native-demo` | Interactive windowed demo + `--render-screenshot` offscreen GPU capture |
