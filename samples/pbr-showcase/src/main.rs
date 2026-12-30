@@ -2,14 +2,18 @@
 //!
 //! The default mode validates the render graph and editor seams without a GPU. With the
 //! `native-demo` feature it also renders the ruins vista, the CC0 asset gallery, lookdev
-//! comparison sheets, and a frame-time benchmark of the animated ruins on real hardware.
+//! comparison sheets, procedural animation sheets, and a frame-time benchmark of the animated ruins on real hardware.
 
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "native-demo")]
+mod animation;
+#[cfg(feature = "native-demo")]
 mod assets;
 #[cfg(feature = "native-demo")]
 mod gallery;
+#[cfg(feature = "native-demo")]
+mod knight;
 #[cfg(feature = "native-demo")]
 mod lookdev;
 #[cfg(feature = "native-demo")]
@@ -29,6 +33,8 @@ enum ShowcaseMode {
     RenderCc0Test(String),
     #[cfg(feature = "native-demo")]
     RenderLookdev(String),
+    #[cfg(feature = "native-demo")]
+    RenderAnimation(String),
     #[cfg(feature = "native-demo")]
     BenchFrames(u32),
 }
@@ -53,6 +59,10 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<ShowcaseMo
             ShowcaseMode::RenderLookdev(value_of(&mut args, &arg, "an output directory path")?)
         }
         #[cfg(feature = "native-demo")]
+        "--render-anim" => {
+            ShowcaseMode::RenderAnimation(value_of(&mut args, &arg, "an output directory path")?)
+        }
+        #[cfg(feature = "native-demo")]
         "--bench-frames" => {
             let count = value_of(&mut args, &arg, "a frame count")?;
             let count = count.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
@@ -64,7 +74,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<ShowcaseMo
         }
         other => {
             return Err(EngineError::InvalidArgument(format!(
-                "unsupported argument '{other}' (expected --headless-smoke, or with the native-demo feature --render-screenshot <path>, --render-cc0-test <dir>, --render-lookdev <dir>, or --bench-frames <N>)"
+                "unsupported argument '{other}' (expected --headless-smoke, or with the native-demo feature --render-screenshot <path>, --render-cc0-test <dir>, --render-lookdev <dir>, --render-anim <dir>, or --bench-frames <N>)"
             )));
         }
     };
@@ -95,6 +105,8 @@ fn run(mode: ShowcaseMode) -> EngineResult<()> {
         ShowcaseMode::RenderCc0Test(dir) => gallery::render_gallery(&dir)?,
         #[cfg(feature = "native-demo")]
         ShowcaseMode::RenderLookdev(dir) => lookdev::render_lookdev(&dir)?,
+        #[cfg(feature = "native-demo")]
+        ShowcaseMode::RenderAnimation(dir) => animation::render_animation(&dir)?,
         #[cfg(feature = "native-demo")]
         ShowcaseMode::BenchFrames(count) => ruins::bench_frames(count)?,
     }
@@ -141,6 +153,10 @@ mod tests {
         assert_eq!(
             parse(&["--render-lookdev", "out"]).ok(),
             Some(ShowcaseMode::RenderLookdev("out".into()))
+        );
+        assert_eq!(
+            parse(&["--render-anim", "out"]).ok(),
+            Some(ShowcaseMode::RenderAnimation("out".into()))
         );
     }
 }

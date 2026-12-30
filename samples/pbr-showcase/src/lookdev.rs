@@ -13,6 +13,7 @@ use pp_render::{
 };
 
 use crate::gallery::{HEIGHT, WIDTH, save_shot};
+use crate::knight::FrameDraws;
 
 /// Lobes in the left-to-right order of the lobe sheet.
 const LOBES: [SurfaceLobe; 4] = [
@@ -31,7 +32,7 @@ const HOURS: [(f32, &str); 4] = [
 const SLASH_SEGMENTS: usize = 40;
 
 /// Camera with the clip range shared by every sheet.
-fn camera(position: Vec3, target: Vec3, fov_deg: f32) -> RenderCamera {
+pub(crate) fn camera(position: Vec3, target: Vec3, fov_deg: f32) -> RenderCamera {
     RenderCamera {
         position,
         target,
@@ -43,7 +44,7 @@ fn camera(position: Vec3, target: Vec3, fov_deg: f32) -> RenderCamera {
 }
 
 /// Neutral grading so a sheet shows shading rather than a color preset.
-fn neutral(atmosphere: AtmosphereParams) -> SceneLightingParams {
+pub(crate) fn neutral(atmosphere: AtmosphereParams) -> SceneLightingParams {
     SceneLightingParams {
         atmosphere,
         color_grading: ColorGradingPreset::Neutral,
@@ -54,14 +55,16 @@ fn neutral(atmosphere: AtmosphereParams) -> SceneLightingParams {
 }
 
 /// Renderer, output folder, and shared floor of all sheets.
-struct Lookdev<'a> {
+pub(crate) struct Lookdev<'a> {
     renderer: GpuSceneRenderer,
     out_dir: &'a Path,
+    /// Prefix of every receipt line.
+    kind: &'a str,
     floor: SceneDrawItem,
 }
 
 impl<'a> Lookdev<'a> {
-    fn new(out_dir: &'a Path) -> EngineResult<Self> {
+    pub(crate) fn new(out_dir: &'a Path, kind: &'a str) -> EngineResult<Self> {
         let mut renderer = GpuSceneRenderer::new_headless(WIDTH, HEIGHT)?;
         let slab = build_box_mesh(
             Vec3::new(60.0, 0.2, 60.0),
@@ -78,8 +81,25 @@ impl<'a> Lookdev<'a> {
         Ok(Self {
             renderer,
             out_dir,
+            kind,
             floor,
         })
+    }
+
+    pub(crate) fn renderer(&mut self) -> &mut GpuSceneRenderer {
+        &mut self.renderer
+    }
+
+    pub(crate) fn upload(&mut self, mesh: &MeshData) -> EngineResult<GpuMeshId> {
+        self.renderer.upload_mesh(mesh)
+    }
+
+    /// Draw lists holding only the floor.
+    pub(crate) fn frame(&self) -> FrameDraws {
+        FrameDraws {
+            items: vec![self.floor],
+            ..FrameDraws::default()
+        }
     }
 
     fn sphere(
@@ -93,10 +113,15 @@ impl<'a> Lookdev<'a> {
         self.renderer.upload_mesh(&mesh)
     }
 
-    fn shoot(&mut self, file: &str, details: &str, input: &SceneFrameInput) -> EngineResult<()> {
+    pub(crate) fn shoot(
+        &mut self,
+        file: &str,
+        details: &str,
+        input: &SceneFrameInput,
+    ) -> EngineResult<()> {
         let start = Instant::now();
         let rgba = self.renderer.render_frame_to_rgba8(input)?;
-        save_shot(&self.out_dir.join(file), &rgba, start, "lookdev", details)
+        save_shot(&self.out_dir.join(file), &rgba, start, self.kind, details)
     }
 
     /// One row lit from the front and one from behind, one column per lobe.
@@ -316,7 +341,7 @@ fn build_slash() -> Vec<RibbonVertex> {
 
 /// Renders every comparison sheet into `out_dir`.
 pub(crate) fn render_lookdev(out_dir: &str) -> EngineResult<()> {
-    let mut lookdev = Lookdev::new(Path::new(out_dir))?;
+    let mut lookdev = Lookdev::new(Path::new(out_dir), "lookdev")?;
     lookdev.lobes()?;
     lookdev.triplanar()?;
     lookdev.effects()?;
