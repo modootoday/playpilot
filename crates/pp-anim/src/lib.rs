@@ -12,6 +12,7 @@ pub mod graph;
 pub mod ik;
 pub mod pose;
 pub mod rig;
+mod rig_control;
 pub mod root_motion;
 pub mod spring_bone;
 
@@ -29,7 +30,8 @@ pub use pose::{
     gait_cycles_per_second,
 };
 pub use rig::{
-    JointPose, Rig, RigChannel, RigClip, RigJoint, RigPlayback, RigTransition, RiggedSkeletonPlayer,
+    JointPose, Rig, RigChannel, RigClip, RigJoint, RigPlayback, RigSample, RigTransition,
+    RiggedSkeletonPlayer,
 };
 pub use root_motion::{
     RootMotionCurve, RootMotionKey, RootMotionMotor, compute_foot_lock_factor,
