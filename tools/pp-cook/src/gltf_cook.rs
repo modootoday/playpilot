@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 
 use pp_assets::{
@@ -51,6 +51,7 @@ pub fn cook_gltf_bytes(bytes: &[u8], logical_name: &str) -> EngineResult<Vec<Mes
         EngineError::InvalidArgument(format!("failed to parse glTF '{logical_name}': {err}"))
     })?;
 
+    validate_layout(&gltf.document)?;
     let buffers = resolve_in_memory_buffers(&gltf, logical_name)?;
     extract_meshes(&gltf, &buffers, logical_name)
 }
@@ -59,17 +60,26 @@ pub fn cook_gltf_bytes(bytes: &[u8], logical_name: &str) -> EngineResult<Vec<Mes
 /// and `.png` URIs strictly inside the file's parent directory) and extracts meshes,
 /// mipmapped PBR PNG textures, skeletons, and TRS animation clips.
 pub fn cook_gltf_file(path: &Path) -> EngineResult<CookedGltfScene> {
-    let raw_bytes = fs::read(path).map_err(|err| {
-        EngineError::Io(format!(
-            "failed to read glTF file '{}': {err}",
-            path.display()
-        ))
-    })?;
+    cook_gltf_file_with_hash(path).map(|(scene, _)| scene)
+}
+
+/// Cooks a scene and fingerprints the exact source and sibling bytes consumed.
+/// The versioned, length-framed FNV digest is for incremental builds only.
+pub fn cook_gltf_file_with_hash(path: &Path) -> EngineResult<(CookedGltfScene, u64)> {
+    let raw_bytes = read_input(path)?;
     let logical_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("asset.gltf");
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut digest = append_input(
+        pp_base::fnv1a_64(b"pp-cook/gltf/1"),
+        logical_name.as_bytes(),
+    );
+    digest = append_input(digest, &raw_bytes);
+    let base_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let canon_base = fs::canonicalize(base_dir).map_err(|err| {
         EngineError::Io(format!(
             "failed to canonicalize glTF dir '{}': {err}",
@@ -81,18 +91,108 @@ pub fn cook_gltf_file(path: &Path) -> EngineResult<CookedGltfScene> {
         EngineError::InvalidArgument(format!("failed to parse glTF '{logical_name}': {err}"))
     })?;
 
-    let buffers = resolve_sandboxed_buffers(&gltf, &canon_base, logical_name)?;
+    validate_layout(&gltf.document)?;
+    let buffers = resolve_sandboxed_buffers(&gltf, &canon_base, logical_name, &mut digest)?;
     let meshes = extract_meshes(&gltf, &buffers, logical_name)?;
-    let textures = extract_png_textures(&gltf, &buffers, &canon_base, logical_name)?;
+    let textures = extract_png_textures(&gltf, &buffers, &canon_base, logical_name, &mut digest)?;
     let (skeletons, node_to_joint) = extract_skeletons(&gltf, &buffers, logical_name)?;
     let animations = extract_animations(&gltf, &buffers, &node_to_joint, logical_name)?;
 
-    Ok(CookedGltfScene {
-        meshes,
-        textures,
-        skeletons,
-        animations,
-    })
+    Ok((
+        CookedGltfScene {
+            meshes,
+            textures,
+            skeletons,
+            animations,
+        },
+        digest,
+    ))
+}
+
+// Validate declarations before resolving sibling files or constructing typed readers.
+fn validate_layout(doc: &gltf::Document) -> EngineResult<()> {
+    for view in doc.views() {
+        if view
+            .offset()
+            .checked_add(view.length())
+            .is_none_or(|end| end > view.buffer().length())
+        {
+            return Err(EngineError::InvalidArgument(format!(
+                "buffer view {} exceeds its buffer",
+                view.index()
+            )));
+        }
+    }
+    for accessor in doc.accessors() {
+        let count = accessor.count();
+        let size = accessor.size();
+        if count == 0 {
+            return Err(EngineError::InvalidArgument("empty glTF accessor".into()));
+        }
+        if let Some(view) = accessor.view() {
+            check_span(view, accessor.offset(), count, size)?;
+        }
+        if let Some(sparse) = accessor.sparse() {
+            let n = sparse.count();
+            if n == 0 || n > count {
+                return Err(EngineError::InvalidArgument(
+                    "invalid sparse accessor count".into(),
+                ));
+            }
+            let indices = sparse.indices();
+            check_span(
+                indices.view(),
+                indices.offset(),
+                n,
+                indices.index_type().size(),
+            )?;
+            let values = sparse.values();
+            check_span(values.view(), values.offset(), n, size)?;
+        }
+    }
+    for primitive in doc.meshes().flat_map(|mesh| mesh.primitives()) {
+        if primitive
+            .attributes()
+            .any(|(_, attr)| attr.count() > MAX_MESH_VERTICES)
+            || primitive
+                .indices()
+                .is_some_and(|indices| indices.count() > MAX_MESH_INDICES)
+        {
+            return Err(EngineError::OutOfCapacity(
+                "mesh accessor exceeds element limit".into(),
+            ));
+        }
+    }
+    for sampler in doc.animations().flat_map(|anim| anim.samplers()) {
+        let keys = sampler.input().count();
+        if keys > pp_assets::MAX_ANIM_KEYFRAMES {
+            return Err(EngineError::OutOfCapacity(
+                "animation exceeds keyframe limit".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_span(
+    view: gltf::buffer::View<'_>,
+    offset: usize,
+    count: usize,
+    size: usize,
+) -> EngineResult<()> {
+    let stride = view.stride().unwrap_or(size);
+    let end = count
+        .checked_sub(1)
+        .and_then(|n| n.checked_mul(stride))
+        .and_then(|n| n.checked_add(size))
+        .and_then(|n| n.checked_add(offset));
+    if stride < size || end.is_none_or(|end| end > view.length()) {
+        return Err(EngineError::InvalidArgument(format!(
+            "invalid accessor span in view {}",
+            view.index()
+        )));
+    }
+    Ok(())
 }
 
 fn extract_meshes(
@@ -520,21 +620,20 @@ fn decode_data_uri_base64(
 }
 
 fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-        .collect();
-    if cleaned.is_empty() {
+    let symbols = || {
+        input
+            .bytes()
+            .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    };
+    let len = symbols().count();
+    if len == 0 {
         return Ok(Vec::new());
     }
-    if !cleaned.len().is_multiple_of(4) {
-        return Err(format!(
-            "base64 length {} is not a multiple of 4",
-            cleaned.len()
-        ));
+    if !len.is_multiple_of(4) {
+        return Err(format!("base64 length {} is not a multiple of 4", len));
     }
 
-    let max_out = (cleaned.len() / 4)
+    let max_out = (len / 4)
         .checked_mul(3)
         .ok_or_else(|| "base64 output size overflow".to_owned())?;
     if max_out > MAX_EMBEDDED_BUFFER_BYTES {
@@ -543,9 +642,16 @@ fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
         ));
     }
 
-    let mut out = Vec::with_capacity(max_out);
-    let num_chunks = cleaned.len() / 4;
-    for (ci, chunk) in cleaned.as_chunks::<4>().0.iter().enumerate() {
+    let mut out = Vec::new();
+    out.try_reserve_exact(max_out)
+        .map_err(|_| "base64 allocation failed".to_owned())?;
+    let num_chunks = len / 4;
+    let mut iter = symbols();
+    for ci in 0..num_chunks {
+        let mut chunk = [0; 4];
+        for byte in &mut chunk {
+            *byte = iter.next().ok_or("short base64 group")?;
+        }
         let is_last = ci + 1 == num_chunks;
         let pad_count = chunk.iter().rev().take_while(|&&b| b == b'=').count();
         if pad_count > 2 || (pad_count > 0 && !is_last) {
@@ -565,6 +671,12 @@ fn decode_base64_strict(input: &str) -> Result<Vec<u8>, String> {
             b64_val(chunk[3])?
         };
 
+        if (chunk[2] == b'=' && chunk[3] != b'=')
+            || (pad_count == 2 && b & 15 != 0)
+            || (pad_count == 1 && c & 3 != 0)
+        {
+            return Err("noncanonical base64 padding".into());
+        }
         out.push((a << 2) | (b >> 4));
         if chunk[2] != b'=' {
             out.push((b << 4) | (c >> 2));
@@ -796,6 +908,79 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     s[..end].to_owned()
 }
 
+fn append_input(hash: u64, data: &[u8]) -> u64 {
+    use pp_base::hash::fnv1a_64_extend;
+    fnv1a_64_extend(
+        fnv1a_64_extend(hash, &(data.len() as u64).to_le_bytes()),
+        data,
+    )
+}
+
+fn read_input(path: &Path) -> EngineResult<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(EngineError::InvalidArgument(
+            "expected regular glTF input".into(),
+        ));
+    }
+    read_exact_input(file, meta.len())
+}
+
+fn read_exact_input(mut reader: impl Read, len: u64) -> EngineResult<Vec<u8>> {
+    if len > MAX_EMBEDDED_BUFFER_BYTES as u64 {
+        return Err(EngineError::OutOfCapacity(
+            "glTF input exceeds 256 MiB".into(),
+        ));
+    }
+    let mut data = Vec::new();
+    data.try_reserve_exact(len as usize)
+        .map_err(|_| EngineError::OutOfCapacity("glTF input allocation failed".into()))?;
+    data.resize(len as usize, 0);
+    reader.read_exact(&mut data)?;
+    if reader.read(&mut [0])? != 0 {
+        return Err(EngineError::Io("glTF input grew during read".into()));
+    }
+    Ok(data)
+}
+
+fn ambiguous_segment(segment: &str) -> bool {
+    if segment == "." {
+        return false;
+    }
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    segment.is_empty()
+        || segment.ends_with([' ', '.'])
+        || matches!(
+            stem.as_str(),
+            "NUL" | "AUX" | "PRN" | "CON" | "CONIN$" | "CONOUT$"
+        )
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2"
+                        | "3"
+                        | "4"
+                        | "5"
+                        | "6"
+                        | "7"
+                        | "8"
+                        | "9"
+                        | "\u{b9}"
+                        | "\u{b2}"
+                        | "\u{b3}"
+                )
+            })
+}
+
 fn resolve_sandboxed_child(
     canon_base: &Path,
     uri: &str,
@@ -804,7 +989,12 @@ fn resolve_sandboxed_child(
     let decoded = percent_decode_utf8(uri).map_err(|msg| {
         EngineError::InvalidArgument(format!("glTF '{logical_name}' invalid URI '{uri}': {msg}"))
     })?;
-    if decoded.contains('\\') || decoded.contains(':') {
+    if uri.contains(['?', '#'])
+        || decoded.contains(['\\', ':'])
+        || decoded.chars().any(char::is_control)
+        || decoded.split('/').any(ambiguous_segment)
+        || decoded.split('/').all(|s| s == ".")
+    {
         return Err(EngineError::InvalidArgument(format!(
             "glTF '{logical_name}' rejects non-relative URI '{uri}'"
         )));
@@ -867,6 +1057,7 @@ fn resolve_sandboxed_buffers(
     gltf: &gltf::Gltf,
     canon_base: &Path,
     logical_name: &str,
+    digest: &mut u64,
 ) -> EngineResult<Vec<Vec<u8>>> {
     let mut resolved = Vec::with_capacity(gltf.document.buffers().len());
     for buffer in gltf.document.buffers() {
@@ -890,16 +1081,9 @@ fn resolve_sandboxed_buffers(
             }
             gltf::buffer::Source::Uri(uri) => {
                 let file_path = resolve_sandboxed_child(canon_base, uri, logical_name)?;
-                let meta = fs::metadata(&file_path)
-                    .map_err(|err| EngineError::Io(format!("failed to stat '{uri}': {err}")))?;
-                if meta.len() as usize > MAX_EMBEDDED_BUFFER_BYTES {
-                    return Err(EngineError::OutOfCapacity(format!(
-                        "glTF '{logical_name}' buffer '{uri}' exceeds {MAX_EMBEDDED_BUFFER_BYTES} bytes"
-                    )));
-                }
-                fs::read(&file_path).map_err(|err| {
-                    EngineError::Io(format!("failed to read glTF buffer '{uri}': {err}"))
-                })?
+                let data = read_input(&file_path)?;
+                *digest = append_input(*digest, &data);
+                data
             }
         };
         if data.len() < buffer.length() {
@@ -920,6 +1104,7 @@ fn extract_png_textures(
     buffers: &[Vec<u8>],
     canon_base: &Path,
     logical_name: &str,
+    digest: &mut u64,
 ) -> EngineResult<Vec<CookedTextureAsset>> {
     let mut srgb_images = HashSet::new();
     for mat in gltf.document.materials() {
@@ -961,9 +1146,8 @@ fn extract_png_textures(
             }
             gltf::image::Source::Uri { uri, .. } => {
                 let file_path = resolve_sandboxed_child(canon_base, uri, logical_name)?;
-                let b = fs::read(&file_path).map_err(|err| {
-                    EngineError::Io(format!("failed to read glTF image '{uri}': {err}"))
-                })?;
+                let b = read_input(&file_path)?;
+                *digest = append_input(*digest, &b);
                 (b, logical_stem(uri))
             }
         };
@@ -1016,7 +1200,9 @@ fn extract_skeletons(
         for (ji, node) in joint_nodes.iter().enumerate() {
             let ji_u16 = u16::try_from(ji)
                 .map_err(|_| EngineError::OutOfCapacity("joint index overflow u16".into()))?;
-            local_map.insert(node.index(), ji_u16);
+            if local_map.insert(node.index(), ji_u16).is_some() {
+                return Err(EngineError::InvalidArgument("duplicate skin joint".into()));
+            }
             node_to_joint
                 .entry(node.index())
                 .or_insert((skin_idx, ji_u16));
@@ -1025,6 +1211,7 @@ fn extract_skeletons(
         let reader = skin.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
         let ibms: Vec<[f32; 16]> = match reader.read_inverse_bind_matrices() {
             Some(iter) => iter
+                .take(joint_nodes.len())
                 .map(|m| {
                     let mut cols = [0.0_f32; 16];
                     for c in 0..4 {
@@ -1079,10 +1266,12 @@ fn extract_skeletons(
             .filter(|n| !n.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{}_skin_{skin_idx}", logical_stem(logical_name)));
-        skeletons.push(SkeletonAssetChunk {
+        let skeleton = SkeletonAssetChunk {
             name: truncate_utf8(&skin_name, MAX_MESH_NAME_BYTES),
             joints,
-        });
+        };
+        pp_assets::validate_skeleton(&skeleton)?;
+        skeletons.push(skeleton);
     }
 
     Ok((skeletons, node_to_joint))
@@ -1098,12 +1287,21 @@ fn extract_animations(
     for anim in gltf.document.animations() {
         let mut by_joint: BTreeMap<u16, JointAnimChannel> = BTreeMap::new();
         let mut duration_sec = 0.0_f32;
+        let mut target_skin = None;
 
         for channel in anim.channels() {
             let target_node = channel.target().node().index();
-            let Some(&(_skin_idx, joint_idx)) = node_to_joint.get(&target_node) else {
+            let Some(&(skin_idx, joint_idx)) = node_to_joint.get(&target_node) else {
                 continue;
             };
+            if target_skin
+                .replace(skin_idx)
+                .is_some_and(|prev| prev != skin_idx)
+            {
+                return Err(EngineError::InvalidArgument(
+                    "clip spans incompatible skin joint tables".into(),
+                ));
+            }
             let reader = channel.reader(|buffer| buffers.get(buffer.index()).map(Vec::as_slice));
             let Some(inputs) = reader.read_inputs() else {
                 continue;
@@ -1180,11 +1378,13 @@ fn extract_animations(
             .filter(|n| !n.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{}_anim_{}", logical_stem(logical_name), anim.index()));
-        clips.push(AnimationClipChunk {
+        let clip = AnimationClipChunk {
             name: truncate_utf8(&name, MAX_MESH_NAME_BYTES),
             duration_sec,
             channels: by_joint.into_values().collect(),
-        });
+        };
+        pp_assets::validate_animation(&clip)?;
+        clips.push(clip);
     }
     Ok(clips)
 }
@@ -1198,4 +1398,82 @@ fn normalize_monotonic(mut times: Vec<f32>) -> Vec<f32> {
         prev = *t;
     }
     times
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_interior_padding_and_unused_base64_bits() {
+        for bad in ["AA=A", "AB==", "AAB=", "AA==AAAA"] {
+            assert!(decode_base64_strict(bad).is_err(), "{bad}");
+        }
+        assert_eq!(decode_base64_strict(" AA==\n").ok(), Some(vec![0]));
+        assert_eq!(decode_base64_strict("AAE=").ok(), Some(vec![0, 1]));
+    }
+
+    #[test]
+    fn rejects_bad_layout_before_decoding_mesh_data() {
+        for (offset, count) in [(0, 0), (1, 3), (0, MAX_MESH_VERTICES + 1), (usize::MAX, 1)] {
+            let doc = serde_json::json!({
+                "asset":{"version":"2.0"},
+                "buffers":[{"uri":"bad.bin","byteLength":36}],
+                "bufferViews":[{"buffer":0,"byteLength":36}],
+                "accessors":[{"bufferView":0,"byteOffset":offset,"componentType":5126,
+                    "count":count,"type":"VEC3","min":[0,0,0],"max":[1,1,1]}],
+                "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]
+            });
+            let err =
+                cook_gltf_bytes(doc.to_string().as_bytes(), "test").expect_err("invalid layout");
+            assert!(!err.to_string().contains("unsupported external URI"));
+        }
+    }
+
+    #[test]
+    fn ambiguous_paths_are_rejected_before_io() {
+        for uri in [
+            "",
+            ".",
+            "a//b",
+            "a/%2e%2e/b",
+            "%2froot",
+            "a%5cb",
+            "a%00",
+            "c%3ax",
+            "a?x",
+            "a#b",
+            "dir./a",
+            "a%20",
+            "NUL.png",
+            "com1.bin",
+        ] {
+            assert!(
+                matches!(
+                    resolve_sandboxed_child(Path::new("missing"), uri, "test"),
+                    Err(EngineError::InvalidArgument(_))
+                ),
+                "{uri}"
+            );
+        }
+        assert_eq!(
+            percent_decode_utf8("my%20file.bin").as_deref(),
+            Ok("my file.bin")
+        );
+    }
+
+    #[test]
+    fn dependency_hash_frames_input_boundaries() {
+        let hash = |a: &[u8], b: &[u8]| append_input(append_input(0, a), b);
+        assert_ne!(hash(b"a", b"bc"), hash(b"ab", b"c"));
+        assert_ne!(hash(b"a", b"bc"), hash(b"a", b"bd"));
+    }
+
+    #[test]
+    fn file_budget_rejects_growth_and_truncation() {
+        assert_eq!(read_exact_input(&b"abc"[..], 3).ok(), Some(b"abc".to_vec()));
+        assert!(read_exact_input(&b"abcd"[..], 3).is_err());
+        assert!(read_exact_input(&b"ab"[..], 3).is_err());
+        assert!(read_exact_input(&b""[..], u64::MAX).is_err());
+    }
 }
