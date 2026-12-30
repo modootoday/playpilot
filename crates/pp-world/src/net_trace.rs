@@ -94,8 +94,12 @@ impl SnapshotInterpolator {
                 "max_frames must be greater than zero".to_owned(),
             ));
         }
+        let mut buffer = VecDeque::new();
+        buffer
+            .try_reserve_exact(max_frames)
+            .map_err(|_| EngineError::OutOfCapacity("snapshot capacity overflow".into()))?;
         Ok(Self {
-            buffer: VecDeque::with_capacity(max_frames),
+            buffer,
             max_frames,
             interpolation_delay,
         })
@@ -108,6 +112,10 @@ impl SnapshotInterpolator {
         }
         let mut map = BTreeMap::new();
         for snap in entities {
+            // Reject the entire frame so a malformed update cannot replace a valid one.
+            if !snap.position.is_finite() || !snap.yaw.is_finite() {
+                return;
+            }
             map.insert(snap.id, snap);
         }
         let frame = SnapshotFrame {
@@ -124,16 +132,19 @@ impl SnapshotInterpolator {
             return;
         }
 
-        let insert_idx = self
+        let mut insert_idx = self
             .buffer
             .iter()
             .position(|f| f.time > time)
             .unwrap_or(self.buffer.len());
-        self.buffer.insert(insert_idx, frame);
-
-        while self.buffer.len() > self.max_frames {
+        if self.buffer.len() == self.max_frames {
+            if insert_idx == 0 {
+                return;
+            }
             self.buffer.pop_front();
+            insert_idx -= 1;
         }
+        self.buffer.insert(insert_idx, frame);
     }
 
     #[inline]
@@ -318,8 +329,17 @@ impl BloodstainRecorder {
             )));
         }
         let max_frames = (window_secs * sample_hz).ceil().max(1.0) as usize;
+        if !(1.0 / sample_hz).is_finite() {
+            return Err(EngineError::InvalidArgument(
+                "trace sample interval overflow".into(),
+            ));
+        }
+        let mut frames = VecDeque::new();
+        frames
+            .try_reserve_exact(max_frames)
+            .map_err(|_| EngineError::OutOfCapacity("trace capacity overflow".into()))?;
         Ok(Self {
-            frames: VecDeque::with_capacity(max_frames),
+            frames,
             window_secs,
             sample_interval: 1.0 / sample_hz,
             max_frames,
@@ -337,7 +357,7 @@ impl BloodstainRecorder {
         yaw: f32,
         action: impl Into<String>,
     ) -> bool {
-        if !time.is_finite() || !position.is_finite() {
+        if !time.is_finite() || !position.is_finite() || !yaw.is_finite() {
             return false;
         }
         if let Some(last) = self.last_sample_time
@@ -347,6 +367,9 @@ impl BloodstainRecorder {
         }
 
         self.last_sample_time = Some(time);
+        if self.frames.len() == self.max_frames {
+            self.frames.pop_front();
+        }
         self.frames.push_back(BloodstainFrame {
             time,
             position,
@@ -355,9 +378,6 @@ impl BloodstainRecorder {
         });
 
         let cutoff = time - self.window_secs;
-        while self.frames.len() > self.max_frames {
-            self.frames.pop_front();
-        }
         while let Some(front) = self.frames.front() {
             if front.time < cutoff - 1e-9 {
                 self.frames.pop_front();

@@ -757,3 +757,63 @@ fn erosion_and_brush_refresh_splat_weights() {
     assert!(terrain.redo_brush());
     assert_eq!(terrain.biome_weights_at(0.0, 0.0), after);
 }
+
+#[test]
+fn frame_limits_reject_overflow_and_poisoned_replacements() {
+    assert!(SnapshotInterpolator::new(0.0, usize::MAX).is_err());
+    assert!(BloodstainRecorder::with_config(f64::MAX, 10.0).is_err());
+    let mut frames = SnapshotInterpolator::new(0.0, 2).expect("bounded");
+    let snap = EntitySnapshot {
+        id: 1,
+        position: DVec3::ONE,
+        yaw: 0.0,
+    };
+    frames.push(1.0, [snap]);
+    frames.push(2.0, [snap]);
+    frames.push(
+        1.0,
+        [EntitySnapshot {
+            yaw: f32::NAN,
+            ..snap
+        }],
+    );
+    frames.push(
+        0.0,
+        [EntitySnapshot {
+            position: DVec3::ZERO,
+            ..snap
+        }],
+    );
+    assert_eq!(frames.sample_entity(1, 0.0), Some(snap));
+    assert_eq!(frames.len(), 2);
+}
+
+#[test]
+fn corrupt_save_is_isolated_from_other_slots() {
+    let mut saves = SaveManager::new(MemorySaveStorage::new());
+    let slots = [
+        SaveSlotId::Auto,
+        SaveSlotId::Slot1,
+        SaveSlotId::Slot2,
+        SaveSlotId::Slot3,
+    ];
+    for (i, slot) in slots.into_iter().enumerate() {
+        saves
+            .save_raw(slot, "fixture", 0, &i.to_string())
+            .expect("save");
+    }
+    let bytes = saves
+        .storage_mut()
+        .raw_bytes_mut(SaveSlotId::Slot2)
+        .expect("slot");
+    let at = bytes.len() / 2;
+    bytes[at] = 0;
+    assert_eq!(saves.list_meta().len(), 3);
+    for (i, slot) in slots.into_iter().enumerate() {
+        if slot == SaveSlotId::Slot2 {
+            assert!(saves.load_raw(slot).is_err());
+        } else {
+            assert_eq!(saves.load_raw(slot).expect("intact").1, i.to_string());
+        }
+    }
+}
