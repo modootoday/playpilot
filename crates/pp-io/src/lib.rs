@@ -1,12 +1,14 @@
 //! Input action mapping, device glyphs, haptics, and platform HAL seams for
 //! the PlayPilot engine.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "c-abi-plugin"), forbid(unsafe_code))]
 
 pub mod abi;
 pub mod action_map;
 pub mod haptics;
 pub mod platform;
+#[cfg(all(feature = "c-abi-plugin", not(target_arch = "wasm32")))]
+pub mod plugin;
 #[cfg(feature = "windowed")]
 pub mod window_input;
 
@@ -22,5 +24,7 @@ pub use haptics::{
 pub use platform::{
     DisplayMode, HeadlessPlatformHal, PlatformBackendKind, PlatformHal, PlatformStatus, WindowDesc,
 };
+#[cfg(all(feature = "c-abi-plugin", not(target_arch = "wasm32")))]
+pub use plugin::{CAbiPlatformPlugin, PLATFORM_PLUGIN_CREATE_SYMBOL, PlatformPluginCreateFn};
 #[cfg(feature = "windowed")]
 pub use window_input::{WindowInputState, key_code_to_name, mouse_button_to_name};
