@@ -8,12 +8,13 @@ use std::process::ExitCode;
 #[cfg(feature = "headless-cook")]
 use pp_base::{EngineError, EngineResult};
 #[cfg(feature = "headless-cook")]
-use souls_sandbox_core::run_headless_sandbox;
+use souls_sandbox_core::{run_headless_sandbox, run_playtest_telemetry_harness};
 
 #[cfg(feature = "headless-cook")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RunMode {
     HeadlessSmoke,
+    PlaytestTelemetry,
     #[cfg(feature = "native-demo")]
     PlayLive,
     #[cfg(feature = "native-demo")]
@@ -41,6 +42,9 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
         match items[i].as_str() {
             "--headless-sim-smoke" => {
                 mode = RunMode::HeadlessSmoke;
+            }
+            "--playtest-telemetry" => {
+                mode = RunMode::PlaytestTelemetry;
             }
             #[cfg(feature = "native-demo")]
             "--play" => {
@@ -104,7 +108,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
             }
             other => {
                 return Err(EngineError::InvalidArgument(format!(
-                    "unsupported argument '{other}' (expected --headless-sim-smoke, --play, --render-screenshot <path> [--shot overview|boss|phase2|editor], or --bench-frames <N> [--shot overview|boss|phase2|editor])"
+                    "unsupported argument '{other}' (expected --headless-sim-smoke, --playtest-telemetry, --play, --render-screenshot <path> [--shot overview|boss|phase2|editor], or --bench-frames <N> [--shot overview|boss|phase2|editor])"
                 )));
             }
         }
@@ -123,8 +127,32 @@ fn main() -> ExitCode {
         }
     };
 
+    if mode == RunMode::PlaytestTelemetry {
+        let report = match run_playtest_telemetry_harness() {
+            Ok(r) => r,
+            Err(err) => {
+                eprintln!("souls-sandbox playtest-telemetry error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let json = match report.to_json() {
+            Ok(j) => j,
+            Err(err) => {
+                eprintln!("souls-sandbox playtest-telemetry serialize error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        println!("{json}");
+        return if report.passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
     #[cfg(feature = "native-demo")]
     match mode {
+        RunMode::PlaytestTelemetry => return ExitCode::SUCCESS,
         RunMode::PlayLive => {
             return match souls_sandbox_core::game::run_live_demo() {
                 Ok(()) => ExitCode::SUCCESS,

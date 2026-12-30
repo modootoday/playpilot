@@ -12,6 +12,7 @@ pub mod egui_overlay;
 pub mod gizmo;
 pub mod panels;
 pub mod scene;
+pub mod studio;
 
 #[cfg(feature = "egui-overlay")]
 pub use egui_overlay::{EguiOverlayRenderer, GameHudFrame, StudioPanelActions, StudioPanelState};
@@ -27,3 +28,11 @@ pub use panels::{
 pub use pp_base::{DQuat, DVec3, EngineError, EngineResult, FrameStats, Vec3, WorldTransform};
 pub use pp_ecs::{EntityId, LocalTransform, Parent, World};
 pub use scene::{EditorSession, SCENE_BLUEPRINT_VERSION, SceneBlueprint, SceneEntityEntry};
+pub use studio::{
+    AI_STUDIO_COMMAND_JSON_SCHEMA, AiStudioBatchReceipt, AiStudioCommand, AiStudioCommandBatch,
+    AiStudioSession, DEFAULT_STUDIO_HISTORY_CAPACITY, PROJECT_MANIFEST_JSON_SCHEMA,
+    PROJECT_MANIFEST_VERSION, PlaytestBalanceMetrics, PlaytestCollisionMetrics,
+    PlaytestPerfMetrics, ProjectManifest, STUDIO_DOCUMENT_VERSION, StudioDocument,
+    StudioLightingSpec, StudioMaterialSpec, StudioPlaytestConfig, StudioPlaytestReport,
+    StudioScriptAttachment, StudioTransactionHistory,
+};
