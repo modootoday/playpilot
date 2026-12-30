@@ -1,10 +1,11 @@
 //! Deterministic directory cooker, `.pppak` verifier, and TOC inspector.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pp_assets::{
     AnimationAssetBinding, AssetId, AssetKind, MeshAssetBinding, PakReader, PakWriter,
@@ -152,6 +153,188 @@ fn validate_blueprint(bytes: &[u8]) -> EngineResult<()> {
     }
     Ok(())
 }
+/// Author paths are resolved to cooked paths; glTF refers to the complete binding
+/// table, never implicitly to the first primitive.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorldChunksSource {
+    version: u32,
+    cell_size: f64,
+    chunks: Vec<WorldChunkSource>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorldChunkSource {
+    coord: [i32; 2],
+    #[serde(default)]
+    terrain: Option<WorldTerrainSource>,
+    #[serde(default)]
+    visual_assets: Vec<String>,
+    #[serde(default)]
+    active_assets: Vec<String>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorldTerrainSource {
+    heightfield: String,
+    sample_spacing: f32,
+}
+fn world_ref(path: &str, source_paths: &BTreeSet<String>) -> EngineResult<AssetId> {
+    validate_project_path(path)?;
+    let cooked = if has_extension_ci(path, "gltf") || has_extension_ci(path, "glb") {
+        format!("{path}.ppbindings")
+    } else if path.to_ascii_lowercase().ends_with(".heightfield.json") {
+        heightfield_output_path(path)
+    } else if has_extension_ci(path, "png") {
+        format!("{}.pptex", strip_extension(path))
+    } else {
+        path.to_owned()
+    };
+    if cooked != path && !source_paths.contains(path) {
+        return Err(EngineError::NotFound(format!(
+            "missing author asset '{path}'; use explicit cooked path for pre-cooked assets"
+        )));
+    }
+    Ok(AssetId::from_path(&cooked))
+}
+fn bake_world_chunks(bytes: &[u8], source_paths: &BTreeSet<String>) -> EngineResult<Vec<u8>> {
+    use pp_assets::baked_world::{
+        BakedTerrain, BakedWorldChunk, BakedWorldData, MAX_TABLE_BYTES, MAX_WORLD_ASSET_REFS,
+        MAX_WORLD_CHUNKS,
+    };
+    if bytes.len() > MAX_TABLE_BYTES {
+        return Err(EngineError::OutOfCapacity(
+            "world source exceeds 16 MiB".into(),
+        ));
+    }
+    let source: WorldChunksSource = serde_json::from_slice(bytes)
+        .map_err(|e| EngineError::InvalidArgument(format!("invalid world chunks source: {e}")))?;
+    if source.chunks.len() > MAX_WORLD_CHUNKS {
+        return Err(EngineError::OutOfCapacity("too many world chunks".into()));
+    }
+    let mut refs = 0usize;
+    let mut chunks = Vec::new();
+    for chunk in source.chunks {
+        refs = refs
+            .checked_add(
+                chunk.visual_assets.len()
+                    + chunk.active_assets.len()
+                    + usize::from(chunk.terrain.is_some()),
+            )
+            .filter(|n| *n <= MAX_WORLD_ASSET_REFS)
+            .ok_or_else(|| EngineError::OutOfCapacity("too many world references".into()))?;
+        let terrain = chunk
+            .terrain
+            .map(|t| -> EngineResult<BakedTerrain> {
+                Ok(BakedTerrain {
+                    heightfield: world_ref(&t.heightfield, source_paths)?,
+                    sample_spacing: t.sample_spacing,
+                })
+            })
+            .transpose()?;
+        let ids = |paths: Vec<String>| -> EngineResult<Vec<AssetId>> {
+            paths.iter().map(|p| world_ref(p, source_paths)).collect()
+        };
+        chunks.push(BakedWorldChunk {
+            coord: chunk.coord,
+            terrain,
+            visual_assets: ids(chunk.visual_assets)?,
+            active_assets: ids(chunk.active_assets)?,
+        });
+    }
+    let mut world = BakedWorldData {
+        version: source.version,
+        cell_size: source.cell_size,
+        chunks,
+    };
+    world.canonicalize();
+    let bytes = serde_json::to_vec(&world)
+        .map_err(|e| EngineError::InvalidArgument(format!("world encode: {e}")))?;
+    if bytes.len() > MAX_TABLE_BYTES {
+        return Err(EngineError::OutOfCapacity(
+            "world table exceeds 16 MiB".into(),
+        ));
+    }
+    Ok(bytes)
+}
+fn verify_world_tables(reader: &PakReader) -> EngineResult<()> {
+    use pp_assets::baked_world::{
+        BakedWorldData, MAX_TABLE_BYTES, MAX_WORLD_ASSET_REFS, validate_terrain_footprint,
+    };
+    use pp_assets::{CookedAsset, PakSceneBundle};
+    let tables: Vec<_> = reader
+        .list_entries()
+        .into_iter()
+        .filter(|e| has_extension_ci(&e.name, "ppworld"))
+        .collect();
+    if tables.is_empty() {
+        return Ok(());
+    }
+    let bundle = PakSceneBundle::from_reader(reader.clone())?;
+    bundle.verify_bindings()?;
+    let mut decoded = BTreeSet::new();
+    let mut terrain_dims = BTreeMap::new();
+    let mut closures = BTreeMap::new();
+    let mut cached = 0usize;
+    for entry in tables {
+        if entry.kind != AssetKind::Raw || entry.len > MAX_TABLE_BYTES as u64 {
+            return Err(EngineError::InvalidArgument(
+                "invalid baked world table kind/size".into(),
+            ));
+        }
+        let world: BakedWorldData = serde_json::from_slice(reader.read_bytes(entry.id)?)
+            .map_err(|e| EngineError::InvalidArgument(format!("invalid baked world: {e}")))?;
+        world.validate(&bundle)?;
+        let mut expanded = 0usize;
+        for chunk in &world.chunks {
+            let mut ids = BTreeSet::new();
+            for root in chunk
+                .visual_assets
+                .iter()
+                .chain(&chunk.active_assets)
+                .copied()
+                .chain(chunk.terrain.iter().map(|t| t.heightfield))
+            {
+                if let std::collections::btree_map::Entry::Vacant(e) = closures.entry(root) {
+                    let closure = bundle.dependency_closure(&[root])?;
+                    cached = cached
+                        .checked_add(closure.len())
+                        .filter(|n| *n <= MAX_WORLD_ASSET_REFS)
+                        .ok_or_else(|| {
+                            EngineError::OutOfCapacity(
+                                "world dependency cache exceeds limit".into(),
+                            )
+                        })?;
+                    e.insert(closure);
+                }
+                ids.extend(closures[&root].iter().copied());
+                if ids.len() > MAX_WORLD_ASSET_REFS {
+                    return Err(EngineError::OutOfCapacity(
+                        "chunk dependency closure exceeds limit".into(),
+                    ));
+                }
+            }
+            expanded = expanded
+                .checked_add(ids.len())
+                .filter(|n| *n <= MAX_WORLD_ASSET_REFS)
+                .ok_or_else(|| {
+                    EngineError::OutOfCapacity("world dependency closure exceeds limit".into())
+                })?;
+            for id in ids {
+                if decoded.insert(id)
+                    && let CookedAsset::Heightfield(h) = bundle.decode(id)?
+                {
+                    terrain_dims.insert(id, (h.width, h.depth));
+                }
+            }
+            if let Some(t) = &chunk.terrain {
+                let (width, depth) = terrain_dims[&t.heightfield];
+                validate_terrain_footprint(width, depth, t.sample_spacing, world.cell_size)?;
+            }
+        }
+    }
+    Ok(())
+}
 /// Configuration for [`cook_directory`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CookConfig {
@@ -248,6 +431,7 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
     let mut input_total = 0u64;
     let mut output_total = 32u64;
 
+    let source_paths: BTreeSet<String> = source_files.keys().cloned().collect();
     for (logical_path, fs_path) in source_files {
         let raw_bytes = read_bounded(
             &fs_path,
@@ -258,6 +442,16 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
         {
             validate_blueprint(&raw_bytes)?;
             vec![(logical_path, AssetKind::Scene, raw_bytes)]
+        } else if logical_path
+            .to_ascii_lowercase()
+            .ends_with(".world-chunks.json")
+        {
+            let prefix = &logical_path[..logical_path.len() - ".world-chunks.json".len()];
+            vec![(
+                format!("{prefix}.ppworld"),
+                AssetKind::Raw,
+                bake_world_chunks(&raw_bytes, &source_paths)?,
+            )]
         } else if has_extension_ci(&logical_path, "json") {
             let manifest = CookManifest::parse_json(&raw_bytes)
                 .map_err(|err| EngineError::InvalidArgument(format!("{logical_path}: {err}")))?;
@@ -536,9 +730,36 @@ fn verify_entries(reader: &PakReader) -> EngineResult<usize> {
         }
     }
 
+    verify_world_tables(reader)?;
     Ok(heightfields_verified)
 }
 
+/// Extracts exactly one verified baked world table from a pack.
+pub fn extract_world_file(input: &Path, logical_path: &str, output: &Path) -> EngineResult<()> {
+    validate_project_path(logical_path)?;
+    if !has_extension_ci(logical_path, "ppworld")
+        || !output
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ppworld"))
+    {
+        return Err(EngineError::InvalidArgument(
+            "expected .ppworld paths".into(),
+        ));
+    }
+    let reader = PakReader::from_bytes(Arc::from(read_bounded(input, MAX_PROJECT_BYTES)?))?;
+    verify_entries(&reader)?;
+    let id = AssetId::from_path(logical_path);
+    let entry = reader
+        .entry(id)
+        .filter(|e| e.name == logical_path && e.kind == AssetKind::Raw)
+        .ok_or_else(|| EngineError::NotFound(format!("world table '{logical_path}' not found")))?;
+    if input.canonicalize().ok() == output.canonicalize().ok() {
+        return Err(EngineError::InvalidArgument(
+            "cannot replace input pack".into(),
+        ));
+    }
+    write_file_new_atomic(output, reader.read_bytes(entry.id)?)
+}
 /// Reads and returns the deterministic TOC summary for a `.pppak` archive.
 pub fn inspect_pak_file(path: &Path) -> EngineResult<Vec<PakInspectionEntry>> {
     let reader = PakReader::open_file(path)?;
@@ -626,43 +847,51 @@ fn collect_files(
     Ok(())
 }
 
+static NEXT_OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+/// Create a private sibling temporary file, never follow an existing link.
+fn stage_output(output_path: &Path, bytes: &[u8]) -> EngineResult<PathBuf> {
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    for _ in 0..64 {
+        let id = NEXT_OUTPUT.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".pp-cook-{}-{id}.tmp", std::process::id()));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(err) = result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        return Ok(tmp);
+    }
+    Err(EngineError::Io("unable to stage unique output file".into()))
+}
+
 fn write_file_atomic(output_path: &Path, bytes: &[u8]) -> EngineResult<()> {
-    if let Some(parent) = output_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-
-    let file_name = output_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("output.pppak");
-    let tmp_name = format!(".{file_name}.{}.tmp", std::process::id());
-    let tmp_path = match output_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    };
-
-    let write_result = (|| -> EngineResult<()> {
-        let mut file = File::create(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, output_path) {
-        let _ = fs::remove_file(&tmp_path);
+    let tmp = stage_output(output_path, bytes)?;
+    if let Err(err) = fs::rename(&tmp, output_path) {
+        let _ = fs::remove_file(&tmp);
         return Err(EngineError::Io(err.to_string()));
     }
-
     Ok(())
 }
 
+/// Extraction is intentionally create-only, including on platforms where rename
+/// would overwrite. A hard link publishes the already-synced sibling atomically.
+fn write_file_new_atomic(output_path: &Path, bytes: &[u8]) -> EngineResult<()> {
+    let tmp = stage_output(output_path, bytes)?;
+    let result = fs::hard_link(&tmp, output_path);
+    let _ = fs::remove_file(&tmp);
+    result.map_err(EngineError::from)
+}
 fn has_extension_ci(path: &str, ext: &str) -> bool {
     Path::new(path)
         .extension()

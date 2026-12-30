@@ -14,91 +14,42 @@ use crate::{
     ChunkCoord, ChunkState, HeightmapTerrain, StreamTransitions, WorldStreamer, cdlod::TerrainPatch,
 };
 
-pub const BAKED_WORLD_VERSION: u32 = 1;
-const MAX_TABLE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_WORLD_CHUNKS: usize = 65_536;
-const MAX_WORLD_ASSET_REFS: usize = 262_144;
+pub use pp_assets::baked_world::{BAKED_WORLD_VERSION, BakedTerrain, BakedWorldChunk};
+use pp_assets::baked_world::{
+    BakedWorldData, MAX_TABLE_BYTES, MAX_WORLD_ASSET_REFS, validate_terrain_footprint,
+};
 
+/// Runtime-facing world metadata, retaining the existing public literal API.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BakedTerrain {
-    #[serde(with = "asset_hex")]
-    pub heightfield: AssetId,
-    /// World meters between adjacent heightfield samples.
-    pub sample_spacing: f32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BakedWorldChunk {
-    pub coord: [i32; 2],
-    #[serde(default)]
-    pub terrain: Option<BakedTerrain>,
-    #[serde(default, with = "asset_hex_list")]
-    pub visual_assets: Vec<AssetId>,
-    /// Additional dependencies while active (visual dependencies remain pinned).
-    #[serde(default, with = "asset_hex_list")]
-    pub active_assets: Vec<AssetId>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "BakedWorldData", into = "BakedWorldData")]
 pub struct BakedWorld {
     pub version: u32,
     pub cell_size: f64,
     pub chunks: Vec<BakedWorldChunk>,
 }
-
-// AssetId is 128 bits; decimal JSON numbers are lossy in JavaScript.
-// The v1 world table uses the canonical 32-hex-digit text wire format.
-mod asset_hex {
-    use super::*;
-    use serde::{Deserializer, Serializer};
-    pub fn serialize<S: Serializer>(id: &AssetId, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(id)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<AssetId, D::Error> {
-        let text = String::deserialize(d)?;
-        text.parse().map_err(serde::de::Error::custom)
+impl From<BakedWorldData> for BakedWorld {
+    fn from(value: BakedWorldData) -> Self {
+        Self {
+            version: value.version,
+            cell_size: value.cell_size,
+            chunks: value.chunks,
+        }
     }
 }
-mod asset_hex_list {
-    use super::*;
-    use serde::{Deserializer, Serializer};
-    pub fn serialize<S: Serializer>(ids: &[AssetId], s: S) -> Result<S::Ok, S::Error> {
-        ids.iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .serialize(s)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<AssetId>, D::Error> {
-        Vec::<String>::deserialize(d)?
-            .into_iter()
-            .map(|text| text.parse().map_err(serde::de::Error::custom))
-            .collect()
+impl From<BakedWorld> for BakedWorldData {
+    fn from(value: BakedWorld) -> Self {
+        Self {
+            version: value.version,
+            cell_size: value.cell_size,
+            chunks: value.chunks,
+        }
     }
 }
-
 fn invalid(message: &str) -> EngineError {
     EngineError::InvalidArgument(message.into())
 }
-
 fn chunk_coord(chunk: &BakedWorldChunk) -> ChunkCoord {
     ChunkCoord::new(chunk.coord[0], chunk.coord[1])
-}
-
-fn is_runtime_asset(kind: AssetKind) -> bool {
-    matches!(
-        kind,
-        AssetKind::Mesh
-            | AssetKind::Texture
-            | AssetKind::Material
-            | AssetKind::Skeleton
-            | AssetKind::Animation
-            | AssetKind::Script
-            | AssetKind::Scene
-            | AssetKind::Heightfield
-    )
 }
 
 impl BakedWorld {
@@ -132,73 +83,12 @@ impl BakedWorld {
     }
 
     pub fn validate(&self, bundle: &PakSceneBundle) -> EngineResult<()> {
-        if self.version != BAKED_WORLD_VERSION
-            || !self.cell_size.is_finite()
-            || self.cell_size <= 0.0
-            || self.chunks.len() > MAX_WORLD_CHUNKS
-        {
-            return Err(invalid(
-                "invalid baked world version, cell size or chunk count",
-            ));
-        }
-        let mut coords = BTreeSet::new();
-        let mut total = 0usize;
-        for chunk in &self.chunks {
-            let coord = chunk_coord(chunk);
-            let (x, z) = coord.center_world(self.cell_size);
-            if !coords.insert(coord)
-                || ![
-                    x - self.cell_size * 0.5,
-                    x + self.cell_size * 0.5,
-                    z - self.cell_size * 0.5,
-                    z + self.cell_size * 0.5,
-                ]
-                .into_iter()
-                .all(f64::is_finite)
-            {
-                return Err(invalid("duplicate or out-of-range baked chunk coordinate"));
-            }
-            let mut seen = BTreeSet::new();
-            if let Some(terrain) = &chunk.terrain {
-                if !terrain.sample_spacing.is_finite()
-                    || terrain.sample_spacing <= 0.0
-                    || terrain.heightfield.0 == 0
-                    || bundle
-                        .entry(terrain.heightfield)
-                        .is_none_or(|e| e.kind != AssetKind::Heightfield)
-                {
-                    return Err(invalid(
-                        "invalid baked terrain spacing or heightfield reference",
-                    ));
-                }
-                seen.insert(terrain.heightfield);
-            }
-            for &id in chunk.visual_assets.iter().chain(&chunk.active_assets) {
-                if id.0 == 0
-                    || !seen.insert(id)
-                    || bundle.entry(id).is_none_or(|e| !is_runtime_asset(e.kind))
-                {
-                    return Err(invalid("duplicate or invalid baked chunk asset reference"));
-                }
-            }
-            total = total
-                .checked_add(seen.len())
-                .filter(|&n| n <= MAX_WORLD_ASSET_REFS)
-                .ok_or_else(|| {
-                    EngineError::OutOfCapacity("too many baked world asset references".into())
-                })?;
-        }
-        Ok(())
+        BakedWorldData::from(self.clone()).validate(bundle)
     }
-
     pub fn to_json(&self, bundle: &PakSceneBundle) -> EngineResult<Vec<u8>> {
         self.validate(bundle)?;
-        let mut canonical = self.clone();
-        canonical.chunks.sort_by_key(|chunk| chunk.coord);
-        for chunk in &mut canonical.chunks {
-            chunk.visual_assets.sort();
-            chunk.active_assets.sort();
-        }
+        let mut canonical = BakedWorldData::from(self.clone());
+        canonical.canonicalize();
         let bytes = serde_json::to_vec(&canonical)
             .map_err(|e| invalid(&format!("baked world encode failed: {e}")))?;
         if bytes.len() > MAX_TABLE_BYTES {
@@ -364,14 +254,7 @@ impl BakedWorldLoader {
             return Err(invalid("baked terrain is not a decoded heightfield"));
         };
         let size = self.streamer.cell_size();
-        let extent =
-            |samples: u32| f64::from(samples.saturating_sub(1)) * f64::from(terrain.sample_spacing);
-        let fits = |v: f64| v.is_finite() && (v - size).abs() <= size * 1e-6;
-        if h.width < 2 || h.depth < 2 || !fits(extent(h.width)) || !fits(extent(h.depth)) {
-            return Err(invalid(
-                "heightfield footprint must match baked chunk cell size",
-            ));
-        }
+        validate_terrain_footprint(h.width, h.depth, terrain.sample_spacing, size)?;
         Ok(())
     }
 
@@ -698,5 +581,49 @@ mod tests {
         assert!(tiny.update(x, z).is_err());
         assert_eq!(tiny.resident_chunks().count(), 0);
         assert_eq!(tiny.resolver().used_bytes(), 0);
+    }
+
+    #[test]
+    fn v1_world_wire_stays_byte_compatible() {
+        let old = r#"{"version":1,"cell_size":10.0,"chunks":[{"coord":[-1,2],"terrain":null,"visual_assets":["00000000000000000000000000000001"],"active_assets":[]}]}"#;
+        let world: BakedWorld = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&world).unwrap(), old);
+        let shared: BakedWorldData = serde_json::from_str(old).unwrap();
+        assert_eq!(serde_json::to_string(&shared).unwrap(), old);
+    }
+    /// Optional explicit cross-crate CLI acceptance; ordinary workspace tests
+    /// exercise the same loader with the local fixture above.
+    #[test]
+    #[ignore = "run with PLAYPILOT_WORLD_ACCEPTANCE_PACK from pp-cook CLI integration test"]
+    fn accepts_cli_baked_external_world() {
+        let path = std::env::var_os("PLAYPILOT_WORLD_ACCEPTANCE_PACK").expect("CLI pack path");
+        let bytes = std::fs::read(path).expect("read CLI pack");
+        let bundle = PakSceneBundle::from_bytes(std::sync::Arc::from(bytes)).unwrap();
+        let table = AssetId::from_path("map.ppworld");
+        let world = BakedWorld::from_pack(&bundle, table).unwrap();
+        assert_eq!(world.chunks.len(), 2);
+        let mut loader = BakedWorldLoader::new(world, bundle, 10_000_000, 5., 15., 25.).unwrap();
+        let a = ChunkCoord::new(25000, -25000);
+        let b = ChunkCoord::new(25001, -25000);
+        let shared = AssetId::from_path("scene/actor.glb.ppbindings");
+        let (x, z) = a.center_world(10.);
+        let report = loader.update(x, z).unwrap();
+        assert_eq!(report.transitions.activated, [a]);
+        assert_eq!(report.transitions.visual_loaded, [b]);
+        assert_eq!(loader.resolver().ref_count(shared), 2);
+        assert!(loader.terrain_view(a, [x, z]).unwrap().is_some());
+        assert_eq!(
+            loader.update(x + 10., z).unwrap().transitions.activated,
+            [b]
+        );
+        loader.set_budget(0);
+        assert_eq!(
+            loader.update(x + 1000., z).unwrap().transitions.unloaded,
+            [a, b]
+        );
+        assert_eq!(loader.resolver().used_bytes(), 0);
+        println!(
+            "CLI pack: 2 chunks; shared binding pins 2; terrain CDLOD available; final logical residency 0"
+        );
     }
 }
