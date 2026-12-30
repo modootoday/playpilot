@@ -276,7 +276,8 @@ pub fn evaluate_humanoid_pose(
     let r_farm: Vec3;
 
     let mut weapon_local_rot = quat_euler(-0.65, 0.0, 0.08);
-    let mut shield_local_rot = quat_euler(0.15, 0.25, 0.0);
+    // Turned from facing straight ahead toward the left, relative to the torso.
+    let mut shield_local_rot = quat_euler(0.05, 0.85, 0.0);
 
     let mut foot_l_target = Vec3::new(-HIP_HALF_WIDTH - 0.04, ANKLE_GROUND_Y + foot_l_off, -0.10);
     let mut foot_r_target = Vec3::new(HIP_HALF_WIDTH + 0.05, ANKLE_GROUND_Y + foot_r_off, 0.12);
@@ -463,7 +464,7 @@ pub fn evaluate_humanoid_pose(
 
             l_uarm = Vec3::new(1.18 * brace + 0.35 * (1.0 - brace), 0.58 * brace, -0.18);
             l_farm = Vec3::new(1.38 * brace + 0.85 * (1.0 - brace), 0.22 * brace, 0.0);
-            shield_local_rot = quat_euler(-0.10, 0.08, 0.0);
+            shield_local_rot = quat_euler(0.20 * brace, lerp(0.85, 0.34, brace), 0.0);
 
             r_uarm = Vec3::new(0.45, -0.45, 0.32);
             r_farm = Vec3::new(0.95, 0.0, 0.0);
@@ -484,7 +485,7 @@ pub fn evaluate_humanoid_pose(
             // Outward deflect sweep with left arm + shield.
             l_uarm = Vec3::new(1.35, lerp(0.65, -0.95, sweep), lerp(-0.15, -0.65, sweep));
             l_farm = Vec3::new(lerp(1.25, 0.42, sweep), -0.35 * sweep, 0.0);
-            shield_local_rot = quat_euler(-0.20, -0.65 * sweep, 0.25 * sweep);
+            shield_local_rot = quat_euler(0.10, lerp(0.10, 0.80, sweep), 0.40 * sweep);
 
             r_uarm = Vec3::new(0.18, -0.55, 0.42);
             r_farm = Vec3::new(0.75, 0.0, 0.0);
@@ -735,9 +736,12 @@ pub fn evaluate_humanoid_pose(
 
     let weapon_socket =
         Mat4::from_rotation_translation(right_forearm_rot * weapon_local_rot, right_hand_pos);
-    let shield_mount_pos = left_hand_pos + left_forearm_rot * Vec3::new(-0.08, 0.12, -0.04);
-    let shield_socket =
-        Mat4::from_rotation_translation(left_forearm_rot * shield_local_rot, shield_mount_pos);
+    // The shield hangs upright on the outside of the forearm, whichever way the arm bends.
+    let shield_rot = torso_rot * shield_local_rot;
+    let shield_mount_pos = left_hand_pos
+        + left_forearm_rot * Vec3::new(0.0, 0.12, 0.0)
+        + shield_rot * Vec3::new(0.0, 0.0, -0.10);
+    let shield_socket = Mat4::from_rotation_translation(shield_rot, shield_mount_pos);
 
     // Legs: use analytic two-bone IK for grounded stances, direct joint angles otherwise.
     let (left_thigh, left_shin, right_thigh, right_shin) = if use_leg_ik {
@@ -867,8 +871,8 @@ fn build_leg_ik(hip_pos: Vec3, foot_target: Vec3, pole_world: Vec3) -> (Mat4, Ma
     let thigh_dir = unit_or_fallback(ik.mid - ik.root, Vec3::NEG_Y);
     let shin_dir = unit_or_fallback(ik.end - ik.mid, Vec3::NEG_Y);
 
-    let thigh_rot = rotation_from_neg_y(thigh_dir, Vec3::NEG_Z);
-    let shin_rot = rotation_from_neg_y(shin_dir, Vec3::NEG_Z);
+    let thigh_rot = rotation_from_neg_y(thigh_dir);
+    let shin_rot = rotation_from_neg_y(shin_dir);
 
     (
         Mat4::from_rotation_translation(thigh_rot, ik.root),
@@ -894,16 +898,13 @@ fn build_leg_fk(
     (thigh_mat, shin_mat)
 }
 
-/// Builds a right-handed quaternion whose local `-Y` axis aligns with `dir`
-/// and whose local `-Z` stays oriented near `forward_hint`.
-fn rotation_from_neg_y(dir: Vec3, forward_hint: Vec3) -> Quat {
-    let down = unit_or_fallback(dir, Vec3::NEG_Y);
-    let up = -down;
-    let mut right = up.cross(forward_hint);
-    if right.length_squared() < 1e-6 {
-        right = up.cross(Vec3::X);
-    }
-    let right = unit_or_fallback(right, Vec3::X);
+/// Turns a limb hanging along `-Y` toward `dir` while its local `+X` stays on the right.
+///
+/// Anchoring the sideways axis keeps the front of the limb continuous when it swings past
+/// horizontal, which a forward hint cannot do.
+fn rotation_from_neg_y(dir: Vec3) -> Quat {
+    let up = -unit_or_fallback(dir, Vec3::NEG_Y);
+    let right = unit_or_fallback(Vec3::X - up * up.x, Vec3::Z);
     let back = unit_or_fallback(right.cross(up), Vec3::Z);
     let mat = Mat4::from_cols(
         right.extend(0.0),

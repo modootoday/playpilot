@@ -3,23 +3,25 @@
 use std::f32::consts::TAU;
 use std::time::Instant;
 
+use pp_anim::{CombatAnimPoseKind, HumanoidPose, evaluate_humanoid_pose, gait_cycles_per_second};
 use pp_base::{EngineError, EngineResult, Mat4, Quat, Vec3};
 use pp_render::{
     AtmosphereParams, ColorGradingPreset, EnvironmentMood, FoliageInstanceGpu, GpuMeshId,
     GpuSceneRenderer, MaterialAtlasId, MeshData, ParticleGpu, PointLightGpu, RenderCamera,
-    SceneDrawItem, SceneFrameInput, SceneLightingParams, SkinnedDrawItem, SurfaceLobe,
-    build_box_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh, build_ruin_arch_mesh,
+    SceneDrawItem, SceneFrameInput, SceneLightingParams, SurfaceLobe, build_box_mesh,
+    build_gothic_pillar_mesh, build_grass_blade_mesh, build_ruin_arch_mesh,
     build_spectral_tree_mesh, build_sphere_mesh, build_terrain_mesh,
 };
 
-use crate::assets::{Character, Helmet, Placement, third_party};
+use crate::assets::{Character, Helmet, MANNEQUIN, Placement, third_party};
 use crate::gallery::LumaStats;
+use crate::knight::{FrameDraws, Knight, KnightMeshes, STEP_SEC, Stance};
 
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
 /// Scene time of the still screenshot in seconds.
 const STILL_TIME: f32 = 2.4;
-const GRASS_BLADES: usize = 14_000;
+const GRASS_BLADES: usize = 26_000;
 const EMBERS: u32 = 140;
 /// Index of the crimson sphere finished with a clear coat.
 const LACQUERED_SPHERE: usize = 3;
@@ -272,7 +274,6 @@ fn embers(time_sec: f32) -> Vec<ParticleGpu> {
 
 /// Rigged guard walking or standing in the ruins.
 struct Guard {
-    character: usize,
     clip: &'static str,
     /// Clip offset in seconds, so equal clips do not move in lockstep.
     offset: f32,
@@ -281,7 +282,7 @@ struct Guard {
 
 /// The CC0 models staged inside the ruins.
 struct Cast {
-    characters: Vec<Character>,
+    swordsman: Character,
     guards: Vec<Guard>,
 }
 
@@ -291,7 +292,7 @@ impl Cast {
         renderer: &mut GpuSceneRenderer,
         draws: &mut Vec<SceneDrawItem>,
     ) -> EngineResult<Option<Self>> {
-        if !third_party("cc0-rigged-characters/GLB")?.is_dir()
+        if !third_party(MANNEQUIN)?.is_file()
             || !third_party("gltf-sample-assets/Models/FlightHelmet/glTF")?.is_dir()
         {
             eprintln!("pbr-showcase: third_party assets missing, rendering without CC0 models");
@@ -299,12 +300,7 @@ impl Cast {
         }
         let helmet = Helmet::load(renderer)?;
         draws.extend(helmet.draws(HELMET_BASE, 0.10, 1.35));
-        let characters = vec![
-            Character::load(renderer, "blocky_03_knight")?,
-            Character::load(renderer, "blocky_05_wizard")?,
-        ];
-        let guard = |character, clip, offset, x: f32, z: f32, yaw| Guard {
-            character,
+        let guard = |clip, offset, x: f32, z: f32, yaw| Guard {
             clip,
             offset,
             placement: Placement {
@@ -314,25 +310,71 @@ impl Cast {
             },
         };
         Ok(Some(Self {
-            characters,
+            swordsman: Character::load_swordsman(renderer)?,
             guards: vec![
-                guard(0, "wave", 0.0, 6.5, 4.4, -0.40),
-                guard(1, "idle", 0.7, 1.2, -4.6, 0.30),
+                guard("Sword_Idle", 0.0, 6.5, 4.4, -0.40),
+                guard("Idle_Loop", 0.7, 1.2, -4.6, 0.30),
             ],
         }))
     }
 
-    fn pose(&self, time_sec: f32) -> EngineResult<(Vec<SkinnedDrawItem>, Vec<Mat4>)> {
-        let mut bones = Vec::new();
-        let draws = self
-            .guards
-            .iter()
-            .map(|guard| {
-                let time = time_sec + guard.offset;
-                self.characters[guard.character].pose(guard.clip, time, guard.placement, &mut bones)
-            })
-            .collect::<EngineResult<Vec<_>>>()?;
-        Ok((draws, bones))
+    fn draw(&self, time_sec: f32, frame: &mut FrameDraws) -> EngineResult<()> {
+        for guard in &self.guards {
+            let time = time_sec + guard.offset;
+            self.swordsman
+                .draw(guard.clip, time, guard.placement, frame)?;
+        }
+        Ok(())
+    }
+}
+
+/// Center and radius of the circle the sentinel walks.
+const PATROL_CENTER: Vec3 = Vec3::new(-0.7, 0.0, 6.0);
+const PATROL_RADIUS: f32 = 1.7;
+const PATROL_SPEED: f32 = 1.25;
+
+/// Procedural knight on patrol, simulated in fixed steps.
+struct Sentinel {
+    meshes: KnightMeshes,
+    knight: Knight,
+    steps: u32,
+}
+
+impl Sentinel {
+    fn new(renderer: &mut GpuSceneRenderer) -> EngineResult<Self> {
+        let (pose, stance) = Self::target(0);
+        Ok(Self {
+            meshes: KnightMeshes::upload(renderer)?,
+            knight: Knight::new(pose, stance, Vec3::new(2.4, 0.0, -1.0), true)?,
+            steps: 0,
+        })
+    }
+
+    /// Animation and stance of the patrol after `steps` simulation steps.
+    fn target(steps: u32) -> (HumanoidPose, Stance) {
+        let time = steps as f32 * STEP_SEC;
+        let angle = time * PATROL_SPEED / PATROL_RADIUS - 3.97;
+        let (sin, cos) = angle.sin_cos();
+        let ground = PATROL_CENTER + Vec3::new(cos, 0.0, sin) * PATROL_RADIUS;
+        let kind = CombatAnimPoseKind::Walk;
+        let phase = (time * gait_cycles_per_second(kind, PATROL_SPEED)).fract();
+        (
+            evaluate_humanoid_pose(kind, phase, PATROL_SPEED, 0.0, [0.0; 2]),
+            Stance {
+                position: ground.with_y(terrain_h(ground.x, ground.z)),
+                yaw: std::f32::consts::PI - angle,
+            },
+        )
+    }
+
+    /// Catches up with `time_sec` and draws the knight.
+    fn draw(&mut self, time_sec: f32, frame: &mut FrameDraws) {
+        while (self.steps + 1) as f32 * STEP_SEC <= time_sec {
+            self.steps += 1;
+            let (pose, stance) = Self::target(self.steps);
+            self.knight.step(&pose, stance, terrain_h);
+        }
+        self.meshes.draw(&self.knight, Vec3::ZERO, frame);
     }
 }
 
@@ -347,6 +389,7 @@ struct Ruins {
     grass: GpuMeshId,
     blades: usize,
     cast: Option<Cast>,
+    sentinel: Sentinel,
 }
 
 impl Ruins {
@@ -388,14 +431,19 @@ impl Ruins {
             grass,
             blades: blades.len(),
             cast,
+            sentinel: Sentinel::new(renderer)?,
         })
     }
 
-    fn render(&self, renderer: &mut GpuSceneRenderer, time_sec: f32) -> EngineResult<Vec<u8>> {
-        let (skinned, bones) = match &self.cast {
-            Some(cast) => cast.pose(time_sec)?,
-            None => Default::default(),
+    fn render(&mut self, renderer: &mut GpuSceneRenderer, time_sec: f32) -> EngineResult<Vec<u8>> {
+        let mut frame = FrameDraws {
+            items: self.draws.clone(),
+            ..FrameDraws::default()
         };
+        if let Some(cast) = &self.cast {
+            cast.draw(time_sec, &mut frame)?;
+        }
+        self.sentinel.draw(time_sec, &mut frame);
         // A slow dolly keeps parallax alive without leaving the composed view.
         let drift = (time_sec - STILL_TIME) * 0.25;
         renderer.render_frame_to_rgba8(&SceneFrameInput {
@@ -411,9 +459,9 @@ impl Ruins {
                 time_sec,
                 ..self.lighting
             },
-            draw_items: &self.draws,
-            skinned_draws: &skinned,
-            bone_matrices: &bones,
+            draw_items: &frame.items,
+            skinned_draws: &frame.skinned,
+            bone_matrices: &frame.bones,
             point_lights: &self.lights,
             particles: &embers(time_sec),
             foliage_mesh: Some(self.grass),
@@ -426,7 +474,7 @@ impl Ruins {
 pub(crate) fn render_screenshot(output_path: &str) -> EngineResult<()> {
     let start = Instant::now();
     let mut renderer = GpuSceneRenderer::new_headless(WIDTH, HEIGHT)?;
-    let ruins = Ruins::new(&mut renderer)?;
+    let mut ruins = Ruins::new(&mut renderer)?;
     let render_start = Instant::now();
     let rgba = ruins.render(&mut renderer, STILL_TIME)?;
     let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
@@ -446,7 +494,7 @@ pub(crate) fn render_screenshot(output_path: &str) -> EngineResult<()> {
 /// Renders the animated ruins `count` times and reports frame times including GPU readback.
 pub(crate) fn bench_frames(count: u32) -> EngineResult<()> {
     let mut renderer = GpuSceneRenderer::new_headless(WIDTH, HEIGHT)?;
-    let ruins = Ruins::new(&mut renderer)?;
+    let mut ruins = Ruins::new(&mut renderer)?;
     let mut times_ms = Vec::with_capacity(count as usize);
     for frame in 0..WARMUP_FRAMES.saturating_add(count) {
         let start = Instant::now();
@@ -508,6 +556,17 @@ mod tests {
         };
         assert_eq!(FrameTimes::of(&mut times), Some(expected));
         assert_eq!(FrameTimes::of(&mut []), None);
+    }
+
+    #[test]
+    fn sentinel_faces_along_its_patrol() {
+        for steps in [0, 90, 400] {
+            let (_, now) = Sentinel::target(steps);
+            let (_, next) = Sentinel::target(steps + 1);
+            let walked = (next.position - now.position).with_y(0.0) / STEP_SEC;
+            assert!((walked.length() - PATROL_SPEED).abs() < 0.02);
+            assert!(walked.normalize().dot(now.forward()) > 0.99);
+        }
     }
 
     #[test]

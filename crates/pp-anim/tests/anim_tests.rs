@@ -2,9 +2,10 @@
 
 use pp_anim::{
     AnimClipDef, AnimCondition, AnimEvent, AnimGraph, AnimStateDef, AnimTransition,
-    FootPlacementSolver, LookAtConstraint, RootMotionCurve, RootMotionKey, RootMotionMotor,
-    SpringBoneChain, SpringBoneConfig, SpringBoneManager, SpringSphereCollider,
-    compute_foot_lock_factor, sample_root_motion_delta, solve_fabrik, solve_two_bone_ik,
+    CombatAnimPoseKind, FootPlacementSolver, LookAtConstraint, RootMotionCurve, RootMotionKey,
+    RootMotionMotor, SpringBoneChain, SpringBoneConfig, SpringBoneManager, SpringSphereCollider,
+    compute_foot_lock_factor, evaluate_humanoid_pose, sample_root_motion_delta, solve_fabrik,
+    solve_two_bone_ik,
 };
 use pp_base::{Quat, Vec3};
 use proptest::prelude::*;
@@ -640,4 +641,65 @@ fn spring_chain_streams_behind_a_moving_root_and_survives_teleports() {
     root += Vec3::new(80.0, 0.0, 0.0);
     chain.update(root, Quat::IDENTITY, 1.0 / 60.0, &[]);
     assert!((chain.positions()[4] - root).length() < 0.9);
+}
+
+#[test]
+fn legs_face_forward_and_knees_never_bend_backward() {
+    for kind in CombatAnimPoseKind::ALL {
+        // The roll and the fall turn the whole body, so "forward" is not a fixed axis there.
+        if matches!(
+            kind,
+            CombatAnimPoseKind::DodgeRoll | CombatAnimPoseKind::Dead
+        ) {
+            continue;
+        }
+        for step in 0..=20 {
+            let raw = evaluate_humanoid_pose(kind, step as f32 / 20.0, 1.5, 0.0, [0.0; 2]);
+            let mut placed = raw;
+            placed.place_ankles(raw.ankle_positions());
+            for pose in [raw, placed] {
+                let ankles = pose.ankle_positions();
+                for (thigh, shin, ankle) in [
+                    (pose.left_thigh, pose.left_shin, ankles[0]),
+                    (pose.right_thigh, pose.right_shin, ankles[1]),
+                ] {
+                    let hip = thigh.w_axis.truncate();
+                    let leg = (ankle - hip).normalize();
+                    let knee = shin.w_axis.truncate() - hip;
+                    let bend = knee - leg * knee.dot(leg);
+                    let front = -thigh.z_axis.truncate();
+                    assert!(
+                        bend.dot(front) > -1e-3,
+                        "{kind:?} step {step} bends backward: {bend}"
+                    );
+                    assert!(
+                        front.z < 0.1 || front.y > 0.5,
+                        "{kind:?} step {step} thigh faces {front}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shield_stands_upright_and_turns_its_face_to_the_guard() {
+    let outward = |kind, phase| {
+        let socket = evaluate_humanoid_pose(kind, phase, 1.5, 0.0, [0.0; 2]).shield_socket;
+        let up = socket.y_axis.truncate().y;
+        assert!(up > 0.8, "{kind:?} at {phase} tips the shield over: {up}");
+        -socket.z_axis.truncate()
+    };
+    for step in 0..=10 {
+        let phase = step as f32 / 10.0;
+        for kind in [CombatAnimPoseKind::Idle, CombatAnimPoseKind::Walk] {
+            let face = outward(kind, phase);
+            assert!(
+                face.x < -0.4 && face.z < -0.3,
+                "{kind:?} at {phase}: {face}"
+            );
+        }
+    }
+    let guard = outward(CombatAnimPoseKind::ShieldRaise, 1.0);
+    assert!(guard.z < -0.9, "a raised shield faces the enemy: {guard}");
 }

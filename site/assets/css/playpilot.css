@@ -8,20 +8,6 @@
   --pp-gold: #dcbc76;
   --pp-gold-bright: #f3d796;
   --pp-gold-line: rgba(172, 138, 76, 0.45);
-  --mt-brand: #b98a3c;
-  --mt-ring: #9a6b1f;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --mt-brand: #dcbc76;
-    --mt-ring: #dcbc76;
-  }
-}
-
-:root[data-theme="dark"] {
-  --mt-brand: #dcbc76;
-  --mt-ring: #dcbc76;
 }
 
 ::selection {
@@ -31,6 +17,8 @@
 /* Home hero: the engine's twilight mood, painted with gradients instead of an image.
    It stays dark in both themes, so its text colors are fixed. */
 .mt-hero:has(+ .mt-c-features) {
+  --pp-arch-near: clamp(6.5rem, 12vw, 10rem);
+  --pp-arch-far: calc(var(--pp-arch-near) * 0.5);
   isolation: isolate;
   overflow: hidden;
   margin-block: 0.5rem 1rem;
@@ -69,14 +57,14 @@
 }
 
 .mt-hero:has(+ .mt-c-features)::before {
-  --pp-arch-width: clamp(3.5rem, 7vw, 6rem);
-  --pp-arch-end: 21%;
+  --pp-arch-width: var(--pp-arch-far);
+  --pp-arch-end: calc(15% + var(--pp-arch-near) * 0.29);
   --pp-arch-foot: 11%;
   --pp-arch-color: #6b4642;
 }
 
 .mt-hero:has(+ .mt-c-features)::after {
-  --pp-arch-width: clamp(6.5rem, 14vw, 11.5rem);
+  --pp-arch-width: var(--pp-arch-near);
   --pp-arch-end: 15%;
   --pp-arch-foot: 6%;
   --pp-arch-color: #1a1210;
@@ -132,6 +120,7 @@
 }
 
 .mt-main .mt-hero:has(+ .mt-c-features) .mt-actions > a:focus-visible,
+.mt-main .mt-c-cta .mt-actions > a:focus-visible,
 .pp-stage-btn:focus-visible {
   outline: 2px solid var(--pp-gold-bright);
   outline-offset: 3px;
@@ -152,6 +141,75 @@
 
 .mt-c-features > ul > li > strong:first-child {
   font-size: 1.0625rem;
+}
+
+/* Section headings on the home page carry a short gold rule. */
+.mt-doc > .mt-section:is(.mt-c-features, .mt-c-tabs, .mt-c-cta) > h2::before {
+  content: "";
+  display: block;
+  inline-size: 2.5rem;
+  block-size: 2px;
+  margin-block-end: 0.9rem;
+  background: linear-gradient(90deg, var(--mt-brand), transparent);
+}
+
+.mt-main .mt-c-tabs [role="tab"][aria-selected="true"] {
+  border-color: var(--mt-primary);
+  color: var(--mt-link);
+}
+
+/* Closing call to action: a dusk panel that echoes the hero in both themes. */
+.mt-main .mt-section.mt-c-cta {
+  padding: clamp(1.5rem, 1rem + 2vw, 2.5rem);
+  border: 1px solid var(--pp-gold-line);
+  background:
+    radial-gradient(ellipse 60% 120% at 88% 118%, rgba(255, 180, 98, 0.5), transparent 70%),
+    linear-gradient(120deg, #0d0b16 10%, #221c38 60%, #4a3752 100%);
+  color: var(--pp-ivory);
+}
+
+.mt-main .mt-section.mt-c-cta > h2 {
+  margin-block-start: 0;
+  color: #fff8e8;
+}
+
+.mt-main .mt-section.mt-c-cta .mt-actions {
+  margin-block-end: 0;
+}
+
+.mt-main .mt-section.mt-c-cta .mt-actions > a:not(:first-child) {
+  border-color: rgba(236, 226, 204, 0.35);
+  background: rgba(8, 7, 10, 0.55);
+  color: var(--pp-ivory);
+}
+
+.mt-main .mt-section.mt-c-cta .mt-actions > a:not(:first-child):hover {
+  border-color: var(--pp-gold);
+  background: rgba(8, 7, 10, 0.8);
+}
+
+/* Navigation: gold marks the current page and the cards under the pointer. */
+.mt-sidebar a[aria-current="page"] {
+  box-shadow: inset 2px 0 0 var(--mt-primary);
+}
+
+.mt-pagination a:hover {
+  border-color: var(--mt-primary);
+}
+
+.mt-footer {
+  border-image: linear-gradient(90deg, transparent, var(--mt-brand), transparent) 1;
+}
+
+/* Error page: the layout and the page body both print the title, so show it once. */
+.mt-error > p + h1:not(.mt-error-code + h1) {
+  display: none;
+}
+
+.mt-main .mt-error-code,
+.mt-main.mt-error .mt-error-code {
+  color: var(--mt-link);
+  font-weight: 300;
 }
 
 /* WebGPU viewport stage. */
@@ -241,11 +299,38 @@
   color: var(--pp-ivory);
 }
 
+/* Full-width pages drop the page gutter; restore it so text never touches the screen edge. */
+.mt-main.mt-main-full:has(.pp-stage-shell) {
+  padding-left: calc(var(--mt-gutter) + var(--mt-safe-left));
+  padding-right: calc(var(--mt-gutter) + var(--mt-safe-right));
+}
+
+/* Tables beside the stage fill the wide column instead of stopping halfway. */
+.mt-doc-layout:has(.pp-stage-shell) .mt-table > table {
+  inline-size: 100%;
+}
+
+/* Without the sidebar the text column is centered, so tablets have even margins. */
+@media (max-width: 63.99rem) {
+  .mt-main {
+    --mt-measure: 46rem;
+  }
+
+  .mt-doc-layout,
+  .mt-doc-layout.mt-has-toc {
+    max-width: var(--mt-measure);
+    margin-inline: auto;
+  }
+
+  .mt-doc-layout:has(.pp-stage-shell) {
+    max-width: none;
+  }
+}
+
 /* Let the page hosting the viewport use the width beside the sidebar. */
 @media (min-width: 80rem) {
   .mt-doc-layout.mt-has-sidebar.mt-toc-off:has(.pp-stage-shell) {
     grid-template-columns: var(--mt-sidebar-width, 18rem) minmax(0, 88rem);
-    padding-inline-end: 1.5rem;
   }
 }
 

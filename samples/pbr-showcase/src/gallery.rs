@@ -11,11 +11,12 @@ use pp_render::{
 };
 
 use crate::assets::{Character, Helmet, Placement};
+use crate::knight::FrameDraws;
 
 /// Width of every gallery render in pixels.
-const WIDTH: u32 = 1280;
+pub(crate) const WIDTH: u32 = 1280;
 /// Height of every gallery render in pixels.
-const HEIGHT: u32 = 720;
+pub(crate) const HEIGHT: u32 = 720;
 /// Top of the round display plinth.
 const PLINTH_TOP: f32 = 0.42;
 const KNIGHT: &str = "blocky_03_knight";
@@ -142,16 +143,67 @@ impl Shot<'_> {
             point_lights: &studio.lights,
             ..SceneFrameInput::default()
         })?;
-        let render_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let path = out_dir.join(self.file);
-        GpuSceneRenderer::save_rgba8_png(&path, WIDTH, HEIGHT, &rgba)?;
-        let luma = LumaStats::of(&rgba);
-        println!(
-            "cc0 render ok: path={} {details} render_ms={render_ms:.2} {luma}",
-            path.display()
-        );
-        Ok(())
+        save_shot(&out_dir.join(self.file), &rgba, start, "cc0", details)
     }
+}
+
+/// Lines up evenly spaced moments of the first `part` of `clip`, seen from the side.
+fn filmstrip(
+    studio: &Studio,
+    character: &Character,
+    clip: &str,
+    part: f32,
+    spacing: f32,
+) -> EngineResult<FrameDraws> {
+    let mut frame = FrameDraws {
+        items: vec![studio.floor()],
+        ..FrameDraws::default()
+    };
+    let length = character.clip_duration(clip)? * part;
+    for index in 0..CYCLE_FRAMES {
+        let from_middle = index as f32 - (CYCLE_FRAMES - 1) as f32 * 0.5;
+        let placement = Placement {
+            base: Vec3::new(from_middle * spacing, 0.0, 0.0),
+            yaw: 1.15,
+            height: 1.75,
+        };
+        let time = length * index as f32 / CYCLE_FRAMES as f32;
+        character.draw(clip, time, placement, &mut frame)?;
+    }
+    Ok(frame)
+}
+
+impl FrameDraws {
+    /// Frames a filmstrip on the studio floor.
+    fn shot<'a>(&'a self, file: &'a str) -> Shot<'a> {
+        Shot {
+            file,
+            eye: Vec3::new(0.0, 1.7, 9.2),
+            target: Vec3::new(0.0, 0.95, 0.0),
+            fov_deg: 34.0,
+            draws: &self.items,
+            skinned: &self.skinned,
+            bones: &self.bones,
+        }
+    }
+}
+
+/// Writes one finished picture and prints its receipt line.
+pub(crate) fn save_shot(
+    path: &Path,
+    rgba: &[u8],
+    start: Instant,
+    kind: &str,
+    details: &str,
+) -> EngineResult<()> {
+    let render_ms = start.elapsed().as_secs_f64() * 1000.0;
+    GpuSceneRenderer::save_rgba8_png(path, WIDTH, HEIGHT, rgba)?;
+    let luma = LumaStats::of(rgba);
+    println!(
+        "{kind} render ok: path={} {details} render_ms={render_ms:.2} {luma}",
+        path.display()
+    );
+    Ok(())
 }
 
 /// Rec. 709 luma range of an 8-bit frame.
@@ -231,8 +283,10 @@ pub(crate) fn render_gallery(out_dir: &str) -> EngineResult<()> {
         })
         .collect::<EngineResult<Vec<_>>>()?;
 
-    let mut bones = Vec::new();
-    let mut lineup = Vec::new();
+    let mut frame = FrameDraws {
+        items: vec![studio.floor()],
+        ..FrameDraws::default()
+    };
     let mut triangles = 0;
     for (slot, (character, _, clip, phase)) in cast.iter().enumerate() {
         let x = (slot as f32 - (cast.len() - 1) as f32 * 0.5) * 1.36;
@@ -243,7 +297,7 @@ pub(crate) fn render_gallery(out_dir: &str) -> EngineResult<()> {
             height: 1.75,
         };
         let time = character.clip_duration(clip)? * phase;
-        lineup.push(character.pose(clip, time, placement, &mut bones)?);
+        character.draw(clip, time, placement, &mut frame)?;
         triangles += character.triangles;
     }
     Shot {
@@ -251,9 +305,9 @@ pub(crate) fn render_gallery(out_dir: &str) -> EngineResult<()> {
         eye: Vec3::new(0.0, 2.0, 10.7),
         target: Vec3::new(0.0, 1.0, 0.0),
         fov_deg: 34.0,
-        draws: &[studio.floor()],
-        skinned: &lineup,
-        bones: &bones,
+        draws: &frame.items,
+        skinned: &frame.skinned,
+        bones: &frame.bones,
     }
     .render(
         &mut renderer,
@@ -263,21 +317,24 @@ pub(crate) fn render_gallery(out_dir: &str) -> EngineResult<()> {
     )?;
 
     if let Some((knight, ..)) = cast.iter().find(|(_, stem, ..)| *stem == KNIGHT) {
-        let mut bones = Vec::new();
+        let mut frame = FrameDraws {
+            items: vec![studio.floor(), studio.plinth()],
+            ..FrameDraws::default()
+        };
         let hero = Placement {
             base: Vec3::new(0.0, PLINTH_TOP, 0.0),
             yaw: 0.32,
             height: 1.9,
         };
-        let draw = knight.pose("wave", 0.35, hero, &mut bones)?;
+        knight.draw("wave", 0.35, hero, &mut frame)?;
         Shot {
             file: "m15_cc0_rigged_knight.png",
             eye: Vec3::new(0.0, 1.8, 4.3),
             target: Vec3::new(0.0, 1.30, 0.0),
             fov_deg: 36.0,
-            draws: &[studio.floor(), studio.plinth()],
-            skinned: &[draw],
-            bones: &bones,
+            draws: &frame.items,
+            skinned: &frame.skinned,
+            bones: &frame.bones,
         }
         .render(
             &mut renderer,
@@ -290,32 +347,56 @@ pub(crate) fn render_gallery(out_dir: &str) -> EngineResult<()> {
             ),
         )?;
 
-        let period = knight.clip_duration("run")?;
-        let mut bones = Vec::new();
-        let mut strip = Vec::with_capacity(CYCLE_FRAMES);
-        for frame in 0..CYCLE_FRAMES {
-            let placement = Placement {
-                base: Vec3::new((frame as f32 - 3.0) * 1.42, 0.0, 0.0),
-                yaw: 1.15,
-                height: 1.75,
-            };
-            let time = period * frame as f32 / CYCLE_FRAMES as f32;
-            strip.push(knight.pose("run", time, placement, &mut bones)?);
-        }
-        Shot {
-            file: "cc0_knight_run_cycle.png",
-            eye: Vec3::new(0.0, 1.7, 9.2),
-            target: Vec3::new(0.0, 0.95, 0.0),
-            fov_deg: 34.0,
-            draws: &[studio.floor()],
-            skinned: &strip,
-            bones: &bones,
-        }
-        .render(
+        let strip = filmstrip(&studio, knight, "run", 1.0, 1.42)?;
+        strip.shot("cc0_knight_run_cycle.png").render(
             &mut renderer,
             &studio,
             out_dir,
             &format!("asset={KNIGHT} clip=run frames={CYCLE_FRAMES}"),
+        )?;
+    }
+
+    let swordsman = Character::load_swordsman(&mut renderer)?;
+    let asset = format!(
+        "asset=universal-animation-library joints={} tris={}",
+        swordsman.joints(),
+        swordsman.triangles
+    );
+    let mut frame = FrameDraws {
+        items: vec![studio.floor(), studio.plinth()],
+        ..FrameDraws::default()
+    };
+    let hero = Placement {
+        base: Vec3::new(0.0, PLINTH_TOP, 0.0),
+        yaw: 0.45,
+        height: 1.85,
+    };
+    swordsman.draw("Sword_Idle", 0.4, hero, &mut frame)?;
+    Shot {
+        file: "cc0_swordsman.png",
+        eye: Vec3::new(0.0, 1.8, 4.3),
+        target: Vec3::new(0.0, 1.35, 0.0),
+        fov_deg: 36.0,
+        draws: &frame.items,
+        skinned: &frame.skinned,
+        bones: &frame.bones,
+    }
+    .render(
+        &mut renderer,
+        &studio,
+        out_dir,
+        &format!("{asset} clip=Sword_Idle"),
+    )?;
+    for (clip, part, file) in [
+        ("Sword_Attack", 0.8, "cc0_swordsman_attack.png"),
+        ("Sprint_Loop", 1.0, "cc0_swordsman_sprint.png"),
+    ] {
+        let strip = filmstrip(&studio, &swordsman, clip, part, 1.42)?;
+        strip.shot(file).render(
+            &mut renderer,
+            &studio,
+            out_dir,
+            &format!("{asset} clip={clip} frames={CYCLE_FRAMES}"),
         )?;
     }
     Ok(())

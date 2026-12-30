@@ -10,9 +10,11 @@ use pp_base::{EngineError, EngineResult, Mat4, Quat, Vec3};
 use pp_cook::{CookedGltfScene, cook_gltf_file};
 use pp_render::{
     GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, GpuTextureSetId, HUMANOID_BONE_COUNT,
-    MaterialTextures, MeshData, PbrVertex, SceneDrawItem, SkinnedDrawItem, SkinnedMeshData,
-    SkinnedVertex, SurfaceLobe,
+    MaterialAtlasId, MaterialTextures, MeshData, PbrVertex, SceneDrawItem, SkinnedDrawItem,
+    SkinnedMeshData, SkinnedVertex, SurfaceLobe, build_tapered_blade_mesh,
 };
+
+use crate::knight::FrameDraws;
 
 /// Texture name stem of every FlightHelmet material, in glTF material order.
 const HELMET_MATERIALS: [&str; 6] = [
@@ -25,6 +27,29 @@ const HELMET_MATERIALS: [&str; 6] = [
 ];
 /// Roughness factor shared by the rigged character palette material.
 const CHARACTER_ROUGHNESS: f32 = 0.55;
+
+/// CC0 mannequin with 53 joints, including every finger, and 46 clips.
+pub(crate) const MANNEQUIN: &str =
+    "universal-animation-library/glTF/AnimationLibrary_Godot_Standard.gltf";
+
+/// Uniform look of one glTF material that has no textures of its own.
+struct Finish {
+    color: [f32; 4],
+    /// Roughness, metalness, and [`MaterialAtlasId`] layer.
+    rough_metal_layer: [f32; 3],
+}
+
+/// Steel for the body panels and cloth for the joints between them.
+const MANNEQUIN_FINISH: [Finish; 2] = [
+    Finish {
+        color: [0.46, 0.48, 0.53, 1.0],
+        rough_metal_layer: [0.32, 0.92, MaterialAtlasId::HammeredSteel as u32 as f32],
+    },
+    Finish {
+        color: [0.16, 0.035, 0.035, 1.0],
+        rough_metal_layer: [0.82, 0.0, MaterialAtlasId::WovenCloth as u32 as f32],
+    },
+];
 
 /// Resolves a path inside the pinned `third_party` submodules.
 pub(crate) fn third_party(relative: &str) -> EngineResult<PathBuf> {
@@ -169,12 +194,21 @@ impl Helmet {
     }
 }
 
+/// Item a character holds, placed in the bind pose and moved by one joint.
+struct Held {
+    mesh: GpuMeshId,
+    joint: usize,
+    grip: Mat4,
+}
+
 /// Rigged glTF character with its animation clips.
 pub(crate) struct Character {
-    mesh: GpuSkinnedMeshId,
+    /// One mesh per glTF material.
+    meshes: Vec<GpuSkinnedMeshId>,
     skeleton: SkeletonAssetChunk,
     clips: Vec<AnimationClipChunk>,
     bounds: Bounds,
+    held: Option<Held>,
     /// Total triangle count.
     pub(crate) triangles: usize,
 }
@@ -183,44 +217,114 @@ impl Character {
     /// Cooks and uploads one of the rigged blocky characters by file stem.
     pub(crate) fn load(renderer: &mut GpuSceneRenderer, stem: &str) -> EngineResult<Self> {
         let path = third_party(&format!("cc0-rigged-characters/GLB/{stem}.glb"))?;
-        let mut scene = cook_gltf_file(&path)?;
-        let missing = |part: &str| EngineError::InvalidArgument(format!("{stem} has no {part}"));
-        let skeleton = scene.skeletons.pop().ok_or_else(|| missing("skeleton"))?;
-        let chunk = scene.meshes.first().ok_or_else(|| missing("mesh"))?;
-        let base_color =
-            find_texture(&scene, "palette", "palette").ok_or_else(|| missing("palette"))?;
+        let scene = cook_gltf_file(&path)?;
+        let palette = |map| find_texture(&scene, "palette", map);
+        let base_color = palette("palette").ok_or_else(|| {
+            EngineError::InvalidArgument(format!("{stem} has no palette texture"))
+        })?;
         let set = renderer.upload_texture_set(&MaterialTextures {
             base_color,
             normal: None,
             occlusion_roughness_metallic: None,
-            emissive: find_texture(&scene, "palette", "emissive"),
+            emissive: palette("emissive"),
         })?;
-        let vertices = chunk.vertices.iter().map(|v| SkinnedVertex {
-            pos: v.pos,
-            normal: v.normal,
-            tangent: v.tangent,
-            uv: v.uv,
+        let finish = Finish {
             color: [1.0; 4],
-            rough_metal_mat_ao: [CHARACTER_ROUGHNESS, 0.0, 0.0, 1.0],
-            emissive: [0.0; 3],
-            joints: v.joints.map(u32::from),
-            weights: v.weights,
-        });
-        let data = SkinnedMeshData {
-            vertices: vertices.collect(),
-            indices: chunk.indices.clone(),
-            // Cooked skin matrices already include the inverse bind pose.
-            bind_pose_inv: [Mat4::IDENTITY; HUMANOID_BONE_COUNT],
+            rough_metal_layer: [CHARACTER_ROUGHNESS, 0.0, 0.0],
         };
-        let mesh = renderer.upload_skinned_mesh_with_bones(&data, skeleton.joints.len())?;
-        renderer.set_skinned_mesh_textures(mesh, Some(set))?;
+        let character = Self::upload(renderer, scene, &[finish])?;
+        for mesh in &character.meshes {
+            renderer.set_skinned_mesh_textures(*mesh, Some(set))?;
+        }
+        Ok(character)
+    }
+
+    /// Cooks the human-proportioned mannequin with articulated fingers, plates it in steel
+    /// over dark cloth, and puts a sword in its right hand.
+    pub(crate) fn load_swordsman(renderer: &mut GpuSceneRenderer) -> EngineResult<Self> {
+        let scene = cook_gltf_file(&third_party(MANNEQUIN)?)?;
+        let mut character = Self::upload(renderer, scene, &MANNEQUIN_FINISH)?;
+        let blade = build_tapered_blade_mesh(1.02, 0.07, 0.02, [0.72, 0.74, 0.78, 1.0], [0.0; 3]);
+        character.held = Some(Held {
+            mesh: renderer.upload_mesh(&blade)?,
+            joint: character.joint("DEF-hand.R")?,
+            grip: character.grip()?,
+        });
+        Ok(character)
+    }
+
+    /// Uploads every mesh of `scene`, finished by its glTF material index.
+    fn upload(
+        renderer: &mut GpuSceneRenderer,
+        mut scene: CookedGltfScene,
+        finishes: &[Finish],
+    ) -> EngineResult<Self> {
+        let missing = |part: &str| EngineError::InvalidArgument(format!("model has no {part}"));
+        let skeleton = scene.skeletons.pop().ok_or_else(|| missing("skeleton"))?;
+        let bounds = Bounds::of(&scene.meshes)?;
+        let mut meshes = Vec::with_capacity(scene.meshes.len());
+        for chunk in &scene.meshes {
+            let finish = finishes
+                .get(chunk.material_index as usize)
+                .ok_or_else(|| missing("finish for one of its materials"))?;
+            let [rough, metal, layer] = finish.rough_metal_layer;
+            let vertices = chunk.vertices.iter().map(|v| SkinnedVertex {
+                pos: v.pos,
+                normal: v.normal,
+                tangent: v.tangent,
+                uv: v.uv,
+                color: finish.color,
+                rough_metal_mat_ao: [rough, metal, layer, 1.0],
+                emissive: [0.0; 3],
+                joints: v.joints.map(u32::from),
+                weights: v.weights,
+            });
+            let data = SkinnedMeshData {
+                vertices: vertices.collect(),
+                indices: chunk.indices.clone(),
+                // Cooked skin matrices already include the inverse bind pose.
+                bind_pose_inv: [Mat4::IDENTITY; HUMANOID_BONE_COUNT],
+            };
+            meshes.push(renderer.upload_skinned_mesh_with_bones(&data, skeleton.joints.len())?);
+        }
         Ok(Self {
-            mesh,
+            meshes,
             skeleton,
-            bounds: Bounds::of(&scene.meshes)?,
-            triangles: data.indices.len() / 3,
+            bounds,
+            held: None,
+            triangles: scene.meshes.iter().map(|m| m.indices.len() / 3).sum(),
             clips: scene.animations,
         })
+    }
+
+    fn joint(&self, name: &str) -> EngineResult<usize> {
+        self.skeleton
+            .joints
+            .iter()
+            .position(|joint| joint.name == name)
+            .ok_or_else(|| EngineError::InvalidArgument(format!("skeleton has no joint '{name}'")))
+    }
+
+    /// Bind-pose frame of a sword handle lying across the right palm, blade past the thumb.
+    fn grip(&self) -> EngineResult<Mat4> {
+        let bind = |name: &str| {
+            let joint = &self.skeleton.joints[self.joint(name)?];
+            let world = Mat4::from_cols_array(&joint.inverse_bind_matrix).inverse();
+            Ok::<_, EngineError>(world.w_axis.truncate())
+        };
+        let wrist = bind("DEF-hand.R")?;
+        let (index, pinky) = (bind("DEF-f_index.02.R")?, bind("DEF-f_pinky.02.R")?);
+        let along = (index - pinky).normalize_or(Vec3::Y);
+        let center = (index + pinky) * 0.5;
+        let edge = (center - wrist)
+            .reject_from_normalized(along)
+            .normalize_or(Vec3::X);
+        Ok(Mat4::from_cols(
+            edge.extend(0.0),
+            along.extend(0.0),
+            edge.cross(along).extend(0.0),
+            center.extend(1.0),
+        ))
     }
 
     /// Number of joints in the skeleton.
@@ -240,23 +344,33 @@ impl Character {
             .ok_or_else(|| EngineError::InvalidArgument(format!("unknown animation clip '{name}'")))
     }
 
-    /// Appends the pose of `clip` at `time_sec` to `bones` and returns the matching draw.
-    pub(crate) fn pose(
+    /// Adds the character to `frame` in the pose of `clip` at `time_sec`.
+    pub(crate) fn draw(
         &self,
         clip: &str,
         time_sec: f32,
         placement: Placement,
-        bones: &mut Vec<Mat4>,
-    ) -> EngineResult<SkinnedDrawItem> {
+        frame: &mut FrameDraws,
+    ) -> EngineResult<()> {
         let matrices = evaluate_skin_matrices(&self.skeleton, Some(self.clip(clip)?), time_sec)?;
         let model = self
             .bounds
             .stand(placement.base, placement.yaw, placement.height);
-        let mut draw = SkinnedDrawItem::new(self.mesh, model);
-        draw.bone_offset = bones.len() as u32;
-        draw.bone_count = matrices.len() as u32;
-        bones.extend(matrices);
-        Ok(draw)
+        if let Some(held) = &self.held {
+            let hand = model * matrices[held.joint] * held.grip;
+            frame.items.push(
+                SceneDrawItem::new(held.mesh, hand)
+                    .with_material(MaterialAtlasId::HammeredSteel as u32),
+            );
+        }
+        for mesh in &self.meshes {
+            let mut draw = SkinnedDrawItem::new(*mesh, model);
+            draw.bone_offset = frame.bones.len() as u32;
+            draw.bone_count = matrices.len() as u32;
+            frame.skinned.push(draw);
+        }
+        frame.bones.extend(matrices);
+        Ok(())
     }
 }
 

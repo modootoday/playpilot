@@ -798,3 +798,488 @@ fn authored_texture_sets_shade_only_their_mesh_and_reject_bad_input() {
             .is_err()
     );
 }
+
+#[test]
+fn point_lights_tint_smoke_but_not_self_lit_particles() {
+    let (w, h) = (128_u32, 128_u32);
+    let mut renderer = GpuSceneRenderer::new_headless(w, h).expect("headless renderer");
+    renderer.set_settings(RenderSettings {
+        cloud_coverage: 0.0,
+        ..RenderSettings::default()
+    });
+    let red_lamp = [PointLightGpu {
+        position: Vec3::new(0.0, 5.0, 0.8),
+        radius: 6.0,
+        color: [1.0, 0.05, 0.05],
+        intensity: 12.0,
+    }];
+    let mut center_rgb = |additive, lights: &[PointLightGpu]| {
+        let puff = [ParticleGpu {
+            position: Vec3::new(0.0, 5.0, 0.0),
+            size: 1.0,
+            color: [0.5, 0.5, 0.5, 0.9],
+            additive,
+            softness: 1.0,
+            rotation: 0.0,
+        }];
+        let rgba = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, 5.0, 4.0),
+                    target: Vec3::new(0.0, 5.0, 0.0),
+                    ..RenderCamera::default()
+                },
+                lighting: SceneLightingParams {
+                    atmosphere: atmosphere_at_time(23.0),
+                    bloom_intensity: 0.0,
+                    ..SceneLightingParams::default()
+                },
+                particles: &puff,
+                point_lights: lights,
+                ..SceneFrameInput::default()
+            })
+            .expect("render particle");
+        let i = ((h / 2 * w + w / 2) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2]].map(i32::from)
+    };
+    let (smoke_dark, smoke_lit) = (center_rgb(false, &[]), center_rgb(false, &red_lamp));
+    let (ember_dark, ember_lit) = (center_rgb(true, &[]), center_rgb(true, &red_lamp));
+    eprintln!("smoke {smoke_dark:?} -> {smoke_lit:?}, ember {ember_dark:?} -> {ember_lit:?}");
+    assert!(smoke_lit[0] > smoke_dark[0] + 40);
+    assert!(smoke_lit[0] > smoke_lit[2] + 40);
+    assert_eq!(ember_dark, ember_lit);
+}
+
+#[test]
+fn ribbon_core_exceeds_display_white_and_blooms_past_its_edge() {
+    let (w, h) = (192_u32, 128_u32);
+    let mut renderer = GpuSceneRenderer::new_headless(w, h).expect("headless renderer");
+    renderer.set_settings(RenderSettings {
+        cloud_coverage: 0.0,
+        ..RenderSettings::default()
+    });
+    // A flat band filling x in [-1, 1] and y in [4.8, 5.2].
+    let corner = |u: f32, v: f32| RibbonVertex {
+        pos: [u * 2.0 - 1.0, 4.8 + v * 0.4, 0.0],
+        uv: [u * 0.2, v],
+        color: [1.0, 0.6, 0.2, 1.0],
+    };
+    let band = [
+        corner(0.0, 0.0),
+        corner(1.0, 0.0),
+        corner(1.0, 1.0),
+        corner(0.0, 0.0),
+        corner(1.0, 1.0),
+        corner(0.0, 1.0),
+    ];
+    let mut shade = |ribbon_vertices: &[RibbonVertex], bloom_intensity| {
+        renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, 5.0, 4.0),
+                    target: Vec3::new(0.0, 5.0, 0.0),
+                    fov_y_rad: 0.9,
+                    ..RenderCamera::default()
+                },
+                lighting: SceneLightingParams {
+                    atmosphere: atmosphere_at_time(23.0),
+                    // Only radiance above display white may pass the bloom threshold.
+                    bloom_threshold: 1.0,
+                    bloom_intensity,
+                    ..SceneLightingParams::default()
+                },
+                ribbon_vertices,
+                ..SceneFrameInput::default()
+            })
+            .expect("render ribbon")
+    };
+    // 64 px per tan(0.45) at 4 m puts the band within 7 rows of the center line.
+    let outside = (w / 2, h / 2 - 14);
+    let without = mean_luma(&shade(&[], 0.5), w, outside, 2);
+    let sharp = mean_luma(&shade(&band, 0.0), w, outside, 2);
+    let glowing = mean_luma(&shade(&band, 0.5), w, outside, 2);
+    eprintln!("ribbon halo luma: none {without}, no bloom {sharp}, bloom {glowing}");
+    assert!((sharp - without).abs() < 1.0);
+    assert!(glowing > sharp + 5.0);
+}
+
+/// Uploads a plain white box, free of atlas detail that would hide shading defects.
+fn upload_white_box(renderer: &mut GpuSceneRenderer, half_extents: Vec3) -> GpuMeshId {
+    use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+
+    let white = TextureAssetChunk {
+        width: 1,
+        height: 1,
+        format: TexturePixelFormat::Rgba8UnormSrgb,
+        mips: vec![vec![255; 4]],
+    };
+    let set = renderer
+        .upload_texture_set(&pp_render::MaterialTextures {
+            base_color: &white,
+            normal: None,
+            occlusion_roughness_metallic: None,
+            emissive: None,
+        })
+        .expect("white texture set");
+    let mesh = build_box_mesh(half_extents, [0.5, 0.5, 0.5, 1.0], 1.0, 0.0, [0.0; 3]);
+    let id = renderer.upload_mesh(&mesh).expect("upload box");
+    renderer
+        .set_mesh_textures(id, Some(set))
+        .expect("known mesh");
+    id
+}
+
+/// Furnace ambient plus a sun `elevation` radians above the horizon toward negative X.
+fn sunlit(elevation: f32) -> SceneLightingParams {
+    let mut lighting = uniform_furnace_lighting(0.12);
+    lighting.atmosphere.sun_direction = Vec3::new(-elevation.cos(), elevation.sin(), 0.0);
+    lighting.atmosphere.sun_intensity = 2.0;
+    lighting
+}
+
+/// Brightness of every pixel in one image row.
+fn row_luma(rgba: &[u8], width: u32, row: u32) -> Vec<f32> {
+    (0..width)
+        .map(|column| mean_luma(rgba, width, (column, row), 0))
+        .collect()
+}
+
+#[test]
+fn sunlit_ground_shows_no_shadow_acne_at_any_sun_height() {
+    let size = 256_u32;
+    let mut renderer = GpuSceneRenderer::new_headless(size, size).expect("headless renderer");
+    let floor = upload_white_box(&mut renderer, Vec3::new(60.0, 0.5, 60.0));
+    for tilt in [0.0_f32, 0.35] {
+        let model = Mat4::from_quat(Quat::from_rotation_x(tilt))
+            * Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0));
+        let draws = [SceneDrawItem::new(floor, model)];
+        for degrees in [12.0_f32, 35.0, 75.0] {
+            let mut shoot = |sun_intensity| {
+                let mut lighting = sunlit(degrees.to_radians());
+                lighting.atmosphere.sun_intensity = sun_intensity;
+                renderer
+                    .render_frame_to_rgba8(&SceneFrameInput {
+                        camera: RenderCamera {
+                            position: Vec3::new(0.0, 6.0, 9.0),
+                            target: Vec3::new(0.0, 0.0, -4.0),
+                            ..RenderCamera::default()
+                        },
+                        lighting,
+                        draw_items: &draws,
+                        ..SceneFrameInput::default()
+                    })
+                    .expect("render floor")
+            };
+            let (lit, unlit) = (shoot(2.0), shoot(0.0));
+            let mut roughest = 0.0_f32;
+            for row in (size / 2..size).step_by(3) {
+                let luma = row_luma(&lit, size, row);
+                for w in luma.windows(3) {
+                    roughest = roughest.max((w[1] - (w[0] + w[2]) * 0.5).abs());
+                }
+            }
+            let center = (size / 2, size * 3 / 4);
+            let gain = mean_luma(&lit, size, center, 8) - mean_luma(&unlit, size, center, 8);
+            eprintln!("acne tilt={tilt} sun={degrees} roughness={roughest:.2} sun gain={gain:.1}");
+            assert!(gain > 8.0, "the ground shadows itself: gain {gain}");
+            assert!(roughest < 2.5, "acne of {roughest} at {degrees} degrees");
+        }
+    }
+}
+
+#[test]
+fn contact_shadow_starts_at_the_caster_and_ends_in_a_soft_edge() {
+    let size = 512_u32;
+    let mut renderer = GpuSceneRenderer::new_headless(size, size).expect("headless renderer");
+    let floor = upload_white_box(&mut renderer, Vec3::new(20.0, 0.5, 20.0));
+    // A thin panel lets light through as soon as the bias exceeds its thickness.
+    let caster = upload_white_box(&mut renderer, Vec3::new(0.02, 0.5, 0.5));
+    let draws = [
+        SceneDrawItem::new(floor, Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0))),
+        SceneDrawItem::new(caster, Mat4::from_translation(Vec3::new(0.0, 0.5, 0.0))),
+    ];
+    // Looking straight down from beside the caster keeps its base in view.
+    let (eye_x, height, fov) = (0.7_f32, 8.0_f32, 0.3_f32);
+    let rgba = renderer
+        .render_frame_to_rgba8(&SceneFrameInput {
+            camera: RenderCamera {
+                position: Vec3::new(eye_x, height, 0.0),
+                target: Vec3::new(eye_x, 0.0, 0.0),
+                up: Vec3::NEG_Z,
+                fov_y_rad: fov,
+                ..RenderCamera::default()
+            },
+            lighting: sunlit(std::f32::consts::FRAC_PI_4),
+            draw_items: &draws,
+            ..SceneFrameInput::default()
+        })
+        .expect("render contact shadow");
+    let pixel_m = 2.0 * height * (fov * 0.5).tan() / size as f32;
+    let luma = row_luma(&rgba, size, size / 2);
+    let column = |x: f32| ((x - eye_x) / pixel_m + size as f32 * 0.5) as usize;
+    let (dark, bright) = (luma[column(0.5)], luma[column(1.5)]);
+    assert!(
+        bright > dark + 20.0,
+        "shadow {dark} against ground {bright}"
+    );
+
+    let share = |value: f32| (value - dark) / (bright - dark);
+    let shadow = &luma[column(0.02) + 2..column(0.87)];
+    let gap = shadow.iter().filter(|l| share(**l) > 0.25).count() as f32 * pixel_m;
+    let edge = &luma[column(0.87)..column(1.17)];
+    let soft = edge
+        .iter()
+        .filter(|l| (0.1..0.9).contains(&share(**l)))
+        .count() as f32
+        * pixel_m;
+    eprintln!("contact shadow light leak={gap:.3} m, penumbra={soft:.3} m");
+    assert!(gap < 0.02, "shadow detaches from its caster by {gap} m");
+    assert!(
+        (0.01..0.15).contains(&soft),
+        "penumbra is {soft} m wide instead of filtered"
+    );
+}
+
+#[test]
+fn ambient_occlusion_darkens_contacts_without_bleeding_across_depth_edges() {
+    let (w, h) = (480_u32, 270_u32);
+    let mut renderer = GpuSceneRenderer::new_headless(w, h).expect("headless renderer");
+    let floor = upload_white_box(&mut renderer, Vec3::new(30.0, 0.5, 30.0));
+    let wall = upload_white_box(&mut renderer, Vec3::new(30.0, 12.0, 0.5));
+    let post = upload_white_box(&mut renderer, Vec3::new(0.4, 4.0, 0.4));
+    let draws = [
+        SceneDrawItem::new(floor, Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0))),
+        SceneDrawItem::new(wall, Mat4::from_translation(Vec3::new(0.0, 0.0, -3.0))),
+        SceneDrawItem::new(post, Mat4::from_translation(Vec3::new(0.0, 0.0, 0.0))),
+    ];
+    let mut shoot = |enable_ssao| {
+        renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, 2.4, 6.0),
+                    target: Vec3::new(0.0, 1.4, 0.0),
+                    fov_y_rad: 0.9,
+                    ..RenderCamera::default()
+                },
+                lighting: SceneLightingParams {
+                    enable_ssao,
+                    ..uniform_furnace_lighting(0.4)
+                },
+                draw_items: &draws,
+                ..SceneFrameInput::default()
+            })
+            .expect("render occlusion")
+    };
+    let (open, occluded) = (shoot(false), shoot(true));
+    let ratio = |row: u32| -> Vec<f32> {
+        row_luma(&occluded, w, row)
+            .iter()
+            .zip(row_luma(&open, w, row))
+            .map(|(on, off)| on / off.max(1.0))
+            .collect()
+    };
+    let lowest = |row: &[f32]| row.iter().copied().fold(1.0, f32::min);
+    let project = |point: Vec3| {
+        let eye = Vec3::new(0.0, 2.4, 6.0);
+        let forward = (Vec3::new(0.0, 1.4, 0.0) - eye).normalize();
+        let up = Vec3::X.cross(forward);
+        let ray = (point - eye) / (point - eye).dot(forward);
+        let px_per_unit = h as f32 * 0.5 / 0.45_f32.tan();
+        (
+            (w as f32 * 0.5 + ray.x * px_per_unit) as usize,
+            (h as f32 * 0.5 - ray.dot(up) * px_per_unit) as u32,
+        )
+    };
+
+    // The floor just in front of the post is a contact; the floor beside it is open.
+    let (contact_x, contact_y) = project(Vec3::new(0.0, 0.0, 0.46));
+    let contact = ratio(contact_y)[contact_x];
+    let open_floor = ratio(contact_y)[project(Vec3::new(3.0, 0.0, 0.46)).0];
+    // Two meters of air separate the post from the wall behind its upper half.
+    let (edge, row) = project(Vec3::new(0.4, 2.2, 0.4));
+    let halo = ratio(row);
+    let wall_side = lowest(&halo[edge + 2..edge + 14]);
+    let post_side = lowest(&halo[edge - 14..edge - 2]);
+    // The dark crease between wall and floor passes behind the post.
+    let (_, crease_row) = project(Vec3::new(0.0, 0.0, -2.5));
+    let crease_line = ratio(crease_row);
+    let crease = lowest(&crease_line[edge + 8..edge + 20]);
+    let post_over_crease = lowest(&crease_line[edge - 14..edge - 2]);
+    eprintln!(
+        "ssao contact={contact:.3} open floor={open_floor:.3} halo wall={wall_side:.3} post={post_side:.3} crease={crease:.3} post over it={post_over_crease:.3}"
+    );
+    assert!(contact < 0.93, "contact is not darkened: {contact}");
+    assert!(open_floor > 0.97, "open ground is darkened: {open_floor}");
+    assert!(wall_side > 0.97, "halo on the wall: {wall_side}");
+    assert!(post_side > 0.97, "halo on the post: {post_side}");
+    assert!(crease < 0.95, "crease is not darkened: {crease}");
+    assert!(
+        post_over_crease > 0.99,
+        "crease bleeds onto the post: {post_over_crease}"
+    );
+}
+
+#[test]
+fn triplanar_projections_blend_without_a_seam() {
+    let size = 400_u32;
+    let mut renderer = GpuSceneRenderer::new_headless(size, size).expect("headless renderer");
+    let sphere = build_sphere_mesh(1.0, 96, 128, [0.5, 0.5, 0.5, 1.0], 1.0, 0.0, [0.0; 3]);
+    let sphere = renderer.upload_mesh(&sphere).expect("upload sphere");
+    let fov = 0.5_f32;
+    let eye = 8.0_f32;
+    let mut worst = 0.0_f32;
+    // At the origin both projections would read the same texels where they meet.
+    let center = Vec3::new(1.37, 0.0, 5.21);
+    for layer in [MaterialAtlasId::SlateCliff, MaterialAtlasId::WeatheredStone] {
+        let draws =
+            [SceneDrawItem::new(sphere, Mat4::from_translation(center))
+                .with_material(layer as u32)];
+        let quarter = std::f32::consts::FRAC_PI_4;
+        let rgba = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: center + Vec3::new(quarter.sin() * eye, 0.0, quarter.cos() * eye),
+                    target: center,
+                    fov_y_rad: fov,
+                    ..RenderCamera::default()
+                },
+                lighting: uniform_furnace_lighting(0.5),
+                draw_items: &draws,
+                ..SceneFrameInput::default()
+            })
+            .expect("render sphere");
+        // The X and Z projections weigh the same in the middle column of this view.
+        let half = 90_u32;
+        let mut steps = vec![0.0_f32; 2 * half as usize];
+        for row in size / 2 - 60..size / 2 + 60 {
+            let luma = row_luma(&rgba, size, row);
+            for (index, step) in steps.iter_mut().enumerate() {
+                let x = (size / 2 - half) as usize + index;
+                *step += (luma[x + 1] - luma[x]).abs() / 120.0;
+            }
+        }
+        let middle = steps[half as usize - 4..half as usize + 4]
+            .iter()
+            .copied()
+            .fold(0.0, f32::max);
+        let mut sorted = steps.clone();
+        sorted.sort_by(f32::total_cmp);
+        let typical = sorted[sorted.len() / 2];
+        eprintln!("triplanar {layer:?} step at blend={middle:.2} typical={typical:.2}");
+        assert!(typical > 0.2, "the material shows no detail");
+        worst = worst.max(middle / typical);
+    }
+    assert!(worst < 1.6, "seam {worst} times the usual contrast");
+}
+
+#[test]
+fn clouds_drift_while_a_clear_noon_sky_stands_still() {
+    let mut renderer = GpuSceneRenderer::new_headless(320, 180).expect("headless renderer");
+    let mut changed = |cloud_coverage| {
+        renderer.set_settings(RenderSettings {
+            cloud_coverage,
+            ..RenderSettings::default()
+        });
+        let [before, after] = [0.0, 40.0].map(|time_sec| {
+            renderer
+                .render_frame_to_rgba8(&SceneFrameInput {
+                    camera: RenderCamera {
+                        position: Vec3::new(0.0, 1.8, 0.0),
+                        target: Vec3::new(0.0, 7.0, -10.0),
+                        ..RenderCamera::default()
+                    },
+                    lighting: SceneLightingParams {
+                        atmosphere: atmosphere_at_time(12.0),
+                        time_sec,
+                        ..SceneLightingParams::default()
+                    },
+                    ..SceneFrameInput::default()
+                })
+                .expect("render sky")
+        });
+        count_diff_pixels(&before, &after, 12)
+    };
+    let (clear, cloudy) = (changed(0.0), changed(0.52));
+    eprintln!("sky pixels changed in 40 s: clear={clear} cloudy={cloudy}");
+    assert_eq!(clear, 0);
+    assert!(cloudy > 10_000, "clouds stand still: {cloudy}");
+}
+
+#[test]
+fn god_rays_light_open_air_but_not_shadowed_air() {
+    let (w, h) = (320_u32, 180_u32);
+    let mut renderer = GpuSceneRenderer::new_headless(w, h).expect("headless renderer");
+    let backdrop = upload_white_box(&mut renderer, Vec3::new(40.0, 20.0, 0.5));
+    let roof = upload_white_box(&mut renderer, Vec3::new(20.0, 0.2, 20.0));
+    let draws = [
+        SceneDrawItem::new(backdrop, Mat4::from_translation(Vec3::new(0.0, 0.0, -18.0))),
+        // Covers the left half of the view from above, out of sight of the camera.
+        SceneDrawItem::new(roof, Mat4::from_translation(Vec3::new(-20.0, 14.0, -5.0))),
+    ];
+    let mut shoot = |enable_god_rays| {
+        let mut lighting = uniform_furnace_lighting(0.05);
+        lighting.atmosphere.sun_direction = Vec3::new(0.0, 1.0, 0.1).normalize();
+        lighting.atmosphere.sun_intensity = 8.0;
+        lighting.atmosphere.fog_density = 0.03;
+        lighting.enable_god_rays = enable_god_rays;
+        renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, 2.0, 8.0),
+                    target: Vec3::new(0.0, 2.0, 0.0),
+                    ..RenderCamera::default()
+                },
+                lighting,
+                draw_items: &draws,
+                ..SceneFrameInput::default()
+            })
+            .expect("render shafts")
+    };
+    let (off, on) = (shoot(false), shoot(true));
+    let gain = |x| mean_luma(&on, w, (x, h / 2), 12) - mean_luma(&off, w, (x, h / 2), 12);
+    let (shadowed, open) = (gain(w / 6), gain(w * 5 / 6));
+    eprintln!("god ray gain: shadowed air={shadowed:.2} open air={open:.2}");
+    assert!(open > 5.0, "no visible shaft: {open}");
+    assert!(shadowed < open * 0.25, "shadowed air glows: {shadowed}");
+}
+
+#[test]
+fn fog_thickens_with_distance_and_thins_with_height() {
+    let size = 128_u32;
+    let mut renderer = GpuSceneRenderer::new_headless(size, size).expect("headless renderer");
+    let target = upload_white_box(&mut renderer, Vec3::new(60.0, 60.0, 0.5));
+    let mut blueness = |distance: f32, altitude: f32| {
+        let mut lighting = uniform_furnace_lighting(0.4);
+        lighting.atmosphere.fog_color = Vec3::new(0.0, 0.0, 0.8);
+        lighting.atmosphere.fog_density = 0.02;
+        lighting.atmosphere.fog_start = 5.0;
+        let rgba = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, altitude, distance),
+                    target: Vec3::new(0.0, altitude, 0.0),
+                    ..RenderCamera::default()
+                },
+                lighting,
+                draw_items: &[SceneDrawItem::new(
+                    target,
+                    Mat4::from_translation(Vec3::new(0.0, altitude, 0.0)),
+                )],
+                ..SceneFrameInput::default()
+            })
+            .expect("render fog");
+        let center = ((size / 2 * size + size / 2) * 4) as usize;
+        i32::from(rgba[center + 2]) - i32::from(rgba[center])
+    };
+    let near = blueness(5.0, 0.0);
+    let middle = blueness(25.0, 0.0);
+    let far = blueness(80.0, 0.0);
+    let high = blueness(80.0, 70.0);
+    eprintln!("fog tint near={near} middle={middle} far={far} far and high={high}");
+    assert!(near.abs() < 12, "fog starts too early: {near}");
+    assert!(near + 15 < middle && middle + 15 < far);
+    assert!(
+        high + 15 < far,
+        "fog ignores altitude: {high} against {far}"
+    );
+}
