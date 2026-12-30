@@ -1,6 +1,6 @@
 # Getting Started
 
-This guide covers building, testing, using the `playpilot` CLI, launching the playable **"PlayPilot: Ashen Gate"** 3D demo, cooking assets, and running the headless validation sandboxes for **PlayPilot Engine** (`0.1.0-rc.2`, pre-release).
+This guide covers building, testing, using the `playpilot` CLI, launching the playable **"PlayPilot: Ashen Gate"** 3D demo, cooking assets, and running the headless validation sandboxes for **PlayPilot Engine** (`0.1.0-rc.3`, pre-release).
 
 ## Prerequisites
 
@@ -200,25 +200,26 @@ cargo run -p souls-sandbox -- --headless-sim-smoke
 cargo run -p souls-sandbox -- --playtest-telemetry
 ```
 
-### `v0.1.0-rc.2` Verification Receipts
+### `v0.1.0-rc.3` Verification Receipts
 
-On Windows MSVC (`rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `wgpu 30.0.1`, plus Chromium WebView WebGPU on `wasm32-unknown-unknown`; see [v0.1.0-rc.2 verification evidence](../.spec/evidence/20261230224000-v0-1-0-rc2-release-verification/index.evidence.md) and [v0.1.0-rc.1 evidence](../.spec/evidence/20261230100000-v0-1-0-rc1-release-verification/index.evidence.md)):
+On Windows MSVC (`rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `wgpu 30.0.1`, plus Chromium WebView WebGPU on `wasm32-unknown-unknown`; see [v0.1.0-rc.3 verification evidence](../.spec/evidence/20261231072000-v0-1-0-rc3-release-verification/index.evidence.md), [v0.1.0-rc.2 evidence](../.spec/evidence/20261230224000-v0-1-0-rc2-release-verification/index.evidence.md), and [v0.1.0-rc.1 evidence](../.spec/evidence/20261230100000-v0-1-0-rc1-release-verification/index.evidence.md)):
 
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p souls-sandbox --all-targets --features native-demo -- -D warnings`, `wasm32-unknown-unknown` WebGPU `clippy -D warnings`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`: **`0` warnings**.
-- `cargo test --workspace`: **`386 passed, 0 failed, 1 ignored`** (opt-in `PLAYPILOT_WORLD_ACCEPTANCE_PACK`) at `804fe4c` (up from `376` at RC2 tag `a394f3e`), plus:
+- `cargo test --workspace`: **`389 passed, 0 failed, 1 ignored`** (opt-in `PLAYPILOT_WORLD_ACCEPTANCE_PACK`) at `v0.1.0-rc.3` (up from `376` at RC2 tag `a394f3e`), plus:
   - `cargo test -p pp-editor --features native-player`: **`27 passed, 0 failed, 0 ignored`** (live GPU PNG renders with `0` leaks)
   - `cargo test -p pp-script --no-default-features`: **`7 passed, 0 failed, 0 ignored`**
   - `cargo test -p pp-physics --features c-abi-plugin`: **`20 passed, 0 failed, 0 ignored`** (C11 `.dll`/`.so` dynamic swap `2/2`)
   - `cargo test -p pp-rhi --features c-abi-plugin`: **`15 passed, 0 failed, 0 ignored`** (C11 `.dll`/`.so` dynamic swap `2/2`)
   - `cargo test -p pp-audio --features c-abi-plugin`: **`13 passed, 0 failed, 0 ignored`** (C11 `.dll`/`.so` dynamic swap + PCM `2/2`)
+  - `cargo test -p pp-io --features c-abi-plugin`: **`14 passed, 0 failed, 0 ignored`** (C11 `.dll`/`.so` dynamic swap + 1.5 KiB cloud save `2/2`)
 - `pbr-showcase --headless-smoke` (exit 0): `frames=3`, `passes=9`, `barriers=18`, `leaks=0`.
 - `souls-sandbox --headless-sim-smoke` (exit 0, deterministic replay): `ticks=600`, `digest=0x8d7bc50f71b5858c`, `pak_entries=5`, `pak_crc=0x40ce0a8b`, `leaks=0`.
-- `souls-sandbox --playtest-telemetry` (exit 0): `passed=true`, `overlap_pairs=0`, `rhi_leaks=0`, `avg_tick_us=5.26`, `p95_tick_us=5.10`, `within_budget=true`.
+- `souls-sandbox --playtest-telemetry` (exit 0): `passed=true`, `overlap_pairs=0`, `rhi_leaks=0`, `avg_tick_us=5.91`, `p95_tick_us=5.60`, `within_budget=true`.
 - `GpuPakCache` sliced upload benchmark (RTX 2070 SUPER, 16 MiB texture budget): `sync` median **`37 ms -> 17 ms`** (down from `181–257 ms` unbudgeted) with pixel parity and `0` leaks.
 - Optimized WASM SIMD128 bundle (`souls_sandbox_bg.wasm`): `6,339,087 bytes` (`6.05 MiB`) raw / **`1,940,206 bytes` (`1.85 MiB`) gzip-9**; live Chromium WebView at `https://playpilot.io/` (`0` console errors, `0` failed requests, `F1` Studio docked with zero overlap).
 - Supply chain & CI: `.github/workflows/ci.yml` runs `cargo deny check`, `specfold check/guard`, feature suites, prebuilt `pp-cook` E2E tests, and Ubuntu/Windows/macOS CI checks.
 
-Pending follow-up / owner `A2` items: optional C11 dynamic loader for `pp-nav` (`P-codex`), cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, hit-flash bloom tuning), Binaryen `>= 119` `wasm-opt` pass, `v0.1.0` tag, and Ring `0 -> 4` `crates.io` publish (`publish = false` -> `true`).
+Pending follow-up / owner `A2` items: optional C11 dynamic loader for `pp-nav` (`P-codex`; `c-abi-plugin` manifest & `NavPluginInstance` pre-wired), cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, hit-flash bloom tuning), `v0.1.0` tag, and Ring `0 -> 4` `crates.io` publish (`publish = false` -> `true`).
 
 ## Next Steps
 
