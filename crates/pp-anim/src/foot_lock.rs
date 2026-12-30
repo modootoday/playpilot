@@ -1,11 +1,13 @@
-//! World-space foot planting and ground adaptation for [`HumanoidPose`].
+//! World-space foot planting and ground adaptation for [`HumanoidPose`] and rigs of any shape.
 
 use core::f32::consts::LN_2;
+use std::sync::Arc;
 
-use pp_base::{Mat4, Vec3};
+use pp_base::{EngineError, EngineResult, Mat4, Vec3};
 
 use crate::ik::FootPlacementSolver;
 use crate::pose::{ANKLE_GROUND_Y, HumanoidPose};
+use crate::rig::{Rig, RiggedSkeletonPlayer};
 use crate::root_motion::compute_foot_lock_factor;
 
 /// Thresholds controlling when [`FootLocker`] plants and releases feet, in meters and seconds.
@@ -36,6 +38,40 @@ impl Default for FootLockConfig {
             },
         }
     }
+}
+
+/// Joints of a [`Rig`] that [`FootLocker::apply_to_rig`] moves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RigLegs {
+    /// Joint that carries both legs.
+    pub pelvis: usize,
+    /// Ankles, left then right.
+    pub ankles: [usize; 2],
+    /// Height of the ankles in model space while the feet stand on the ground.
+    pub standing_height: [f32; 2],
+}
+
+impl RigLegs {
+    /// Takes the joints by name, and the standing height from the rest pose.
+    pub fn new(rig: &Arc<Rig>, pelvis: &str, ankles: [&str; 2]) -> EngineResult<Self> {
+        let find = |name: &str| {
+            rig.joint_index(name)
+                .ok_or_else(|| EngineError::NotFound(format!("joint '{name}'")))
+        };
+        let ankles = [find(ankles[0])?, find(ankles[1])?];
+        let rest = RiggedSkeletonPlayer::new(Arc::clone(rig));
+        Ok(Self {
+            pelvis: find(pelvis)?,
+            ankles,
+            standing_height: ankles.map(|ankle| rest.joint_position(ankle).y),
+        })
+    }
+}
+
+/// Where [`FootLocker`] wants the legs, in character space.
+struct Stance {
+    pelvis_offset: Vec3,
+    ankles: [Vec3; 2],
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -79,18 +115,66 @@ impl FootLocker {
     ///
     /// `ground` returns the world height under a horizontal position, or `None` where there is
     /// no floor. Non-finite roots leave the pose unchanged.
-    pub fn apply<G>(&mut self, pose: &mut HumanoidPose, root: Mat4, dt_sec: f32, mut ground: G)
+    pub fn apply<G>(&mut self, pose: &mut HumanoidPose, root: Mat4, dt_sec: f32, ground: G)
+    where
+        G: FnMut(f32, f32) -> Option<f32>,
+    {
+        let standing = [ANKLE_GROUND_Y; 2];
+        if let Some(stance) = self.stance(pose.ankle_positions(), standing, root, dt_sec, ground) {
+            pose.translate_body(stance.pelvis_offset);
+            pose.place_ankles(stance.ankles);
+        }
+    }
+
+    /// Does the same as [`apply`](Self::apply) for the pose that `player` shows.
+    ///
+    /// Call it once after every update of the pose. Fails if `legs` belongs to another rig.
+    pub fn apply_to_rig<G>(
+        &mut self,
+        player: &mut RiggedSkeletonPlayer,
+        legs: &RigLegs,
+        root: Mat4,
+        dt_sec: f32,
+        ground: G,
+    ) -> EngineResult<()>
+    where
+        G: FnMut(f32, f32) -> Option<f32>,
+    {
+        let count = player.rig().joints().len();
+        if legs.ankles.iter().any(|&ankle| ankle >= count) {
+            return Err(EngineError::InvalidArgument(format!(
+                "{legs:?} is invalid for {count} joints"
+            )));
+        }
+        let animated = legs.ankles.map(|ankle| player.joint_position(ankle));
+        if let Some(stance) = self.stance(animated, legs.standing_height, root, dt_sec, ground) {
+            player.shift_joint(legs.pelvis, stance.pelvis_offset)?;
+            for (ankle, target) in legs.ankles.into_iter().zip(stance.ankles) {
+                player.reach(ankle, target, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decides which feet stay where they are and how far the legs adapt to the ground.
+    fn stance<G>(
+        &mut self,
+        animated: [Vec3; 2],
+        standing_height: [f32; 2],
+        root: Mat4,
+        dt_sec: f32,
+        mut ground: G,
+    ) -> Option<Stance>
     where
         G: FnMut(f32, f32) -> Option<f32>,
     {
         let base = root.w_axis.truncate();
         let scale = root.y_axis.truncate().length();
         if !root.is_finite() || scale < 1e-4 || !dt_sec.is_finite() || dt_sec <= 0.0 {
-            return;
+            return None;
         }
         let config = self.config;
         let decay = (-LN_2 * dt_sec / config.release_half_life.max(1e-3)).exp();
-        let animated = pose.ankle_positions();
         let mut targets = [Vec3::ZERO; 2];
         let mut heights = [base.y; 2];
         for (index, foot) in self.feet.iter_mut().enumerate() {
@@ -101,7 +185,7 @@ impl FootLocker {
             }) / scale;
             foot.last_animated = Some(world);
 
-            let touching = animated[index].y - ANKLE_GROUND_Y < config.contact_height;
+            let touching = animated[index].y - standing_height[index] < config.contact_height;
             let factor =
                 compute_foot_lock_factor(speed, config.plant_speed, config.plant_speed * 2.0);
             if let Some(point) = foot.planted {
@@ -128,14 +212,16 @@ impl FootLocker {
             (heights[1] - base.y) / scale,
             0.0,
         );
-        pose.translate_body(Vec3::new(0.0, placement.pelvis_offset_y, 0.0));
         let lifts = [placement.left_foot_offset_y, placement.right_foot_offset_y];
         let to_character = root.inverse();
-        pose.place_ankles(core::array::from_fn(|index| {
-            let mut ankle = to_character.transform_point3(targets[index]);
-            ankle.y = animated[index].y + placement.pelvis_offset_y + lifts[index];
-            ankle
-        }));
+        Some(Stance {
+            pelvis_offset: Vec3::Y * placement.pelvis_offset_y,
+            ankles: core::array::from_fn(|index| {
+                let mut ankle = to_character.transform_point3(targets[index]);
+                ankle.y = animated[index].y + placement.pelvis_offset_y + lifts[index];
+                ankle
+            }),
+        })
     }
 }
 
