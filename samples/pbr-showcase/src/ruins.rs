@@ -21,7 +21,7 @@ const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
 /// Scene time of the still screenshot in seconds.
 const STILL_TIME: f32 = 2.4;
-const GRASS_BLADES: usize = 14_000;
+const GRASS_BLADES: usize = 26_000;
 const EMBERS: u32 = 140;
 /// Index of the crimson sphere finished with a clear coat.
 const LACQUERED_SPHERE: usize = 3;

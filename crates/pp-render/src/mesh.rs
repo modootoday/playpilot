@@ -1701,29 +1701,36 @@ pub fn build_spectral_tree_mesh(
     m
 }
 
-/// Builds a 3-segment curved, tapered grass blade (`uv.y = 0.0` root to `1.0` tip) for shader wind bend.
+/// Builds a slender curved grass blade (`uv.y = 0.0` root to `1.0` tip) for shader wind bend.
+///
+/// Edge normals lean apart, so the flat blade shades like a rounded leaf.
 pub fn build_grass_blade_mesh() -> MeshData {
+    const SEGMENTS: usize = 6;
+    const HALF_WIDTH: f32 = 0.040;
     let mut m = MeshData::new();
-    let base_col = [0.16, 0.175, 0.085, 1.0];
-    let tip_col = [0.36, 0.34, 0.14, 1.0];
-    let levels = [
-        (0.00_f32, 0.065_f32, 0.00_f32, 0.00_f32, 0.55_f32),
-        (0.32_f32, 0.048_f32, 0.025_f32, 0.34_f32, 0.78_f32),
-        (0.68_f32, 0.026_f32, 0.085_f32, 0.70_f32, 0.92_f32),
-        (1.00_f32, 0.004_f32, 0.175_f32, 1.00_f32, 1.00_f32),
-    ];
-
-    for pair in levels.windows(2) {
-        let (y0, w0, z0, v0, ao0) = pair[0];
-        let (y1, w1, z1, v1, ao1) = pair[1];
-        let c0 = lerp_col4(base_col, tip_col, v0);
-        let c1 = lerp_col4(base_col, tip_col, v1);
-        let n = [0.0, 0.28, 0.96];
+    let base_col = [0.13, 0.155, 0.070, 1.0];
+    let tip_col = [0.38, 0.36, 0.15, 1.0];
+    let vertex = |level: usize, side: f32| {
+        let t = level as f32 / SEGMENTS as f32;
+        // The leaf is widest a little above the root and closes in a fine point.
+        let width = HALF_WIDTH * (0.72 + 0.9 * t) * (1.0 - t * t).max(0.02);
+        let lean = 0.36 * t;
+        let normal = Vec3::new(side * 0.55, lean, 1.0).normalize();
+        PbrVertex::new(
+            [side * width, t - 0.06 * t * t, 0.18 * t * t],
+            normal.to_array(),
+            lerp_col4(base_col, tip_col, t),
+            [side * 0.5 + 0.5, t, 0.68, 0.0],
+            [0.0; 3],
+            0.55 + 0.45 * t,
+        )
+    };
+    for level in 0..SEGMENTS {
         m.push_quad(
-            PbrVertex::new([-w0, y0, z0], n, c0, [0.0, v0, 0.68, 0.0], [0.0; 3], ao0),
-            PbrVertex::new([w0, y0, z0], n, c0, [1.0, v0, 0.68, 0.0], [0.0; 3], ao0),
-            PbrVertex::new([w1, y1, z1], n, c1, [1.0, v1, 0.68, 0.0], [0.0; 3], ao1),
-            PbrVertex::new([-w1, y1, z1], n, c1, [0.0, v1, 0.68, 0.0], [0.0; 3], ao1),
+            vertex(level, -1.0),
+            vertex(level, 1.0),
+            vertex(level + 1, 1.0),
+            vertex(level + 1, -1.0),
         );
     }
     m
