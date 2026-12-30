@@ -202,7 +202,26 @@ fn cc0_gitlink_assets_cook_deterministically_and_evaluate_skin_poses() {
         let mut pak_a = PakWriter::new();
         let mut pak_b = PakWriter::new();
 
+        assert_eq!(scene.meshes.len(), scene.mesh_info.len());
+        assert_eq!(scene.meshes.len(), scene.mesh_lods.len());
+        let mut base_triangles = 0;
+        let mut reduced_triangles = 0;
         for (mi, mesh) in scene.meshes.iter().enumerate() {
+            let info = &scene.mesh_info[mi];
+            let levels = &scene.mesh_lods[mi];
+            assert_eq!(info.triangles_per_level.len(), 1 + levels.len());
+            assert_eq!(info.triangles_per_level[0], mesh.indices.len() / 3);
+            base_triangles += info.triangles_per_level[0];
+            reduced_triangles += info.triangles_per_level[levels.len()];
+            let replay = pp_cook::generate_mesh_lods(mesh).expect("replay LOD build");
+            assert_eq!(replay.len(), levels.len());
+            for (i, level) in levels.iter().enumerate() {
+                assert!(level.indices.len() / 3 < info.triangles_per_level[i]);
+                assert_eq!(level.indices.len() / 3, info.triangles_per_level[i + 1]);
+                let encoded = encode_mesh(level).expect("encode LOD");
+                assert_eq!(encoded, encode_mesh(&replay[i]).expect("replay bytes"));
+                assert_eq!(decode_mesh(&encoded).expect("decode LOD"), *level);
+            }
             assert!(!mesh.vertices.is_empty(), "{}: empty mesh {mi}", case.id);
             for v in &mesh.vertices {
                 assert!(
@@ -242,6 +261,11 @@ fn cc0_gitlink_assets_cook_deterministically_and_evaluate_skin_poses() {
             assert_eq!(decoded.height, tex.chunk.height);
         }
 
+        eprintln!(
+            "{}: {base_triangles} triangles -> {reduced_triangles}, {} clips",
+            case.id,
+            scene.animations.len()
+        );
         if case.expect_skinned {
             assert!(
                 scene.meshes.iter().any(|m| m.skinned),
@@ -273,13 +297,29 @@ fn cc0_gitlink_assets_cook_deterministically_and_evaluate_skin_poses() {
                 scene.animations.len(),
                 case.expect_min_anims
             );
-            for (ai, clip) in scene.animations.iter().take(2).enumerate() {
+            assert_eq!(scene.animations.len(), scene.animation_skins.len());
+            for (ai, clip) in scene.animations.iter().enumerate() {
+                let skel = &scene.skeletons[scene.animation_skins[ai]];
+                let mut reversed = skel.clone();
+                let last = (skel.joints.len() - 1) as u16;
+                reversed.joints.reverse();
+                for joint in &mut reversed.joints {
+                    joint.parent = joint.parent.map(|index| last - index);
+                }
+                let rebound =
+                    pp_cook::retarget_clip(skel, &reversed, clip.clone()).expect("rebind clip");
+                let restored =
+                    pp_cook::retarget_clip(&reversed, skel, rebound.clone()).expect("restore clip");
+                assert_eq!(&restored, clip);
                 let abytes = encode_animation(clip).expect("encode anim");
                 let adec = decode_animation(&abytes).expect("decode anim");
                 assert_eq!(adec.name, clip.name);
                 for t in [0.0_f32, 0.25_f32, 0.5_f32] {
                     let mats = evaluate_skin_matrices(skel, Some(clip), t)
                         .expect("evaluate_skin_matrices");
+                    let other =
+                        evaluate_skin_matrices(&reversed, Some(&rebound), t).expect("rebound pose");
+                    assert!(mats.iter().eq(other.iter().rev()));
                     assert_eq!(mats.len(), skel.joints.len());
                     assert!(mats.iter().all(|m| m.is_finite()));
                 }
