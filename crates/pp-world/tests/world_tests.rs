@@ -626,3 +626,194 @@ proptest! {
         prop_assert!(err < 1e-4, "error {err} exceeded 0.1 mm");
     }
 }
+
+#[test]
+fn rejects_unbounded_generation_and_origin_overflow() {
+    assert!(WorldStreamer::new(f64::MIN_POSITIVE, 0.0, 10.0, 20.0).is_err());
+    let mut anchor = FloatingOrigin::with_origin(DVec3::splat(f64::MAX), 1.0).expect("finite");
+    assert!(anchor.maybe_rebase(DVec3::splat(f64::MAX)).is_none());
+    assert!(anchor.origin().is_finite());
+    for config in [
+        TerrainConfig {
+            width: u32::MAX,
+            depth: u32::MAX,
+            ..Default::default()
+        },
+        TerrainConfig {
+            octaves: u32::MAX,
+            ..Default::default()
+        },
+        TerrainConfig {
+            frequency: f32::MAX,
+            ..Default::default()
+        },
+    ] {
+        assert!(HeightmapTerrain::generate(config).is_err());
+    }
+}
+
+#[test]
+fn streaming_replays_three_rings_at_continental_distances() {
+    let mut a = WorldStreamer::new(32.0, 48.0, 96.0, 128.0).expect("rings");
+    let mut b = a.clone();
+    let mut anchor = FloatingOrigin::new(512.0).expect("anchor");
+    let mut seen = [false; 4];
+    for tick in 0..4096 {
+        let p = DVec3::new(1_000_000.0 + 13.0 * tick as f64, 3.0, -900_000.0);
+        anchor.maybe_rebase(anchor.to_local(p));
+        let relative = anchor.to_camera_relative_f32(p + DVec3::splat(0.0005));
+        assert!(
+            (anchor.to_world(relative.as_dvec3()) - p - DVec3::splat(0.0005)).length() < 0.00005
+        );
+        let delta = a.update(p.x, p.z);
+        assert_eq!(delta, b.update(p.x, p.z));
+        for (flag, batch) in seen.iter_mut().zip([
+            delta.activated,
+            delta.visual_loaded,
+            delta.downgraded_to_visual,
+            delta.unloaded,
+        ]) {
+            *flag |= !batch.is_empty();
+            assert!(batch.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+        assert!(a.loaded_count() <= 81);
+        assert_eq!(a.loaded_count(), a.active_count() + a.visual_count());
+    }
+    assert!(seen.into_iter().all(|v| v));
+}
+
+#[test]
+fn masks_thin_without_relocating_survivors() {
+    let terrain = HeightmapTerrain::from_heights(101, 101, 1.0, vec![0.0; 10201]).expect("grid");
+    let config = ScatterConfig::default();
+    let all = FoliageSystem::scatter(&terrain, config).expect("full");
+    let half =
+        FoliageSystem::scatter_masked(&terrain, config, |x, _| if x < 0.0 { 0 } else { 255 })
+            .expect("mask");
+    assert_eq!(
+        half.instances(),
+        all.instances()
+            .iter()
+            .copied()
+            .filter(|p| p.x >= 0.0)
+            .collect::<Vec<_>>()
+    );
+    let thin = || FoliageSystem::scatter_masked(&terrain, config, |_, _| 64).expect("thin");
+    let first = thin();
+    assert_eq!(first.instances(), thin().instances());
+    assert!(!first.is_empty() && first.len() < all.len());
+    assert!(
+        FoliageSystem::scatter(
+            &terrain,
+            ScatterConfig {
+                count: usize::MAX,
+                ..config
+            }
+        )
+        .is_err()
+    );
+}
+
+proptest! {
+    #[test]
+    fn thermal_bake_replays_and_conserves_mass(samples in prop::collection::vec(-100i16..100,25), rounds in 1..10u32) {
+        let heights: Vec<_> = samples.into_iter().map(f32::from).collect();
+        let source = HeightmapTerrain::from_heights(5,5,1.0,heights).expect("valid");
+        let bake = || source.eroded(rounds,0.5).expect("erode");
+        let baked = bake();
+        let mass = |t: &HeightmapTerrain| t.heights().iter().map(|&x|f64::from(x)).sum::<f64>();
+        prop_assert!((mass(&source)-mass(&baked)).abs()<0.001);
+        prop_assert_eq!(baked.to_ppfh().expect("bytes"),bake().to_ppfh().expect("replay"));
+    }
+}
+
+#[test]
+fn erosion_and_brush_refresh_splat_weights() {
+    let mut heights = vec![0.0; 25];
+    heights[12] = 8.0;
+    let mut terrain = HeightmapTerrain::from_heights(5, 5, 1.0, heights).expect("valid");
+    let baked = terrain.eroded(1, 0.0).expect("bake");
+    assert_eq!(baked.heights()[12], 4.0);
+    assert_eq!(baked.heights()[11], 1.0);
+    assert!(terrain.eroded(1, f32::NAN).is_err());
+    let before = terrain.biome_weights_at(0.0, 0.0);
+    assert_eq!(
+        terrain.apply_brush(
+            0.0,
+            0.0,
+            TerrainBrush {
+                mode: TerrainBrushMode::Lower,
+                radius: 0.5,
+                strength: 8.0,
+                target_height: 0.0
+            }
+        ),
+        1
+    );
+    let after = terrain.biome_weights_at(0.0, 0.0);
+    assert_ne!(before, after);
+    assert!(terrain.undo_brush());
+    assert_eq!(terrain.biome_weights_at(0.0, 0.0), before);
+    assert!(terrain.redo_brush());
+    assert_eq!(terrain.biome_weights_at(0.0, 0.0), after);
+}
+
+#[test]
+fn frame_limits_reject_overflow_and_poisoned_replacements() {
+    assert!(SnapshotInterpolator::new(0.0, usize::MAX).is_err());
+    assert!(BloodstainRecorder::with_config(f64::MAX, 10.0).is_err());
+    let mut frames = SnapshotInterpolator::new(0.0, 2).expect("bounded");
+    let snap = EntitySnapshot {
+        id: 1,
+        position: DVec3::ONE,
+        yaw: 0.0,
+    };
+    frames.push(1.0, [snap]);
+    frames.push(2.0, [snap]);
+    frames.push(
+        1.0,
+        [EntitySnapshot {
+            yaw: f32::NAN,
+            ..snap
+        }],
+    );
+    frames.push(
+        0.0,
+        [EntitySnapshot {
+            position: DVec3::ZERO,
+            ..snap
+        }],
+    );
+    assert_eq!(frames.sample_entity(1, 0.0), Some(snap));
+    assert_eq!(frames.len(), 2);
+}
+
+#[test]
+fn corrupt_save_is_isolated_from_other_slots() {
+    let mut saves = SaveManager::new(MemorySaveStorage::new());
+    let slots = [
+        SaveSlotId::Auto,
+        SaveSlotId::Slot1,
+        SaveSlotId::Slot2,
+        SaveSlotId::Slot3,
+    ];
+    for (i, slot) in slots.into_iter().enumerate() {
+        saves
+            .save_raw(slot, "fixture", 0, &i.to_string())
+            .expect("save");
+    }
+    let bytes = saves
+        .storage_mut()
+        .raw_bytes_mut(SaveSlotId::Slot2)
+        .expect("slot");
+    let at = bytes.len() / 2;
+    bytes[at] = 0;
+    assert_eq!(saves.list_meta().len(), 3);
+    for (i, slot) in slots.into_iter().enumerate() {
+        if slot == SaveSlotId::Slot2 {
+            assert!(saves.load_raw(slot).is_err());
+        } else {
+            assert_eq!(saves.load_raw(slot).expect("intact").1, i.to_string());
+        }
+    }
+}

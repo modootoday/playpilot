@@ -90,6 +90,7 @@ pub struct HeightmapTerrain {
     depth: u32,
     cell_size: f32,
     heights: Vec<f32>,
+    range: std::sync::OnceLock<(f32, f32)>,
     undo_stack: Vec<BrushDelta>,
     redo_stack: Vec<BrushDelta>,
 }
@@ -98,9 +99,9 @@ impl HeightmapTerrain {
     /// Generates a deterministic terrain using multi-octave fBm mixed with ridge noise.
     pub fn generate(config: TerrainConfig) -> EngineResult<Self> {
         validate_dimensions(config.width, config.depth, config.cell_size)?;
-        if config.octaves == 0 {
+        if !(1..=32).contains(&config.octaves) {
             return Err(EngineError::InvalidArgument(
-                "terrain octaves must be at least 1".to_owned(),
+                "terrain octaves must be in 1..=32".to_owned(),
             ));
         }
         if !config.base_height.is_finite()
@@ -127,7 +128,17 @@ impl HeightmapTerrain {
         let total = (config.width as usize)
             .checked_mul(config.depth as usize)
             .ok_or_else(|| EngineError::OutOfCapacity("terrain grid size overflow".to_owned()))?;
-        let mut heights = Vec::with_capacity(total);
+        let max_lattice =
+            half_w.max(half_d) * config.frequency * (1u32 << (config.octaves - 1)) as f32;
+        if max_lattice >= i32::MAX as f32 || total > 4096 * 4096 {
+            return Err(EngineError::OutOfCapacity(
+                "terrain exceeds lattice or 16M sample limit".into(),
+            ));
+        }
+        let mut heights = Vec::new();
+        heights
+            .try_reserve_exact(total)
+            .map_err(|_| EngineError::OutOfCapacity("height grid allocation failed".into()))?;
 
         for gz in 0..config.depth {
             let wz = gz as f32 * config.cell_size - half_d;
@@ -159,6 +170,11 @@ impl HeightmapTerrain {
                 );
                 let blended = fbm * (1.0 - ridge_weight) + (ridge * 2.0 - 1.0) * ridge_weight;
                 let h = config.base_height + blended * config.amplitude * mask;
+                if !h.is_finite() {
+                    return Err(EngineError::InvalidArgument(
+                        "generated non-finite height".into(),
+                    ));
+                }
                 heights.push(h);
             }
         }
@@ -168,6 +184,7 @@ impl HeightmapTerrain {
             depth: config.depth,
             cell_size: config.cell_size,
             heights,
+            range: std::sync::OnceLock::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         })
@@ -200,6 +217,7 @@ impl HeightmapTerrain {
             depth,
             cell_size,
             heights,
+            range: std::sync::OnceLock::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         })
@@ -292,7 +310,7 @@ impl HeightmapTerrain {
         let h = self.height_at(x, z);
         let slope = self.slope_at(x, z);
 
-        let (min_h, max_h) = self.height_range();
+        let &(min_h, max_h) = self.range.get_or_init(|| self.height_range());
         let span = (max_h - min_h).max(1.0);
         let norm_h = ((h - min_h) / span).clamp(0.0, 1.0);
 
@@ -321,6 +339,52 @@ impl HeightmapTerrain {
         }
     }
 
+    /// Bakes synchronous thermal erosion into a new terrain without brush history.
+    /// Each cardinal edge exchanges one eighth of the rise above the talus slope.
+    /// The outer boundary is closed. Scratch space is one additional height grid.
+    pub fn eroded(&self, iterations: u32, talus_slope: f32) -> EngineResult<Self> {
+        if !talus_slope.is_finite() || talus_slope < 0.0 || iterations > 1024 {
+            return Err(EngineError::InvalidArgument(
+                "expected finite nonnegative slope and at most 1024 iterations".into(),
+            ));
+        }
+        let mut current = Vec::new();
+        let mut next = Vec::new();
+        for grid in [&mut current, &mut next] {
+            grid.try_reserve_exact(self.heights.len())
+                .map_err(|_| EngineError::OutOfCapacity("erosion grid allocation failed".into()))?;
+        }
+        current.extend_from_slice(&self.heights);
+        let threshold = f64::from(talus_slope) * f64::from(self.cell_size);
+        let w = self.width as usize;
+        for _ in 0..iterations {
+            next.clear();
+            for (i, &height) in current.iter().enumerate() {
+                let center = f64::from(height);
+                let mut result = center;
+                let mut exchange = |j: usize| {
+                    let diff = f64::from(current[j]) - center;
+                    result += (diff.abs() - threshold).max(0.0).copysign(diff) * 0.125;
+                };
+                if i % w != 0 {
+                    exchange(i - 1);
+                }
+                if i % w != w - 1 {
+                    exchange(i + 1);
+                }
+                if i >= w {
+                    exchange(i - w);
+                }
+                if i < current.len() - w {
+                    exchange(i + w);
+                }
+                next.push(result as f32);
+            }
+            std::mem::swap(&mut current, &mut next);
+        }
+        Self::from_heights(self.width, self.depth, self.cell_size, current)
+    }
+
     /// Applies a sculpting brush centered at `(x, z)` and pushes a sparse undo delta.
     ///
     /// Returns the number of grid vertices modified.
@@ -344,12 +408,6 @@ impl HeightmapTerrain {
         let gz_max = (((z + brush.radius - min_z) / self.cell_size).ceil() as isize)
             .max(0)
             .min((self.depth - 1) as isize) as u32;
-
-        let snapshot = if brush.mode == TerrainBrushMode::Smooth {
-            Some(self.heights.clone())
-        } else {
-            None
-        };
 
         let w = self.width as usize;
         let mut entries = Vec::new();
@@ -377,15 +435,13 @@ impl HeightmapTerrain {
                         old_h + (brush.target_height - old_h) * alpha
                     }
                     TerrainBrushMode::Smooth => {
-                        let src = snapshot.as_deref().unwrap_or(&self.heights);
-                        let avg = neighbor_average(src, self.width, self.depth, gx, gz);
+                        let avg = neighbor_average(&self.heights, self.width, self.depth, gx, gz);
                         let alpha = (brush.strength * falloff).clamp(0.0, 1.0);
                         old_h + (avg - old_h) * alpha
                     }
                 };
 
                 if new_h.is_finite() && (new_h - old_h).abs() > 0.0 {
-                    self.heights[idx] = new_h;
                     entries.push((idx, old_h, new_h));
                 }
             }
@@ -394,6 +450,11 @@ impl HeightmapTerrain {
         if entries.is_empty() {
             return 0;
         }
+        // Delay writes until every smoothing sample has read the original surface.
+        for &(idx, _, height) in &entries {
+            self.heights[idx] = height;
+        }
+        self.range.take();
         let modified = entries.len();
         self.undo_stack.push(BrushDelta { entries });
         if self.undo_stack.len() > MAX_UNDO_STEPS {
@@ -408,6 +469,7 @@ impl HeightmapTerrain {
         let Some(delta) = self.undo_stack.pop() else {
             return false;
         };
+        self.range.take();
         for &(idx, before, _) in delta.entries.iter().rev() {
             if let Some(slot) = self.heights.get_mut(idx) {
                 *slot = before;
@@ -422,6 +484,7 @@ impl HeightmapTerrain {
         let Some(delta) = self.redo_stack.pop() else {
             return false;
         };
+        self.range.take();
         for &(idx, _, after) in &delta.entries {
             if let Some(slot) = self.heights.get_mut(idx) {
                 *slot = after;
@@ -488,7 +551,7 @@ fn validate_dimensions(width: u32, depth: u32, cell_size: f32) -> EngineResult<(
             "terrain dimensions must be at least 2x2, got {width}x{depth}"
         )));
     }
-    if !cell_size.is_finite() || cell_size <= 0.0 {
+    if !(cell_size * width.max(depth) as f32).is_finite() || cell_size <= 0.0 {
         return Err(EngineError::InvalidArgument(format!(
             "terrain cell_size must be finite and positive, got {cell_size}"
         )));
@@ -554,8 +617,8 @@ fn hash_lattice(perm: &[u8; 256], ix: i32, iz: i32) -> f32 {
 }
 
 fn value_noise_2d(perm: &[u8; 256], x: f32, z: f32) -> f32 {
-    let ix = x.floor() as i32;
-    let iz = z.floor() as i32;
+    let ix = (x.floor() as i32).rem_euclid(256);
+    let iz = (z.floor() as i32).rem_euclid(256);
     let fx = fade(x - x.floor());
     let fz = fade(z - z.floor());
 

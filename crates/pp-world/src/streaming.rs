@@ -92,6 +92,7 @@ impl WorldStreamer {
     ///
     /// Contract: `cell_size > 0`, `0 <= active_radius <= visual_radius <= unload_radius`,
     /// all values finite. The band `(visual_radius, unload_radius]` provides unload hysteresis.
+    /// The retention radius may span at most 512 cells in each direction.
     pub fn new(
         cell_size: f64,
         active_radius: f64,
@@ -117,6 +118,12 @@ impl WorldStreamer {
             return Err(EngineError::InvalidArgument(format!(
                 "unload_radius ({unload_radius}) must be finite and >= visual_radius ({visual_radius})"
             )));
+        }
+        // Cap both the scan window and retained residency before converting to integers.
+        if unload_radius / cell_size > 512.0 {
+            return Err(EngineError::OutOfCapacity(
+                "stream radius exceeds 512 cells".into(),
+            ));
         }
         Ok(Self {
             cell_size,
@@ -287,7 +294,7 @@ fn chunk_distance(coord: ChunkCoord, cell_size: f64, player_x: f64, player_z: f6
     let (cx, cz) = coord.center_world(cell_size);
     let dx = cx - player_x;
     let dz = cz - player_z;
-    (dx * dx + dz * dz).sqrt()
+    dx.hypot(dz)
 }
 
 /// Double-precision floating origin that rebases local space whenever the camera
@@ -341,7 +348,11 @@ impl FloatingOrigin {
         }
         if local_pos.length() >= self.threshold {
             let shift = local_pos;
-            self.origin += shift;
+            let next = self.origin + shift;
+            if !next.is_finite() {
+                return None;
+            }
+            self.origin = next;
             Some(shift)
         } else {
             None
