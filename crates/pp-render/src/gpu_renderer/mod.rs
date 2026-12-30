@@ -15,6 +15,7 @@ use std::fmt::Debug;
 use std::fs::{self, File};
 #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
 use std::io::BufWriter;
+use std::ops::Range;
 #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
 use std::path::Path;
 #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
@@ -68,6 +69,7 @@ const DEFAULT_ATLAS_SIZE: u32 = 512;
 struct GpuMesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
+    /// Number of indices; as many more follow with the winding reversed, for mirrored draws.
     index_count: u32,
     /// Local-space bounding sphere used for frustum and cascade culling.
     bounds_center: Vec3,
@@ -77,6 +79,15 @@ struct GpuMesh {
 }
 
 impl GpuMesh {
+    /// Indices that keep the outside of the mesh in front when it is drawn at `model`.
+    fn index_range(&self, model: &Mat4) -> Range<u32> {
+        if model.determinant() < 0.0 {
+            self.index_count..self.index_count * 2
+        } else {
+            0..self.index_count
+        }
+    }
+
     fn bytes(&self) -> u64 {
         self.vertex_buffer.size() + self.index_buffer.size()
     }
@@ -1274,6 +1285,12 @@ fn create_mesh_buffers(
             bytes.to_vec()
         }
     };
+    let reversed = indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&[a, b, c]| [a, c, b]);
+    let both_windings: Vec<u32> = indices.iter().copied().chain(reversed.flatten()).collect();
     let create = |contents: &[u8], usage| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
@@ -1283,8 +1300,11 @@ fn create_mesh_buffers(
     };
     GpuMesh {
         vertex_buffer: create(vertex_bytes, wgpu::BufferUsages::VERTEX),
-        index_buffer: create(bytemuck::cast_slice(indices), wgpu::BufferUsages::INDEX),
-        index_count: u32::try_from(indices.len()).unwrap_or(0),
+        index_buffer: create(
+            bytemuck::cast_slice(&both_windings),
+            wgpu::BufferUsages::INDEX,
+        ),
+        index_count: u32::try_from(both_windings.len()).map_or(0, |count| count / 2),
         bounds_center,
         bounds_radius,
         textures: None,
