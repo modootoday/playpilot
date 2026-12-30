@@ -681,3 +681,79 @@ fn streaming_replays_three_rings_at_continental_distances() {
     }
     assert!(seen.into_iter().all(|v| v));
 }
+
+#[test]
+fn masks_thin_without_relocating_survivors() {
+    let terrain = HeightmapTerrain::from_heights(101, 101, 1.0, vec![0.0; 10201]).expect("grid");
+    let config = ScatterConfig::default();
+    let all = FoliageSystem::scatter(&terrain, config).expect("full");
+    let half =
+        FoliageSystem::scatter_masked(&terrain, config, |x, _| if x < 0.0 { 0 } else { 255 })
+            .expect("mask");
+    assert_eq!(
+        half.instances(),
+        all.instances()
+            .iter()
+            .copied()
+            .filter(|p| p.x >= 0.0)
+            .collect::<Vec<_>>()
+    );
+    let thin = || FoliageSystem::scatter_masked(&terrain, config, |_, _| 64).expect("thin");
+    let first = thin();
+    assert_eq!(first.instances(), thin().instances());
+    assert!(!first.is_empty() && first.len() < all.len());
+    assert!(
+        FoliageSystem::scatter(
+            &terrain,
+            ScatterConfig {
+                count: usize::MAX,
+                ..config
+            }
+        )
+        .is_err()
+    );
+}
+
+proptest! {
+    #[test]
+    fn thermal_bake_replays_and_conserves_mass(samples in prop::collection::vec(-100i16..100,25), rounds in 1..10u32) {
+        let heights: Vec<_> = samples.into_iter().map(f32::from).collect();
+        let source = HeightmapTerrain::from_heights(5,5,1.0,heights).expect("valid");
+        let bake = || source.eroded(rounds,0.5).expect("erode");
+        let baked = bake();
+        let mass = |t: &HeightmapTerrain| t.heights().iter().map(|&x|f64::from(x)).sum::<f64>();
+        prop_assert!((mass(&source)-mass(&baked)).abs()<0.001);
+        prop_assert_eq!(baked.to_ppfh().expect("bytes"),bake().to_ppfh().expect("replay"));
+    }
+}
+
+#[test]
+fn erosion_and_brush_refresh_splat_weights() {
+    let mut heights = vec![0.0; 25];
+    heights[12] = 8.0;
+    let mut terrain = HeightmapTerrain::from_heights(5, 5, 1.0, heights).expect("valid");
+    let baked = terrain.eroded(1, 0.0).expect("bake");
+    assert_eq!(baked.heights()[12], 4.0);
+    assert_eq!(baked.heights()[11], 1.0);
+    assert!(terrain.eroded(1, f32::NAN).is_err());
+    let before = terrain.biome_weights_at(0.0, 0.0);
+    assert_eq!(
+        terrain.apply_brush(
+            0.0,
+            0.0,
+            TerrainBrush {
+                mode: TerrainBrushMode::Lower,
+                radius: 0.5,
+                strength: 8.0,
+                target_height: 0.0
+            }
+        ),
+        1
+    );
+    let after = terrain.biome_weights_at(0.0, 0.0);
+    assert_ne!(before, after);
+    assert!(terrain.undo_brush());
+    assert_eq!(terrain.biome_weights_at(0.0, 0.0), before);
+    assert!(terrain.redo_brush());
+    assert_eq!(terrain.biome_weights_at(0.0, 0.0), after);
+}

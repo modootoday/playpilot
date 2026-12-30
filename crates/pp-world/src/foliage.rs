@@ -87,9 +87,19 @@ impl FoliageSystem {
 
     /// Deterministically scatters foliage over `terrain` respecting radial and slope rules.
     pub fn scatter(terrain: &HeightmapTerrain, config: ScatterConfig) -> EngineResult<Self> {
+        Self::scatter_masked(terrain, config, |_, _| u8::MAX)
+    }
+
+    /// Applies a world-space density mask to the seeded scatter. Zero excludes a point,
+    /// 255 keeps it, and intermediate values thin candidates without moving survivors.
+    pub fn scatter_masked(
+        terrain: &HeightmapTerrain,
+        config: ScatterConfig,
+        mut density: impl FnMut(f32, f32) -> u8,
+    ) -> EngineResult<Self> {
         if !config.min_radius.is_finite()
             || config.min_radius < 0.0
-            || !config.max_radius.is_finite()
+            || !(config.max_radius * config.max_radius).is_finite()
             || config.max_radius < config.min_radius
             || !config.max_slope.is_finite()
             || config.max_slope < 0.0
@@ -110,6 +120,17 @@ impl FoliageSystem {
             return Ok(system);
         }
 
+        if config.count > 1_000_000 {
+            return Err(EngineError::OutOfCapacity(
+                "scatter exceeds one million candidates".into(),
+            ));
+        }
+        system
+            .instances
+            .try_reserve_exact(config.count)
+            .map_err(|_| EngineError::OutOfCapacity("foliage allocation failed".into()))?;
+        let mut mask_rng = SeededRng::new(config.seed ^ 0x44A2_27A5_6C15_093B);
+        let mut candidates = 0;
         let mut rng = SeededRng::new(config.seed);
         let (min_x, max_x, min_z, max_z) = terrain.world_bounds();
         let r_min_sq = config.min_radius * config.min_radius;
@@ -117,7 +138,7 @@ impl FoliageSystem {
         let max_attempts = config.count.saturating_mul(16).max(16);
 
         for _ in 0..max_attempts {
-            if system.instances.len() >= config.count {
+            if candidates >= config.count {
                 break;
             }
             let angle = rng.next_f32() * TAU;
@@ -136,6 +157,12 @@ impl FoliageSystem {
             let y = terrain.height_at(x, z);
             let yaw = rng.next_f32() * TAU;
             let scale = config.min_scale + rng.next_f32() * (config.max_scale - config.min_scale);
+            candidates += 1;
+            let threshold = density(x, z);
+            let roll = (u64::from(mask_rng.next_u32()) * 255) >> 32;
+            if roll >= u64::from(threshold) {
+                continue;
+            }
             system.instances.push(FoliageInstance {
                 x,
                 y,
