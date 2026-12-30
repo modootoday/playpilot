@@ -134,7 +134,7 @@ impl GpuSceneRenderer {
         textures: &CookedTextures,
     ) -> EngineResult<GpuTextureSetId> {
         let maps = MaterialMaps::authored(&self.device, &self.queue, textures.maps())?;
-        self.insert_texture_set(maps, textures.cutout, textures.emissive.is_some())
+        self.insert_texture_set(maps, textures.coverage, textures.emissive.is_some())
     }
 
     /// Uploads a whole scene. After an error nothing of it stays on the GPU.

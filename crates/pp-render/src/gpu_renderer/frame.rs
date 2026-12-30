@@ -2,7 +2,7 @@
 
 use pp_base::{EngineResult, Mat4, Vec3, Vec4};
 
-use super::pipelines::{SurfacePipelines, bind_group};
+use super::pipelines::{BlendedPipelines, SurfacePipelines, bind_group};
 use super::types::unpack_material_id;
 use super::{
     CASCADE_COUNT, DEBUG_LINE_FLOATS, DRAW_INSTANCE_FLOATS, FRAME_UNIFORM_FLOATS, GpuMesh,
@@ -11,6 +11,7 @@ use super::{
     SHADOW_MAP_SIZE, SHADOW_UNIFORM_FLOATS, SceneDrawItem, SceneFrameInput, SkinnedDrawItem,
     create_bone_buffer,
 };
+use crate::cooked::SurfaceCoverage;
 use crate::csm::{CsmConfig, CsmSplit, compute_csm_splits, unit_or};
 use crate::frame_plan::{FrameFeatures, FramePass};
 use crate::mesh::DebugLineBatch;
@@ -137,6 +138,11 @@ impl CullVolume {
             normal.dot(center) + p.w >= -radius * normal.length()
         })
     }
+
+    fn contains_mesh(&self, mesh: &GpuMesh, model: &Mat4) -> bool {
+        let radius = mesh.bounds_radius * max_scale(model);
+        self.contains_sphere(model.transform_point3(mesh.bounds_center), radius)
+    }
 }
 
 /// Largest axis scale of an affine transform, used to grow bounding spheres.
@@ -231,6 +237,19 @@ struct MeshPass<'a> {
     pipelines: [&'a SurfacePipelines; 2],
     /// Whether solid meshes need their material too, which cutouts always do.
     shaded: bool,
+}
+
+/// One see-through mesh of a frame.
+struct BlendedDraw<'a> {
+    mesh: &'a GpuMesh,
+    bindings: &'a wgpu::BindGroup,
+    pipelines: &'a BlendedPipelines,
+    instances: &'a wgpu::Buffer,
+    /// Row of the instance buffer.
+    index: u32,
+    two_sided: bool,
+    /// Squared distance of the camera from the center of the mesh.
+    distance: f32,
 }
 
 impl GpuSceneRenderer {
@@ -394,8 +413,8 @@ impl GpuSceneRenderer {
             ],
             shaded: false,
         };
-        self.draw_meshes(&mut pass, &meshes, false);
-        self.draw_meshes(&mut pass, &meshes, true);
+        self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Solid);
+        self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Cutout);
         if index < FOLIAGE_CASCADES {
             self.draw_foliage(&mut pass, input, &self.pipelines.shadow_foliage);
         }
@@ -426,8 +445,8 @@ impl GpuSceneRenderer {
             ],
             shaded: false,
         };
-        self.draw_meshes(&mut pass, &meshes, false);
-        self.draw_meshes(&mut pass, &meshes, true);
+        self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Solid);
+        self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Cutout);
     }
 
     fn encode_scene(
@@ -459,10 +478,11 @@ impl GpuSceneRenderer {
             pipelines: [&self.pipelines.pbr_static, &self.pipelines.pbr_skinned],
             shaded: true,
         };
-        self.draw_meshes(&mut pass, &meshes, false);
+        self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Solid);
         self.draw_foliage(&mut pass, input, &self.pipelines.foliage);
         // Soft edges blend over everything solid behind them.
-        self.draw_meshes(&mut pass, &meshes, true);
+        self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Cutout);
+        self.draw_blended(&mut pass, &meshes);
     }
 
     /// Draws transparent effects over the opaque scene, sampling its depth to fade softly.
@@ -510,7 +530,13 @@ impl GpuSceneRenderer {
     }
 
     /// Draws either the solid meshes or the cutouts of a frame.
-    fn draw_meshes(&self, pass: &mut wgpu::RenderPass<'_>, meshes: &MeshPass<'_>, cutout: bool) {
+    fn draw_meshes(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        meshes: &MeshPass<'_>,
+        coverage: SurfaceCoverage,
+    ) {
+        let cutout = coverage == SurfaceCoverage::Cutout;
         let [statics, skinned] = meshes.pipelines.map(|pipelines| {
             if cutout {
                 &pipelines.cutout
@@ -520,11 +546,66 @@ impl GpuSceneRenderer {
         });
         let textured = meshes.shaded || cutout;
         pass.set_pipeline(statics);
-        self.draw_static(pass, meshes, cutout, textured);
+        self.draw_static(pass, meshes, coverage, textured);
         if !meshes.input.skinned_draws.is_empty() {
             pass.set_pipeline(skinned);
             pass.set_bind_group(1, &self.bones_bind_group, &[]);
-            self.draw_skinned(pass, meshes.input.skinned_draws, cutout, textured);
+            self.draw_skinned(pass, meshes.input.skinned_draws, coverage, textured);
+        }
+    }
+
+    /// Draws see-through meshes over everything solid, the farthest first.
+    ///
+    /// Meshes are sorted as wholes by their centers, for skinned ones that of the bind pose, so
+    /// surfaces of one mesh or of meshes that pierce each other may blend in the wrong order.
+    fn draw_blended(&self, pass: &mut wgpu::RenderPass<'_>, meshes: &MeshPass<'_>) {
+        let input = meshes.input;
+        let draw = |mesh, model: &Mat4, material_id, index| {
+            let mesh: &GpuMesh = mesh;
+            let SurfaceCoverage::Blended { two_sided } = self.coverage(mesh, material_id) else {
+                return None;
+            };
+            let center = model.transform_point3(mesh.bounds_center);
+            (mesh.index_count > 0).then(|| BlendedDraw {
+                mesh,
+                bindings: self.draw_bindings(mesh, material_id),
+                pipelines: &self.pipelines.blended_static,
+                instances: &self.draw_instances.buffer,
+                index,
+                two_sided,
+                distance: center.distance_squared(input.camera.position),
+            })
+        };
+        let statics = (0_u32..).zip(input.draw_items).filter_map(|(index, item)| {
+            let mesh = self.meshes.get(item.mesh.0)?;
+            let visible = meshes.volume.contains_mesh(mesh, &item.model);
+            draw(mesh, &item.model, item.material_id, index).filter(|_| visible)
+        });
+        let skinned = (0_u32..)
+            .zip(input.skinned_draws)
+            .filter_map(|(index, item)| {
+                let mesh = self.skinned_meshes.get(item.mesh.0)?;
+                Some(BlendedDraw {
+                    pipelines: &self.pipelines.blended_skinned,
+                    instances: &self.skinned_instances.buffer,
+                    ..draw(mesh, &item.model, item.material_id, index)?
+                })
+            });
+        let mut draws: Vec<_> = statics.chain(skinned).collect();
+        draws.sort_by(|a, b| b.distance.total_cmp(&a.distance));
+        for draw in draws {
+            pass.set_bind_group(1, draw.bindings, &[]);
+            pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
+            pass.set_vertex_buffer(1, draw.instances.slice(..));
+            pass.set_index_buffer(draw.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            let sides = [
+                draw.two_sided.then_some(&draw.pipelines.back),
+                Some(&draw.pipelines.front),
+            ];
+            for pipeline in sides.into_iter().flatten() {
+                pass.set_pipeline(pipeline);
+                pass.draw_indexed(0..draw.mesh.index_count, 0, draw.index..draw.index + 1);
+            }
         }
     }
 
@@ -533,7 +614,7 @@ impl GpuSceneRenderer {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         meshes: &MeshPass<'_>,
-        cutout: bool,
+        coverage: SurfaceCoverage,
         textured: bool,
     ) {
         let items = meshes.input.draw_items;
@@ -541,12 +622,8 @@ impl GpuSceneRenderer {
             self.meshes
                 .get(item.mesh.0)
                 .filter(|mesh| mesh.index_count > 0 && (meshes.accept)(item))
-                .filter(|mesh| self.is_cutout(mesh, item.material_id) == cutout)
-                .filter(|mesh| {
-                    let center = item.model.transform_point3(mesh.bounds_center);
-                    let radius = mesh.bounds_radius * max_scale(&item.model);
-                    meshes.volume.contains_sphere(center, radius)
-                })
+                .filter(|mesh| self.coverage(mesh, item.material_id) == coverage)
+                .filter(|mesh| meshes.volume.contains_mesh(mesh, &item.model))
         };
         pass.set_vertex_buffer(1, self.draw_instances.buffer.slice(..));
         let mut start = 0;
@@ -579,14 +656,14 @@ impl GpuSceneRenderer {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         items: &[SkinnedDrawItem],
-        cutout: bool,
+        coverage: SurfaceCoverage,
         textured: bool,
     ) {
         pass.set_vertex_buffer(1, self.skinned_instances.buffer.slice(..));
         for (index, item) in (0_u32..).zip(items) {
             if let Some(mesh) = self.skinned_meshes.get(item.mesh.0)
                 && mesh.index_count > 0
-                && self.is_cutout(mesh, item.material_id) == cutout
+                && self.coverage(mesh, item.material_id) == coverage
             {
                 if textured {
                     pass.set_bind_group(1, self.draw_bindings(mesh, item.material_id), &[]);

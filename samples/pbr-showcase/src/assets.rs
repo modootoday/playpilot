@@ -11,8 +11,8 @@ use pp_cook::{CookedGltfScene, cook_gltf_file};
 use pp_render::{
     GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, GpuTextureSetId, HUMANOID_BONE_COUNT,
     HumanoidMeshConfig, MaterialAtlasId, MaterialTextures, MeshData, PbrVertex, SceneDrawItem,
-    SkinnedDrawItem, SkinnedMeshData, SkinnedVertex, SurfaceLobe, build_heater_shield_mesh,
-    build_skinned_humanoid_mesh, build_tapered_blade_mesh,
+    SkinnedDrawItem, SkinnedMeshData, SkinnedVertex, SurfaceCoverage, SurfaceLobe,
+    build_heater_shield_mesh, build_skinned_humanoid_mesh, build_tapered_blade_mesh,
 };
 
 use crate::knight::FrameDraws;
@@ -205,7 +205,7 @@ impl Helmet {
                             "OcclusionRoughMetal",
                         ),
                         emissive: None,
-                        cutout: false,
+                        coverage: SurfaceCoverage::Solid,
                     })?;
                     sets.push((stem, set));
                     set
@@ -353,7 +353,7 @@ impl Character {
             normal: None,
             occlusion_roughness_metallic: None,
             emissive: palette("emissive"),
-            cutout: false,
+            coverage: SurfaceCoverage::Solid,
         })?;
         let finish = Finish {
             color: [1.0; 4],
@@ -457,7 +457,11 @@ impl Character {
                 normal: find_texture(&scene, part.name, "normal"),
                 occlusion_roughness_metallic: None,
                 emissive: None,
-                cutout: has_holes(base_color),
+                coverage: if has_holes(base_color) {
+                    SurfaceCoverage::Cutout
+                } else {
+                    SurfaceCoverage::Solid
+                },
             })?;
             looks.push((set, part.lobe));
         }

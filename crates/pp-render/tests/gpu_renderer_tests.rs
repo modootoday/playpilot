@@ -8,9 +8,10 @@ use pp_render::{
     AtmosphereParams, ColorGradingPreset, EnvironmentMood, FoliageInstanceGpu, GpuMeshId,
     GpuSceneRenderer, HUMANOID_BONE_COUNT, HumanoidMeshConfig, MaterialAtlasId, ParticleGpu,
     PointLightGpu, RenderCamera, RenderSettings, RibbonVertex, SceneDrawItem, SceneFrameInput,
-    SceneLightingParams, SceneShader, SkinnedDrawItem, SurfaceLobe, Tonemapper, atmosphere_at_time,
-    build_box_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh, build_skinned_humanoid_mesh,
-    build_spectral_tree_mesh, build_sphere_mesh, build_terrain_mesh, canonical_bind_positions,
+    SceneLightingParams, SceneShader, SkinnedDrawItem, SurfaceCoverage, SurfaceLobe, Tonemapper,
+    atmosphere_at_time, build_box_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
+    build_skinned_humanoid_mesh, build_spectral_tree_mesh, build_sphere_mesh, build_terrain_mesh,
+    canonical_bind_positions,
 };
 
 #[test]
@@ -750,7 +751,7 @@ fn authored_texture_sets_shade_only_their_mesh_and_reject_bad_input() {
         normal: None,
         occlusion_roughness_metallic: None,
         emissive,
-        cutout: false,
+        coverage: SurfaceCoverage::Solid,
     };
     let set = renderer
         .upload_texture_set(&maps(None))
@@ -791,7 +792,7 @@ fn authored_texture_sets_shade_only_their_mesh_and_reject_bad_input() {
         normal: None,
         occlusion_roughness_metallic: None,
         emissive: None,
-        cutout: false,
+        coverage: SurfaceCoverage::Solid,
     };
     assert!(renderer.upload_texture_set(&bad).is_err());
     renderer.release_mesh(plain).expect("live mesh");
@@ -918,7 +919,7 @@ fn upload_white_box(renderer: &mut GpuSceneRenderer, half_extents: Vec3) -> GpuM
             normal: None,
             occlusion_roughness_metallic: None,
             emissive: None,
-            cutout: false,
+            coverage: SurfaceCoverage::Solid,
         })
         .expect("white texture set");
     let mesh = build_box_mesh(half_extents, [0.5, 0.5, 0.5, 1.0], 1.0, 0.0, [0.0; 3]);
@@ -1304,18 +1305,21 @@ fn cutout_textures_open_holes_in_the_surface_and_its_shadow() {
         format: TexturePixelFormat::Rgba8UnormSrgb,
         mips: vec![texels.collect()],
     };
-    let mut upload = |cutout| {
+    let mut upload = |coverage| {
         renderer
             .upload_texture_set(&MaterialTextures {
                 base_color: &holed,
                 normal: None,
                 occlusion_roughness_metallic: None,
                 emissive: None,
-                cutout,
+                coverage,
             })
             .expect("texture set")
     };
-    let (opaque, cutout) = (upload(false), upload(true));
+    let (opaque, cutout) = (
+        upload(SurfaceCoverage::Solid),
+        upload(SurfaceCoverage::Cutout),
+    );
 
     // A horizontal 2 m square facing up, once static and once skinned.
     let corners = [[-1.0, -1.0], [-1.0, 1.0], [1.0, 1.0], [1.0, -1.0_f32]];
@@ -1445,7 +1449,7 @@ fn released_uploads_free_their_memory_and_their_handles_stay_dead() {
                 normal: None,
                 occlusion_roughness_metallic: None,
                 emissive: None,
-                cutout: false,
+                coverage: SurfaceCoverage::Solid,
             })
             .expect("texture set");
         renderer
@@ -1527,7 +1531,7 @@ fn draws_of_one_mesh_shade_with_their_own_material() {
             normal: None,
             occlusion_roughness_metallic: None,
             emissive: Some(&glow),
-            cutout: false,
+            coverage: SurfaceCoverage::Solid,
         })
         .expect("texture set");
 
@@ -1652,4 +1656,109 @@ fn draws_of_one_mesh_shade_with_their_own_material() {
         before,
         "a rejected list changes nothing"
     );
+}
+
+#[test]
+fn blended_meshes_sort_by_distance_and_let_the_background_through() {
+    use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+    use pp_render::{MaterialTextures, MeshData, PbrMaterial, PbrVertex};
+
+    let size = 128_u32;
+    let mut renderer = GpuSceneRenderer::new_headless(size, size).expect("headless renderer");
+    renderer.set_settings(RenderSettings {
+        cloud_coverage: 0.0,
+        ..RenderSettings::default()
+    });
+    let mut texture_set = |coverage| {
+        let half_clear = TextureAssetChunk {
+            width: 1,
+            height: 1,
+            format: TexturePixelFormat::Rgba8UnormSrgb,
+            mips: vec![vec![255, 255, 255, 128]],
+        };
+        let set = renderer.upload_texture_set(&MaterialTextures {
+            base_color: &half_clear,
+            normal: None,
+            occlusion_roughness_metallic: None,
+            emissive: None,
+            coverage,
+        });
+        Some(set.expect("texture set"))
+    };
+    let one_sided = texture_set(SurfaceCoverage::Blended { two_sided: false });
+    let two_sided = texture_set(SurfaceCoverage::Blended { two_sided: true });
+    let glow = |emissive, textures| PbrMaterial {
+        base_color: [0.0; 3],
+        emissive,
+        textures,
+        ..PbrMaterial::default()
+    };
+    let (red, green) = ([0.6, 0.0, 0.0], [0.0, 0.6, 0.0]);
+    renderer
+        .set_materials(&[
+            glow(red, one_sided),
+            glow(green, one_sided),
+            glow(green, two_sided),
+        ])
+        .expect("materials");
+
+    // A square facing the camera at positive Z.
+    let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let vertices = corners.map(|[x, y]| {
+        let surface = [0.0, 0.0, 1.0, 0.0];
+        PbrVertex::new(
+            [x, y, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0; 4],
+            surface,
+            [0.0; 3],
+            1.0,
+        )
+    });
+    let square = renderer
+        .upload_mesh(&MeshData {
+            vertices: vertices.to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+        })
+        .expect("square");
+    let item = |material, z, turn: f32| {
+        let model = Mat4::from_translation(Vec3::new(0.0, 5.0, z)) * Mat4::from_rotation_y(turn);
+        SceneDrawItem::new(square, model).with_pbr_material(material)
+    };
+    let mut center = |draws: &[SceneDrawItem]| {
+        let input = SceneFrameInput {
+            camera: RenderCamera {
+                position: Vec3::new(0.0, 5.0, 4.0),
+                target: Vec3::new(0.0, 5.0, 0.0),
+                ..RenderCamera::default()
+            },
+            lighting: SceneLightingParams {
+                bloom_intensity: 0.0,
+                ..uniform_furnace_lighting(0.3)
+            },
+            draw_items: draws,
+            ..SceneFrameInput::default()
+        };
+        let rgba = renderer.render_frame_to_rgba8(&input).expect("frame");
+        let at = ((size / 2 * size + size / 2) * 4) as usize;
+        [rgba[at], rgba[at + 1], rgba[at + 2]].map(i32::from)
+    };
+
+    let empty = center(&[]);
+    let (far_red, near_green) = (item(0, -1.0, 0.0), item(1, 1.0, 0.0));
+    let sorted = center(&[far_red, near_green]);
+    assert_eq!(sorted, center(&[near_green, far_red]), "order of the list");
+    assert!(sorted[1] > sorted[0] + 20, "nearer green wins: {sorted:?}");
+    let swapped = center(&[item(0, 1.0, 0.0), item(1, -1.0, 0.0)]);
+    assert!(swapped[0] > swapped[1] + 20, "nearer red wins: {swapped:?}");
+
+    // Blue comes only from the background.
+    let single = center(&[near_green]);
+    assert!(
+        single[2] > 20 && single[2] < empty[2],
+        "background shines through: {single:?} over {empty:?}"
+    );
+    let half_turn = std::f32::consts::PI;
+    assert_eq!(center(&[item(1, 1.0, half_turn)]), empty, "one-sided");
+    assert_ne!(center(&[item(2, 1.0, half_turn)]), empty, "two-sided");
 }

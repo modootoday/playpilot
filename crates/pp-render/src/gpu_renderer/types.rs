@@ -5,6 +5,7 @@ use pp_base::{Handle, Mat4, Vec3, Vec4};
 
 use super::{GpuMesh, MAX_INTERACTORS, TextureSet};
 use crate::atmosphere::AtmosphereParams;
+use crate::cooked::SurfaceCoverage;
 use crate::csm::look_to_rh;
 use crate::mesh::DebugLineBatch;
 use crate::post::{ColorGradingPreset, Tonemapper};
@@ -395,9 +396,8 @@ pub struct MaterialTextures<'a> {
     pub occlusion_roughness_metallic: Option<&'a TextureAssetChunk>,
     /// Emitted light added to the vertex emission; black when absent.
     pub emissive: Option<&'a TextureAssetChunk>,
-    /// Fades out where the base color alpha is below one half and shows both sides, as for
-    /// hair, lashes, and leaves. Alpha is ignored otherwise.
-    pub cutout: bool,
+    /// How the surface covers what is behind it.
+    pub coverage: SurfaceCoverage,
 }
 
 /// Metallic-roughness material of one or more draws, in glTF conventions.
