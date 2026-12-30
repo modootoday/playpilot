@@ -3,7 +3,7 @@ id: sot:playpilot/agy-automated-development
 title: Automated and parallel agent development governance
 status: active
 created: 2026-12-29T12:35:00Z
-updated: 2026-12-30T01:30:00Z
+updated: 2026-12-30T14:26:00Z
 owners: [role:engine-owner]
 tags: [agy, claude, codex, parallel, branches, pull-requests, autonomy, ci, main-protection]
 verify: manual
@@ -21,7 +21,7 @@ rel:
 
 # Automated and parallel agent development governance
 
-Version 0.3.1. Normative workflow for branch lifecycle, `main` protection, auto-merge & branch cleanup, 3-provider crate lanes, Pull Requests, CI gates, and autonomy levels in `modootoday/playpilot`.
+Version 0.4.0. Normative workflow for branch lifecycle, `main` protection, auto-merge & branch cleanup, provider crate lanes, Pull Requests, CI gates, and autonomy levels in `modootoday/playpilot`.
 
 ## Rule
 
@@ -57,8 +57,8 @@ At most **3 open agent PRs** targeting `main` may exist concurrently (one active
 
 | Provider Lane | Owned scope (excluding `Cargo.toml` manifests) |
 |---------------|------------------------------------------------|
-| **`P-claude`** (`claude/`) | `crates/pp-render/**`, `crates/pp-anim/**`, `samples/pbr-showcase/**`, `site/assets/css/**`, `site/_sass/**` |
-| **`P-codex`** (`codex/`) | `crates/pp-assets/**`, `crates/pp-world/**`, `crates/pp-nav/**` (excl. `src/abi.rs`), `tools/pp-cook/**` |
+| **`P-claude`** (`claude/`) | **Inactive / Transferred to `P-codex`** (historical/reserved prefix) |
+| **`P-codex`** (`codex/`) | `crates/pp-assets/**`, `crates/pp-world/**`, `crates/pp-nav/**` (excl. `src/abi.rs`), `tools/pp-cook/**`, `crates/pp-render/**`, `crates/pp-anim/**`, `samples/pbr-showcase/**`, `site/assets/css/**`, `site/_sass/**` |
 | **`P-agy`** (`agy/`) | `crates/pp-base/**`, `crates/pp-jobs/**`, `crates/pp-ecs/**`, `crates/pp-rhi/**`, `crates/pp-physics/**`, `crates/pp-nav/src/abi.rs`, `crates/pp-audio/**`, `crates/pp-script/**`, `crates/pp-io/**`, `crates/pp-editor/**`, `samples/souls-sandbox/**`, governance, manifests, CI/Pages/docs |
 
 **Hot-File Lock List (`P-agy` serialized):** `Cargo.toml`, `crates/*/Cargo.toml`, `tools/*/Cargo.toml`, `samples/*/Cargo.toml`, `Cargo.lock`, `spec.toml`, `AGENTS.md`, `deny.toml`, `.spec/sot/crate-architecture.sot.md`, and all `**/abi.rs`.
