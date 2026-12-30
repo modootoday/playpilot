@@ -12,6 +12,7 @@ use pp_render::{
 
 use crate::assets::{Character, Helmet, Placement};
 use crate::knight::FrameDraws;
+use crate::ruins::FrameTimes;
 
 /// Width of every gallery render in pixels.
 pub(crate) const WIDTH: u32 = 1280;
@@ -119,15 +120,8 @@ struct Shot<'a> {
 }
 
 impl Shot<'_> {
-    fn render(
-        &self,
-        renderer: &mut GpuSceneRenderer,
-        studio: &Studio,
-        out_dir: &Path,
-        details: &str,
-    ) -> EngineResult<()> {
-        let start = Instant::now();
-        let rgba = renderer.render_frame_to_rgba8(&SceneFrameInput {
+    fn input<'a>(&'a self, studio: &'a Studio) -> SceneFrameInput<'a> {
+        SceneFrameInput {
             camera: RenderCamera {
                 position: self.eye,
                 target: self.target,
@@ -142,7 +136,18 @@ impl Shot<'_> {
             bone_matrices: self.bones,
             point_lights: &studio.lights,
             ..SceneFrameInput::default()
-        })?;
+        }
+    }
+
+    fn render(
+        &self,
+        renderer: &mut GpuSceneRenderer,
+        studio: &Studio,
+        out_dir: &Path,
+        details: &str,
+    ) -> EngineResult<()> {
+        let start = Instant::now();
+        let rgba = renderer.render_frame_to_rgba8(&self.input(studio))?;
         save_shot(&out_dir.join(self.file), &rgba, start, "cc0", details)
     }
 }
@@ -174,17 +179,23 @@ fn filmstrip(
 }
 
 impl FrameDraws {
-    /// Frames a filmstrip on the studio floor.
-    fn shot<'a>(&'a self, file: &'a str) -> Shot<'a> {
+    /// Frames this content for `file`.
+    fn view<'a>(&'a self, file: &'a str, eye: Vec3, target: Vec3, fov_deg: f32) -> Shot<'a> {
         Shot {
             file,
-            eye: Vec3::new(0.0, 1.7, 9.2),
-            target: Vec3::new(0.0, 0.95, 0.0),
-            fov_deg: 34.0,
+            eye,
+            target,
+            fov_deg,
             draws: &self.items,
             skinned: &self.skinned,
             bones: &self.bones,
         }
+    }
+
+    /// Frames a filmstrip on the studio floor.
+    fn shot<'a>(&'a self, file: &'a str) -> Shot<'a> {
+        let (eye, target) = (Vec3::new(0.0, 1.7, 9.2), Vec3::new(0.0, 0.95, 0.0));
+        self.view(file, eye, target, 34.0)
     }
 }
 
@@ -244,6 +255,72 @@ impl std::fmt::Display for LumaStats {
     }
 }
 
+/// Renders the textured human at `model` into `out_dir` and times its animated close-up.
+pub(crate) fn render_character(model: &str, out_dir: &str) -> EngineResult<()> {
+    const TIMED_FRAMES: u32 = 240;
+    let out_dir = Path::new(out_dir);
+    let mut renderer = GpuSceneRenderer::new_headless(WIDTH, HEIGHT)?;
+    let mut studio = Studio::new(&mut renderer)?;
+    // Skin needs a gentler key than steel and stone.
+    studio.lighting.atmosphere.sun_intensity = 2.2;
+    let person = Character::load_person(&mut renderer, Path::new(model))?;
+    let details = format!("joints={} tris={}", person.joints(), person.triangles);
+    let pose = |clip, time, yaw| -> EngineResult<FrameDraws> {
+        let mut frame = FrameDraws {
+            items: vec![studio.floor()],
+            ..FrameDraws::default()
+        };
+        let placement = Placement {
+            base: Vec3::ZERO,
+            yaw,
+            height: 1.80,
+        };
+        person.draw(clip, time, placement, &mut frame)?;
+        Ok(frame)
+    };
+    for (file, yaw, eye, target, fov_deg) in [
+        (
+            "character_face.png",
+            0.35,
+            Vec3::new(0.0, 1.52, 1.35),
+            Vec3::new(0.0, 1.56, 0.0),
+            17.0,
+        ),
+        (
+            "character_body.png",
+            0.45,
+            Vec3::new(0.0, 1.3, 4.6),
+            Vec3::new(0.0, 0.92, 0.0),
+            26.0,
+        ),
+    ] {
+        let frame = pose("Idle_Loop", 0.6, yaw)?;
+        frame
+            .view(file, eye, target, fov_deg)
+            .render(&mut renderer, &studio, out_dir, &details)?;
+    }
+    let strip = filmstrip(&studio, &person, "Walk_Loop", 1.0, 1.42)?;
+    strip
+        .shot("character_walk.png")
+        .render(&mut renderer, &studio, out_dir, &details)?;
+
+    let mut times_ms = Vec::with_capacity(TIMED_FRAMES as usize);
+    for index in 0..TIMED_FRAMES + 30 {
+        let start = Instant::now();
+        let time = index as f32 / 60.0;
+        let frame = pose("Walk_Loop", time, 0.35)?;
+        let (eye, target) = (Vec3::new(0.0, 1.5, 2.4), Vec3::new(0.0, 1.2, 0.0));
+        renderer.render_frame_to_rgba8(&frame.view("", eye, target, 30.0).input(&studio))?;
+        if index >= 30 {
+            times_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    if let Some(stats) = FrameTimes::of(&mut times_ms) {
+        println!("character frames ok: frames={TIMED_FRAMES} size={WIDTH}x{HEIGHT} {stats}");
+    }
+    Ok(())
+}
+
 /// Renders every gallery shot into `out_dir`.
 pub(crate) fn render_gallery(out_dir: &str) -> EngineResult<()> {
     let out_dir = Path::new(out_dir);
@@ -300,21 +377,19 @@ pub(crate) fn render_gallery(out_dir: &str) -> EngineResult<()> {
         character.draw(clip, time, placement, &mut frame)?;
         triangles += character.triangles;
     }
-    Shot {
-        file: "cc0_character_cast.png",
-        eye: Vec3::new(0.0, 2.0, 10.7),
-        target: Vec3::new(0.0, 1.0, 0.0),
-        fov_deg: 34.0,
-        draws: &frame.items,
-        skinned: &frame.skinned,
-        bones: &frame.bones,
-    }
-    .render(
-        &mut renderer,
-        &studio,
-        out_dir,
-        &format!("asset=cast characters={} tris={triangles}", cast.len()),
-    )?;
+    frame
+        .view(
+            "cc0_character_cast.png",
+            Vec3::new(0.0, 2.0, 10.7),
+            Vec3::new(0.0, 1.0, 0.0),
+            34.0,
+        )
+        .render(
+            &mut renderer,
+            &studio,
+            out_dir,
+            &format!("asset=cast characters={} tris={triangles}", cast.len()),
+        )?;
 
     if let Some((knight, ..)) = cast.iter().find(|(_, stem, ..)| *stem == KNIGHT) {
         let mut frame = FrameDraws {
@@ -327,25 +402,23 @@ pub(crate) fn render_gallery(out_dir: &str) -> EngineResult<()> {
             height: 1.9,
         };
         knight.draw("wave", 0.35, hero, &mut frame)?;
-        Shot {
-            file: "m15_cc0_rigged_knight.png",
-            eye: Vec3::new(0.0, 1.8, 4.3),
-            target: Vec3::new(0.0, 1.30, 0.0),
-            fov_deg: 36.0,
-            draws: &frame.items,
-            skinned: &frame.skinned,
-            bones: &frame.bones,
-        }
-        .render(
-            &mut renderer,
-            &studio,
-            out_dir,
-            &format!(
-                "asset={KNIGHT} clip=wave joints={} tris={}",
-                knight.joints(),
-                knight.triangles
-            ),
-        )?;
+        frame
+            .view(
+                "m15_cc0_rigged_knight.png",
+                Vec3::new(0.0, 1.8, 4.3),
+                Vec3::new(0.0, 1.30, 0.0),
+                36.0,
+            )
+            .render(
+                &mut renderer,
+                &studio,
+                out_dir,
+                &format!(
+                    "asset={KNIGHT} clip=wave joints={} tris={}",
+                    knight.joints(),
+                    knight.triangles
+                ),
+            )?;
 
         let strip = filmstrip(&studio, knight, "run", 1.0, 1.42)?;
         strip.shot("cc0_knight_run_cycle.png").render(
@@ -386,16 +459,7 @@ pub(crate) fn render_gallery(out_dir: &str) -> EngineResult<()> {
             30.0,
         ),
     ] {
-        Shot {
-            file,
-            eye,
-            target,
-            fov_deg,
-            draws: &frame.items,
-            skinned: &frame.skinned,
-            bones: &frame.bones,
-        }
-        .render(
+        frame.view(file, eye, target, fov_deg).render(
             &mut renderer,
             &studio,
             out_dir,

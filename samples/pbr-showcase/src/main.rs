@@ -36,6 +36,11 @@ enum ShowcaseMode {
     #[cfg(feature = "native-demo")]
     RenderCc0Test(String),
     #[cfg(feature = "native-demo")]
+    RenderCharacter {
+        model: String,
+        out_dir: String,
+    },
+    #[cfg(feature = "native-demo")]
     RenderLookdev(String),
     #[cfg(feature = "native-demo")]
     RenderAnimation(String),
@@ -59,6 +64,11 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<ShowcaseMo
             ShowcaseMode::RenderCc0Test(value_of(&mut args, &arg, "an output directory path")?)
         }
         #[cfg(feature = "native-demo")]
+        "--render-character" => ShowcaseMode::RenderCharacter {
+            model: value_of(&mut args, &arg, "a glTF model path")?,
+            out_dir: value_of(&mut args, &arg, "an output directory path")?,
+        },
+        #[cfg(feature = "native-demo")]
         "--render-lookdev" => {
             ShowcaseMode::RenderLookdev(value_of(&mut args, &arg, "an output directory path")?)
         }
@@ -78,7 +88,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<ShowcaseMo
         }
         other => {
             return Err(EngineError::InvalidArgument(format!(
-                "unsupported argument '{other}' (expected --headless-smoke, or with the native-demo feature --render-screenshot <path>, --render-cc0-test <dir>, --render-lookdev <dir>, --render-anim <dir>, or --bench-frames <N>)"
+                "unsupported argument '{other}' (expected --headless-smoke, or with the native-demo feature --render-screenshot <path>, --render-cc0-test <dir>, --render-character <glb> <dir>, --render-lookdev <dir>, --render-anim <dir>, or --bench-frames <N>)"
             )));
         }
     };
@@ -107,6 +117,10 @@ fn run(mode: ShowcaseMode) -> EngineResult<()> {
         ShowcaseMode::RenderScreenshot(path) => ruins::render_screenshot(&path)?,
         #[cfg(feature = "native-demo")]
         ShowcaseMode::RenderCc0Test(dir) => gallery::render_gallery(&dir)?,
+        #[cfg(feature = "native-demo")]
+        ShowcaseMode::RenderCharacter { model, out_dir } => {
+            gallery::render_character(&model, &out_dir)?
+        }
         #[cfg(feature = "native-demo")]
         ShowcaseMode::RenderLookdev(dir) => lookdev::render_lookdev(&dir)?,
         #[cfg(feature = "native-demo")]
@@ -158,6 +172,7 @@ mod tests {
             parse(&["--render-lookdev", "out"]).ok(),
             Some(ShowcaseMode::RenderLookdev("out".into()))
         );
+        assert!(parse(&["--render-character", "person.glb"]).is_err());
         assert_eq!(
             parse(&["--render-anim", "out"]).ok(),
             Some(ShowcaseMode::RenderAnimation("out".into()))

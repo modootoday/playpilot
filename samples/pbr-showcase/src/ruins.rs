@@ -507,22 +507,17 @@ pub(crate) fn bench_frames(count: u32) -> EngineResult<()> {
     let stats = FrameTimes::of(&mut times_ms)
         .ok_or_else(|| EngineError::InvalidArgument("benchmark needs at least one frame".into()))?;
     println!(
-        "pbr-showcase bench ok: frames={count} size={WIDTH}x{HEIGHT} adapter=\"{}\" backend={} blades={} avg_ms={:.2} min_ms={:.2} p95_ms={:.2} max_ms={:.2} avg_fps={:.1}",
+        "pbr-showcase bench ok: frames={count} size={WIDTH}x{HEIGHT} adapter=\"{}\" backend={} blades={} {stats}",
         renderer.adapter_name(),
         renderer.backend_name(),
         ruins.blades,
-        stats.avg,
-        stats.min,
-        stats.p95,
-        stats.max,
-        1000.0 / stats.avg.max(1e-6),
     );
     Ok(())
 }
 
 /// Summary of measured frame times in milliseconds.
 #[derive(Debug, PartialEq)]
-struct FrameTimes {
+pub(crate) struct FrameTimes {
     avg: f64,
     min: f64,
     p95: f64,
@@ -530,7 +525,8 @@ struct FrameTimes {
 }
 
 impl FrameTimes {
-    fn of(times_ms: &mut [f64]) -> Option<Self> {
+    /// Sorts and summarizes the samples, or returns `None` without any.
+    pub(crate) fn of(times_ms: &mut [f64]) -> Option<Self> {
         times_ms.sort_by(f64::total_cmp);
         let rank = (times_ms.len() * 95).div_ceil(100).saturating_sub(1);
         Some(Self {
@@ -539,6 +535,20 @@ impl FrameTimes {
             p95: *times_ms.get(rank)?,
             max: *times_ms.last()?,
         })
+    }
+}
+
+impl std::fmt::Display for FrameTimes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "avg_ms={:.2} min_ms={:.2} p95_ms={:.2} max_ms={:.2} avg_fps={:.1}",
+            self.avg,
+            self.min,
+            self.p95,
+            self.max,
+            1000.0 / self.avg.max(1e-6)
+        )
     }
 }
 

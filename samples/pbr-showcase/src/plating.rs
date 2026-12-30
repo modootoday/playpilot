@@ -80,6 +80,7 @@ impl Armor {
                 texels.iter().flat_map(orm).collect(),
             )?),
             emissive: None,
+            cutout: false,
         })
     }
 

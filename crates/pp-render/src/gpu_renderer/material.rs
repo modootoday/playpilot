@@ -98,11 +98,11 @@ impl MaterialMaps {
             "pp-material-bg",
             &layouts.material,
             &[
+                bone_buffer.as_entire_binding(),
                 BindingResource::TextureView(&self.base_color),
                 BindingResource::TextureView(&self.normal),
                 BindingResource::TextureView(&self.orm),
                 BindingResource::Sampler(sampler),
-                bone_buffer.as_entire_binding(),
                 BindingResource::TextureView(ssao_view),
                 BindingResource::TextureView(&self.emissive),
             ],

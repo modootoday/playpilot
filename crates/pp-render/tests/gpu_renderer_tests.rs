@@ -750,6 +750,7 @@ fn authored_texture_sets_shade_only_their_mesh_and_reject_bad_input() {
         normal: None,
         occlusion_roughness_metallic: None,
         emissive,
+        cutout: false,
     };
     let set = renderer
         .upload_texture_set(&maps(None))
@@ -790,6 +791,7 @@ fn authored_texture_sets_shade_only_their_mesh_and_reject_bad_input() {
         normal: None,
         occlusion_roughness_metallic: None,
         emissive: None,
+        cutout: false,
     };
     assert!(renderer.upload_texture_set(&bad).is_err());
     assert!(
@@ -919,6 +921,7 @@ fn upload_white_box(renderer: &mut GpuSceneRenderer, half_extents: Vec3) -> GpuM
             normal: None,
             occlusion_roughness_metallic: None,
             emissive: None,
+            cutout: false,
         })
         .expect("white texture set");
     let mesh = build_box_mesh(half_extents, [0.5, 0.5, 0.5, 1.0], 1.0, 0.0, [0.0; 3]);
@@ -1282,4 +1285,123 @@ fn fog_thickens_with_distance_and_thins_with_height() {
         high + 15 < far,
         "fog ignores altitude: {high} against {far}"
     );
+}
+
+#[test]
+fn cutout_textures_open_holes_in_the_surface_and_its_shadow() {
+    use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+    use pp_render::{MaterialTextures, SkinnedMeshData, SkinnedVertex};
+
+    let size = 256_u32;
+    let mut renderer = GpuSceneRenderer::new_headless(size, size).expect("headless renderer");
+    let floor = upload_white_box(&mut renderer, Vec3::new(30.0, 0.5, 30.0));
+    // A 4x4 image whose inner 2x2 texels are transparent.
+    let texels = (0..16).flat_map(|i| {
+        let inner = |v| v == 1 || v == 2;
+        let alpha = if inner(i % 4) && inner(i / 4) { 0 } else { 255 };
+        [220, 220, 220, alpha]
+    });
+    let holed = TextureAssetChunk {
+        width: 4,
+        height: 4,
+        format: TexturePixelFormat::Rgba8UnormSrgb,
+        mips: vec![texels.collect()],
+    };
+    let mut upload = |cutout| {
+        renderer
+            .upload_texture_set(&MaterialTextures {
+                base_color: &holed,
+                normal: None,
+                occlusion_roughness_metallic: None,
+                emissive: None,
+                cutout,
+            })
+            .expect("texture set")
+    };
+    let (opaque, cutout) = (upload(false), upload(true));
+
+    // A horizontal 2 m square facing up, once static and once skinned.
+    let corners = [[-1.0, -1.0], [-1.0, 1.0], [1.0, 1.0], [1.0, -1.0_f32]];
+    let indices = vec![0, 1, 2, 0, 2, 3];
+    let uv = |[x, z]: [f32; 2]| [x * 0.5 + 0.5, z * 0.5 + 0.5];
+    let still = renderer
+        .upload_mesh(&pp_render::MeshData {
+            vertices: corners
+                .map(|c| {
+                    let surface = [uv(c)[0], uv(c)[1], 1.0, 0.0];
+                    let (pos, up) = ([c[0], 0.0, c[1]], [0.0, 1.0, 0.0]);
+                    pp_render::PbrVertex::new(pos, up, [1.0; 4], surface, [0.0; 3], 1.0)
+                })
+                .to_vec(),
+            indices: indices.clone(),
+        })
+        .expect("static square");
+    let skinned = renderer
+        .upload_skinned_mesh(&SkinnedMeshData {
+            vertices: corners
+                .map(|c| SkinnedVertex {
+                    pos: [c[0], 0.0, c[1]],
+                    normal: [0.0, 1.0, 0.0],
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                    uv: uv(c),
+                    color: [1.0; 4],
+                    rough_metal_mat_ao: [1.0, 0.0, 0.0, 1.0],
+                    emissive: [0.0; 3],
+                    joints: [0; 4],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                })
+                .to_vec(),
+            indices,
+            bind_pose_inv: [Mat4::IDENTITY; HUMANOID_BONE_COUNT],
+        })
+        .expect("skinned square");
+
+    let ground = SceneDrawItem::new(floor, Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0)));
+    let raised = Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0));
+    let bones = [Mat4::IDENTITY; HUMANOID_BONE_COUNT];
+    for is_skinned in [false, true] {
+        let mut shoot = |textures, from: Vec3| {
+            renderer
+                .set_mesh_textures(still, Some(textures))
+                .expect("static mesh");
+            renderer
+                .set_skinned_mesh_textures(skinned, Some(textures))
+                .expect("skinned mesh");
+            let items = [ground, SceneDrawItem::new(still, raised)];
+            let people = [SkinnedDrawItem::new(skinned, raised)];
+            let count = usize::from(is_skinned);
+            let mut lighting = sunlit(1.4);
+            lighting.enable_ssao = false;
+            let rgba = renderer
+                .render_frame_to_rgba8(&SceneFrameInput {
+                    camera: RenderCamera {
+                        position: from,
+                        target: Vec3::ZERO,
+                        up: Vec3::NEG_Z,
+                        ..RenderCamera::default()
+                    },
+                    lighting,
+                    draw_items: &items[..2 - count],
+                    skinned_draws: &people[..count],
+                    bone_matrices: &bones,
+                    ..SceneFrameInput::default()
+                })
+                .expect("frame");
+            mean_luma(&rgba, size, (size / 2, size / 2), 2)
+        };
+        // From above the hole shows the sunlit floor, and from under the square, whose
+        // back is out of the frame, the light passing through it.
+        let above = Vec3::new(0.0, 6.0, 0.0);
+        let below = Vec3::new(0.0, 1.2, 0.0);
+        let (shaded, lit) = (shoot(opaque, below), shoot(cutout, below));
+        assert!(
+            lit > shaded + 20.0,
+            "skinned {is_skinned}: light through the hole {lit}, blocked {shaded}"
+        );
+        let through = shoot(cutout, above);
+        assert!(
+            (through - lit).abs() < 6.0,
+            "skinned {is_skinned}: floor through the hole {through}, directly {lit}"
+        );
+    }
 }
