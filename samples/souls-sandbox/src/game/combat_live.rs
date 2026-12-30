@@ -9,7 +9,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use pp_anim::{
-    CombatAnimPoseKind, HumanoidPose, SpringBoneChain, SpringBoneConfig, evaluate_humanoid_pose,
+    CombatAnimPoseKind, FootLocker, HumanoidPose, PoseInertializer, SpringBoneChain,
+    SpringBoneConfig, evaluate_humanoid_pose, gait_cycles_per_second,
 };
 use pp_audio::ProceduralSfxKind;
 use pp_base::{DVec3, EngineResult, FrameStats, Mat4, Quat, SeededRng, Vec3};
@@ -369,6 +370,10 @@ pub struct BossState {
     pub cape: SpringBoneChain,
     pub pose_kind: CombatAnimPoseKind,
     pub pose_t: f32,
+    pub prev_pose_kind: CombatAnimPoseKind,
+    pub inertializer: PoseInertializer,
+    pub foot_locker: FootLocker,
+    pub cached_pose: Option<HumanoidPose>,
     pub engaged: bool,
     pub phase: u32,
     pub defeated: bool,
@@ -427,6 +432,10 @@ pub struct AshenGameState {
     pub player_cape: SpringBoneChain,
     pub player_pose_kind: CombatAnimPoseKind,
     pub player_pose_t: f32,
+    pub player_prev_pose_kind: CombatAnimPoseKind,
+    pub player_inertializer: PoseInertializer,
+    pub player_foot_locker: FootLocker,
+    pub player_cached_pose: Option<HumanoidPose>,
     pub player_hp_delayed: f32,
     pub player_hp_delay_timer: f32,
     pub player_fp: f32,
@@ -806,6 +815,10 @@ impl AshenGameState {
             cape: make_cape_chain(boss_spawn, 5, 0.34)?,
             pose_kind: CombatAnimPoseKind::Idle,
             pose_t: 0.0,
+            prev_pose_kind: CombatAnimPoseKind::Idle,
+            inertializer: PoseInertializer::new(0.08),
+            foot_locker: FootLocker::default(),
+            cached_pose: None,
             engaged: false,
             phase: 1,
             defeated: false,
@@ -872,6 +885,10 @@ impl AshenGameState {
             player_cape: make_cape_chain(player_pos, 5, 0.22)?,
             player_pose_kind: CombatAnimPoseKind::Idle,
             player_pose_t: 0.0,
+            player_prev_pose_kind: CombatAnimPoseKind::Idle,
+            player_inertializer: PoseInertializer::new(0.08),
+            player_foot_locker: FootLocker::default(),
+            player_cached_pose: None,
             player_hp_delayed: player_hp_max,
             player_hp_delay_timer: 0.0,
             player_fp: 120.0,
@@ -949,6 +966,7 @@ impl AshenGameState {
         self.player_yaw = yaw_facing(self.player_pos, Vec3::new(0.0, 0.0, -24.0));
         self.player_pose_kind = CombatAnimPoseKind::Idle;
         self.player_pose_t = 0.22;
+        self.reset_anim_state();
         let cape_root =
             self.player_pos + Quat::from_rotation_y(self.player_yaw) * Vec3::new(0.0, 1.38, 0.12);
         self.player_cape
@@ -1046,6 +1064,7 @@ impl AshenGameState {
         self.boss.ai_intent = "delayed_cleave".into();
         self.player_pose_kind = CombatAnimPoseKind::ShieldRaise;
         self.player_pose_t = 0.65;
+        self.reset_anim_state();
         self.hide_boss_bar_override = false;
         self.show_controls_hint = false;
 
@@ -1164,6 +1183,7 @@ impl AshenGameState {
         self.boss.yaw = yaw_facing(self.boss.position, self.player_pos);
         self.player_pose_kind = CombatAnimPoseKind::ShieldRaise;
         self.player_pose_t = 0.80;
+        self.reset_anim_state();
         // Re-anchor both capes cleanly after repositioning for Phase 2 shot.
         let p_root =
             self.player_pos + Quat::from_rotation_y(self.player_yaw) * Vec3::new(0.0, 1.38, 0.12);
@@ -1459,24 +1479,104 @@ impl AshenGameState {
 
     /// Evaluates the player humanoid pose for rendering.
     pub fn eval_player_pose(&self) -> HumanoidPose {
-        evaluate_humanoid_pose(
+        self.player_cached_pose.unwrap_or_else(|| {
+            evaluate_humanoid_pose(
+                self.player_pose_kind,
+                self.player_pose_t,
+                self.player_speed,
+                0.0,
+                [0.0, 0.0],
+            )
+        })
+    }
+
+    /// Evaluates the boss humanoid pose for rendering.
+    pub fn eval_boss_pose(&self) -> HumanoidPose {
+        self.boss.cached_pose.unwrap_or_else(|| {
+            evaluate_humanoid_pose(
+                self.boss.pose_kind,
+                self.boss.pose_t,
+                self.boss.speed,
+                0.0,
+                [0.0, 0.0],
+            )
+        })
+    }
+
+    /// Clears cached poses and resets inertializers and foot lockers (for teleports/presets).
+    fn reset_anim_state(&mut self) {
+        self.player_prev_pose_kind = self.player_pose_kind;
+        self.player_inertializer.reset();
+        self.player_foot_locker.reset();
+        self.player_cached_pose = None;
+        self.boss.prev_pose_kind = self.boss.pose_kind;
+        self.boss.inertializer.reset();
+        self.boss.foot_locker.reset();
+        self.boss.cached_pose = None;
+    }
+
+    /// Advances `PoseInertializer` and `FootLocker` for the player and boss.
+    fn update_character_poses(&mut self, dt: f32) {
+        // Player pose transition inertialization + terrain foot locking.
+        if self.player_pose_kind != self.player_prev_pose_kind {
+            self.player_inertializer.begin_transition();
+            self.player_prev_pose_kind = self.player_pose_kind;
+        }
+        let raw_player = evaluate_humanoid_pose(
             self.player_pose_kind,
             self.player_pose_t,
             self.player_speed,
             0.0,
             [0.0, 0.0],
-        )
-    }
+        );
+        let mut player_pose = self.player_inertializer.update(&raw_player, dt);
+        if matches!(
+            self.player_pose_kind,
+            CombatAnimPoseKind::DodgeRoll | CombatAnimPoseKind::Dead
+        ) {
+            self.player_foot_locker.reset();
+        } else {
+            let p_root = Mat4::from_rotation_translation(
+                Quat::from_rotation_y(self.player_yaw),
+                self.player_pos,
+            );
+            let terrain = &self.terrain;
+            self.player_foot_locker
+                .apply(&mut player_pose, p_root, dt, |x, z| {
+                    Some(terrain.height_at(x, z))
+                });
+        }
+        self.player_cached_pose = Some(player_pose);
 
-    /// Evaluates the boss humanoid pose for rendering.
-    pub fn eval_boss_pose(&self) -> HumanoidPose {
-        evaluate_humanoid_pose(
+        // Boss pose transition inertialization + terrain foot locking.
+        if self.boss.pose_kind != self.boss.prev_pose_kind {
+            self.boss.inertializer.begin_transition();
+            self.boss.prev_pose_kind = self.boss.pose_kind;
+        }
+        let raw_boss = evaluate_humanoid_pose(
             self.boss.pose_kind,
             self.boss.pose_t,
-            self.boss.speed,
+            self.boss.speed / BOSS_SCALE,
             0.0,
             [0.0, 0.0],
-        )
+        );
+        let mut boss_pose = self.boss.inertializer.update(&raw_boss, dt);
+        if self.boss.defeated || self.boss.pose_kind == CombatAnimPoseKind::Dead {
+            self.boss.foot_locker.reset();
+        } else {
+            let b_root = Mat4::from_scale_rotation_translation(
+                Vec3::splat(BOSS_SCALE),
+                Quat::from_rotation_y(self.boss.yaw),
+                self.boss.position,
+            );
+            let terrain = &self.terrain;
+            self.boss
+                .foot_locker
+                .apply(&mut boss_pose, b_root, dt, |x, z| {
+                    Some(terrain.height_at(x, z))
+                });
+        }
+        self.boss.cached_pose = Some(boss_pose);
     }
 
     /// Applies Studio Panel actions emitted by `EguiOverlayRenderer`.
@@ -1672,6 +1772,25 @@ impl AshenGameState {
                 + 0.85;
             let mut eye = cam_out.eye_position.as_vec3() + shake_offset;
             eye.y = eye.y.max(min_cam_y);
+            // Keep camera spring-arm outside the Site of Grace flame core.
+            let grace_flame = Vec3::new(
+                GRACE_POS.x,
+                self.terrain.height_at(GRACE_POS.x, GRACE_POS.z) + 1.1,
+                GRACE_POS.z,
+            );
+            let from_flame = eye - grace_flame;
+            let flame_clear_radius = 1.45_f32;
+            if from_flame.length() < flame_clear_radius {
+                let horiz = Vec3::new(from_flame.x, 0.0, from_flame.z);
+                let push_dir = if horiz.length_squared() > 1e-4 {
+                    horiz.normalize()
+                } else {
+                    Vec3::Z
+                };
+                eye.x = grace_flame.x + push_dir.x * flame_clear_radius;
+                eye.z = grace_flame.z + push_dir.z * flame_clear_radius;
+                eye.y = eye.y.max(self.terrain.height_at(eye.x, eye.z) + 0.85);
+            }
             self.camera_pos = eye;
             self.camera_target = cam_out.look_target.as_vec3() + shake_offset * 0.35;
         }
@@ -1739,6 +1858,7 @@ impl AshenGameState {
             if self.respawn_timer <= 0.0 {
                 self.respawn_at_grace();
             }
+            self.update_character_poses(dt);
             self.update_particles_and_vfx(dt);
             return;
         }
@@ -1822,6 +1942,7 @@ impl AshenGameState {
         }
 
         self.sync_physics_bodies();
+        self.update_character_poses(dt);
         self.update_particles_and_vfx(dt);
         self.update_context_prompt();
         self.update_status_badges();
@@ -2148,10 +2269,12 @@ impl AshenGameState {
                             self.player_fighter.stamina =
                                 (self.player_fighter.stamina - 16.0 * dt).max(0.0);
                             self.player_pose_kind = CombatAnimPoseKind::Sprint;
-                            self.player_pose_t = (self.player_pose_t + dt * 2.1).rem_euclid(1.0);
+                            let cps = gait_cycles_per_second(CombatAnimPoseKind::Sprint, max_spd);
+                            self.player_pose_t = (self.player_pose_t + dt * cps).rem_euclid(1.0);
                         } else {
                             self.player_pose_kind = CombatAnimPoseKind::Walk;
-                            self.player_pose_t = (self.player_pose_t + dt * 1.55).rem_euclid(1.0);
+                            let cps = gait_cycles_per_second(CombatAnimPoseKind::Walk, max_spd);
+                            self.player_pose_t = (self.player_pose_t + dt * cps).rem_euclid(1.0);
                         }
                         self.footstep_timer -= dt;
                         if self.footstep_timer <= 0.0 {
@@ -2443,7 +2566,8 @@ impl AshenGameState {
                     s.position.y = self.terrain.height_at(s.position.x, s.position.z);
                     s.speed = chase_spd;
                     s.pose_kind = CombatAnimPoseKind::Walk;
-                    s.pose_t = (s.pose_t + dt * 1.2).rem_euclid(1.0);
+                    let cps = gait_cycles_per_second(CombatAnimPoseKind::Walk, chase_spd / s.scale);
+                    s.pose_t = (s.pose_t + dt * cps).rem_euclid(1.0);
                 } else if s.attack_cooldown <= 0.0 {
                     let mv = if s.is_captain {
                         AttackMoveDef::HEAVY_CLEAVE
@@ -2500,7 +2624,8 @@ impl AshenGameState {
                     s.yaw = yaw_facing(Vec3::ZERO, dir);
                     s.speed = 1.25;
                     s.pose_kind = CombatAnimPoseKind::Walk;
-                    s.pose_t = (s.pose_t + dt * 0.75).rem_euclid(1.0);
+                    let cps = gait_cycles_per_second(CombatAnimPoseKind::Walk, 1.25 / s.scale);
+                    s.pose_t = (s.pose_t + dt * cps).rem_euclid(1.0);
                 }
             }
         }
@@ -2736,7 +2861,8 @@ impl AshenGameState {
             self.boss.position = self.resolve_movement_bounds(self.boss.position, 1.2, false);
             self.boss.speed = speed;
             self.boss.pose_kind = CombatAnimPoseKind::Walk;
-            self.boss.pose_t = (self.boss.pose_t + dt * 1.15).rem_euclid(1.0);
+            let cps = gait_cycles_per_second(CombatAnimPoseKind::Walk, speed / BOSS_SCALE);
+            self.boss.pose_t = (self.boss.pose_t + dt * cps).rem_euclid(1.0);
         } else {
             self.boss.speed = 0.0;
             self.boss.pose_kind = CombatAnimPoseKind::Idle;
@@ -2880,6 +3006,14 @@ impl AshenGameState {
         let gy = self.terrain.height_at(SPAWN_POS.x, SPAWN_POS.z);
         self.player_pos = Vec3::new(SPAWN_POS.x, gy, SPAWN_POS.z);
         self.player_yaw = 0.0;
+        self.player_speed = 0.0;
+        self.player_flash_timer = 0.0;
+        self.player_pose_kind = CombatAnimPoseKind::Idle;
+        self.player_pose_t = 0.0;
+        self.camera_rig.clear_lock_on();
+        self.camera_rig.yaw = PI;
+        self.camera_rig.pitch = -0.14;
+        self.camera_rig.current_distance = self.camera_rig.desired_distance;
         self.player_fighter.restore_at_grace();
         self.player_hp_delayed = self.player_fighter.max_hp;
         self.flasks = self.max_flasks;
@@ -2892,8 +3026,11 @@ impl AshenGameState {
             self.boss.blade_ignited = false;
             self.boss.blade_glow = 0.0;
             self.boss.current_move = None;
+            self.boss.pose_kind = CombatAnimPoseKind::Idle;
+            self.boss.pose_t = 0.0;
             self.phase2_sky_blend = 0.0;
         }
+        self.reset_anim_state();
         self.respawn_sentinels();
         self.bloodstain_recorder.clear();
         self.audio.set_tension(0.12);
@@ -3878,3 +4015,87 @@ local function decide(distance: number, hp_ratio: number, event_name: string?): 
 end
 return { decide = decide }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pp_world::TerrainConfig;
+
+    fn make_headless_state() -> EngineResult<AshenGameState> {
+        let terrain = HeightmapTerrain::generate(TerrainConfig {
+            width: 33,
+            depth: 33,
+            cell_size: 4.0,
+            seed: 42,
+            base_height: 0.0,
+            amplitude: 2.0,
+            frequency: 0.04,
+            octaves: 2,
+            ridge_weight: 0.2,
+            flat_center_radius: 28.0,
+            flat_blend_radius: 40.0,
+        })?;
+        AshenGameState::new(terrain, Vec::new(), false, 0)
+    }
+
+    #[test]
+    fn respawn_at_grace_resets_camera_and_avoids_flame() -> EngineResult<()> {
+        let mut state = make_headless_state()?;
+        state.setup_editor_shot();
+        // Simulate arbitrary lock-on camera yaw pointing across the grace site.
+        state.camera_rig.yaw = 0.0;
+        state.camera_rig.pitch = 0.05;
+        state.player_dead = true;
+        state.respawn_timer = 0.01;
+        let idle = LiveFrameInput::default();
+        for _ in 0..30 {
+            state.update_frame(FIXED_STEP_DT, &idle, 16.67);
+        }
+        assert!(!state.player_dead);
+        assert!(state.camera_rig.locked_target_id.is_none());
+        assert!((state.camera_rig.yaw - PI).abs() < 1e-4);
+        assert_eq!(state.player_flash_timer, 0.0);
+
+        let grace_flame = Vec3::new(
+            GRACE_POS.x,
+            state.terrain.height_at(GRACE_POS.x, GRACE_POS.z) + 1.1,
+            GRACE_POS.z,
+        );
+        assert!(
+            state.camera_pos.distance(grace_flame) >= 1.4,
+            "camera {} landed inside grace flame {}",
+            state.camera_pos,
+            grace_flame
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anim_inertializer_foot_locker_and_gait_stay_finite() -> EngineResult<()> {
+        let mut state = make_headless_state()?;
+        let sequence = [
+            (CombatAnimPoseKind::Idle, 0.0_f32),
+            (CombatAnimPoseKind::Walk, 4.2),
+            (CombatAnimPoseKind::Sprint, 6.6),
+            (CombatAnimPoseKind::LightSlash, 0.0),
+            (CombatAnimPoseKind::Idle, 0.0),
+        ];
+        for (kind, speed) in sequence {
+            state.player_pose_kind = kind;
+            state.player_speed = speed;
+            let cps = gait_cycles_per_second(kind, speed);
+            assert!(cps.is_finite() && cps >= 0.0);
+            if matches!(kind, CombatAnimPoseKind::Walk | CombatAnimPoseKind::Sprint) {
+                assert!(cps > 0.0);
+            }
+            for _ in 0..6 {
+                state.player_pose_t =
+                    (state.player_pose_t + FIXED_STEP_DT * cps.max(0.5)).rem_euclid(1.0);
+                state.update_character_poses(FIXED_STEP_DT);
+                let pose = state.eval_player_pose();
+                assert!(pose.is_finite(), "non-finite pose for {kind:?}");
+            }
+        }
+        Ok(())
+    }
+}

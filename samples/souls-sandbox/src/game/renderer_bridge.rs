@@ -175,12 +175,12 @@ pub fn build_scene_frame(
     };
     let player_pose = state.eval_player_pose();
     let p_tint = if state.player_flash_timer > 0.0 {
-        [1.55, 1.15, 0.95, 1.0]
+        [1.25, 1.05, 0.95, 1.0]
     } else {
         [1.0, 1.0, 1.0, 1.0]
     };
     let p_em = if state.player_flash_timer > 0.0 {
-        Some([1.2, 0.35, 0.15])
+        Some([0.45, 0.14, 0.06])
     } else {
         None
     };
@@ -210,12 +210,12 @@ pub fn build_scene_frame(
     for s in &state.sentinels {
         let spose = evaluate_humanoid_pose(s.pose_kind, s.pose_t, s.speed, 0.0, [0.0, 0.0]);
         let s_tint = if s.flash_timer > 0.0 {
-            [1.6, 1.35, 1.0, 1.0]
+            [1.28, 1.12, 0.98, 1.0]
         } else {
             [1.0, 1.0, 1.0, 1.0]
         };
         let s_em = if s.flash_timer > 0.0 {
-            Some([1.1, 0.45, 0.12])
+            Some([0.42, 0.18, 0.06])
         } else {
             None
         };
