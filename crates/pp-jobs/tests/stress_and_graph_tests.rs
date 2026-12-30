@@ -199,3 +199,21 @@ fn job_graph_releases_dependents_when_upstream_panics() {
     assert_eq!(stats.nodes_executed, 2);
     assert!(downstream_ran.load(Ordering::Acquire));
 }
+
+#[test]
+fn counter_wait_always_observes_executed_count() {
+    const ROUNDS: u64 = 500;
+    let jobs = JobSystem::new(4).expect("scheduler should initialize");
+    jobs.reset_metrics();
+
+    for round in 1..=ROUNDS {
+        let counter = JobCounter::new();
+        jobs.spawn_with_counter(JobPriority::Critical, &counter, || {});
+        jobs.wait(&counter);
+        let metrics = jobs.metrics();
+        assert_eq!(
+            metrics.jobs_executed, round,
+            "wait() returned before jobs_executed reached {round}"
+        );
+    }
+}

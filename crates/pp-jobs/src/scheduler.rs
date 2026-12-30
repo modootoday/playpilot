@@ -197,10 +197,13 @@ impl QueuedJob {
         }
     }
 
-    fn execute(self) {
+    fn execute(self, executed: &AtomicU64) {
         let Self { task, _guard } = self;
         let _ = catch_unwind(AssertUnwindSafe(task));
-        // `_guard` drops here, releasing any waiters even if `task` unwound.
+        // Record execution before `_guard` drops so `JobCounter`'s AcqRel release
+        // publishes the updated `jobs_executed` count to every waiter.
+        executed.fetch_add(1, Ordering::Relaxed);
+        drop(_guard);
     }
 }
 
@@ -621,15 +624,13 @@ impl JobSystem {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = priority;
-            job.execute();
-            self.inline_jobs_executed.fetch_add(1, Ordering::Relaxed);
+            job.execute(&self.inline_jobs_executed);
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         {
             if self.is_inline() {
-                job.execute();
-                self.shared.jobs_executed.fetch_add(1, Ordering::Relaxed);
+                job.execute(&self.shared.jobs_executed);
                 return;
             }
 
@@ -654,8 +655,7 @@ impl JobSystem {
             let _ = priority;
             for task in iter {
                 counter.add(1);
-                QueuedJob::new(task, counter.clone()).execute();
-                self.inline_jobs_executed.fetch_add(1, Ordering::Relaxed);
+                QueuedJob::new(task, counter.clone()).execute(&self.inline_jobs_executed);
             }
         }
 
@@ -664,8 +664,7 @@ impl JobSystem {
             if self.is_inline() {
                 for task in iter {
                     counter.add(1);
-                    QueuedJob::new(task, counter.clone()).execute();
-                    self.shared.jobs_executed.fetch_add(1, Ordering::Relaxed);
+                    QueuedJob::new(task, counter.clone()).execute(&self.shared.jobs_executed);
                 }
                 return;
             }
@@ -698,8 +697,7 @@ impl JobSystem {
                     return;
                 }
                 if let Some(job) = self.shared.next_job(worker_id) {
-                    job.execute();
-                    self.shared.jobs_executed.fetch_add(1, Ordering::Relaxed);
+                    job.execute(&self.shared.jobs_executed);
                 } else {
                     thread::yield_now();
                 }
@@ -752,8 +750,7 @@ fn worker_loop(shared: Arc<SharedState>, worker_id: usize) {
         }
 
         if let Some(job) = shared.next_job(worker_id) {
-            job.execute();
-            shared.jobs_executed.fetch_add(1, Ordering::Relaxed);
+            job.execute(&shared.jobs_executed);
             continue;
         }
 
@@ -771,8 +768,7 @@ fn worker_loop(shared: Arc<SharedState>, worker_id: usize) {
                 shared.available_jobs.fetch_sub(1, Ordering::SeqCst);
                 shared.sleeping_workers.fetch_sub(1, Ordering::SeqCst);
                 drop(guard);
-                job.execute();
-                shared.jobs_executed.fetch_add(1, Ordering::Relaxed);
+                job.execute(&shared.jobs_executed);
                 break;
             }
 
