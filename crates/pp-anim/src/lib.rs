@@ -1,7 +1,8 @@
 //! PlayPilot animation subsystem: state-machine animation graph with layered
 //! crossfades and loop-crossing events, root-motion extraction and motor,
 //! analytic/iterative inverse kinematics, foot planting, inertialized pose blending,
-//! clip playback, limb reach, and swinging joints for skeletons of any shape, and substepped Verlet spring bones with gusting wind.
+//! clip playback, limb reach, and swinging joints for skeletons of any shape, and substepped
+//! Verlet spring bones with gusting wind.
 
 #![forbid(unsafe_code)]
 
