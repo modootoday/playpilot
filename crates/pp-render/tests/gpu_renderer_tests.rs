@@ -798,3 +798,107 @@ fn authored_texture_sets_shade_only_their_mesh_and_reject_bad_input() {
             .is_err()
     );
 }
+
+#[test]
+fn point_lights_tint_smoke_but_not_self_lit_particles() {
+    let (w, h) = (128_u32, 128_u32);
+    let mut renderer = GpuSceneRenderer::new_headless(w, h).expect("headless renderer");
+    renderer.set_settings(RenderSettings {
+        cloud_coverage: 0.0,
+        ..RenderSettings::default()
+    });
+    let red_lamp = [PointLightGpu {
+        position: Vec3::new(0.0, 5.0, 0.8),
+        radius: 6.0,
+        color: [1.0, 0.05, 0.05],
+        intensity: 12.0,
+    }];
+    let mut center_rgb = |additive, lights: &[PointLightGpu]| {
+        let puff = [ParticleGpu {
+            position: Vec3::new(0.0, 5.0, 0.0),
+            size: 1.0,
+            color: [0.5, 0.5, 0.5, 0.9],
+            additive,
+            softness: 1.0,
+            rotation: 0.0,
+        }];
+        let rgba = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, 5.0, 4.0),
+                    target: Vec3::new(0.0, 5.0, 0.0),
+                    ..RenderCamera::default()
+                },
+                lighting: SceneLightingParams {
+                    atmosphere: atmosphere_at_time(23.0),
+                    bloom_intensity: 0.0,
+                    ..SceneLightingParams::default()
+                },
+                particles: &puff,
+                point_lights: lights,
+                ..SceneFrameInput::default()
+            })
+            .expect("render particle");
+        let i = ((h / 2 * w + w / 2) * 4) as usize;
+        [rgba[i], rgba[i + 1], rgba[i + 2]].map(i32::from)
+    };
+    let (smoke_dark, smoke_lit) = (center_rgb(false, &[]), center_rgb(false, &red_lamp));
+    let (ember_dark, ember_lit) = (center_rgb(true, &[]), center_rgb(true, &red_lamp));
+    eprintln!("smoke {smoke_dark:?} -> {smoke_lit:?}, ember {ember_dark:?} -> {ember_lit:?}");
+    assert!(smoke_lit[0] > smoke_dark[0] + 40);
+    assert!(smoke_lit[0] > smoke_lit[2] + 40);
+    assert_eq!(ember_dark, ember_lit);
+}
+
+#[test]
+fn ribbon_core_exceeds_display_white_and_blooms_past_its_edge() {
+    let (w, h) = (192_u32, 128_u32);
+    let mut renderer = GpuSceneRenderer::new_headless(w, h).expect("headless renderer");
+    renderer.set_settings(RenderSettings {
+        cloud_coverage: 0.0,
+        ..RenderSettings::default()
+    });
+    // A flat band filling x in [-1, 1] and y in [4.8, 5.2].
+    let corner = |u: f32, v: f32| RibbonVertex {
+        pos: [u * 2.0 - 1.0, 4.8 + v * 0.4, 0.0],
+        uv: [u * 0.2, v],
+        color: [1.0, 0.6, 0.2, 1.0],
+    };
+    let band = [
+        corner(0.0, 0.0),
+        corner(1.0, 0.0),
+        corner(1.0, 1.0),
+        corner(0.0, 0.0),
+        corner(1.0, 1.0),
+        corner(0.0, 1.0),
+    ];
+    let mut shade = |ribbon_vertices: &[RibbonVertex], bloom_intensity| {
+        renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, 5.0, 4.0),
+                    target: Vec3::new(0.0, 5.0, 0.0),
+                    fov_y_rad: 0.9,
+                    ..RenderCamera::default()
+                },
+                lighting: SceneLightingParams {
+                    atmosphere: atmosphere_at_time(23.0),
+                    // Only radiance above display white may pass the bloom threshold.
+                    bloom_threshold: 1.0,
+                    bloom_intensity,
+                    ..SceneLightingParams::default()
+                },
+                ribbon_vertices,
+                ..SceneFrameInput::default()
+            })
+            .expect("render ribbon")
+    };
+    // 64 px per tan(0.45) at 4 m puts the band within 7 rows of the center line.
+    let outside = (w / 2, h / 2 - 14);
+    let without = mean_luma(&shade(&[], 0.5), w, outside, 2);
+    let sharp = mean_luma(&shade(&band, 0.0), w, outside, 2);
+    let glowing = mean_luma(&shade(&band, 0.5), w, outside, 2);
+    eprintln!("ribbon halo luma: none {without}, no bloom {sharp}, bloom {glowing}");
+    assert!((sharp - without).abs() < 1.0);
+    assert!(glowing > sharp + 5.0);
+}
