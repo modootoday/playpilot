@@ -834,3 +834,124 @@ fn project_runtime_validates_ppsb_v2_world_transforms_and_cook_cli_e2e() -> Engi
     }
     Ok(())
 }
+
+#[test]
+fn project_stage_cook_and_run_streams_authored_world_chunks_e2e() -> EngineResult<()> {
+    let temp = TempDirGuard::new("world_chunks_e2e")?;
+    let proj_dir = temp.path.join("world_e2e");
+    let stage_dir = temp.path.join("stage_e2e");
+    let cooked_pak = temp.path.join("world_e2e.pppak");
+
+    let project = StudioProject::scaffold(&proj_dir, "world-e2e", "World E2E")?;
+
+    let hf_path = proj_dir.join("assets/terrain/ground.heightfield.json");
+    if let Some(parent) = hf_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| EngineError::Io(err.to_string()))?;
+    }
+    let hf_json = r#"{
+  "schema": "heightfield",
+  "schema_version": 1,
+  "width": 5,
+  "depth": 5,
+  "cell_size_meters": 16.0,
+  "heights": [
+    0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0
+  ]
+}"#;
+    fs::write(&hf_path, hf_json).map_err(|err| EngineError::Io(err.to_string()))?;
+
+    let wc_path = proj_dir.join("worlds/main.world-chunks.json");
+    if let Some(parent) = wc_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| EngineError::Io(err.to_string()))?;
+    }
+    let wc_json = r#"{
+  "version": 1,
+  "cell_size": 64.0,
+  "chunks": [
+    {
+      "coord": [0, 0],
+      "terrain": {
+        "heightfield": "assets/terrain/ground.heightfield.json",
+        "sample_spacing": 16.0
+      },
+      "visual_assets": [],
+      "active_assets": ["scripts/main.luau"]
+    }
+  ]
+}"#;
+    fs::write(&wc_path, wc_json).map_err(|err| EngineError::Io(err.to_string()))?;
+
+    let report = project.stage_for_cook(&stage_dir)?;
+    assert_eq!(report.assets_copied, 1);
+    assert_eq!(report.worlds_copied, 1);
+    assert_eq!(report.scripts_written, 1);
+    assert!(stage_dir.join("scene.blueprint.json").is_file());
+    assert!(stage_dir.join("scripts/main.luau").is_file());
+    assert!(
+        stage_dir
+            .join("assets/terrain/ground.heightfield.json")
+            .is_file()
+    );
+    assert!(stage_dir.join("worlds/main.world-chunks.json").is_file());
+
+    // When sibling `pp-cook` binary is present, verify full `cook -> run` world streaming E2E.
+    let bin = env!("CARGO_BIN_EXE_playpilot");
+    let cooker_name = if cfg!(windows) {
+        "pp-cook.exe"
+    } else {
+        "pp-cook"
+    };
+    if let Some(dir) = std::path::Path::new(bin).parent() {
+        let cooker = dir.join(cooker_name);
+        if cooker.is_file() {
+            let cook_out = Command::new(bin)
+                .args([
+                    "cook",
+                    &proj_dir.to_string_lossy(),
+                    "--output",
+                    &cooked_pak.to_string_lossy(),
+                    "--cooker",
+                    &cooker.to_string_lossy(),
+                ])
+                .output()
+                .map_err(|err| EngineError::Io(err.to_string()))?;
+            assert!(
+                cook_out.status.success(),
+                "playpilot cook world-chunks failed: {}",
+                String::from_utf8_lossy(&cook_out.stderr)
+            );
+
+            let run_out = Command::new(bin)
+                .args([
+                    "run",
+                    &cooked_pak.to_string_lossy(),
+                    "--ticks",
+                    "10",
+                    "--render-frames",
+                    "2",
+                    "--camera",
+                    "0,2,6",
+                ])
+                .output()
+                .map_err(|err| EngineError::Io(err.to_string()))?;
+            assert!(
+                run_out.status.success(),
+                "playpilot run world-chunks failed: {}",
+                String::from_utf8_lossy(&run_out.stderr)
+            );
+            let run_json: serde_json::Value = serde_json::from_slice(&run_out.stdout)
+                .map_err(|err| EngineError::CorruptData(err.to_string()))?;
+            assert_eq!(run_json["passed"], true);
+            assert_eq!(run_json["source_kind"], "pppak");
+            assert_eq!(run_json["world_chunks_loaded"], 1);
+            assert!(run_json["streamed_assets_resident"].as_u64().unwrap_or(0) >= 2);
+            assert!(run_json["stream_used_bytes"].as_u64().unwrap_or(0) > 0);
+            assert_eq!(run_json["rhi_leaks"], 0);
+        }
+    }
+    Ok(())
+}
