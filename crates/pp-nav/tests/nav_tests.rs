@@ -788,3 +788,67 @@ fn bake_rejects_overflow_and_duplicate_faces() {
         assert!(build_navmesh_from_triangles(&v, &indices, NavBuildConfig::default()).is_err());
     }
 }
+
+#[test]
+fn crowd_replays_1024_agents_on_two_decks() -> EngineResult<()> {
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    for y in [0.0, 5.0] {
+        push_quad(
+            &mut positions,
+            &mut indices,
+            Vec3::new(0.0, y, 0.0),
+            Vec3::new(0.0, y, 128.0),
+            Vec3::new(128.0, y, 128.0),
+            Vec3::new(128.0, y, 0.0),
+        );
+    }
+    let mesh = build_navmesh_from_triangles(&positions, &indices, NavBuildConfig::default())?;
+    let replay = || -> EngineResult<u64> {
+        let mut crowd = NavCrowd::new();
+        let params = NavAgentParams {
+            radius: 0.25,
+            max_speed: 3.0,
+            max_acceleration: 12.0,
+            avoidance_horizon: 0.5,
+            ..Default::default()
+        };
+        let mut handles = Vec::new();
+        for deck in [0.0, 5.0] {
+            for row in 0..32 {
+                for column in 0..16 {
+                    let x = 2.0 + 8.0 * column as f32;
+
+                    let side = if row % 2 == 0 { 1.0 } else { -1.0 };
+                    let center = Vec3::new(x + 2.0, deck, 4.0 + 8.0 * (row / 2) as f32);
+                    let start = center - Vec3::X * (side * 1.5);
+                    let h = crowd.add_agent(start, params)?;
+                    handles.push(h);
+                    crowd.set_target(h, center + Vec3::X * (side * 1.5), &mesh)?;
+                }
+            }
+        }
+        let mut digest = 0u64;
+        for _ in 0..180 {
+            crowd.update(1.0 / 60.0, &mesh)?;
+            for row_pair in handles.as_chunks::<32>().0 {
+                for i in 0..16 {
+                    let left = crowd.get_agent(row_pair[i]).expect("live");
+                    let right = crowd.get_agent(row_pair[i + 16]).expect("live");
+                    assert!(left.position.distance(right.position) >= 2.0 * params.radius - 0.0001);
+                }
+            }
+            for (_, agent) in crowd.iter() {
+                assert!(agent.position.is_finite());
+                assert!((agent.position.y - agent.target.expect("target").y).abs() < 1e-4);
+                for value in agent.position.to_array() {
+                    digest = pp_base::hash::fnv1a_64_extend(digest, &value.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(crowd.iter().filter(|(_, a)| a.arrived).count(), 1024);
+        Ok(digest)
+    };
+    assert_eq!(replay()?, replay()?);
+    Ok(())
+}
