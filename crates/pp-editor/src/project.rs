@@ -93,7 +93,8 @@ pub fn validate_project_relative_path(rel: &str) -> EngineResult<PathBuf> {
 }
 
 /// Summary returned by [`StudioProject::stage_for_cook`] after exporting a project
-/// into the `pp-cook` directory layout (`assets/`, `scripts/`, `scene.blueprint.json`).
+/// into the `pp-cook` directory layout (`assets/`, `scripts/`, optional `worlds/`,
+/// and `scene.blueprint.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CookStagingReport {
     /// Destination staging directory path.
@@ -102,6 +103,9 @@ pub struct CookStagingReport {
     pub assets_copied: usize,
     /// Number of script files staged into `scripts/`.
     pub scripts_written: usize,
+    /// Number of authored world-chunk tables copied from `worlds/` or root `*.world-chunks.json`.
+    #[serde(default)]
+    pub worlds_copied: usize,
     /// Number of entities written into `scene.blueprint.json`.
     pub blueprint_entities: usize,
 }
@@ -353,10 +357,61 @@ impl StudioProject {
             }
         }
 
+        let mut worlds_copied = 0usize;
+        let worlds_src = self.root.join("worlds");
+        if worlds_src.is_dir() {
+            let worlds_dst = dest.join("worlds");
+            fs::create_dir_all(&worlds_dst).map_err(|err| {
+                EngineError::Io(format!("failed to create staging worlds dir: {err}"))
+            })?;
+            worlds_copied = copy_regular_tree(&worlds_src, &worlds_dst)?;
+        }
+
+        // Also stage top-level `*.world-chunks.json` authoring tables when present.
+        let root_entries = fs::read_dir(&self.root).map_err(|err| {
+            EngineError::Io(format!(
+                "failed to read project root '{}': {err}",
+                self.root.display()
+            ))
+        })?;
+        for entry_res in root_entries {
+            let entry = entry_res
+                .map_err(|err| EngineError::Io(format!("failed to read root entry: {err}")))?;
+            let path = entry.path();
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !file_name
+                .to_ascii_lowercase()
+                .ends_with(".world-chunks.json")
+            {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).map_err(|err| {
+                EngineError::Io(format!("failed to stat '{}': {err}", path.display()))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(EngineError::InvalidArgument(format!(
+                    "symlinks are not allowed in project staging: '{}'",
+                    path.display()
+                )));
+            }
+            if meta.is_file() {
+                let _ = fs::copy(&path, dest.join(file_name)).map_err(|err| {
+                    EngineError::Io(format!(
+                        "failed to copy world chunk table '{}': {err}",
+                        path.display()
+                    ))
+                })?;
+                worlds_copied = worlds_copied.saturating_add(1);
+            }
+        }
+
         Ok(CookStagingReport {
             staging_dir: dest.display().to_string(),
             assets_copied,
             scripts_written,
+            worlds_copied,
             blueprint_entities: document.blueprint.entities.len(),
         })
     }
