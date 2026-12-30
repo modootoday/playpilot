@@ -1356,57 +1356,87 @@ fn build_leg_and_sabaton(
     push_sculpted_tube(mesh, &boot_rings, x, pal.scale, 20, true, true);
 }
 
+/// Point of the unscaled mantle surface. `across` runs from -1 to 1 and `along` from the
+/// collar at 0 to the hem at 1.
+fn mantle_point(across: f32, along: f32, bulk: f32) -> Vec3 {
+    const PLEATS: f32 = 4.0;
+    let edge = across * across;
+    // The hem is longest in the middle, and the sides wrap forward around the shoulders.
+    let length = 0.525 - 0.13 * edge;
+    let width = (0.20 + 0.11 * along.sqrt()) * bulk;
+    let pleat = 0.022 * along * (across * PLEATS * std::f32::consts::PI).cos();
+    // The cloth first spreads over the shoulders, which leaves room for a long cape below it.
+    let spread = 1.0 - (1.0 - along / 0.10).max(0.0).powi(2);
+    let hang = 0.14 + 0.105 * spread + 0.07 * along;
+    Vec3::new(
+        across * width,
+        1.49 - along * length,
+        hang - 0.10 * edge * edge + pleat,
+    )
+}
+
+/// Two-sided pleated cloth over the upper back with a trimmed hem.
 fn build_shoulder_mantle(
     mesh: &mut SkinnedMeshData,
     config: &HumanoidMeshConfig,
     pal: &ArmorPalette,
 ) {
-    let cols = 6_usize;
-    let rows = 3_usize;
-    let base = mesh.vertices.len() as u32;
-    let stride = cols + 1;
+    const COLUMNS: u32 = 32;
+    const CLOTH_ROWS: u32 = 14;
+    /// Where the trim starts along the length.
+    const TRIM_START: f32 = 0.93;
+    const THICKNESS: f32 = 0.004;
+    const STEP: f32 = 0.01;
+    /// Texture repeats per meter.
+    const WEAVE: f32 = 5.0;
 
-    for r in 0..=rows {
-        let vt = r as f32 / rows as f32;
-        let y = (1.46 - vt * 0.48) * pal.scale;
-        let width = (0.20 + vt * 0.09) * pal.bulk * pal.scale;
-        let z = (0.14 + vt * 0.10 + vt * vt * 0.04) * pal.scale;
-        let (joints, weights) = norm_pair(1, 13, (1.0 - vt * 0.65).max(0.25));
-        let color = if r == rows {
-            config.trim_color
-        } else {
-            config.cloth_color
-        };
-        let rm = if r == rows { pal.trim_rm } else { pal.cloth_rm };
-
-        for c in 0..=cols {
-            let ut = c as f32 / cols as f32;
-            let x = (ut - 0.5) * 2.0 * width;
-            let curve_z = z - (ut - 0.5).abs() * 0.07 * pal.scale;
-            let n = Vec3::new((ut - 0.5) * 0.4, 0.22, 1.0).normalize_or(Vec3::Z);
-            mesh.vertices.push(SkinnedVertex {
-                pos: [x, y, curve_z],
-                normal: n.to_array(),
-                tangent: [1.0, 0.0, 0.0, 1.0],
-                uv: [ut, vt],
-                color,
-                rough_metal_mat_ao: [rm[0], rm[1], rm[2], 0.85],
-                emissive: [0.0; 3],
-                joints,
-                weights,
-            });
+    // Rows gather near the collar, where the cloth bends most.
+    // The first trim row repeats the last cloth row, which keeps the color edge sharp.
+    let rows: Vec<(f32, bool)> = (0..=CLOTH_ROWS)
+        .map(|row| (TRIM_START * (row as f32 / CLOTH_ROWS as f32).powi(2), false))
+        .chain([(TRIM_START, true), (1.0, true)])
+        .collect();
+    for side in [1.0_f32, -1.0] {
+        let base = mesh.vertices.len() as u32;
+        for &(along, trim) in &rows {
+            let (joints, weights) = norm_pair(1, 13, 1.0 - along * 0.65);
+            let (color, rm) = if trim {
+                (config.trim_color, pal.trim_rm)
+            } else {
+                (config.cloth_color, pal.cloth_rm)
+            };
+            for column in 0..=COLUMNS {
+                let across = 2.0 * column as f32 / COLUMNS as f32 - 1.0;
+                let point = |a: f32, l: f32| mantle_point(a, l, pal.bulk);
+                let sideways = point(across + STEP, along) - point(across - STEP, along);
+                let down = point(across, along + STEP) - point(across, (along - STEP).max(0.0));
+                let normal = down.cross(sideways).normalize_or(Vec3::Z) * side;
+                let flat = point(across, along);
+                let pos = (flat + normal * THICKNESS * 0.5) * pal.scale;
+                mesh.vertices.push(SkinnedVertex {
+                    pos: pos.to_array(),
+                    normal: normal.to_array(),
+                    tangent: sideways.normalize_or(Vec3::X).extend(side).to_array(),
+                    uv: [flat.x * WEAVE, -flat.y * WEAVE],
+                    color,
+                    rough_metal_mat_ao: [rm[0], rm[1], rm[2], 0.9],
+                    emissive: [0.0; 3],
+                    joints,
+                    weights,
+                });
+            }
         }
-    }
-
-    for r in 0..rows {
-        for c in 0..cols {
-            let a = base + (r * stride + c) as u32;
-            let b = a + 1;
-            let d = a + stride as u32;
-            let e = d + 1;
-            // Double-sided front & back face for thin cloth mantle.
-            mesh.indices
-                .extend_from_slice(&[a, d, e, a, e, b, a, e, d, a, b, e]);
+        let stride = COLUMNS + 1;
+        for row in 0..rows.len() as u32 - 1 {
+            for column in 0..COLUMNS {
+                let a = base + row * stride + column;
+                let (b, c, d) = (a + 1, a + stride, a + stride + 1);
+                mesh.indices.extend(if side > 0.0 {
+                    [a, c, b, b, c, d]
+                } else {
+                    [a, b, c, b, d, c]
+                });
+            }
         }
     }
 }

@@ -768,22 +768,11 @@ fn humanoid_armor_faces_outward() {
         heavy_armor: true,
         ..HumanoidMeshConfig::default()
     });
-    // The mantle hangs from the cape anchor and is drawn from both sides.
-    let cape_anchor = 13;
-    let armor: Vec<u32> = mesh
-        .indices
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .filter(|t| mesh.vertices[t[2] as usize].joints[1] != cape_anchor)
-        .flatten()
-        .copied()
-        .collect();
-    let flipped = inside_out_triangles(&armor, |index| {
+    let flipped = inside_out_triangles(&mesh.indices, |index| {
         let vertex = &mesh.vertices[index as usize];
         (vertex.pos, vertex.normal)
     });
-    assert_eq!(flipped, 0, "of {} triangles", armor.len() / 3);
+    assert_eq!(flipped, 0, "of {} triangles", mesh.indices.len() / 3);
 }
 
 #[test]
