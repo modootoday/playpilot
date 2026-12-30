@@ -397,7 +397,10 @@ pub(crate) fn render_pack(path: &str, out_dir: &str) -> EngineResult<()> {
 mod tests {
     use super::*;
     use crate::assets::third_party;
-    use pp_anim::{AnimCondition, AnimGraph, AnimStateDef, AnimTransition};
+    use pp_anim::{
+        AnimCondition, AnimGraph, AnimStateDef, AnimTransition, FootLocker, RigLegs, RigSpring,
+        SpringBoneConfig,
+    };
     use pp_cook::{CookConfig, cook_directory};
 
     /// Cooks pinned glTF directories, given with a name for each, the way a project directory
@@ -587,16 +590,20 @@ mod tests {
         (player, farthest)
     }
 
-    #[test]
-    fn a_cooked_rig_follows_a_graph_and_reaches_for_targets() {
-        let root = std::env::temp_dir().join(format!("pp-rig-{}", std::process::id()));
+    /// Cooks the animation library into a pack and loads its rig from there.
+    fn cooked_person(project: &str) -> Arc<Rig> {
+        let root = std::env::temp_dir().join(format!("{project}-{}", std::process::id()));
         let bytes = cook(&[("person", "universal-animation-library/glTF")], &root);
         let pak = PakReader::from_bytes(bytes.into()).expect("valid pack");
         let (id, _) = scenes(&pak).next().expect("scene");
         let scene = CookedScene::from_pak(&pak, id).expect("cooked scene");
         let cooked = &scene.rigs[0];
-        let rig = Arc::new(Rig::from_cooked(&cooked.skeleton, &cooked.clips).expect("rig"));
+        Arc::new(Rig::from_cooked(&cooked.skeleton, &cooked.clips).expect("rig"))
+    }
 
+    #[test]
+    fn a_cooked_rig_follows_a_graph_and_reaches_for_targets() {
+        let rig = cooked_person("pp-reach");
         let (_, cut) = walk(&rig, 0.0, 90);
         let (_, faded) = walk(&rig, 0.3, 90);
         eprintln!(
@@ -795,5 +802,92 @@ mod tests {
             counts
         );
         Ok(())
+    }
+
+    /// Walks over flat ground and returns how far, in meters, both feet move for each frame in
+    /// which a [`FootLocker`] keeps them planted: without it, and with it.
+    fn walk_slip(rig: &Arc<Rig>) -> [f32; 2] {
+        const DT: f32 = 1.0 / 60.0;
+        let legs = RigLegs::new(rig, "DEF-hips", ["DEF-foot.L", "DEF-foot.R"]).expect("legs");
+        let mut locker = FootLocker::default();
+        let mut player = RiggedSkeletonPlayer::new(Arc::clone(rig));
+        let clip = rig.clip_index("Walk_Loop").expect("clip");
+        player.play(clip, RigPlayback::default()).expect("clip");
+        let mut last = [[Vec3::ZERO; 2]; 2];
+        let mut slip = [0.0; 2];
+        let mut frames = 0;
+        for frame in 0..240 {
+            // A bit faster than the steps of the clip, as gameplay often is.
+            let root = Mat4::from_translation(Vec3::Z * (1.3 * DT * frame as f32));
+            let ankles = |player: &RiggedSkeletonPlayer| {
+                legs.ankles.map(|ankle| {
+                    root.transform_point3(player.joint_matrices()[ankle].w_axis.truncate())
+                })
+            };
+            player.advance(DT);
+            let free = ankles(&player);
+            let before = locker.planted();
+            locker
+                .apply_to_rig(&mut player, &legs, root, DT, |_, _| Some(0.0))
+                .expect("legs of this rig");
+            let now = [free, ankles(&player)];
+            for foot in 0..2 {
+                if before[foot] && locker.planted()[foot] {
+                    frames += 1;
+                    for (slip, (now, last)) in slip.iter_mut().zip(now.iter().zip(&last)) {
+                        *slip += (now[foot] - last[foot]).with_y(0.0).length();
+                    }
+                }
+            }
+            last = now;
+        }
+        assert!(frames > 120, "{frames} planted frames");
+        slip.map(|slip| slip / frames as f32)
+    }
+
+    #[test]
+    fn a_cooked_rig_plants_its_feet_and_swings_its_chains() {
+        let rig = cooked_person("pp-plant");
+        let [free, locked] = walk_slip(&rig);
+        eprintln!("slip per planted frame: free {free:.5} m, locked {locked:.5} m");
+        assert!(locked < free * 0.1, "{locked} against {free}");
+
+        // Standing across a ledge, with an arm that hangs loose in the wind.
+        const DT: f32 = 1.0 / 60.0;
+        let legs = RigLegs::new(&rig, "DEF-hips", ["DEF-foot.L", "DEF-foot.R"]).expect("legs");
+        let joint = |name: &str| rig.joint_index(name).expect("joint");
+        let (shoulder, hand) = (joint("DEF-upper_arm.R"), joint("DEF-hand.R"));
+        let config = SpringBoneConfig {
+            stiffness: 2.0,
+            wind: Vec3::X * 6.0,
+            max_bend_angle_rad: 3.0,
+            ..SpringBoneConfig::default()
+        };
+        let mut arm = RigSpring::new(&rig, shoulder, hand, 1.0, config).expect("arm");
+        let mut locker = FootLocker::default();
+        let mut player = RiggedSkeletonPlayer::new(Arc::clone(&rig));
+        let idle = rig.clip_index("Idle_Loop").expect("clip");
+        player.play(idle, RigPlayback::default()).expect("clip");
+        let ledge = |x: f32, _| Some(if x > 0.0 { 0.2 } else { 0.0 });
+        let mut animated = Vec::new();
+        for _ in 0..180 {
+            player.advance(DT);
+            animated = player.joint_matrices().to_vec();
+            locker
+                .apply_to_rig(&mut player, &legs, Mat4::IDENTITY, DT, ledge)
+                .expect("legs of this rig");
+            arm.apply(&mut player, Mat4::IDENTITY, DT, &[])
+                .expect("arm of this rig");
+        }
+        let moved = |joint: usize| {
+            (player.joint_matrices()[joint].w_axis - animated[joint].w_axis).truncate()
+        };
+        let [left, right] = legs.ankles.map(moved);
+        assert!(
+            (left.y - 0.2).abs() < 0.01,
+            "left foot on the ledge: {left}"
+        );
+        assert!(right.y.abs() < 0.01, "right foot on the ground: {right}");
+        assert!(moved(hand).x > 0.1, "wind moves the hand: {}", moved(hand));
     }
 }
