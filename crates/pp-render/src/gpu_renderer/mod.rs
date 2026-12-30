@@ -32,17 +32,19 @@ use crate::post::{
     COLOR_LUT_SIZE, ColorGradingPreset, Tonemapper, build_color_lut, color_grading_params,
 };
 use crate::skinning::SkinnedMeshData;
-use material::{MaterialMaps, create_material_sampler};
+use material::{MaterialMaps, MaterialRow, MaterialTable, create_material_sampler};
 pub use pipelines::SceneShader;
 use pipelines::{BindLayouts, DEPTH_FORMAT, Pipelines, ShaderSources, bind_group};
 #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
 use targets::create_target;
 use targets::{RenderTargets, TargetInputs};
+use types::{MAX_MATERIALS, material_index};
 
 pub use types::{
     FoliageInstanceGpu, GpuMeshId, GpuResourceUsage, GpuSkinnedMeshId, GpuTextureSetId,
-    MaterialTextures, ParticleGpu, PointLightGpu, RenderCamera, RenderSettings, RibbonVertex,
-    SceneDrawItem, SceneFrameInput, SceneLightingParams, SkinnedDrawItem, SurfaceLobe,
+    MaterialTextures, ParticleGpu, PbrMaterial, PointLightGpu, RenderCamera, RenderSettings,
+    RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams, SkinnedDrawItem,
+    SurfaceLobe,
 };
 
 const FRAME_UNIFORM_FLOATS: usize = 324;
@@ -92,6 +94,7 @@ struct TextureSet {
     bind_group: wgpu::BindGroup,
     /// Whether transparent texels of the base color are holes.
     cutout: bool,
+    has_emissive_map: bool,
 }
 
 struct SurfaceContext {
@@ -172,7 +175,16 @@ pub struct GpuSceneRenderer {
     atlas_init_ms: f64,
     material_sampler: wgpu::Sampler,
     texture_sets: SlotMap<TextureSet>,
+    /// Maps of materials without textures.
+    untextured: TextureSet,
+    materials: Vec<PbrMaterial>,
+    material_table: MaterialTable,
+    /// Whether the shader's table no longer matches `materials` and the live texture sets.
+    materials_changed: bool,
 
+    /// Kept to rebind the frame resources with a new material table.
+    shadow_array_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
     frame_uniforms: wgpu::Buffer,
     shadow_uniforms: [wgpu::Buffer; CASCADE_COUNT],
     post_uniforms: wgpu::Buffer,
@@ -431,15 +443,14 @@ impl GpuSceneRenderer {
         });
         let post_uniforms = create_uniform_buffer(&device, "pp-post-uniforms", POST_UNIFORM_FLOATS);
 
-        let frame_bind_group = bind_group(
+        let material_table = MaterialTable::new(&device);
+        let frame_bind_group = create_frame_bind_group(
             &device,
-            "pp-frame-bg",
-            &layouts.frame,
-            &[
-                frame_uniforms.as_entire_binding(),
-                BindingResource::TextureView(&shadow_array_view),
-                BindingResource::Sampler(&shadow_sampler),
-            ],
+            &layouts,
+            &frame_uniforms,
+            &shadow_array_view,
+            &shadow_sampler,
+            &material_table,
         );
         let prepass_bind_group = bind_group(
             &device,
@@ -487,6 +498,19 @@ impl GpuSceneRenderer {
             &bone_buffer,
             &targets.ssao_view,
         );
+        let maps = MaterialMaps::neutral(&device, &queue);
+        let untextured = TextureSet {
+            bind_group: maps.bind(
+                &device,
+                &layouts,
+                &material_sampler,
+                &bone_buffer,
+                &targets.ssao_view,
+            ),
+            maps,
+            cutout: false,
+            has_emissive_map: false,
+        };
         let grading_bind_group = create_grading_bind_group(&device, &layouts, &targets, &color_lut);
         let vertices = |label, floats| DynamicVertexBuffer::new(&device, label, floats);
 
@@ -525,6 +549,12 @@ impl GpuSceneRenderer {
             atlas_init_ms,
             material_sampler,
             texture_sets: SlotMap::new(),
+            untextured,
+            materials: Vec::new(),
+            material_table,
+            materials_changed: false,
+            shadow_array_view,
+            shadow_sampler,
             frame_uniforms,
             shadow_uniforms,
             post_uniforms,
@@ -608,6 +638,7 @@ impl GpuSceneRenderer {
     /// Rebinds every material after the bone buffer or the occlusion target was recreated.
     fn rebuild_material_bind_groups(&mut self) {
         self.material_bind_group = self.bind_material(&self.atlas);
+        self.untextured.bind_group = self.bind_material(&self.untextured.maps);
         for (_, set) in self.texture_sets.iter_mut() {
             set.bind_group = set.maps.bind(
                 &self.device,
@@ -630,6 +661,7 @@ impl GpuSceneRenderer {
             maps,
             bind_group,
             cutout: textures.cutout,
+            has_emissive_map: textures.emissive.is_some(),
         };
         self.texture_sets.insert(set).map(GpuTextureSetId)
     }
@@ -638,7 +670,56 @@ impl GpuSceneRenderer {
     pub fn release_texture_set(&mut self, id: GpuTextureSetId) -> EngineResult<()> {
         let set = self.texture_sets.remove(id.0).ok_or_else(|| unknown(id))?;
         set.maps.destroy();
+        self.materials_changed = true;
         Ok(())
+    }
+
+    /// Replaces the materials that draws pick with [`SceneDrawItem::with_pbr_material`].
+    ///
+    /// Every texture set must be live and every factor finite and not negative; otherwise the
+    /// previous list stays. A material whose set is released later shades with its factors alone.
+    pub fn set_materials(&mut self, materials: &[PbrMaterial]) -> EngineResult<()> {
+        if materials.len() > MAX_MATERIALS {
+            return Err(EngineError::OutOfCapacity(format!(
+                "{} materials exceed the limit of {MAX_MATERIALS}",
+                materials.len()
+            )));
+        }
+        for (index, material) in materials.iter().enumerate() {
+            self.check_texture_set(material.textures)?;
+            if !material.is_valid() {
+                return Err(EngineError::InvalidArgument(format!(
+                    "material {index} has a negative or non-finite factor"
+                )));
+            }
+        }
+        if self.materials != materials {
+            self.materials = materials.to_vec();
+            self.materials_changed = true;
+        }
+        Ok(())
+    }
+
+    /// Uploads the material table if the list or one of its texture sets changed.
+    fn update_material_table(&mut self) {
+        if !std::mem::take(&mut self.materials_changed) {
+            return;
+        }
+        let sets = &self.texture_sets;
+        let rows = self.materials.iter().map(|material| {
+            let set = material.textures.and_then(|id| sets.get(id.0));
+            MaterialRow::new(material, set.is_some_and(|set| set.has_emissive_map))
+        });
+        if self.material_table.write(&self.device, &self.queue, rows) {
+            self.frame_bind_group = create_frame_bind_group(
+                &self.device,
+                &self.layouts,
+                &self.frame_uniforms,
+                &self.shadow_array_view,
+                &self.shadow_sampler,
+                &self.material_table,
+            );
+        }
     }
 
     /// Frees the buffers of a static mesh. Its texture set stays, since others may share it.
@@ -710,19 +791,39 @@ impl GpuSceneRenderer {
         }
     }
 
-    /// Returns the authored texture set of a mesh, unless it was released.
-    fn texture_set(&self, mesh: &GpuMesh) -> Option<&TextureSet> {
-        mesh.textures.and_then(|id| self.texture_sets.get(id.0))
+    fn live_set(&self, id: Option<GpuTextureSetId>) -> Option<&TextureSet> {
+        id.and_then(|id| self.texture_sets.get(id.0))
     }
 
-    /// Returns whether a mesh has transparent holes.
-    fn is_cutout(&self, mesh: &GpuMesh) -> bool {
-        self.texture_set(mesh).is_some_and(|set| set.cutout)
+    /// Returns the maps of a material, neutral ones if it has none.
+    fn material_maps(&self, material: &PbrMaterial) -> &TextureSet {
+        self.live_set(material.textures).unwrap_or(&self.untextured)
     }
 
-    /// Returns the bind group shading a mesh in the scene pass.
-    fn mesh_material(&self, mesh: &GpuMesh) -> &wgpu::BindGroup {
-        self.texture_set(mesh)
+    /// Returns the entry of the material list that a draw picked, with its table row.
+    fn picked_material(&self, material_id: u32) -> Option<(&PbrMaterial, u32)> {
+        let index = material_index(material_id)?;
+        let row = u32::try_from(index + 1).ok()?;
+        self.materials.get(index).map(|material| (material, row))
+    }
+
+    /// Returns the maps shading a draw of `mesh`; `None` stands for the procedural atlas.
+    fn texture_set(&self, mesh: &GpuMesh, material_id: u32) -> Option<&TextureSet> {
+        match self.picked_material(material_id) {
+            Some((material, _)) => Some(self.material_maps(material)),
+            None => self.live_set(mesh.textures),
+        }
+    }
+
+    /// Returns whether a draw of `mesh` has transparent holes.
+    fn is_cutout(&self, mesh: &GpuMesh, material_id: u32) -> bool {
+        self.texture_set(mesh, material_id)
+            .is_some_and(|set| set.cutout)
+    }
+
+    /// Returns the bind group shading a draw of `mesh` in the scene pass.
+    fn draw_bindings(&self, mesh: &GpuMesh, material_id: u32) -> &wgpu::BindGroup {
+        self.texture_set(mesh, material_id)
             .map_or(&self.material_bind_group, |set| &set.bind_group)
     }
 
@@ -1045,6 +1146,27 @@ impl GpuSceneRenderer {
             .map_err(|err| EngineError::Io(format!("failed to write PNG pixels: {err}")))?;
         Ok(())
     }
+}
+
+fn create_frame_bind_group(
+    device: &wgpu::Device,
+    layouts: &BindLayouts,
+    frame_uniforms: &wgpu::Buffer,
+    shadow_array_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+    materials: &MaterialTable,
+) -> wgpu::BindGroup {
+    bind_group(
+        device,
+        "pp-frame-bg",
+        &layouts.frame,
+        &[
+            frame_uniforms.as_entire_binding(),
+            BindingResource::TextureView(shadow_array_view),
+            BindingResource::Sampler(shadow_sampler),
+            materials.binding(),
+        ],
+    )
 }
 
 fn create_grading_bind_group(

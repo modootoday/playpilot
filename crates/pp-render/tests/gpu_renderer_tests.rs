@@ -1504,3 +1504,152 @@ fn released_uploads_free_their_memory_and_their_handles_stay_dead() {
         }
     }
 }
+
+#[test]
+fn draws_of_one_mesh_shade_with_their_own_material() {
+    use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+    use pp_render::{MaterialTextures, PbrMaterial};
+
+    let (w, h) = (320_u32, 128_u32);
+    let mut renderer = GpuSceneRenderer::new_headless(w, h).expect("headless renderer");
+    let sphere = build_sphere_mesh(1.0, 24, 32, [1.0; 4], 1.0, 1.0, [0.0; 3]);
+    let sphere = renderer.upload_mesh(&sphere).expect("sphere");
+    let solid = |texel: [u8; 4]| TextureAssetChunk {
+        width: 1,
+        height: 1,
+        format: TexturePixelFormat::Rgba8UnormSrgb,
+        mips: vec![texel.to_vec()],
+    };
+    let (green, glow) = (solid([20, 220, 20, 255]), solid([255; 4]));
+    let set = renderer
+        .upload_texture_set(&MaterialTextures {
+            base_color: &green,
+            normal: None,
+            occlusion_roughness_metallic: None,
+            emissive: Some(&glow),
+            cutout: false,
+        })
+        .expect("texture set");
+
+    let matte = PbrMaterial {
+        metallic: 0.0,
+        ..PbrMaterial::default()
+    };
+    let red = PbrMaterial {
+        base_color: [0.8, 0.03, 0.03],
+        ..matte
+    };
+    let blue_light = PbrMaterial {
+        base_color: [0.0; 3],
+        emissive: [0.0, 0.0, 0.8],
+        ..matte
+    };
+    let leaves = PbrMaterial {
+        textures: Some(set),
+        ..matte
+    };
+    let place = |x: f32| {
+        SceneDrawItem::new(sphere, Mat4::from_translation(Vec3::new(x, 0.0, 0.0)))
+            .with_lobe(SurfaceLobe::Standard)
+    };
+    let draws = [
+        place(-3.6).with_pbr_material(0),
+        place(-1.2).with_pbr_material(1),
+        place(1.2).with_pbr_material(2),
+        place(3.6),
+    ];
+    let shoot = |renderer: &mut GpuSceneRenderer, draws: &[SceneDrawItem]| {
+        let rgba = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, 0.0, 9.0),
+                    target: Vec3::ZERO,
+                    fov_y_rad: 30.0_f32.to_radians(),
+                    ..RenderCamera::default()
+                },
+                lighting: uniform_furnace_lighting(0.5),
+                draw_items: draws,
+                ..SceneFrameInput::default()
+            })
+            .expect("frame");
+        // 64 px cover tan(15 deg) * 9 m.
+        [-3.6_f32, -1.2, 1.2, 3.6].map(|x| {
+            let column = (160.0 + x * 64.0 / (9.0 * 15.0_f32.to_radians().tan())) as usize;
+            let at = (64 * w as usize + column) * 4;
+            [rgba[at], rgba[at + 1], rgba[at + 2]].map(i32::from)
+        })
+    };
+
+    let bare = shoot(&mut renderer, &draws);
+    assert_eq!(
+        bare,
+        shoot(
+            &mut renderer,
+            &[place(-3.6), place(-1.2), place(1.2), place(3.6)]
+        )
+    );
+
+    renderer
+        .set_materials(&[red, blue_light, leaves])
+        .expect("valid materials");
+    let shaded = shoot(&mut renderer, &draws);
+    eprintln!("materials: {shaded:?}, without: {bare:?}");
+    let [[r, g, b], [er, eg, eb], [lr, lg, lb], plain] = shaded;
+    assert!(r > g + 60 && r > b + 60, "red factor");
+    assert!(eb > er + 60 && eb > eg + 60, "blue emission without a map");
+    assert!(lg > lr + 40 && lg > lb + 40, "green map");
+    assert_eq!(plain, bare[3], "draws without a material keep their look");
+
+    // Emission multiplies the emissive map, and a released set leaves only the factors.
+    let lit_leaves = PbrMaterial {
+        emissive: [0.9, 0.0, 0.0],
+        ..leaves
+    };
+    renderer
+        .set_materials(&[red, blue_light, lit_leaves])
+        .expect("valid materials");
+    assert!(shoot(&mut renderer, &draws)[2][0] > lr + 60);
+    renderer.release_texture_set(set).expect("live set");
+    let [_, _, [r, g, b], _] = shoot(&mut renderer, &draws);
+    assert!(
+        r > g + 20 && (g - b).abs() < 25,
+        "white and red: {r} {g} {b}"
+    );
+
+    // Skinned draws pick from the same list.
+    let body = build_skinned_humanoid_mesh(HumanoidMeshConfig::default());
+    let body = renderer.upload_skinned_mesh(&body).expect("body");
+    let mut chest = |draw: SkinnedDrawItem| {
+        let rgba = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, 1.2, 3.0),
+                    target: Vec3::new(0.0, 1.2, 0.0),
+                    ..RenderCamera::default()
+                },
+                lighting: uniform_furnace_lighting(0.5),
+                skinned_draws: &[draw],
+                bone_matrices: &[Mat4::IDENTITY; HUMANOID_BONE_COUNT],
+                ..SceneFrameInput::default()
+            })
+            .expect("frame");
+        let at = ((h / 2 * w + w / 2) * 4) as usize;
+        i32::from(rgba[at + 2]) - i32::from(rgba[at])
+    };
+    let draw = SkinnedDrawItem::new(body, Mat4::IDENTITY);
+    let (own, lit) = (chest(draw), chest(draw.with_pbr_material(1)));
+    assert!(lit > own + 60, "skinned emission: {own} to {lit}");
+
+    let before = shoot(&mut renderer, &draws);
+    let broken = PbrMaterial {
+        roughness: f32::NAN,
+        ..matte
+    };
+    assert!(renderer.set_materials(&[broken]).is_err());
+    assert!(renderer.set_materials(&[leaves]).is_err());
+    assert_eq!(
+        shoot(&mut renderer, &draws),
+        before,
+        "a rejected list changes nothing"
+    );
+}

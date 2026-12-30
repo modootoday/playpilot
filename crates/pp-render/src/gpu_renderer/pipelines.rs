@@ -218,7 +218,7 @@ const COMPARISON: wgpu::BindingType =
 
 /// Bind group layouts shared between pipelines, render targets, and per-frame bindings.
 pub(super) struct BindLayouts {
-    /// Frame uniforms, cascade shadow maps, and the comparison sampler.
+    /// Frame uniforms, cascade shadow maps, the comparison sampler, and the material table.
     pub(super) frame: wgpu::BindGroupLayout,
     /// One vertex-visible uniform block (shadow cascade or depth prepass).
     pub(super) view_uniform: wgpu::BindGroupLayout,
@@ -257,6 +257,7 @@ impl BindLayouts {
                     layout_entry(0, ShaderStages::VERTEX_FRAGMENT, UNIFORM),
                     layout_entry(1, ShaderStages::VERTEX_FRAGMENT, DEPTH_ARRAY),
                     layout_entry(2, ShaderStages::VERTEX_FRAGMENT, COMPARISON),
+                    layout_entry(3, fs, STORAGE),
                 ],
             ),
             view_uniform: create("pp-view-uniform-bgl", &[layout_entry(0, vs, UNIFORM)]),

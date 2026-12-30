@@ -1,3 +1,15 @@
+// Factors of one material. Row zero changes nothing and serves draws without a material.
+struct MaterialFactors {
+    // w: metalness.
+    base_color: vec4<f32>,
+    // w: roughness.
+    emissive: vec4<f32>,
+    emissive_map: vec4<f32>,
+};
+
+@group(0) @binding(3)
+var<storage, read> material_table: array<MaterialFactors>;
+
 @group(1) @binding(0)
 var<storage, read> bone_matrices: array<mat4x4<f32>>;
 @group(1) @binding(2)
@@ -15,9 +27,10 @@ const LAYER_MOSS: u32 = 1u;
 const LAYER_CLIFF: u32 = 2u;
 const LAYER_CLOTH: u32 = 5u;
 
-// Bits above the two lobe bits inside `VsOut.surface.y`.
+// Bits above the two lobe bits inside `VsOut.surface.y`, followed by the material table row.
 const FLAG_TEXTURED: u32 = 4u;
 const FLAG_SKINNED: u32 = 8u;
+const MATERIAL_ROW_SHIFT: u32 = 4u;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -31,7 +44,7 @@ struct VsIn {
     @location(8) model_3: vec4<f32>,
     @location(9) tint: vec4<f32>,
     @location(10) emissive_override: vec4<f32>,
-    // x: atlas layer, w: lobe and texture flags.
+    // x: atlas layer, w: lobe, texture flag, and material row.
     @location(11) mat_params: vec4<f32>,
 };
 
@@ -51,7 +64,7 @@ struct SkinnedVsIn {
     @location(12) model_3: vec4<f32>,
     @location(13) tint: vec4<f32>,
     @location(14) emissive_boost: vec4<f32>,
-    // x: atlas layer override, y: bone offset, z: bone count, w: lobe and texture flags.
+    // x: atlas layer override, y: bone offset, z: bone count, w: as in `VsIn`.
     @location(15) mat_params: vec4<f32>,
 };
 
@@ -63,7 +76,7 @@ struct VsOut {
     @location(3) rough_metal_ao: vec3<f32>,
     @location(4) emissive: vec3<f32>,
     @location(5) uv: vec2<f32>,
-    // x: atlas layer, y: lobe and flags.
+    // x: atlas layer, y: lobe, flags, and material row.
     @location(6) @interpolate(flat) surface: vec2<u32>,
 };
 
@@ -275,12 +288,14 @@ fn shade_surface(in: VsOut, world_normal: vec3<f32>) -> vec4<f32> {
     let is_textured = (in.surface.y & FLAG_TEXTURED) != 0u;
     let is_skinned = (in.surface.y & FLAG_SKINNED) != 0u;
 
-    var albedo = max(in.color.rgb, vec3<f32>(0.0));
-    var rough = clamp(in.rough_metal_ao.x, 0.045, 1.0);
-    var metal = clamp(in.rough_metal_ao.y, 0.0, 1.0);
+    let factors = material_table[in.surface.y >> MATERIAL_ROW_SHIFT];
+
+    var albedo = max(in.color.rgb, vec3<f32>(0.0)) * factors.base_color.rgb;
+    var rough = clamp(in.rough_metal_ao.x * factors.emissive.w, 0.045, 1.0);
+    var metal = clamp(in.rough_metal_ao.y * factors.base_color.w, 0.0, 1.0);
     var ao = clamp(in.rough_metal_ao.z, 0.0, 1.0);
     var n = base_n;
-    var emissive = in.emissive;
+    var emissive = in.emissive + factors.emissive.rgb;
 
     if (is_textured) {
         // Authored texture set: single-layer arrays addressed by mesh UVs.
@@ -295,7 +310,8 @@ fn shade_surface(in: VsOut, world_normal: vec3<f32>) -> vec4<f32> {
             ts.y = -ts.y;
             n = perturb_normal(base_n, ts, dpx, dpy, duvx, duvy);
         }
-        emissive = emissive + textureSampleGrad(emissive_array, material_sampler, in.uv, 0u, duvx, duvy).rgb;
+        let glow = textureSampleGrad(emissive_array, material_sampler, in.uv, 0u, duvx, duvy).rgb;
+        emissive = emissive + glow * factors.emissive_map.rgb;
     } else {
         // Emissive props and smooth props without an assigned layer keep their vertex material.
         let glow = smoothstep(0.05, 0.40, dot(in.emissive, in.emissive));

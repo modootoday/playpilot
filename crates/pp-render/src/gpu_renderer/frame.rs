@@ -5,10 +5,11 @@ use pp_base::{EngineResult, Mat4, Vec3, Vec4};
 use super::pipelines::{SurfacePipelines, bind_group};
 use super::types::unpack_material_id;
 use super::{
-    CASCADE_COUNT, DEBUG_LINE_FLOATS, DRAW_INSTANCE_FLOATS, FRAME_UNIFORM_FLOATS, GpuSceneRenderer,
-    INITIAL_BONE_CAPACITY, MAX_INTERACTORS, MAX_POINT_LIGHTS, PARTICLE_INSTANCE_FLOATS,
-    POST_UNIFORM_FLOATS, ParticleGpu, RIBBON_VERTEX_FLOATS, RibbonVertex, SHADOW_MAP_SIZE,
-    SHADOW_UNIFORM_FLOATS, SceneDrawItem, SceneFrameInput, SkinnedDrawItem, create_bone_buffer,
+    CASCADE_COUNT, DEBUG_LINE_FLOATS, DRAW_INSTANCE_FLOATS, FRAME_UNIFORM_FLOATS, GpuMesh,
+    GpuSceneRenderer, INITIAL_BONE_CAPACITY, MAX_INTERACTORS, MAX_POINT_LIGHTS,
+    PARTICLE_INSTANCE_FLOATS, POST_UNIFORM_FLOATS, ParticleGpu, RIBBON_VERTEX_FLOATS, RibbonVertex,
+    SHADOW_MAP_SIZE, SHADOW_UNIFORM_FLOATS, SceneDrawItem, SceneFrameInput, SkinnedDrawItem,
+    create_bone_buffer,
 };
 use crate::csm::{CsmConfig, CsmSplit, compute_csm_splits, unit_or};
 use crate::frame_plan::{FrameFeatures, FramePass};
@@ -242,6 +243,7 @@ impl GpuSceneRenderer {
     ) -> EngineResult<()> {
         let frame = FrameView::new(input, self.width as f32 / self.height as f32)?;
         self.update_color_lut(input.lighting.color_grading);
+        self.update_material_table();
         self.upload_uniforms(input, &frame);
         self.upload_bone_matrices(input.bone_matrices);
         self.upload_draw_instances(input.draw_items);
@@ -539,7 +541,7 @@ impl GpuSceneRenderer {
             self.meshes
                 .get(item.mesh.0)
                 .filter(|mesh| mesh.index_count > 0 && (meshes.accept)(item))
-                .filter(|mesh| self.is_cutout(mesh) == cutout)
+                .filter(|mesh| self.is_cutout(mesh, item.material_id) == cutout)
                 .filter(|mesh| {
                     let center = item.model.transform_point3(mesh.bounds_center);
                     let radius = mesh.bounds_radius * max_scale(&item.model);
@@ -553,15 +555,17 @@ impl GpuSceneRenderer {
                 start += 1;
                 continue;
             };
+            let bindings = self.draw_bindings(mesh, items[start].material_id);
             let mut end = start + 1;
             while end < items.len()
                 && items[end].mesh == items[start].mesh
+                && std::ptr::eq(self.draw_bindings(mesh, items[end].material_id), bindings)
                 && visible(&items[end]).is_some()
             {
                 end += 1;
             }
             if textured {
-                pass.set_bind_group(1, self.mesh_material(mesh), &[]);
+                pass.set_bind_group(1, bindings, &[]);
             }
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -582,10 +586,10 @@ impl GpuSceneRenderer {
         for (index, item) in (0_u32..).zip(items) {
             if let Some(mesh) = self.skinned_meshes.get(item.mesh.0)
                 && mesh.index_count > 0
-                && self.is_cutout(mesh) == cutout
+                && self.is_cutout(mesh, item.material_id) == cutout
             {
                 if textured {
-                    pass.set_bind_group(1, self.mesh_material(mesh), &[]);
+                    pass.set_bind_group(1, self.draw_bindings(mesh, item.material_id), &[]);
                 }
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -707,6 +711,13 @@ impl GpuSceneRenderer {
             .write_buffer(&self.post_uniforms, 0, bytemuck::cast_slice(&p.finish()));
     }
 
+    /// Atlas layer and shader flags of a draw.
+    fn surface_params(&self, mesh: Option<&GpuMesh>, material_id: u32) -> (f32, f32) {
+        let textured = mesh.is_some_and(|mesh| self.texture_set(mesh, material_id).is_some());
+        let row = self.picked_material(material_id).map_or(0, |(_, row)| row);
+        unpack_material_id(material_id, textured, row)
+    }
+
     fn upload_draw_instances(&mut self, items: &[SceneDrawItem]) {
         let mut raw = Vec::with_capacity(items.len() * DRAW_INSTANCE_FLOATS);
         for item in items {
@@ -716,11 +727,8 @@ impl GpuSceneRenderer {
                 .emissive_override
                 .map_or([0.0; 4], |em| [em[0], em[1], em[2], 1.0]);
             raw.extend_from_slice(&emissive);
-            let textured = self
-                .meshes
-                .get(item.mesh.0)
-                .is_some_and(|mesh| self.texture_set(mesh).is_some());
-            let (layer, flags) = unpack_material_id(item.material_id, textured);
+            let (layer, flags) =
+                self.surface_params(self.meshes.get(item.mesh.0), item.material_id);
             raw.extend_from_slice(&[layer, 0.0, 0.0, flags]);
         }
         self.draw_instances.upload(&self.device, &self.queue, &raw);
@@ -733,11 +741,8 @@ impl GpuSceneRenderer {
             raw.extend_from_slice(&item.color_tint);
             let boost = item.emissive_boost;
             raw.extend_from_slice(&[boost[0], boost[1], boost[2], 0.0]);
-            let textured = self
-                .skinned_meshes
-                .get(item.mesh.0)
-                .is_some_and(|mesh| self.texture_set(mesh).is_some());
-            let (layer, flags) = unpack_material_id(item.material_id, textured);
+            let (layer, flags) =
+                self.surface_params(self.skinned_meshes.get(item.mesh.0), item.material_id);
             raw.extend_from_slice(&[
                 layer,
                 item.bone_offset as f32,

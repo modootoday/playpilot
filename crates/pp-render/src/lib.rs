@@ -37,8 +37,8 @@ pub use frame_plan::{FrameFeatures, FrameLayout, FramePass, FrameTexture};
 #[cfg(any(feature = "gpu-renderer", feature = "webgpu"))]
 pub use gpu_renderer::{
     FoliageInstanceGpu, GpuMeshId, GpuResourceUsage, GpuSceneRenderer, GpuSkinnedMeshId,
-    GpuTextureSetId, MaterialTextures, ParticleGpu, PointLightGpu, RenderCamera, RenderSettings,
-    RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams, SceneShader,
+    GpuTextureSetId, MaterialTextures, ParticleGpu, PbrMaterial, PointLightGpu, RenderCamera,
+    RenderSettings, RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams, SceneShader,
     SkinnedDrawItem, SurfaceLobe,
 };
 pub use graph::{
