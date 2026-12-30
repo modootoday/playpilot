@@ -7,7 +7,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pp_assets::{AssetId, AssetKind, PakReader, PakSceneBundle};
+use pp_assets::{
+    AssetId, AssetKind, PakReader, PakSceneBundle, decode_scene_bindings_with_transforms,
+    validate_node_world_transform,
+};
 use pp_audio::{
     AudioBackend, AudioBus, AudioListener, NullAudioBackend, SoundPlayDesc, SpatialParams,
     SpatialSourceDesc,
@@ -135,6 +138,10 @@ pub struct ProjectRunReport {
     pub cooked_materials_decoded: usize,
     /// Total skeletal rigs decoded across cooked scenes.
     pub cooked_rigs_decoded: usize,
+    /// Total mesh node instances across cooked `.ppbindings` entries.
+    pub cooked_node_instances: usize,
+    /// Mesh node instances carrying a validated `PPSB v2` `f64` world transform.
+    pub cooked_world_transforms_verified: usize,
     /// Number of `.ppworld` baked chunks resident at run completion.
     pub world_chunks_loaded: usize,
     /// Number of streamed assets resident inside the `.ppworld` resolver.
@@ -161,12 +168,15 @@ pub struct ProjectRunReport {
     pub passed: bool,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct CookedStats {
     scenes: usize,
     parts: usize,
     materials: usize,
     rigs: usize,
+    node_instances: usize,
+    world_transforms_verified: usize,
+    node_transforms_digest: Vec<(u128, u32, [f64; 16])>,
 }
 
 fn has_extension_ci(name: &str, expected: &str) -> bool {
@@ -280,7 +290,26 @@ impl ProjectRuntime {
             cooked_stats.parts = cooked_stats.parts.saturating_add(scene.parts.len());
             cooked_stats.materials = cooked_stats.materials.saturating_add(scene.materials.len());
             cooked_stats.rigs = cooked_stats.rigs.saturating_add(scene.rigs.len());
+
+            let with_transforms =
+                decode_scene_bindings_with_transforms(reader.read_bytes(binding_id)?)?;
+            for instance in with_transforms.node_instances() {
+                cooked_stats.node_instances = cooked_stats.node_instances.saturating_add(1);
+                if let Some(matrix) = instance.world_transform {
+                    validate_node_world_transform(matrix)?;
+                    cooked_stats.world_transforms_verified =
+                        cooked_stats.world_transforms_verified.saturating_add(1);
+                    cooked_stats.node_transforms_digest.push((
+                        binding_id.0,
+                        instance.binding.node_index,
+                        *matrix,
+                    ));
+                }
+            }
         }
+        cooked_stats
+            .node_transforms_digest
+            .sort_by_key(|(bid, node_idx, _)| (*bid, *node_idx));
 
         let world_loader = if let Some(id) = world_id {
             let bundle = PakSceneBundle::from_reader(reader)?;
@@ -577,6 +606,15 @@ fn execute_headless(
     digest_bytes.extend_from_slice(&(script_ids.len() as u64).to_le_bytes());
     digest_bytes.extend_from_slice(&(body_count as u64).to_le_bytes());
     digest_bytes.extend_from_slice(&(cooked_stats.scenes as u64).to_le_bytes());
+    digest_bytes.extend_from_slice(&(cooked_stats.node_instances as u64).to_le_bytes());
+    digest_bytes.extend_from_slice(&(cooked_stats.world_transforms_verified as u64).to_le_bytes());
+    for (bid, node_idx, matrix) in &cooked_stats.node_transforms_digest {
+        digest_bytes.extend_from_slice(&bid.to_le_bytes());
+        digest_bytes.extend_from_slice(&node_idx.to_le_bytes());
+        for value in matrix {
+            digest_bytes.extend_from_slice(&value.to_bits().to_le_bytes());
+        }
+    }
     digest_bytes.extend_from_slice(&(world_chunks_loaded as u64).to_le_bytes());
     digest_bytes.extend_from_slice(&(audio_cues_played as u64).to_le_bytes());
     digest_bytes.extend_from_slice(&(anim_triggers_emitted as u64).to_le_bytes());
@@ -626,6 +664,8 @@ fn execute_headless(
         cooked_parts_decoded: cooked_stats.parts,
         cooked_materials_decoded: cooked_stats.materials,
         cooked_rigs_decoded: cooked_stats.rigs,
+        cooked_node_instances: cooked_stats.node_instances,
+        cooked_world_transforms_verified: cooked_stats.world_transforms_verified,
         world_chunks_loaded,
         streamed_assets_resident,
         stream_used_bytes,
