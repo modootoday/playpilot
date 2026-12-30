@@ -14,4 +14,7 @@ pub use combat::{
     AttackMoveDef, CombatAction, CombatHitOutcome, EquipLoadTier, FighterState, resolve_weapon_arc,
 };
 #[cfg(feature = "headless-cook")]
-pub use sim::{SANDBOX_DT, SANDBOX_TICK_COUNT, SandboxReport, run_headless_sandbox};
+pub use sim::{
+    SANDBOX_DT, SANDBOX_TICK_COUNT, SandboxReport, run_headless_sandbox,
+    run_playtest_telemetry_harness,
+};

@@ -1103,3 +1103,129 @@ pub fn run_headless_sandbox() -> EngineResult<SandboxReport> {
         final_boss_intent,
     })
 }
+
+/// Runs the AI Studio command/blueprint verification plus the deterministic
+/// headless Souls sandbox and returns a merged [`pp_editor::StudioPlaytestReport`].
+///
+/// Leaves [`run_headless_sandbox`] and its `state_digest` completely untouched.
+pub fn run_playtest_telemetry_harness() -> EngineResult<pp_editor::StudioPlaytestReport> {
+    use pp_editor::{
+        AiStudioCommand, AiStudioCommandBatch, AiStudioSession, ProjectManifest,
+        StudioLightingSpec, StudioMaterialSpec, StudioPlaytestConfig, StudioScriptAttachment,
+    };
+
+    let manifest = ProjectManifest::new("souls-sandbox", "PlayPilot Souls Sandbox", "scenes/arena");
+    let mut session = AiStudioSession::new(manifest)?;
+
+    let batch = AiStudioCommandBatch::new(
+        "souls_arena_setup",
+        vec![
+            AiStudioCommand::SpawnEntity {
+                id: 1,
+                name: "Player".to_owned(),
+                parent_id: None,
+                position: [0.0, 0.0, 0.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+            AiStudioCommand::SpawnEntity {
+                id: 2,
+                name: "Sword".to_owned(),
+                parent_id: Some(1),
+                position: [0.6, 1.0, 0.2],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+            AiStudioCommand::SpawnEntity {
+                id: 3,
+                name: "Boss".to_owned(),
+                parent_id: None,
+                position: [0.0, 0.0, 12.0],
+                rotation: [0.0, 1.0, 0.0, 0.0],
+                scale: [2.5, 2.5, 2.5],
+            },
+            AiStudioCommand::SpawnEntity {
+                id: 4,
+                name: "GraceSite".to_owned(),
+                parent_id: None,
+                position: [-8.0, 0.0, -6.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.2, 1.2, 1.2],
+            },
+            AiStudioCommand::SetMaterial {
+                entity_id: 3,
+                material: StudioMaterialSpec {
+                    base_color: [0.22, 0.14, 0.12, 1.0],
+                    metallic: 0.75,
+                    roughness: 0.35,
+                    emissive: [0.9, 0.32, 0.08],
+                    shader_id: BOSS_SHADER_ID.to_owned(),
+                },
+            },
+            AiStudioCommand::SetLighting {
+                lighting: StudioLightingSpec {
+                    sun_direction: [-0.35, -0.82, -0.45],
+                    sun_color: [1.0, 0.9, 0.76],
+                    sun_intensity: 3.6,
+                    ambient_intensity: 0.22,
+                    fog_density: 0.004,
+                    exposure: 1.05,
+                },
+            },
+            AiStudioCommand::AttachScript {
+                entity_id: 3,
+                script: StudioScriptAttachment {
+                    script_id: BOSS_SCRIPT_ID.to_owned(),
+                    source: BOSS_AI_V2_LUAU.to_owned(),
+                    enabled: true,
+                },
+            },
+        ],
+    );
+    let _ = session.execute_batch(&batch)?;
+
+    // Verify undo/redo preserves the committed authoring state.
+    let before_undo = session.document().clone();
+    let _ = session
+        .undo()
+        .ok_or_else(|| EngineError::Internal("expected undoable studio setup batch".to_owned()))?;
+    let _ = session
+        .redo()
+        .ok_or_else(|| EngineError::Internal("expected redoable studio setup batch".to_owned()))?;
+    if session.document() != &before_undo {
+        return Err(EngineError::Internal(
+            "studio undo/redo roundtrip mutated document state".to_owned(),
+        ));
+    }
+
+    // Verify atomic rollback rejects deleting a parent with a live child.
+    let invalid_batch = AiStudioCommandBatch::new(
+        "reject_parent_delete",
+        vec![AiStudioCommand::DespawnEntity { id: 1 }],
+    );
+    if session.execute_batch(&invalid_batch).is_ok() {
+        return Err(EngineError::Internal(
+            "studio command bus failed to reject parent despawn with live child".to_owned(),
+        ));
+    }
+
+    let sandbox = run_headless_sandbox()?;
+    let mut report = session.run_headless_playtest(&StudioPlaytestConfig {
+        seed: 0x504C_4159_5049_4C4F,
+        ticks: 120,
+        target_fps: 60.0,
+    })?;
+
+    report.state_digest = sandbox.state_digest;
+    report.balance.parries = sandbox.parry_count;
+    report.balance.stance_breaks = sandbox.stance_breaks;
+    report.balance.guard_counters = sandbox.guard_counters;
+    report.balance.ripostes = sandbox.ripostes;
+    report.balance.roll_evades = sandbox.roll_evades;
+    report.balance.swept_hits = sandbox.swept_hits;
+    report.balance.hot_reload_verified = sandbox.hot_reload_verified;
+    report.collision.rhi_leaks = sandbox.rhi_leaks;
+    report.passed = report.passed && sandbox.rhi_leaks == 0 && sandbox.hot_reload_verified;
+
+    Ok(report)
+}
