@@ -2,10 +2,10 @@ use std::mem::{align_of, size_of};
 
 use pp_base::{EngineError, EngineResult, Vec2};
 use pp_io::{
-    ACTION_MAP_SCHEMA_VERSION, ActionMap, CoyoteTimer, DisplayMode, HapticSink,
+    ACTION_MAP_SCHEMA_VERSION, ActionMap, CoyoteTimer, DisplayMode, HapticMixer, HapticSink,
     HeadlessPlatformHal, InputBinding, InputBuffer, InputDeviceKind, InputFrameState,
-    LogicalAction, NullHapticSink, PlatformBackendKind, PlatformHal, PlatformStatus, RumbleCommand,
-    RumblePreset, WindowDesc,
+    LogicalAction, MAX_CONCURRENT_HAPTIC_PULSES, NullHapticSink, PlatformBackendKind, PlatformHal,
+    PlatformStatus, RumbleCommand, RumblePreset, WindowDesc,
 };
 
 #[test]
@@ -339,5 +339,63 @@ fn c_abi_window_and_status_layouts_are_stable() -> EngineResult<()> {
         bad.validate(),
         Err(EngineError::InvalidArgument(_))
     ));
+    Ok(())
+}
+
+#[test]
+fn rebind_swap_and_exclusive_keep_bindings_conflict_free() -> EngineResult<()> {
+    let mut map = ActionMap::defaults();
+    let e_key = InputBinding::key("e")?;
+    let r_key = InputBinding::key("r")?;
+
+    let swapped = map.rebind_swap(&LogicalAction::Heal, &r_key, e_key.clone())?;
+    assert_eq!(swapped, vec![LogicalAction::Interact]);
+    assert!(map.find_conflicts().is_empty());
+    assert_eq!(
+        map.glyph_for(&LogicalAction::Heal, InputDeviceKind::Keyboard)
+            .as_deref(),
+        Some("E")
+    );
+    assert_eq!(
+        map.glyph_for(&LogicalAction::Interact, InputDeviceKind::Keyboard)
+            .as_deref(),
+        Some("R")
+    );
+
+    let q_key = InputBinding::key("q")?;
+    let displaced = map.rebind_exclusive(&LogicalAction::Heal, &e_key, q_key.clone())?;
+    assert_eq!(displaced, vec![LogicalAction::Parry]);
+    assert!(map.find_conflicts().is_empty());
+    assert!(!map.bindings_for(&LogicalAction::Parry).contains(&q_key));
+    Ok(())
+}
+
+#[test]
+fn haptic_mixer_blends_overlaps_scales_and_bounds_capacity() -> EngineResult<()> {
+    let mut mixer = HapticMixer::new();
+    mixer.set_master_intensity(0.5)?;
+    assert!(mixer.set_master_intensity(1.2).is_err());
+
+    mixer.enqueue(RumbleCommand::new(0.2, 0.8, 0.10)?)?;
+    mixer.enqueue(RumbleCommand::new(0.6, 0.4, 0.30)?)?;
+    assert_eq!(mixer.active_pulse_count(), 2);
+    let (low, high) = mixer.current_output();
+    assert!((low - 0.3).abs() < 1e-5);
+    assert!((high - 0.4).abs() < 1e-5);
+
+    mixer.tick(0.15);
+    assert_eq!(mixer.active_pulse_count(), 1);
+    let (low2, high2) = mixer.current_output();
+    assert!((low2 - 0.3).abs() < 1e-5);
+    assert!((high2 - 0.2).abs() < 1e-5);
+
+    for i in 0..(MAX_CONCURRENT_HAPTIC_PULSES + 5) {
+        mixer.enqueue(RumbleCommand::new(0.5, 0.5, 0.05 + (i as f32) * 0.01)?)?;
+    }
+    assert_eq!(mixer.active_pulse_count(), MAX_CONCURRENT_HAPTIC_PULSES);
+
+    mixer.stop_all();
+    assert_eq!(mixer.active_pulse_count(), 0);
+    assert_eq!(mixer.current_output(), (0.0, 0.0));
     Ok(())
 }

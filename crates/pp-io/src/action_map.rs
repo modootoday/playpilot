@@ -575,6 +575,79 @@ impl ActionMap {
         Ok(())
     }
 
+    /// Rebinds `action` from `old_binding` to `new_binding`, atomically swapping
+    /// `new_binding` -> `old_binding` on any conflicting peer actions.
+    ///
+    /// Returns the sorted list of peer actions whose binding was swapped.
+    pub fn rebind_swap(
+        &mut self,
+        action: &LogicalAction,
+        old_binding: &InputBinding,
+        new_binding: InputBinding,
+    ) -> EngineResult<Vec<LogicalAction>> {
+        let old_norm = old_binding.normalized()?;
+        let new_norm = new_binding.normalized()?;
+        self.rebind(action, &old_norm, new_norm.clone())?;
+        if old_norm == new_norm {
+            return Ok(Vec::new());
+        }
+
+        let mut swapped = Vec::new();
+        for (peer_action, list) in &mut self.bindings {
+            if peer_action == action {
+                continue;
+            }
+            if let Some(pos) = list.iter().position(|item| item == &new_norm) {
+                if list.contains(&old_norm) {
+                    list.remove(pos);
+                } else if let Some(slot) = list.get_mut(pos) {
+                    *slot = old_norm.clone();
+                }
+                swapped.push(peer_action.clone());
+            }
+        }
+        swapped.sort();
+        Ok(swapped)
+    }
+
+    /// Rebinds `action` from `old_binding` to `new_binding`, removing `new_binding`
+    /// from any conflicting peer actions so the binding remains unique.
+    ///
+    /// Returns the sorted list of displaced peer actions.
+    pub fn rebind_exclusive(
+        &mut self,
+        action: &LogicalAction,
+        old_binding: &InputBinding,
+        new_binding: InputBinding,
+    ) -> EngineResult<Vec<LogicalAction>> {
+        let old_norm = old_binding.normalized()?;
+        let new_norm = new_binding.normalized()?;
+        self.rebind(action, &old_norm, new_norm.clone())?;
+        if old_norm == new_norm {
+            return Ok(Vec::new());
+        }
+
+        let mut displaced = Vec::new();
+        let mut empty_peers = Vec::new();
+        for (peer_action, list) in &mut self.bindings {
+            if peer_action == action {
+                continue;
+            }
+            if let Some(pos) = list.iter().position(|item| item == &new_norm) {
+                list.remove(pos);
+                displaced.push(peer_action.clone());
+                if list.is_empty() {
+                    empty_peers.push(peer_action.clone());
+                }
+            }
+        }
+        for peer in empty_peers {
+            self.bindings.remove(&peer);
+        }
+        displaced.sort();
+        Ok(displaced)
+    }
+
     /// Finds every physical binding currently shared by two or more actions.
     pub fn find_conflicts(&self) -> Vec<ActionConflict> {
         let mut by_binding: BTreeMap<InputBinding, Vec<LogicalAction>> = BTreeMap::new();

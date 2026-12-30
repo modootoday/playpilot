@@ -246,6 +246,36 @@ impl ProceduralSynth {
         }
     }
 
+    /// Triggers a spatially attenuated and equal-power panned sound effect.
+    ///
+    /// Returns `true` when the emitter is audible and triggered, or `false`
+    /// if silenced by distance culling or non-positive gain.
+    pub fn trigger_spatial_sfx(
+        &mut self,
+        kind: ProceduralSfxKind,
+        listener: &crate::spatial::AudioListener,
+        source_pos: pp_base::Vec3,
+        params: &crate::spatial::SpatialParams,
+        base_gain: f32,
+    ) -> bool {
+        if !base_gain.is_finite() || base_gain <= 0.0 {
+            return false;
+        }
+        let gains = crate::spatial::compute_spatial_gains(listener, source_pos, params);
+        let eff_gain = base_gain * gains.distance_gain;
+        if !eff_gain.is_finite() || eff_gain <= 1.0e-4 {
+            return false;
+        }
+        let energy = gains.left * gains.left + gains.right * gains.right;
+        let pan = if energy > 1.0e-8 {
+            ((gains.right * gains.right - gains.left * gains.left) / energy).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self.trigger_sfx(kind, eff_gain, pan);
+        true
+    }
+
     /// Sets the target ambient/tension intensity, clamped to `[0.0, 1.0]`.
     #[inline]
     pub fn set_tension(&mut self, tension: f32) {

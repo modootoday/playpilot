@@ -703,6 +703,28 @@ impl PhysicsHandleCounts {
     }
 }
 
+/// Lifetime allocation and leak-tracking report exposed by physics backends.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub struct PhysicsLeakReport {
+    /// Total number of successful physics resource allocations.
+    pub allocations: u64,
+    /// Total number of successful physics resource deallocations.
+    pub deallocations: u64,
+    /// Number of rejected stale-handle or double-destroy operations.
+    pub invalid_handle_errors: u64,
+    /// Currently live handle counts by resource category.
+    pub counts: PhysicsHandleCounts,
+}
+
+impl PhysicsLeakReport {
+    /// Returns `true` when zero live physics handles remain.
+    #[inline]
+    pub const fn is_clean(&self) -> bool {
+        self.counts.is_empty()
+    }
+}
+
 /// Function-pointer table exposing a foreign C/C++ physics backend (for example
 /// Jolt Physics) across the C-ABI seam.
 ///
@@ -836,5 +858,62 @@ impl PhysicsCAbiVTable {
     #[inline]
     pub const fn is_header_valid(&self) -> bool {
         self.abi_version == PHYSICS_C_ABI_VERSION && self.struct_size as usize == size_of::<Self>()
+    }
+
+    /// Returns `true` when the header matches this crate's ABI and all 12 function slots are set.
+    #[inline]
+    pub const fn is_complete(&self) -> bool {
+        self.is_header_valid()
+            && self.destroy_world.is_some()
+            && self.create_body.is_some()
+            && self.destroy_body.is_some()
+            && self.get_body_pose.is_some()
+            && self.set_kinematic_target.is_some()
+            && self.step.is_some()
+            && self.raycast.is_some()
+            && self.sweep_capsule.is_some()
+            && self.move_character.is_some()
+            && self.add_heightfield.is_some()
+            && self.body_count.is_some()
+            && self.live_handle_counts.is_some()
+    }
+
+    /// Validates header version, struct size, and presence of every required callback slot.
+    pub fn validate(&self) -> EngineResult<()> {
+        if self.abi_version != PHYSICS_C_ABI_VERSION {
+            return Err(EngineError::InvalidArgument(format!(
+                "physics C-ABI version mismatch: expected {PHYSICS_C_ABI_VERSION}, got {}",
+                self.abi_version
+            )));
+        }
+        if self.struct_size as usize != size_of::<Self>() {
+            return Err(EngineError::InvalidArgument(format!(
+                "physics C-ABI struct size mismatch: expected {}, got {}",
+                size_of::<Self>(),
+                self.struct_size
+            )));
+        }
+        let checks: [(&str, bool); 12] = [
+            ("destroy_world", self.destroy_world.is_some()),
+            ("create_body", self.create_body.is_some()),
+            ("destroy_body", self.destroy_body.is_some()),
+            ("get_body_pose", self.get_body_pose.is_some()),
+            ("set_kinematic_target", self.set_kinematic_target.is_some()),
+            ("step", self.step.is_some()),
+            ("raycast", self.raycast.is_some()),
+            ("sweep_capsule", self.sweep_capsule.is_some()),
+            ("move_character", self.move_character.is_some()),
+            ("add_heightfield", self.add_heightfield.is_some()),
+            ("body_count", self.body_count.is_some()),
+            ("live_handle_counts", self.live_handle_counts.is_some()),
+        ];
+        for (name, present) in checks {
+            if !present {
+                return Err(EngineError::InvalidArgument(format!(
+                    "physics C-ABI vtable missing required slot '{name}'"
+                )));
+            }
+        }
+        Ok(())
     }
 }

@@ -457,3 +457,79 @@ fn excessive_mip_levels_are_rejected_without_spinning() -> EngineResult<()> {
     rhi.assert_no_leaks()?;
     Ok(())
 }
+
+#[test]
+fn leak_report_tracks_200_resource_stress_and_double_destroy() -> EngineResult<()> {
+    let mut rhi = NullRhiBackend::new();
+    let buf_desc = RhiBufferDesc::new(128, RhiBufferUsage::VERTEX | RhiBufferUsage::COPY_DST);
+    let tex_desc = RhiTextureDesc::new_2d(
+        8,
+        8,
+        1,
+        RhiTextureFormat::Rgba8Unorm,
+        RhiTextureUsage::SAMPLED,
+    );
+    let code = b"@vertex fn vs_main() {}";
+    let sh_desc = RhiShaderDesc::new(
+        RhiShaderStage::VERTEX,
+        RhiShaderFormat::Wgsl,
+        code.len() as u64,
+        7,
+    );
+
+    let mut bufs = Vec::with_capacity(50);
+    let mut texs = Vec::with_capacity(50);
+    let mut shs = Vec::with_capacity(50);
+    let mut pipes = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let b = rhi.create_buffer(&buf_desc)?;
+        let t = rhi.create_texture(&tex_desc)?;
+        let s = rhi.create_shader_module(&sh_desc, code, "vs_main")?;
+        let p = rhi.create_render_pipeline(&RhiPipelineDesc::graphics(
+            to_raw_handle(s),
+            RhiRawHandle::INVALID,
+            RhiTextureFormat::Rgba8Unorm,
+            RhiTextureFormat::Unknown,
+            RhiCullMode::Back,
+        ))?;
+        bufs.push(b);
+        texs.push(t);
+        shs.push(s);
+        pipes.push(p);
+    }
+
+    let mid = rhi.leak_report();
+    assert!(!mid.is_clean());
+    assert_eq!(mid.allocations, 200);
+    assert_eq!(mid.deallocations, 0);
+    assert_eq!(mid.live_bytes, 50 * (128 + 8 * 8 * 4));
+    assert_eq!(mid.peak_bytes, mid.live_bytes);
+
+    let first_buf = bufs[0];
+    for p in pipes {
+        rhi.destroy_pipeline(p)?;
+    }
+    for s in shs {
+        rhi.destroy_shader_module(s)?;
+    }
+    for t in texs {
+        rhi.destroy_texture(t)?;
+    }
+    for b in bufs {
+        rhi.destroy_buffer(b)?;
+    }
+    // Trigger one double-destroy invalid handle error.
+    assert!(matches!(
+        rhi.destroy_buffer(first_buf),
+        Err(EngineError::NotFound(_))
+    ));
+
+    let end = rhi.leak_report();
+    assert!(end.is_clean());
+    assert_eq!(end.allocations, 200);
+    assert_eq!(end.deallocations, 200);
+    assert_eq!(end.invalid_handle_errors, 1);
+    assert_eq!(end.peak_bytes, mid.peak_bytes);
+    rhi.assert_no_leaks()?;
+    Ok(())
+}

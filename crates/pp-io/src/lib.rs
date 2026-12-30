@@ -3,17 +3,22 @@
 
 #![forbid(unsafe_code)]
 
+pub mod abi;
 pub mod action_map;
 pub mod haptics;
 pub mod platform;
 #[cfg(feature = "windowed")]
 pub mod window_input;
 
+pub use abi::{PLATFORM_C_ABI_VERSION, PlatformCAbiStatus, PlatformCAbiVTable};
 pub use action_map::{
     ACTION_MAP_SCHEMA_VERSION, ActionConflict, ActionMap, CoyoteTimer, InputBinding, InputBuffer,
     InputDeviceKind, InputFrameState, LogicalAction,
 };
-pub use haptics::{HapticSink, NullHapticSink, RumbleCommand, RumblePreset};
+pub use haptics::{
+    HapticMixer, HapticSink, MAX_CONCURRENT_HAPTIC_PULSES, NullHapticSink, RumbleCommand,
+    RumblePreset,
+};
 pub use platform::{
     DisplayMode, HeadlessPlatformHal, PlatformBackendKind, PlatformHal, PlatformStatus, WindowDesc,
 };
