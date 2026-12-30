@@ -388,7 +388,8 @@ fn decoded_logical_bytes(asset: &CookedAsset) -> u64 {
             let translation = len(c.translation_times.len()).saturating_mul(16);
             let rotation = len(c.rotation_times.len()).saturating_mul(20);
             let scale = len(c.scale_times.len()).saturating_mul(16);
-            n.saturating_add(translation)
+            n.saturating_add(3)
+                .saturating_add(translation)
                 .saturating_add(rotation)
                 .saturating_add(scale)
         }),
@@ -728,6 +729,7 @@ mod tests {
             duration_sec: 1.0,
             channels: vec![JointAnimChannel {
                 joint_index: 0,
+                interpolation: crate::JointTrackInterpolation::default(),
                 translation_times: vec![0.0, 1.0],
                 translations: vec![[0.0; 3], [1.0, 0.0, 0.0]],
                 rotation_times: vec![],

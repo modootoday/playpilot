@@ -482,10 +482,10 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
         } else if has_extension_ci(&logical_path, "glb") || has_extension_ci(&logical_path, "gltf")
         {
             let (scene, _) = cook_gltf_file_for_path(&fs_path, &logical_path)?;
-            if scene.unsupported_animation_channels != 0 || scene.approximate_step_channels != 0 {
+            if scene.unsupported_animation_channels != 0 {
                 return Err(EngineError::InvalidArgument(format!(
-                    "{logical_path}: {} unsupported non-skeletal/morph channels, {} non-exact STEP channels",
-                    scene.unsupported_animation_channels, scene.approximate_step_channels
+                    "{logical_path}: {} unsupported non-skeletal/morph channels",
+                    scene.unsupported_animation_channels
                 )));
             }
             let stem = strip_extension(&logical_path);

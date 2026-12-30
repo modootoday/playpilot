@@ -121,6 +121,7 @@ mod tests {
             duration_sec: 1.0,
             channels: vec![JointAnimChannel {
                 joint_index: 1,
+                interpolation: pp_assets::JointTrackInterpolation::default(),
                 translation_times: vec![0.0, 1.0],
                 translations: vec![[0.0; 3], [1.0; 3]],
                 rotation_times: vec![],
@@ -136,7 +137,13 @@ mod tests {
         let mut target = rig();
         target.joints.swap(0, 1);
         target.joints[0].parent = Some(1);
-        let output = retarget_clip(&rig(), &target, clip())?;
+        let mut stepped = clip();
+        stepped.channels[0].interpolation.translation = pp_assets::TrackInterpolation::Step;
+        let output = retarget_clip(&rig(), &target, stepped)?;
+        assert_eq!(
+            output.channels[0].interpolation.translation,
+            pp_assets::TrackInterpolation::Step
+        );
         assert_eq!(output.channels[0].joint_index, 0);
         assert_eq!(
             output.channels[0].translations,

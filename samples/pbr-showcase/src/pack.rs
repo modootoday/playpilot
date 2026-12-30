@@ -410,13 +410,7 @@ mod tests {
             for entry in std::fs::read_dir(source).expect("pinned model") {
                 let entry = entry.expect("model file");
                 let copy = target.join(entry.file_name());
-                if copy.extension().is_some_and(|kind| kind == "gltf") {
-                    // Cooking a directory rejects stepped keys, so they are blended here.
-                    let model = std::fs::read_to_string(entry.path()).expect("glTF text");
-                    std::fs::write(copy, model.replace("\"STEP\"", "\"LINEAR\"")).expect("copy");
-                } else {
-                    std::fs::copy(entry.path(), copy).expect("copy");
-                }
+                assert!(std::fs::copy(entry.path(), copy).is_ok(), "copy fixture");
             }
         }
         let pack = root.with_extension("pppak");
@@ -630,5 +624,176 @@ mod tests {
         }
         let turned = reaching.joint_matrices()[foot] - level;
         assert!(turned.x_axis.length() + turned.y_axis.length() < 1e-4);
+    }
+
+    #[test]
+    fn exact_stepped_packs_hold_source_keys_in_direct_and_streamed_rigs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use pp_anim::RigSample;
+        use pp_assets::{TrackInterpolation, decode_scene_bindings};
+        use pp_base::Quat;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("pp-step-playback-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                if let (Ok(path), Ok(temp)) =
+                    (self.0.canonicalize(), std::env::temp_dir().canonicalize())
+                    && path.parent() == Some(temp.as_path())
+                    && path
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().starts_with("pp-step-playback-"))
+                {
+                    let _ = std::fs::remove_dir_all(path);
+                }
+            }
+        }
+        let fixture = Fixture(root);
+        let input = fixture.0.join("src");
+        std::fs::create_dir(&input)?;
+        let source_paths = [
+            "universal-animation-library/glTF/AnimationLibrary_Godot_Standard.gltf",
+            "cc0-rigged-characters/GLB/blocky_01_hero.glb",
+        ];
+        for source in [
+            source_paths[0],
+            source_paths[1],
+            "universal-animation-library/glTF/AnimationLibrary_Godot_Standard.bin",
+        ] {
+            let path = third_party(source)?;
+            let name = path.file_name().ok_or("missing source basename")?;
+            std::fs::copy(&path, input.join(name))?;
+        }
+        let output = fixture.0.join("scene.pppak");
+        let mut config = CookConfig::new(&input, &output);
+        config.validate_references = true;
+        cook_directory(&config)?;
+        let pak = PakReader::open_file(&output)?;
+        let mut resolver =
+            PakStreamingResolver::new(PakSceneBundle::from_reader(pak.clone())?, 64 * 1024 * 1024);
+        let mut counts = [0usize; 2];
+        for (at, path) in source_paths.into_iter().enumerate() {
+            let source = pp_cook::cook_gltf_file(&third_party(path)?)?;
+            let basename = Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("missing source name")?;
+            let id = AssetId::from_path(&format!("{basename}.ppbindings"));
+            let binding = decode_scene_bindings(pak.read_bytes(id)?)?;
+            let direct = CookedScene::from_pak(&pak, id)?;
+            assert_eq!(direct.rigs.len(), 1);
+            let decoded = &direct.rigs[0];
+            assert_eq!(decoded.clips, source.animations);
+            let mut roots = binding.skeletons.clone();
+            roots.extend(binding.animations.iter().map(|a| a.clip));
+            resolver.transition_pins(&[], &roots)?;
+            let Some(CookedAsset::Skeleton(skeleton)) = resolver.asset(binding.skeletons[0]) else {
+                return Err("streamed skeleton missing".into());
+            };
+            let streamed = binding
+                .animations
+                .iter()
+                .map(|a| match resolver.asset(a.clip) {
+                    Some(CookedAsset::Animation(clip)) => Ok(clip),
+                    _ => Err("streamed clip missing"),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut direct_player = RiggedSkeletonPlayer::new(Arc::new(Rig::from_cooked(
+                &decoded.skeleton,
+                &decoded.clips,
+            )?));
+            let mut stream_player =
+                RiggedSkeletonPlayer::new(Arc::new(Rig::from_cooked(skeleton, streamed)?));
+            // Compare each varying source STEP track at an interior time and
+            // at the exact right key, independently of the runtime sampler.
+            for (index, clip) in source.animations.iter().enumerate() {
+                for ch in &clip.channels {
+                    let joint = usize::from(ch.joint_index);
+                    macro_rules! verify_track {
+                        ($mode:expr,$times:expr,$values:expr,$field:ident,$compare:expr) => {
+                            if $mode == TrackInterpolation::Step
+                                && let Some(lo) = $values.windows(2).position(|v| v[0] != v[1])
+                            {
+                                let left = $times[lo];
+                                let right = $times[lo + 1];
+                                let middle = left + (right - left) * 0.5;
+                                assert!(left < middle && middle < right);
+                                for (time, key) in [(middle, lo), (right, lo + 1)] {
+                                    direct_player.show(
+                                        &[RigSample {
+                                            clip: index,
+                                            time_sec: time,
+                                            weight: 1.,
+                                        }],
+                                        0.,
+                                    )?;
+                                    stream_player.play(
+                                        index,
+                                        RigPlayback {
+                                            looping: false,
+                                            start_sec: time,
+                                            ..RigPlayback::default()
+                                        },
+                                    )?;
+                                    stream_player.advance(0.);
+                                    let expected = $values[key];
+                                    let close = $compare;
+                                    assert!(
+                                        close(direct_player.pose()[joint].$field, expected),
+                                        "direct {at}/{index}/{joint} {}",
+                                        stringify!($field)
+                                    );
+                                    assert!(
+                                        close(stream_player.pose()[joint].$field, expected),
+                                        "stream {at}/{index}/{joint} {}",
+                                        stringify!($field)
+                                    );
+                                }
+                                counts[at] += 1;
+                            }
+                        };
+                    }
+                    verify_track!(
+                        ch.interpolation.translation,
+                        ch.translation_times,
+                        ch.translations,
+                        translation,
+                        |v: Vec3, expected: [f32; 3]| (v - Vec3::from_array(expected)).length()
+                            < 1e-5
+                    );
+                    verify_track!(
+                        ch.interpolation.rotation,
+                        ch.rotation_times,
+                        ch.rotations,
+                        rotation,
+                        |v: Quat, expected: [f32; 4]| (v
+                            .dot(Quat::from_array(expected).normalize())
+                            .abs()
+                            - 1.)
+                            .abs()
+                            < 1e-5
+                    );
+                    verify_track!(
+                        ch.interpolation.scale,
+                        ch.scale_times,
+                        ch.scales,
+                        scale,
+                        |v: Vec3, expected: [f32; 3]| (v - Vec3::from_array(expected)).length()
+                            < 1e-5
+                    );
+                }
+            }
+            resolver.transition_pins(&roots, &[])?;
+        }
+        assert_eq!(counts, [263, 77]);
+        eprintln!(
+            "exact source STEP hold and right-key checks through direct and streamed runtime: {:?}",
+            counts
+        );
+        Ok(())
     }
 }
