@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod baked_world;
 pub mod budget;
 pub mod guid;
 pub mod heightfield;

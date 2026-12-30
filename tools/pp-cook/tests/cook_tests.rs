@@ -1139,3 +1139,145 @@ fn project_rejects_invalid_blueprint_and_dangling_material() {
     assert!(cook_directory(&CookConfig::new(&root, &output)).is_err());
     assert!(!output.exists());
 }
+
+#[test]
+fn cli_bakes_world_chunks_resolves_paths_and_extracts_canonical_table() {
+    let a = TempDir::new("world_source_a");
+    let b = TempDir::new("world_source_b");
+    let out = TempDir::new("world_output");
+    let (glb, _) = build_test_skinned_glb_and_bin();
+    let mut source = serde_json::json!({
+        "version":1, "cell_size":10.0, "chunks":[
+            {"coord":[25000,-25000],"terrain":{"heightfield":"terrain/ground.heightfield.json","sample_spacing":5.0},
+             "visual_assets":["scene/actor.glb","scripts/shared.luau"],"active_assets":["scripts/a.luau"]},
+            {"coord":[25001,-25000],"terrain":{"heightfield":"terrain/ground.heightfield.json","sample_spacing":5.0},
+             "visual_assets":["scripts/shared.luau","scene/actor.glb"],"active_assets":["scripts/b.luau"]}
+        ]
+    });
+    let populate = |root: &Path, source: &serde_json::Value| {
+        write_file(root, "scene/actor.glb", &glb);
+        write_file(root, "terrain/ground.heightfield.json", br#"{"schema":"heightfield","schema_version":1,"width":3,"depth":3,"cell_size_meters":5.0,"heights":[0,1,2,3,4,5,6,7,8]}"#);
+        for name in ["shared", "a", "b"] {
+            write_file(root, &format!("scripts/{name}.luau"), b"return 1");
+        }
+        write_file(
+            root,
+            "map.world-chunks.json",
+            &serde_json::to_vec(source).unwrap(),
+        );
+    };
+    populate(a.path(), &source);
+    source["chunks"].as_array_mut().unwrap().reverse();
+    for chunk in source["chunks"].as_array_mut().unwrap() {
+        chunk["visual_assets"].as_array_mut().unwrap().reverse();
+    }
+    populate(b.path(), &source);
+    let exe = env!("CARGO_BIN_EXE_pp-cook");
+    let pack_a = out.path().join("a.pppak");
+    let pack_b = out.path().join("b.pppak");
+    let cook = |root: &Path, pack: &Path| {
+        Command::new(exe)
+            .arg("cook")
+            .arg("--input")
+            .arg(root)
+            .arg("--output")
+            .arg(pack)
+            .output()
+            .unwrap()
+    };
+    for (root, pack) in [(a.path(), &pack_a), (b.path(), &pack_b)] {
+        let r = cook(root, pack);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    }
+    assert_eq!(fs::read(&pack_a).unwrap(), fs::read(&pack_b).unwrap());
+    let reader = PakReader::open_file(&pack_a).unwrap();
+    let id = AssetId::from_path("map.ppworld");
+    let bytes = reader.read_bytes(id).unwrap();
+    let world: pp_assets::baked_world::BakedWorldData = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(world.chunks[0].coord, [25000, -25000]);
+    assert!(
+        world.chunks[0]
+            .visual_assets
+            .contains(&AssetId::from_path("scene/actor.glb.ppbindings"))
+    );
+    assert_eq!(
+        world.chunks[0].terrain.as_ref().unwrap().heightfield,
+        AssetId::from_path("terrain/ground.ppfh")
+    );
+    assert!(!reader.contains(AssetId::from_path("map.world-chunks.json")));
+    let extracted = out.path().join("map.ppworld");
+    let r = Command::new(exe)
+        .arg("extract-world")
+        .arg("--input")
+        .arg(&pack_a)
+        .args(["--path", "map.ppworld", "--output"])
+        .arg(&extracted)
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(fs::read(&extracted).unwrap(), bytes);
+    assert!(
+        Command::new(exe)
+            .arg("verify")
+            .arg("--input")
+            .arg(&pack_a)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Optional handoff for the separately invoked pp-world runtime acceptance test.
+    if let Some(path) = std::env::var_os("PLAYPILOT_WORLD_ACCEPTANCE_PACK") {
+        fs::copy(&pack_a, path).unwrap();
+    }
+    let original = source.clone();
+    for bad in [
+        serde_json::json!({"coord":[0,0],"visual_assets":["../escape"]}),
+        serde_json::json!({"coord":[0,0],"visual_assets":["missing.luau"]}),
+        serde_json::json!({"coord":[0,0],"active_assets":["scene/actor.glb","scene/actor.glb.ppbindings"]}),
+        serde_json::json!({"coord":[0,0],"terrain":{"heightfield":"scripts/a.luau","sample_spacing":5.0}}),
+        serde_json::json!({"coord":[0,0],"terrain":{"heightfield":"terrain/ground.heightfield.json","sample_spacing":2.0}}),
+        serde_json::json!({"coord":[0,0],"unknown":true}),
+        serde_json::json!({"coord":[25000,-25000]}),
+    ] {
+        source = original.clone();
+        source["chunks"].as_array_mut().unwrap().push(bad);
+        populate(b.path(), &source);
+        let invalid = out.path().join("invalid.pppak");
+        let r = cook(b.path(), &invalid);
+        assert!(!r.status.success(), "accepted invalid {source}");
+        assert!(!invalid.exists());
+    }
+    // A missing source alias must not accidentally resolve a pre-cooked name.
+    let ghost = reader
+        .read_bytes(AssetId::from_path("scene/actor.glb.ppbindings"))
+        .unwrap();
+    write_file(b.path(), "scene/ghost.glb.ppbindings", ghost);
+    source = original.clone();
+    source["chunks"][0]["visual_assets"] = serde_json::json!(["scene/ghost.glb"]);
+    populate(b.path(), &source);
+    let invalid = out.path().join("invalid.pppak");
+    assert!(!cook(b.path(), &invalid).status.success());
+    assert!(!invalid.exists());
+
+    populate(b.path(), &original);
+    write_file(b.path(), "map.ppworld", bytes);
+    assert!(!cook(b.path(), &invalid).status.success());
+    assert!(!invalid.exists());
+
+    let forged = out.path().join("forged.pppak");
+    let mut writer = PakWriter::new();
+    writer.add_entry(AssetId::from_path("bad.ppworld"), AssetKind::Raw, "bad.ppworld", br#"{"version":1,"cell_size":10,"chunks":[{"coord":[0,0],"active_assets":["00000000000000000000000000000000"]}]}"#.to_vec()).unwrap();
+    writer.write_to_file(&forged).unwrap();
+    assert!(verify_pak_file(&forged).is_err());
+    let original_extraction = fs::read(&extracted).unwrap();
+    let r = Command::new(exe)
+        .arg("extract-world")
+        .arg("--input")
+        .arg(&pack_a)
+        .args(["--path", "map.ppworld", "--output"])
+        .arg(&extracted)
+        .output()
+        .unwrap();
+    assert!(!r.status.success());
+    assert_eq!(fs::read(&extracted).unwrap(), original_extraction);
+}
