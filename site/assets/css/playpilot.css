@@ -8,20 +8,6 @@
   --pp-gold: #dcbc76;
   --pp-gold-bright: #f3d796;
   --pp-gold-line: rgba(172, 138, 76, 0.45);
-  --mt-brand: #b98a3c;
-  --mt-ring: #9a6b1f;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --mt-brand: #dcbc76;
-    --mt-ring: #dcbc76;
-  }
-}
-
-:root[data-theme="dark"] {
-  --mt-brand: #dcbc76;
-  --mt-ring: #dcbc76;
 }
 
 ::selection {
@@ -241,11 +227,16 @@
   color: var(--pp-ivory);
 }
 
+/* Full-width pages drop the page gutter; restore it so text never touches the screen edge. */
+.mt-main.mt-main-full:has(.pp-stage-shell) {
+  padding-left: calc(var(--mt-gutter) + var(--mt-safe-left));
+  padding-right: calc(var(--mt-gutter) + var(--mt-safe-right));
+}
+
 /* Let the page hosting the viewport use the width beside the sidebar. */
 @media (min-width: 80rem) {
   .mt-doc-layout.mt-has-sidebar.mt-toc-off:has(.pp-stage-shell) {
     grid-template-columns: var(--mt-sidebar-width, 18rem) minmax(0, 88rem);
-    padding-inline-end: 1.5rem;
   }
 }
 

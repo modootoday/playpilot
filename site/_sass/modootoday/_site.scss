@@ -1,3 +1,34 @@
+// Warm ivory by day and obsidian by night, with one gold accent in both themes.
 $mt-overrides-base: (radius: 0.25rem);
-$mt-overrides: (primary: #9a6b1f, link: #8c5f18, link-hover: #6e480d);
-$mt-overrides-dark: (primary: #dcbc76, link: #dcbc76, link-hover: #f0d79a);
+$mt-overrides: (
+  background: #fdfbf7,
+  foreground: #1c1814,
+  muted: #f6f1e7,
+  muted-foreground: #665d50,
+  card: #ffffff,
+  card-foreground: #1c1814,
+  accent: #f1e9da,
+  accent-foreground: #1c1814,
+  border: #e4dbc9,
+  primary: #8c5f18,
+  brand: #b98a3c,
+  ring: #8c5f18,
+  link: #85590f,
+  link-hover: #6e480d,
+);
+$mt-overrides-dark: (
+  background: #0b0a0e,
+  foreground: #f4eee1,
+  muted: #15131a,
+  muted-foreground: #aaa295,
+  card: #15131a,
+  card-foreground: #f4eee1,
+  accent: #221e28,
+  accent-foreground: #f4eee1,
+  border: #322c38,
+  primary: #dcbc76,
+  brand: #dcbc76,
+  ring: #dcbc76,
+  link: #dcbc76,
+  link-hover: #f0d79a,
+);
