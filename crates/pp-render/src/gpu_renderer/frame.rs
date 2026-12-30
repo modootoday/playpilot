@@ -11,6 +11,7 @@ use super::{
     SHADOW_UNIFORM_FLOATS, SceneDrawItem, SceneFrameInput, SkinnedDrawItem, create_bone_buffer,
 };
 use crate::csm::{CsmConfig, CsmSplit, compute_csm_splits, unit_or};
+use crate::frame_plan::{FrameFeatures, FramePass};
 use crate::mesh::DebugLineBatch;
 use crate::post::color_grading_params;
 
@@ -210,8 +211,9 @@ fn fullscreen_pass(
     draw_fullscreen(&mut pass, pipeline, bindings);
 }
 
-/// Instance ranges and vertex counts of this frame's transient geometry.
+/// What the effects pass draws this frame.
 struct EffectCounts {
+    god_rays: bool,
     alpha_particles: u32,
     particles: u32,
     ribbon_vertices: u32,
@@ -233,155 +235,151 @@ impl GpuSceneRenderer {
         self.upload_draw_instances(input.draw_items);
         self.upload_skinned_instances(input.skinned_draws);
         let alpha_particles = self.upload_particles(input.particles);
+        let lighting = &input.lighting;
+        let features = FrameFeatures {
+            ssao: lighting.enable_ssao && lighting.ssao_strength > 0.001,
+            god_rays: lighting.enable_god_rays && lighting.god_ray_intensity > 0.001,
+            bloom: lighting.bloom_intensity > 0.0,
+        };
         let counts = EffectCounts {
+            god_rays: features.god_rays,
             alpha_particles,
             particles: u32::try_from(input.particles.len()).unwrap_or(u32::MAX),
             ribbon_vertices: self.upload_ribbon_vertices(input.ribbon_vertices),
             debug_vertices: self.upload_debug_lines(input.debug_lines),
         };
 
-        let lighting = &input.lighting;
-        let ssao_active = lighting.enable_ssao && lighting.ssao_strength > 0.001;
-        let godrays_active = lighting.enable_god_rays && lighting.god_ray_intensity > 0.001;
-
-        self.encode_shadows(encoder, input, &frame);
-        self.encode_depth_prepass(encoder, input, &frame);
-        if ssao_active {
-            fullscreen_pass(
-                encoder,
-                "pp-ssao-pass",
-                &self.targets.ssao_raw_view,
-                &self.pipelines.ssao,
-                &[&self.targets.depth_effect_bind_group],
-            );
-            fullscreen_pass(
-                encoder,
-                "pp-ssao-blur-pass",
-                &self.targets.ssao_view,
-                &self.pipelines.ssao_blur,
-                &[&self.targets.ssao_blur_bind_group],
-            );
+        let schedule = match self.schedule.take() {
+            Some((planned, passes)) if planned == features => passes,
+            _ => self.targets.layout.schedule(features)?,
+        };
+        for &pass in &schedule {
+            self.encode_pass(encoder, pass, input, &frame, &counts, output);
         }
-        if godrays_active {
-            self.encode_frame_effect(
-                encoder,
-                "pp-godrays-pass",
-                &self.targets.godrays_view,
-                &self.pipelines.godrays,
-                &self.targets.depth_input_bind_group,
-            );
-        }
-        self.encode_frame_effect(
-            encoder,
-            "pp-clouds-pass",
-            &self.targets.clouds_view,
-            &self.pipelines.clouds,
-            &self.targets.clouds_bind_group,
-        );
-        self.encode_scene(encoder, input, &frame);
-        self.encode_effects(encoder, &counts, godrays_active);
-        self.encode_post(encoder, lighting.bloom_intensity > 0.0, output);
+        self.schedule = Some((features, schedule));
         Ok(())
     }
 
-    /// Encodes a fullscreen pass that reads the frame bindings plus one extra group.
-    fn encode_frame_effect(
+    fn encode_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        label: &str,
-        target: &wgpu::TextureView,
-        pipeline: &wgpu::RenderPipeline,
-        inputs: &wgpu::BindGroup,
-    ) {
-        fullscreen_pass(
-            encoder,
-            label,
-            target,
-            pipeline,
-            &[&self.frame_bind_group, inputs],
-        );
-    }
-
-    /// Builds the bloom pyramid, then tonemaps and antialiases into `output`.
-    fn encode_post(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        bloom: bool,
+        pass: FramePass,
+        input: &SceneFrameInput<'_>,
+        frame: &FrameView,
+        counts: &EffectCounts,
         output: &wgpu::TextureView,
     ) {
         let targets = &self.targets;
         let pipelines = &self.pipelines;
-        let levels = &targets.bloom_levels;
-        if bloom {
-            fullscreen_pass(
+        let bloom = &targets.bloom_levels;
+        match pass {
+            FramePass::Shadow(index) => self.encode_shadow(encoder, input, frame, index),
+            FramePass::DepthPrepass => self.encode_depth_prepass(encoder, input, frame),
+            FramePass::Ssao => fullscreen_pass(
+                encoder,
+                "pp-ssao-pass",
+                &targets.ssao_raw_view,
+                &pipelines.ssao,
+                &[&targets.depth_effect_bind_group],
+            ),
+            FramePass::SsaoBlur => fullscreen_pass(
+                encoder,
+                "pp-ssao-blur-pass",
+                &targets.ssao_view,
+                &pipelines.ssao_blur,
+                &[&targets.ssao_blur_bind_group],
+            ),
+            FramePass::GodRays => fullscreen_pass(
+                encoder,
+                "pp-godrays-pass",
+                &targets.godrays_view,
+                &pipelines.godrays,
+                &[&self.frame_bind_group, &targets.depth_input_bind_group],
+            ),
+            FramePass::Clouds => fullscreen_pass(
+                encoder,
+                "pp-clouds-pass",
+                &targets.clouds_view,
+                &pipelines.clouds,
+                &[&self.frame_bind_group, &targets.clouds_bind_group],
+            ),
+            FramePass::Scene => self.encode_scene(encoder, input, frame),
+            FramePass::Effects => self.encode_effects(encoder, counts),
+            FramePass::BloomPrefilter => fullscreen_pass(
                 encoder,
                 "pp-bloom-prefilter-pass",
-                &levels[0].view,
+                &bloom[0].view,
                 &pipelines.bloom_prefilter,
                 &[&targets.post_bind_group],
-            );
-            for pair in levels.windows(2) {
-                fullscreen_pass(
-                    encoder,
-                    "pp-bloom-downsample-pass",
-                    &pair[1].view,
-                    &pipelines.bloom_downsample,
-                    &[&pair[0].bind_group],
-                );
-            }
-            for pair in levels.windows(2).rev() {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("pp-bloom-upsample-pass"),
-                    color_attachments: &[color_attachment(&pair[0].view, wgpu::LoadOp::Load)],
-                    ..Default::default()
-                });
-                draw_fullscreen(&mut pass, &pipelines.bloom_upsample, &[&pair[1].bind_group]);
-            }
+            ),
+            FramePass::BloomDownsample(level) => fullscreen_pass(
+                encoder,
+                "pp-bloom-downsample-pass",
+                &bloom[level].view,
+                &pipelines.bloom_downsample,
+                &[&bloom[level - 1].bind_group],
+            ),
+            FramePass::BloomUpsample(level) => self.encode_bloom_upsample(encoder, level),
+            FramePass::Tonemap => fullscreen_pass(
+                encoder,
+                "pp-tonemap-pass",
+                &targets.ldr_view,
+                &pipelines.tonemap,
+                &[&targets.post_bind_group, &self.grading_bind_group],
+            ),
+            FramePass::Fxaa => fullscreen_pass(
+                encoder,
+                "pp-fxaa-pass",
+                output,
+                &pipelines.fxaa,
+                &[&targets.fxaa_bind_group],
+            ),
         }
-        fullscreen_pass(
-            encoder,
-            "pp-tonemap-pass",
-            &targets.ldr_view,
-            &pipelines.tonemap,
-            &[&targets.post_bind_group, &self.grading_bind_group],
-        );
-        fullscreen_pass(
-            encoder,
-            "pp-fxaa-pass",
-            output,
-            &pipelines.fxaa,
-            &[&targets.fxaa_bind_group],
+    }
+
+    /// Adds the next smaller bloom level on top of `level`.
+    fn encode_bloom_upsample(&self, encoder: &mut wgpu::CommandEncoder, level: usize) {
+        let levels = &self.targets.bloom_levels;
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pp-bloom-upsample-pass"),
+            color_attachments: &[color_attachment(&levels[level].view, wgpu::LoadOp::Load)],
+            ..Default::default()
+        });
+        draw_fullscreen(
+            &mut pass,
+            &self.pipelines.bloom_upsample,
+            &[&levels[level + 1].bind_group],
         );
     }
 
-    fn encode_shadows(
+    fn encode_shadow(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         input: &SceneFrameInput<'_>,
         frame: &FrameView,
+        index: usize,
     ) {
-        for (index, cascade) in frame.cascades.iter().enumerate() {
-            let volume = CullVolume::new(&(cascade.light_proj * cascade.light_view));
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("pp-shadow-cascade"),
-                depth_stencil_attachment: depth_attachment(
-                    &self.shadow_layer_views[index],
-                    wgpu::LoadOp::Clear(1.0),
-                ),
-                ..Default::default()
-            });
-            pass.set_bind_group(0, &self.shadow_bind_groups[index], &[]);
-            pass.set_pipeline(&self.pipelines.shadow_static);
-            let casts_shadow = |item: &SceneDrawItem| item.casts_shadow;
-            self.draw_static(&mut pass, input.draw_items, &volume, casts_shadow, false);
-            if !input.skinned_draws.is_empty() {
-                pass.set_pipeline(&self.pipelines.shadow_skinned);
-                pass.set_bind_group(1, &self.bones_bind_group, &[]);
-                self.draw_skinned(&mut pass, input.skinned_draws, false);
-            }
-            if index < FOLIAGE_CASCADES {
-                self.draw_foliage(&mut pass, input, &self.pipelines.shadow_foliage);
-            }
+        let cascade = &frame.cascades[index];
+        let volume = CullVolume::new(&(cascade.light_proj * cascade.light_view));
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("pp-shadow-cascade"),
+            depth_stencil_attachment: depth_attachment(
+                &self.shadow_layer_views[index],
+                wgpu::LoadOp::Clear(1.0),
+            ),
+            ..Default::default()
+        });
+        pass.set_bind_group(0, &self.shadow_bind_groups[index], &[]);
+        pass.set_pipeline(&self.pipelines.shadow_static);
+        let casts_shadow = |item: &SceneDrawItem| item.casts_shadow;
+        self.draw_static(&mut pass, input.draw_items, &volume, casts_shadow, false);
+        if !input.skinned_draws.is_empty() {
+            pass.set_pipeline(&self.pipelines.shadow_skinned);
+            pass.set_bind_group(1, &self.bones_bind_group, &[]);
+            self.draw_skinned(&mut pass, input.skinned_draws, false);
+        }
+        if index < FOLIAGE_CASCADES {
+            self.draw_foliage(&mut pass, input, &self.pipelines.shadow_foliage);
         }
     }
 
@@ -444,12 +442,7 @@ impl GpuSceneRenderer {
     }
 
     /// Draws transparent effects over the opaque scene, sampling its depth to fade softly.
-    fn encode_effects(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        counts: &EffectCounts,
-        godrays_active: bool,
-    ) {
+    fn encode_effects(&self, encoder: &mut wgpu::CommandEncoder, counts: &EffectCounts) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pp-effects-pass"),
             color_attachments: &[color_attachment(&self.targets.hdr_view, wgpu::LoadOp::Load)],
@@ -461,7 +454,7 @@ impl GpuSceneRenderer {
             }),
             ..Default::default()
         });
-        if godrays_active {
+        if counts.god_rays {
             draw_fullscreen(
                 &mut pass,
                 &self.pipelines.godrays_composite,

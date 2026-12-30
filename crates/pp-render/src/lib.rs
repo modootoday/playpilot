@@ -12,6 +12,7 @@ mod armor;
 pub mod atmosphere;
 pub mod cloud_noise;
 pub mod csm;
+pub mod frame_plan;
 #[cfg(any(feature = "gpu-renderer", feature = "webgpu"))]
 pub mod gpu_renderer;
 pub mod graph;
@@ -32,6 +33,7 @@ pub use atmosphere::{
 };
 pub use cloud_noise::{CLOUD_NOISE_SIZE, generate_cloud_noise};
 pub use csm::{CsmConfig, CsmSplit, OrthoExtents, compute_csm_splits};
+pub use frame_plan::{FrameFeatures, FrameLayout, FramePass, FrameTexture};
 #[cfg(any(feature = "gpu-renderer", feature = "webgpu"))]
 pub use gpu_renderer::{
     FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, GpuTextureSetId,
