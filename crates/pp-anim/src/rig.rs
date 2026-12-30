@@ -178,6 +178,19 @@ impl Rig {
     }
 }
 
+/// A negative or non-finite time step counts as zero.
+fn valid_step(dt_sec: f32) -> f32 {
+    if dt_sec.is_finite() {
+        dt_sec.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+fn no_joint(joint: usize) -> impl Fn() -> EngineError {
+    move || invalid(format!("the rig has no joint {joint}"))
+}
+
 fn invalid(message: String) -> EngineError {
     EngineError::InvalidArgument(message)
 }
@@ -279,6 +292,17 @@ impl Default for RigPlayback {
     }
 }
 
+/// Moment of a clip and its share in a blend, for [`RiggedSkeletonPlayer::show`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RigSample {
+    /// Index into [`Rig::clips`].
+    pub clip: usize,
+    /// Clip time in seconds.
+    pub time_sec: f32,
+    /// Share relative to the other samples.
+    pub weight: f32,
+}
+
 /// One playing clip.
 #[derive(Debug, Clone)]
 struct Layer {
@@ -341,6 +365,8 @@ pub struct RiggedSkeletonPlayer {
     offsets: Vec<[DecayingOffset; 3]>,
     joint_matrices: Vec<Mat4>,
     skin_matrices: Vec<Mat4>,
+    /// Marks the joints below one that is adjusted.
+    below: Vec<bool>,
 }
 
 impl RiggedSkeletonPlayer {
@@ -360,6 +386,7 @@ impl RiggedSkeletonPlayer {
             offsets: vec![[DecayingOffset::default(); 3]; count],
             joint_matrices: vec![Mat4::IDENTITY; count],
             skin_matrices: vec![Mat4::IDENTITY; count],
+            below: vec![false; count],
         };
         player.compose();
         player
@@ -415,11 +442,7 @@ impl RiggedSkeletonPlayer {
     ///
     /// A negative or non-finite step counts as zero.
     pub fn advance(&mut self, dt_sec: f32) {
-        let dt = if dt_sec.is_finite() {
-            dt_sec.max(0.0)
-        } else {
-            0.0
-        };
+        let dt = valid_step(dt_sec);
         for layer in &mut self.layers {
             layer.advance(self.rig.clips[layer.clip].duration_sec, dt);
         }
@@ -431,35 +454,112 @@ impl RiggedSkeletonPlayer {
         self.compose();
     }
 
+    /// Shows a blend of clips whose times and weights are decided elsewhere, and stops those
+    /// started with [`play`](Self::play).
+    ///
+    /// `dt_sec` is the time since the last pose. Samples without a positive weight are left
+    /// out, and without any the rest pose is shown.
+    pub fn show(&mut self, samples: &[RigSample], dt_sec: f32) -> EngineResult<()> {
+        let count = self.rig.clips.len();
+        for sample in samples {
+            if sample.clip >= count || !sample.time_sec.is_finite() || !sample.weight.is_finite() {
+                return Err(invalid(format!("{sample:?} is invalid for {count} clips")));
+            }
+        }
+        self.layers.clear();
+        self.start_goal();
+        let mut total = 0.0;
+        for sample in samples.iter().filter(|sample| sample.weight > 0.0) {
+            total += sample.weight;
+            self.blend_clip(sample.clip, sample.time_sec, sample.weight / total);
+        }
+        self.apply_offsets(valid_step(dt_sec));
+        self.compose();
+        Ok(())
+    }
+
+    /// Turns a joint and everything below it around its origin, by a rotation in model space.
+    ///
+    /// This changes the matrices on top of the clips, not [`pose`](Self::pose), and lasts until
+    /// the pose is next updated.
+    pub fn turn_joint(&mut self, joint: usize, rotation: Quat) -> EngineResult<()> {
+        let matrix = self.joint_matrices.get(joint).ok_or_else(no_joint(joint))?;
+        let origin = matrix.w_axis.truncate();
+        let turn = Mat4::from_translation(origin)
+            * Mat4::from_quat(unit(rotation))
+            * Mat4::from_translation(-origin);
+        self.move_below(joint, turn)
+    }
+
+    /// Moves a joint and everything below it by `offset` in model space, such as the pelvis of
+    /// a character on a slope. Lasts as long as [`turn_joint`](Self::turn_joint).
+    pub fn shift_joint(&mut self, joint: usize, offset: Vec3) -> EngineResult<()> {
+        self.move_below(joint, Mat4::from_translation(offset))
+    }
+
+    fn move_below(&mut self, joint: usize, change: Mat4) -> EngineResult<()> {
+        if joint >= self.rig.joints.len() {
+            return Err(no_joint(joint)());
+        }
+        if !change.is_finite() {
+            return Err(invalid(format!("joint {joint} cannot move by {change}")));
+        }
+        for &index in &self.rig.order {
+            let index = usize::from(index);
+            let RigJoint {
+                parent,
+                inverse_bind,
+                ..
+            } = self.rig.joints[index];
+            self.below[index] =
+                index == joint || parent.is_some_and(|parent| self.below[usize::from(parent)]);
+            if self.below[index] {
+                self.joint_matrices[index] = change * self.joint_matrices[index];
+                self.skin_matrices[index] = self.joint_matrices[index] * inverse_bind;
+            }
+        }
+        Ok(())
+    }
+
     /// Writes the blend of all playing clips into `goal`.
     fn sample_layers(&mut self) {
-        let rest = || self.rig.joints.iter().map(|joint| joint.rest);
+        self.start_goal();
+        for index in 0..self.layers.len() {
+            let layer = &self.layers[index];
+            self.blend_clip(layer.clip, layer.time, layer.weight());
+        }
+    }
+
+    fn start_goal(&mut self) {
         self.goal.clear();
-        self.goal.extend(rest());
-        for layer in &self.layers {
-            // Joints that a clip leaves alone blend toward the rest pose.
-            self.sampled.clear();
-            self.sampled.extend(rest());
-            for channel in &self.rig.clips[layer.clip].channels {
-                let joint = &mut self.sampled[usize::from(channel.joint)];
-                if let Some(value) = sample(&channel.translations, layer.time, Vec3::lerp) {
-                    joint.translation = value;
-                }
-                if let Some(value) = sample(&channel.rotations, layer.time, Quat::slerp) {
-                    joint.rotation = value;
-                }
-                if let Some(value) = sample(&channel.scales, layer.time, Vec3::lerp) {
-                    joint.scale = value;
-                }
+        let rest = self.rig.joints.iter().map(|joint| joint.rest);
+        self.goal.extend(rest);
+    }
+
+    /// Moves `goal` toward a clip at `time` by the share `weight`.
+    fn blend_clip(&mut self, clip: usize, time: f32, weight: f32) {
+        // Joints that a clip leaves alone blend toward the rest pose.
+        self.sampled.clear();
+        let rest = self.rig.joints.iter().map(|joint| joint.rest);
+        self.sampled.extend(rest);
+        for channel in &self.rig.clips[clip].channels {
+            let joint = &mut self.sampled[usize::from(channel.joint)];
+            if let Some(value) = sample(&channel.translations, time, Vec3::lerp) {
+                joint.translation = value;
             }
-            let weight = layer.weight();
-            for (goal, sampled) in self.goal.iter_mut().zip(&self.sampled) {
-                *goal = if weight < 1.0 {
-                    goal.lerp(*sampled, weight)
-                } else {
-                    *sampled
-                };
+            if let Some(value) = sample(&channel.rotations, time, Quat::slerp) {
+                joint.rotation = value;
             }
+            if let Some(value) = sample(&channel.scales, time, Vec3::lerp) {
+                joint.scale = value;
+            }
+        }
+        for (goal, sampled) in self.goal.iter_mut().zip(&self.sampled) {
+            *goal = if weight < 1.0 {
+                goal.lerp(*sampled, weight)
+            } else {
+                *sampled
+            };
         }
     }
 
