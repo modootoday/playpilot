@@ -16,12 +16,13 @@ Pre-release candidate (`Pre-release = true`; all 17 workspace crates remain `pub
 - **glTF `STEP` Interpolation (`PPAN` v2) & Cooked-Rig Secondary Motion (`#82`, `#85`):**
   - Upgraded `PPAN` to v2 with FNV-1a 64-bit checksummed per-track `LINEAR`/`STEP` interpolation modes independently across translation, rotation, and scale (legacy v1 rejected fail-closed under the pre-release no-legacy policy), verified across both pinned CC0 source fixtures (`64,341 + 6,018` keys, `3,405 + 526` `STEP` tracks).
   - Added CPU foot planting, reach-aware release, and rig spring-chain secondary motion for cooked skeletons while preserving exact `PPAN` v2 `STEP` regression behavior.
-- **4th Dynamic C11 Plug-In Proof (`pp-io`) & `pp-nav` C-ABI Pre-Wiring (`#86`):**
+- **All 5/5 Dynamic C11 C-ABI Plug-In Proofs Complete (`#86`, `#87`, `#88`):**
   - Added opt-in `c-abi-plugin` feature, canonical C11 header (`playpilot_platform_abi.h`), zero-warning Steamworks-style reference shared library, and zero-dependency `LoadLibraryW`/`dlopen` loader (`CAbiPlatformPlugin`) in `pp-io` (including dynamic buffer growth on `OutOfCapacity` for `read_cloud_save`).
-  - Added `c-abi-plugin` feature manifest in `crates/pp-nav/Cargo.toml` and `NavPluginInstance` wrapper (`NavDestroyFn` + `abi_version` + `struct_size` + `ctx` + `destroy_nav` + unchanged `NavCAbiVTable`) in `crates/pp-nav/src/abi.rs` ready for `P-codex`'s final 5th dynamic C11 loader.
-- **Cross-Platform CI Matrix, `specfold` Hygiene & Binaryen `wasm-opt` (`#81`, `#84`, `#86`):**
-  - Hardened `.github/workflows/ci.yml` with parallel `ci / windows-latest` and `ci / macos-latest` matrix jobs, `libasound2-dev`/`pkg-config`, `native-player` and `native-demo` clippy, `rustdoc -D warnings`, explicit `pp-cook` prebuild for E2E tests, `wasm_vm`, all 4 C11 `c-abi-plugin` swap suites (`pp-physics`, `pp-rhi`, `pp-audio`, `pp-io`), and `--playtest-telemetry`.
-  - Enabled SHA-256 verified Binaryen `version_134.a` `wasm-opt -Oz --enable-simd` post-link optimization inside `.github/workflows/pages.yml` with raw/gzip-9 size reporting.
+  - Pre-wired `c-abi-plugin` manifest in `crates/pp-nav/Cargo.toml` and `NavPluginInstance` wrapper (`NavDestroyFn` + `abi_version` + `struct_size` + `ctx` + `destroy_nav` + unchanged `NavCAbiVTable`) in `crates/pp-nav/src/abi.rs` (`#87`).
+  - Integrated `P-codex`'s dynamic C11 loader (`CAbiNavPlugin`), canonical header (`playpilot_nav_abi.h`), reference shared library, and adversarial swap tests in `pp-nav` (`#88`) and wired `cargo test -p pp-nav --features c-abi-plugin` across all 3 OS CI jobs.
+- **Cross-Platform CI Matrix, `specfold` Hygiene & Binaryen `wasm-opt` (`#81`, `#84`, `#86`, `#87`):**
+  - Hardened `.github/workflows/ci.yml` with parallel `ci / windows-latest` and `ci / macos-latest` matrix jobs, `libasound2-dev`/`pkg-config`, `native-player` and `native-demo` clippy, `rustdoc -D warnings`, explicit `pp-cook` prebuild for E2E tests, `wasm_vm`, all **5/5** C11 `c-abi-plugin` swap suites (`pp-physics`, `pp-rhi`, `pp-audio`, `pp-io`, `pp-nav`), and `--playtest-telemetry`.
+  - Enabled SHA-256 verified Binaryen `version_134.a` `wasm-opt -Oz --enable-simd` post-link optimization inside `.github/workflows/pages.yml` (verified in run `52852106648`: raw `6,619,255 -> 4,212,334 bytes` / `-36.4%`; gzip-9 `2,043,013 -> 1,773,064 bytes` / `-13.2%`).
   - Reduced `specfold check` warnings from `56` to `4` (0 errors; remaining 4 are intentional GitHub-clickable `README.md` links) and synced `.claude/` mirrors.
 
 ### Changed
@@ -30,7 +31,6 @@ Pre-release candidate (`Pre-release = true`; all 17 workspace crates remain `pub
 
 ### Remaining `v1.0.0` GA Gates
 - All 17 workspace crates remain `publish = false` until post-soak owner approval.
-- Final optional C-ABI seam: `P-codex` `pp-nav` C11 dynamic shared-library loader (manifest + `NavPluginInstance` pre-wired).
 - Owner `A2` items: Safari/Firefox WebGPU QA, human interactive audio/pointer-lock/combat playtest, post-soak `v0.1.0` tag, and Ring `0 -> 4` `crates.io` publication.
 
 ## [0.1.0-rc.2] - 2026-12-30

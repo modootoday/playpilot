@@ -23,7 +23,7 @@ Five engine subsystems expose backend-agnostic descriptors and locked `#[repr(C)
 - **`pp-rhi`** (`RHI_C_ABI_VERSION = 1`) -- GPU device and render pass seam (default null, optional `wgpu-backend`, **proven C11 dynamic shared-library loader** under `--features c-abi-plugin`).
 - **`pp-physics`** (`PHYSICS_C_ABI_VERSION = 1`) -- Kinematic controller, colliders, and swept queries (default built-in, optional `rapier-backend`, **proven C11 dynamic shared-library loader** under `--features c-abi-plugin`).
 - **`pp-audio`** (`AUDIO_C_ABI_VERSION = 1`) -- Multi-bus spatial DSP mixer (default null, `cpal` / Web Audio, **proven C11 dynamic shared-library loader with stereo PCM synthesis** under `--features c-abi-plugin`).
-- **`pp-nav`** (`NAV_C_ABI_VERSION = 1`) -- Multi-layer 3D NavMesh builder, A* with funnel smoothing, and crowd steering with locked C-ABI vtable contract.
+- **`pp-nav`** (`NAV_C_ABI_VERSION = 1`) -- Multi-layer 3D NavMesh builder, A* with funnel smoothing, and crowd steering (**proven C11 dynamic shared-library loader** under `--features c-abi-plugin`).
 - **`pp-io`** (`PLATFORM_C_ABI_VERSION = 1`) -- Action maps, haptics, and platform HAL (**proven C11 dynamic shared-library loader** under `--features c-abi-plugin`).
 
 ## Zero-Legacy Invariants
