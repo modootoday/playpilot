@@ -47,18 +47,17 @@ static pp_nav_status_t path(const void *ctx, const float (*start)[3], const floa
     for (size_t i=0; i<3u; ++i) { out[0][i]=a[i]; if (*out_count==2u) out[1][i]=b[i]; }
     return PP_NAV_OK;
 }
-PP_NAV_API pp_nav_status_t playpilot_nav_create_vtable(PpNavCAbiVTable *out_table, void **out_ctx) {
-    if (out_table==NULL || out_ctx==NULL) return PP_NAV_INVALID_ARGUMENT;
-    *out_ctx=NULL;
+static void destroy_nav(void *ctx) { if (ctx != NULL) { free(ctx); atomic_fetch_add(&destroy_count, 1u); } }
+PP_NAV_API pp_nav_status_t playpilot_nav_create_vtable(PpNavPluginInstance *out) {
+    if (out==NULL) return PP_NAV_INVALID_ARGUMENT;
+    *out=(PpNavPluginInstance){0};
     RefNav *nav=(RefNav *)calloc(1u,sizeof(RefNav));
     if (nav==NULL) return PP_NAV_INTERNAL_ERROR;
     nav->elevation=0.0f;
-    *out_table=(PpNavCAbiVTable){PP_NAV_C_ABI_VERSION,PP_NAV_RECAST,count,nearest,height,path};
-    *out_ctx=nav;
+    *out=(PpNavPluginInstance){PP_NAV_C_ABI_VERSION,(uint32_t)sizeof(PpNavPluginInstance),nav,destroy_nav,
+        {PP_NAV_C_ABI_VERSION,PP_NAV_RECAST,count,nearest,height,path}};
     return PP_NAV_OK;
 }
-PP_NAV_API void playpilot_nav_destroy(void *ctx) { if (ctx != NULL) { free(ctx); atomic_fetch_add(&destroy_count, 1u); } }
-
 /* Alternate test constructors preserve the same lifecycle contract while
  * exercising invalid discriminants and data from an otherwise trusted fixture. */
 static pp_nav_status_t invalid_path_status(const void *ctx, const float (*a)[3], const float (*b)[3], float (*out)[3], uint32_t cap, uint32_t *n) {
@@ -70,19 +69,19 @@ static pp_nav_status_t excessive_path_count(const void *ctx, const float (*a)[3]
     *n=cap+1u;
     return PP_NAV_OK;
 }
-PP_NAV_API pp_nav_status_t playpilot_nav_test_bad_kind(PpNavCAbiVTable *out, void **ctx) {
-    pp_nav_status_t code=playpilot_nav_create_vtable(out,ctx);
-    if (code==PP_NAV_OK) out->backend_kind=99u;
+PP_NAV_API pp_nav_status_t playpilot_nav_test_bad_kind(PpNavPluginInstance *out) {
+    pp_nav_status_t code=playpilot_nav_create_vtable(out);
+    if (code==PP_NAV_OK) out->vtable.backend_kind=99u;
     return code;
 }
-PP_NAV_API pp_nav_status_t playpilot_nav_test_bad_status(PpNavCAbiVTable *out, void **ctx) {
-    pp_nav_status_t code=playpilot_nav_create_vtable(out,ctx);
-    if (code==PP_NAV_OK) out->find_path=invalid_path_status;
+PP_NAV_API pp_nav_status_t playpilot_nav_test_bad_status(PpNavPluginInstance *out) {
+    pp_nav_status_t code=playpilot_nav_create_vtable(out);
+    if (code==PP_NAV_OK) out->vtable.find_path=invalid_path_status;
     return code;
 }
-PP_NAV_API pp_nav_status_t playpilot_nav_test_bad_count(PpNavCAbiVTable *out, void **ctx) {
-    pp_nav_status_t code=playpilot_nav_create_vtable(out,ctx);
-    if (code==PP_NAV_OK) out->find_path=excessive_path_count;
+PP_NAV_API pp_nav_status_t playpilot_nav_test_bad_count(PpNavPluginInstance *out) {
+    pp_nav_status_t code=playpilot_nav_create_vtable(out);
+    if (code==PP_NAV_OK) out->vtable.find_path=excessive_path_count;
     return code;
 }
 
@@ -105,38 +104,54 @@ static pp_nav_status_t huge_path(const void *ctx, const float (*a)[3], const flo
 static uint32_t observed_destroys(const void *ctx) {
     return ctx == NULL ? 0u : atomic_load(&destroy_count);
 }
-PP_NAV_API pp_nav_status_t playpilot_nav_test_observer(PpNavCAbiVTable *out, void **ctx) {
-    pp_nav_status_t code=playpilot_nav_create_vtable(out,ctx);
-    if (code==PP_NAV_OK) out->poly_count=observed_destroys;
+PP_NAV_API pp_nav_status_t playpilot_nav_test_observer(PpNavPluginInstance *out) {
+    pp_nav_status_t code=playpilot_nav_create_vtable(out);
+    if (code==PP_NAV_OK) out->vtable.poly_count=observed_destroys;
     return code;
 }
-PP_NAV_API pp_nav_status_t playpilot_nav_test_bad_version(PpNavCAbiVTable *out, void **ctx) {
-    pp_nav_status_t code=playpilot_nav_create_vtable(out,ctx);
+PP_NAV_API pp_nav_status_t playpilot_nav_test_bad_version(PpNavPluginInstance *out) {
+    pp_nav_status_t code=playpilot_nav_create_vtable(out);
     if (code==PP_NAV_OK) out->abi_version=99u;
     return code;
 }
-PP_NAV_API pp_nav_status_t playpilot_nav_test_missing_callback(PpNavCAbiVTable *out, void **ctx) {
-    pp_nav_status_t code=playpilot_nav_create_vtable(out,ctx);
-    if (code==PP_NAV_OK) out->find_path=NULL;
+PP_NAV_API pp_nav_status_t playpilot_nav_test_missing_callback(PpNavPluginInstance *out) {
+    pp_nav_status_t code=playpilot_nav_create_vtable(out);
+    if (code==PP_NAV_OK) out->vtable.find_path=NULL;
     return code;
 }
-PP_NAV_API pp_nav_status_t playpilot_nav_test_failed_create(PpNavCAbiVTable *out, void **ctx) {
-    pp_nav_status_t code=playpilot_nav_create_vtable(out,ctx);
+PP_NAV_API pp_nav_status_t playpilot_nav_test_failed_create(PpNavPluginInstance *out) {
+    pp_nav_status_t code=playpilot_nav_create_vtable(out);
     return code==PP_NAV_OK ? PP_NAV_INTERNAL_ERROR : code;
 }
-PP_NAV_API pp_nav_status_t playpilot_nav_test_null_ctx(PpNavCAbiVTable *out, void **ctx) {
-    if (out==NULL || ctx==NULL) return PP_NAV_INVALID_ARGUMENT;
-    *out=(PpNavCAbiVTable){PP_NAV_C_ABI_VERSION,PP_NAV_RECAST,count,nearest,height,path};
-    *ctx=NULL;
+PP_NAV_API pp_nav_status_t playpilot_nav_test_null_ctx(PpNavPluginInstance *out) {
+    if (out==NULL) return PP_NAV_INVALID_ARGUMENT;
+    *out=(PpNavPluginInstance){PP_NAV_C_ABI_VERSION,(uint32_t)sizeof(PpNavPluginInstance),NULL,destroy_nav,{PP_NAV_C_ABI_VERSION,PP_NAV_RECAST,count,nearest,height,path}};
+
     return PP_NAV_OK;
 }
-PP_NAV_API pp_nav_status_t playpilot_nav_test_retry(PpNavCAbiVTable *out, void **ctx) {
-    pp_nav_status_t code=playpilot_nav_create_vtable(out,ctx);
-    if (code==PP_NAV_OK) out->find_path=retry_path;
+PP_NAV_API pp_nav_status_t playpilot_nav_test_retry(PpNavPluginInstance *out) {
+    pp_nav_status_t code=playpilot_nav_create_vtable(out);
+    if (code==PP_NAV_OK) out->vtable.find_path=retry_path;
     return code;
 }
-PP_NAV_API pp_nav_status_t playpilot_nav_test_huge(PpNavCAbiVTable *out, void **ctx) {
-    pp_nav_status_t code=playpilot_nav_create_vtable(out,ctx);
-    if (code==PP_NAV_OK) out->find_path=huge_path;
+PP_NAV_API pp_nav_status_t playpilot_nav_test_huge(PpNavPluginInstance *out) {
+    pp_nav_status_t code=playpilot_nav_create_vtable(out);
+    if (code==PP_NAV_OK) out->vtable.find_path=huge_path;
+    return code;
+}
+
+PP_NAV_API pp_nav_status_t playpilot_nav_test_bad_size(PpNavPluginInstance *out) {
+    pp_nav_status_t code=playpilot_nav_create_vtable(out);
+    if (code==PP_NAV_OK) out->struct_size=4u;
+    return code;
+}
+PP_NAV_API pp_nav_status_t playpilot_nav_test_bad_table_version(PpNavPluginInstance *out) {
+    pp_nav_status_t code=playpilot_nav_create_vtable(out);
+    if (code==PP_NAV_OK) out->vtable.abi_version=99u;
+    return code;
+}
+PP_NAV_API pp_nav_status_t playpilot_nav_test_missing_destroy(PpNavPluginInstance *out) {
+    pp_nav_status_t code=playpilot_nav_test_null_ctx(out);
+    if (code==PP_NAV_OK) out->destroy_nav=NULL;
     return code;
 }

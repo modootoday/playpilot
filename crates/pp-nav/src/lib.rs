@@ -9,7 +9,8 @@ pub mod mesh;
 pub mod path;
 
 pub use abi::{
-    NAV_C_ABI_VERSION, NavAgentParams, NavBackendKind, NavCAbiVTable, NavPolyDesc, NavStatus,
+    NAV_C_ABI_VERSION, NavAgentParams, NavBackendKind, NavCAbiVTable, NavDestroyFn,
+    NavPluginInstance, NavPolyDesc, NavStatus,
 };
 pub use crowd::{AgentHandle, NavAgent, NavCrowd};
 pub use mesh::{NavBuildConfig, NavMesh3D, NavPoly3D, NavPortal, build_navmesh_from_triangles};
@@ -26,4 +27,4 @@ pub mod plugin;
     any(windows, unix),
     not(target_arch = "wasm32")
 ))]
-pub use plugin::{CAbiNavPlugin, NAV_PLUGIN_CREATE_SYMBOL, NAV_PLUGIN_DESTROY_SYMBOL};
+pub use plugin::{CAbiNavPlugin, NAV_PLUGIN_CREATE_SYMBOL};

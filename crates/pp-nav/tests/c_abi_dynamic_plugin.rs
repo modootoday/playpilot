@@ -195,6 +195,8 @@ fn context_destroyed_once_on_success_and_failed_initialization_and_retry_bounded
         for (index, symbol) in [
             "playpilot_nav_test_bad_kind",
             "playpilot_nav_test_bad_version",
+            "playpilot_nav_test_bad_size",
+            "playpilot_nav_test_bad_table_version",
             "playpilot_nav_test_missing_callback",
             "playpilot_nav_test_failed_create",
         ]
@@ -205,18 +207,21 @@ fn context_destroyed_once_on_success_and_failed_initialization_and_retry_bounded
             assert_eq!(observer.poly_count(), index + 2);
         }
         assert!(CAbiNavPlugin::load_with_symbol(&file, "playpilot_nav_test_null_ctx").is_err());
-        assert_eq!(observer.poly_count(), 5);
+        assert!(
+            CAbiNavPlugin::load_with_symbol(&file, "playpilot_nav_test_missing_destroy").is_err()
+        );
+        assert_eq!(observer.poly_count(), 7);
         let retry = CAbiNavPlugin::load_with_symbol(&file, "playpilot_nav_test_retry")?;
         let path = retry.find_path(Vec3::ZERO, Vec3::ONE)?;
         assert_eq!(path.len(), 64);
         assert_eq!(path.first(), Some(&Vec3::ZERO));
         assert_eq!(path.last(), Some(&Vec3::ONE));
         drop(retry);
-        assert_eq!(observer.poly_count(), 6);
+        assert_eq!(observer.poly_count(), 8);
         let huge = CAbiNavPlugin::load_with_symbol(&file, "playpilot_nav_test_huge")?;
         assert!(huge.find_path(Vec3::ZERO, Vec3::ONE).is_err());
         drop(huge);
-        assert_eq!(observer.poly_count(), 7);
+        assert_eq!(observer.poly_count(), 9);
         drop(observer);
     }
     fs::remove_file(file).map_err(|e| EngineError::Io(e.to_string()))?;
