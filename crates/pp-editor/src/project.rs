@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use pp_base::{EngineError, EngineResult};
+use serde::{Deserialize, Serialize};
 
 use crate::studio::{
     AiStudioBatchReceipt, AiStudioCommand, AiStudioCommandBatch, AiStudioSession, ProjectManifest,
@@ -89,6 +90,20 @@ pub fn validate_project_relative_path(rel: &str) -> EngineResult<PathBuf> {
         )));
     }
     Ok(out)
+}
+
+/// Summary returned by [`StudioProject::stage_for_cook`] after exporting a project
+/// into the `pp-cook` directory layout (`assets/`, `scripts/`, `scene.blueprint.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CookStagingReport {
+    /// Destination staging directory path.
+    pub staging_dir: String,
+    /// Number of asset files copied into `assets/`.
+    pub assets_copied: usize,
+    /// Number of script files staged into `scripts/`.
+    pub scripts_written: usize,
+    /// Number of entities written into `scene.blueprint.json`.
+    pub blueprint_entities: usize,
 }
 
 /// Disk-backed PlayPilot project binding a [`ProjectManifest`], studio scene document,
@@ -270,6 +285,172 @@ impl StudioProject {
     pub fn session_mut(&mut self) -> &mut AiStudioSession {
         &mut self.session
     }
+
+    /// Exports this project into an isolated `pp-cook` input directory containing
+    /// `assets/`, `scripts/`, and `scene.blueprint.json` (exact v1 blueprint wire format).
+    pub fn stage_for_cook(&self, staging_dir: impl AsRef<Path>) -> EngineResult<CookStagingReport> {
+        let dest = staging_dir.as_ref();
+        let document = self.session.document();
+        document.validate()?;
+
+        if let Ok(canon_root) = self.root.canonicalize()
+            && let Some(resolved_dest) = resolve_path_for_containment(dest)
+            && resolved_dest.starts_with(&canon_root)
+        {
+            return Err(EngineError::InvalidArgument(
+                "staging directory must not lie inside the project root".to_owned(),
+            ));
+        }
+        if dest.exists() {
+            let mut entries = fs::read_dir(dest).map_err(|err| {
+                EngineError::Io(format!(
+                    "failed to inspect staging directory '{}': {err}",
+                    dest.display()
+                ))
+            })?;
+            if entries.next().is_some() {
+                return Err(EngineError::InvalidArgument(format!(
+                    "staging directory '{}' must be empty or non-existent",
+                    dest.display()
+                )));
+            }
+        }
+
+        let assets_dst = dest.join("assets");
+        let scripts_dst = dest.join("scripts");
+        fs::create_dir_all(&assets_dst).map_err(|err| {
+            EngineError::Io(format!("failed to create staging assets dir: {err}"))
+        })?;
+        fs::create_dir_all(&scripts_dst).map_err(|err| {
+            EngineError::Io(format!("failed to create staging scripts dir: {err}"))
+        })?;
+
+        let blueprint_json = document.blueprint.serialize()?;
+        write_utf8_lf(&dest.join("scene.blueprint.json"), &blueprint_json)?;
+
+        let mut assets_copied = 0usize;
+        let assets_src = self.root.join("assets");
+        if assets_src.is_dir() {
+            assets_copied = copy_regular_tree(&assets_src, &assets_dst)?;
+        }
+
+        let mut scripts_written = 0usize;
+        let scripts_src = self.root.join("scripts");
+        if scripts_src.is_dir() {
+            scripts_written = copy_regular_tree(&scripts_src, &scripts_dst)?;
+        }
+
+        for attachments in document.scripts.values() {
+            for attachment in attachments {
+                if attachment.script_id.starts_with("scripts/") {
+                    let rel = validate_project_relative_path(&attachment.script_id)?;
+                    let target = dest.join(rel);
+                    if !target.exists() {
+                        scripts_written = scripts_written.saturating_add(1);
+                    }
+                    write_utf8_lf(&target, &attachment.source)?;
+                }
+            }
+        }
+
+        Ok(CookStagingReport {
+            staging_dir: dest.display().to_string(),
+            assets_copied,
+            scripts_written,
+            blueprint_entities: document.blueprint.entities.len(),
+        })
+    }
+}
+
+fn resolve_path_for_containment(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = path.canonicalize() {
+        return Some(canon);
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut existing = abs.as_path();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let name = existing.file_name();
+        if let Some(part) = name {
+            suffix.push(part.to_os_string());
+        } else if matches!(
+            existing.components().next_back(),
+            Some(Component::ParentDir)
+        ) {
+            suffix.push(std::ffi::OsString::from(".."));
+        } else if !matches!(existing.components().next_back(), Some(Component::CurDir)) {
+            break;
+        }
+        existing = existing.parent()?;
+    }
+    let mut resolved = existing.canonicalize().ok()?;
+    for component in suffix.into_iter().rev() {
+        if component == ".." {
+            let _ = resolved.pop();
+        } else if component != "." {
+            resolved.push(component);
+        }
+    }
+    Some(resolved)
+}
+
+fn copy_regular_tree(src_root: &Path, dst_root: &Path) -> EngineResult<usize> {
+    let mut copied = 0usize;
+    let mut stack = vec![src_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|err| {
+            EngineError::Io(format!(
+                "failed to read directory '{}': {err}",
+                dir.display()
+            ))
+        })?;
+        for entry_res in entries {
+            let entry = entry_res
+                .map_err(|err| EngineError::Io(format!("failed to read dir entry: {err}")))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|err| {
+                EngineError::Io(format!("failed to stat '{}': {err}", path.display()))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(EngineError::InvalidArgument(format!(
+                    "symlinks are not allowed in project staging: '{}'",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let rel = path.strip_prefix(src_root).map_err(|err| {
+                    EngineError::Internal(format!(
+                        "strip_prefix failed for '{}': {err}",
+                        path.display()
+                    ))
+                })?;
+                let target = dst_root.join(rel);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent).map_err(|err| {
+                        EngineError::Io(format!(
+                            "failed to create directory '{}': {err}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                let _ = fs::copy(&path, &target).map_err(|err| {
+                    EngineError::Io(format!(
+                        "failed to copy '{}' to '{}': {err}",
+                        path.display(),
+                        target.display()
+                    ))
+                })?;
+                copied = copied.saturating_add(1);
+            }
+        }
+    }
+    Ok(copied)
 }
 
 fn read_utf8(path: &Path) -> EngineResult<String> {

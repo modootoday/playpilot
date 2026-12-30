@@ -29,6 +29,7 @@ egui-overlay-web = [
 [dependencies]
 pp-base = { path = "../pp-base" }
 pp-ecs = { path = "../pp-ecs" }
+pp-assets = { path = "../pp-assets" }
 serde.workspace = true
 serde_json.workspace = true
 egui = { workspace = true, optional = true }
@@ -37,6 +38,10 @@ egui-winit = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 web-time = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pp-physics = { path = "../pp-physics" }
+pp-script = { path = "../pp-script" }
 
 [lints]
 workspace = true
