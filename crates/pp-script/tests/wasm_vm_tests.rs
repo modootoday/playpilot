@@ -261,3 +261,45 @@ fn wasm_vm_api_parity_stats_flags_camera_and_reload_recovery() {
     assert_eq!(vm.camera_state(), cam);
     assert!(vm.drain_camera_commands().is_empty());
 }
+
+#[test]
+fn wasm_vm_accepts_luau_if_expressions_and_boss_ai_script() {
+    let mut vm = LuauRuntime::with_default_budget().expect("runtime should initialize");
+    let boss_id = ScriptId::new("scripts/boss_ai.luau");
+    let boss_src = include_str!("../../../samples/souls-sandbox/scripts/boss_ai.luau");
+
+    vm.load_script(boss_id.clone(), boss_src)
+        .expect("live boss_ai.luau with if-expressions must load cleanly in wasm_vm");
+    let decision = vm
+        .call_hook(
+            &boss_id,
+            "decide",
+            &[
+                ScriptValue::Float(4.5),
+                ScriptValue::Float(0.8),
+                ScriptValue::Str("heal".to_owned()),
+            ],
+            BudgetKind::Event,
+        )
+        .expect("decide hook should be callable in wasm_vm");
+    assert_ne!(decision, ScriptValue::Nil);
+
+    let expr_id = ScriptId::new("if_expr");
+    let expr_src = r#"
+        local function pick(flag: boolean): number
+            local a = if flag then 1 else 2
+            local b = math.max(if flag then 3 else 4, a)
+            return if b > 2 then b else a
+        end
+    "#;
+    vm.load_script(expr_id.clone(), expr_src)
+        .expect("if-expressions in assignment, call arg, and return must load");
+    vm.reload_script(&expr_id, expr_src)
+        .expect("reload of if-expression script must succeed");
+
+    let missing_end = "if x then\n    return 1\n";
+    assert!(matches!(
+        vm.reload_script(&expr_id, missing_end),
+        Err(EngineError::InvalidArgument(_))
+    ));
+}

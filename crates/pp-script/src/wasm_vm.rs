@@ -460,10 +460,7 @@ fn validate_balance(source: &str) -> EngineResult<()> {
             ));
         }
 
-        let tokens: Vec<&str> = cleaned
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .filter(|t| !t.is_empty())
-            .collect();
+        let tokens = tokenize_balance_line(&cleaned);
 
         let mut is_expr_if = false;
         for (idx, tok) in tokens.iter().enumerate() {
@@ -472,7 +469,10 @@ fn validate_balance(source: &str) -> EngineResult<()> {
                 "do" | "repeat" => block_depth += 1,
                 "if" => {
                     let prev = idx.checked_sub(1).and_then(|p| tokens.get(p)).copied();
-                    if matches!(prev, Some("=" | "return" | "(" | ",")) {
+                    if matches!(
+                        prev,
+                        Some("=" | "return" | "(" | "," | "{" | "[" | "and" | "or" | "not")
+                    ) {
                         is_expr_if = true;
                     } else {
                         block_depth += 1;
@@ -500,6 +500,64 @@ fn validate_balance(source: &str) -> EngineResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Tokenizes a comment- and string-stripped Luau line while preserving
+/// punctuation and operators so `if`-expressions (`= if`, `(if`, `return if`)
+/// can be distinguished from block `if` statements.
+fn tokenize_balance_line(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(&line[start..i]);
+            continue;
+        }
+        if i + 1 < bytes.len() {
+            let two = &line[i..i + 2];
+            if matches!(two, "==" | "~=" | "<=" | ">=" | "..") {
+                tokens.push(two);
+                i += 2;
+                continue;
+            }
+        }
+        let ch = &line[i..i + 1];
+        if matches!(
+            ch,
+            "=" | "("
+                | ")"
+                | ","
+                | "{"
+                | "}"
+                | "["
+                | "]"
+                | ";"
+                | "+"
+                | "-"
+                | "*"
+                | "/"
+                | "%"
+                | "^"
+                | "<"
+                | ">"
+                | ":"
+        ) {
+            tokens.push(ch);
+        }
+        i += 1;
+    }
+    tokens
 }
 
 fn scan_hooks(source: &str) -> (BTreeSet<String>, BTreeMap<String, String>) {
