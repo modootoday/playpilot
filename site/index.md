@@ -9,16 +9,16 @@ sections:
 ---
 # PlayPilot Engine
 
-A clean-room, open-source (`MIT OR Apache-2.0`) native 3D game engine built in Rust. Explore the **Ashen Gate** Souls-like vertical slice and the live **3D Studio Editor** directly in your browser using hardware WebGPU and WASM SIMD128.
+A clean-room, open-source (`MIT OR Apache-2.0`) native 3D game engine built in Rust (`0.1.0-rc.2`). Explore the **Ashen Gate** Souls-like vertical slice and the live **3D Studio Editor** directly in your browser using hardware WebGPU and WASM SIMD128.
 
 [Play WebGPU Demo](demo/index.md) [Open 3D Studio Editor](editor/index.md) [Read Architecture](docs/architecture.md) [GitHub](https://github.com/modootoday/playpilot)
 
 ## Engine Highlights
 
-- **Strict Ring 0 to 4 Architecture** -- 14 acyclic engine crates plus offline asset cooker `pp-cook`, zero backend leakage across trait boundaries, and zero unsafe code across workspace crates.
-- **Native and WebGPU Rendering** -- Automatic render graph with depth prepass, half-resolution SSAO, triplanar PBR rock strata, crepuscular shafts, HDR bloom, and WGSL shader hot reload running on both desktop GPUs and Chromium WebGPU.
-- **Live 3D Studio Editor** -- Embedded `egui` viewport editor featuring 3D raycast picking, transform inspector, undo/redo command history, JSON blueprint export, render graph inspection, and frame telemetry.
-- **Sandboxed Luau and CC0 Assets** -- Budgeted Luau scripting VM with fault quarantine alongside a pinned `CC0-1.0` `gitlink` asset pipeline (`PPSK`/`PPAN` skeletal skinning and animation codecs).
+- **Strict Ring 0 to 4 Architecture** -- 14 acyclic engine crates plus offline asset cooker `pp-cook`, zero backend leakage across trait boundaries, and zero unsafe code across default workspace builds (with opt-in C-ABI FFI isolated strictly to `plugin.rs`).
+- **Native and WebGPU Rendering** -- Automatic render graph with depth prepass, half-resolution SSAO, triplanar PBR rock strata, crepuscular shafts, HDR bloom, `GpuPakCache` sliced uploads, and WGSL shader hot reload running on both desktop GPUs and Chromium WebGPU.
+- **Live 3D Studio & `playpilot` CLI** -- Embedded `egui` viewport editor featuring 3D raycast picking, transform inspector, undo/redo command history, JSON blueprint export, plus the disk-backed `playpilot` CLI (`new`, `inspect`, `apply`, `stage`, `cook`, `run`, `playtest`, `studio-stdio`, `schemas`).
+- **Proven C11 Plug-Ins & Sandboxed Luau** -- Live C11 dynamic shared-library swap proofs across `pp-physics`, `pp-rhi`, and `pp-audio` alongside a budgeted Luau VM (`wasm_vm` parity) and a pinned `CC0-1.0` `gitlink` asset pipeline (`PPMT`, `PPSB v2`, `PPSK`, `PPAN`, `.ppworld`).
 
 ## Quick Start
 

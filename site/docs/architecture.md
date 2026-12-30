@@ -4,25 +4,27 @@ description: Acyclic Ring 0 to 4 workspace crate graph and swappable C-ABI subsy
 ---
 # Architecture
 
-PlayPilot enforces strict acyclic Ring `0 -> 4` dependencies across 14 engine crates, an offline asset cooker (`pp-cook`), and two integration samples. Every core subsystem uses `#![forbid(unsafe_code)]` outside explicitly isolated C-ABI signature modules.
+PlayPilot enforces strict acyclic Ring `0 -> 4` dependencies across 14 engine crates, an offline asset cooker (`pp-cook`), and two integration samples. Every core subsystem enforces `#![forbid(unsafe_code)]` in default builds; opt-in `--features c-abi-plugin` loaders isolate scoped FFI strictly inside `plugin.rs`.
 
 ## Crate Rings
 
 | Ring | Crates | Responsibility |
 | --- | --- | --- |
 | Ring 0 | `pp-base` | Math (`f64` world / `f32` local), generational handles, arenas, deterministic PRNG, profiler seams |
-| Ring 1 | `pp-jobs`, `pp-ecs`, `pp-assets` | Work-stealing scheduler, SoA archetype ECS, `.pppak` / `.ppfh` / `PPSK` / `PPAN` codecs, LRU streaming |
-| Ring 2 | `pp-rhi`, `pp-physics`, `pp-nav`, `pp-anim`, `pp-audio`, `pp-script`, `pp-io` | Swappable C-ABI seams, spatial audio DSP, sandboxed Luau VM, windowing and input action maps |
-| Ring 3 | `pp-render`, `pp-world`, `pp-editor` | Automatic render graph, PBR, SSAO, world streaming, floating origin, embedded `egui` studio |
-| Ring 4 | `tools/pp-cook`, `samples/pbr-showcase`, `samples/souls-sandbox` | Offline glTF and pack cooker, PBR benchmark harness, full Souls-like vertical slice |
+| Ring 1 | `pp-jobs`, `pp-ecs`, `pp-assets` | Work-stealing scheduler, DAG `JobGraph`, SoA archetype ECS, `.pppak` / `.ppfh` / `PPMT` / `PPSB v2` / `PPSK` / `PPAN` / `.ppworld` codecs, LRU streaming |
+| Ring 2 | `pp-rhi`, `pp-physics`, `pp-nav`, `pp-anim`, `pp-audio`, `pp-script`, `pp-io` | Swappable C-ABI seams, cooked rig graphs & limb IK (`pp-anim -> pp-assets`), spatial audio DSP, sandboxed Luau VM (`wasm_vm` parity), windowing and input action maps |
+| Ring 3 | `pp-render`, `pp-world` | Automatic render graph, PBR, SSAO, `GpuPakCache` sliced uploads, world streaming, floating origin, CDLOD terrain |
+| Ring 4 | `pp-editor`, `tools/pp-cook`, `samples/pbr-showcase`, `samples/souls-sandbox` | `StudioProject`, `ProjectRuntime`, `playpilot` CLI, embedded `egui` studio, offline glTF and pack cooker, PBR benchmark harness, full Souls-like vertical slice |
 
 ## Swappable C-ABI Seams
 
-Three engine subsystems expose pure backend-agnostic descriptors and C-ABI contracts so alternative implementations can be swapped without modifying callers:
+Five engine subsystems expose backend-agnostic descriptors and locked `#[repr(C)]` C-ABI vtable contracts so alternative implementations can be swapped without modifying callers:
 
-- **`pp-rhi`** -- Backend-neutral GPU device and render pass descriptors (default `wgpu` backend plus headless null backend for CI).
-- **`pp-physics`** -- Kinematic controller, colliders, and swept queries (`Rapier` backend plus built-in fallback).
-- **`pp-nav`** -- Multi-layer 3D NavMesh builder, A* with funnel smoothing, and crowd steering ready for external navigation backends.
+- **`pp-rhi`** (`RHI_C_ABI_VERSION = 1`) -- GPU device and render pass seam (default null, optional `wgpu-backend`, **proven C11 dynamic shared-library loader** under `--features c-abi-plugin`).
+- **`pp-physics`** (`PHYSICS_C_ABI_VERSION = 1`) -- Kinematic controller, colliders, and swept queries (default built-in, optional `rapier-backend`, **proven C11 dynamic shared-library loader** under `--features c-abi-plugin`).
+- **`pp-audio`** (`AUDIO_C_ABI_VERSION = 1`) -- Multi-bus spatial DSP mixer (default null, `cpal` / Web Audio, **proven C11 dynamic shared-library loader with stereo PCM synthesis** under `--features c-abi-plugin`).
+- **`pp-nav`** (`NAV_C_ABI_VERSION = 1`) -- Multi-layer 3D NavMesh builder, A* with funnel smoothing, and crowd steering with locked C-ABI vtable contract.
+- **`pp-io`** (`PLATFORM_C_ABI_VERSION = 1`) -- Action maps, haptics, and platform HAL with locked C-ABI vtable contract.
 
 ## Zero-Legacy Invariants
 

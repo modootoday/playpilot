@@ -1,18 +1,19 @@
 ---
 title: AI Provider Isolation
-description: Permanent crate-level role separation, main branch protection, CI gates, and merge authority across Claude, Codex, and Antigravity.
+description: Permanent crate-level role separation, main branch protection, CI gates, and merge authority across Codex and Antigravity.
 ---
 # AI Provider Isolation
 
-PlayPilot permanently isolates whole-crate ownership and merge authority across three AI providers under strict GitHub `main` protection (`main-history` ruleset: squash-only PRs, linear history, up-to-date base required, and mandatory `ci / run` covering both native and `wasm32` WebGPU checks).
+PlayPilot permanently isolates whole-crate ownership and merge authority across two active AI providers (`v0.4.0`, with the former `P-claude` lane transferred to `P-codex`) under strict GitHub `main` protection (`main-history` ruleset: squash-only PRs, linear history, up-to-date base required, and mandatory `ci / run` covering native, C-ABI, `wasm_vm`, `rustdoc`, and `wasm32` WebGPU checks).
 
 ## Provider Matrix
 
 | Provider | Branch Prefix | Exclusive Crates (excl. `Cargo.toml`) | Merge Authority | Entry Pointer |
 | --- | --- | --- | --- | --- |
-| **Claude** (`P-claude`) | `claude/` | `pp-render`, `pp-anim`, `samples/pbr-showcase`, `site/` CSS/Sass | PR + green `ci / run` only (never self-merges) | `CLAUDE.md` |
-| **Codex** (`P-codex`) | `codex/` | `pp-assets`, `pp-world`, `pp-nav` (excl. `abi.rs`), `tools/pp-cook` | PR + green `ci / run` only (never self-merges) | `CODEX.md` |
-| **Antigravity** (`P-agy`) | `agy/` | `pp-base`, `pp-jobs`, `pp-ecs`, `pp-rhi`, `pp-physics`, `pp-nav/src/abi.rs`, `pp-audio`, `pp-script`, `pp-io`, `pp-editor`, `samples/souls-sandbox`, manifests, governance, CI/Pages/docs | Integrator squash-merge on `A0` after green `ci / run`; `A1`/`A2` owner-gated | `GEMINI.md` |
+| **Codex** (`P-codex`) | `codex/` | `pp-assets`, `pp-world`, `pp-nav` (excl. `abi.rs`), `tools/pp-cook`, `pp-render`, `pp-anim`, `samples/pbr-showcase`, `site/assets/css/**`, `site/_sass/**` | PR + green `ci / run` only (never self-merges) | `CODEX.md` |
+| **Antigravity** (`P-agy`) | `agy/` | `pp-base`, `pp-jobs`, `pp-ecs`, `pp-rhi`, `pp-physics`, `pp-nav/src/abi.rs`, `pp-audio`, `pp-script`, `pp-io`, `pp-editor`, `samples/souls-sandbox`, manifests, governance, CI/Pages/docs, `site/` non-CSS | Integrator squash-merge on `A0` after green `ci / run`; `A1`/`A2` owner-gated | `GEMINI.md` |
+
+`P-claude` (`claude/`) is **inactive**; its former crate and CSS ownership was transferred to `P-codex`.
 
 ## Cross-Boundary Handoff
 

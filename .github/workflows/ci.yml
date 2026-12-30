@@ -3,8 +3,6 @@ name: ci
 on:
   pull_request:
     branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -21,7 +19,7 @@ jobs:
   run:
     name: ci / run
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,6 +48,9 @@ jobs:
       - name: Install cargo-deny
         uses: taiki-e/install-action@cargo-deny
 
+      - name: Install Linux audio dev headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
       - name: Specfold check and guard
         run: |
           specfold check
@@ -61,11 +62,34 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Clippy (native-demo)
+        run: cargo clippy -p souls-sandbox --all-targets --features native-demo -- -D warnings
+
       - name: Clippy (wasm32 WebGPU)
         run: cargo clippy --target wasm32-unknown-unknown -p souls-sandbox --no-default-features --features web-demo --lib -- -D warnings
 
+      - name: Rustdoc check
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+
+      - name: Build pp-cook for E2E tests
+        run: cargo build -p pp-cook
+
       - name: Workspace tests
         run: cargo test --workspace
+
+      - name: Script wasm_vm tests
+        run: cargo test -p pp-script --no-default-features
+
+      - name: C-ABI plugin tests (pp-physics)
+        run: cargo test -p pp-physics --features c-abi-plugin
+
+      - name: C-ABI plugin tests (pp-rhi)
+        run: cargo test -p pp-rhi --features c-abi-plugin
+
+      - name: C-ABI plugin tests (pp-audio)
+        run: cargo test -p pp-audio --features c-abi-plugin
 
       - name: Supply-chain check
         run: cargo deny check
@@ -74,3 +98,49 @@ jobs:
         run: |
           cargo run -p pbr-showcase -- --headless-smoke
           cargo run -p souls-sandbox -- --headless-sim-smoke
+          cargo run -p souls-sandbox -- --playtest-telemetry
+
+  cross-platform:
+    name: ci / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build pp-cook for E2E tests
+        run: cargo build -p pp-cook
+
+      - name: Workspace tests
+        run: cargo test --workspace
+
+      - name: Script wasm_vm tests
+        run: cargo test -p pp-script --no-default-features
+
+      - name: C-ABI plugin tests (pp-physics)
+        run: cargo test -p pp-physics --features c-abi-plugin
+
+      - name: C-ABI plugin tests (pp-rhi)
+        run: cargo test -p pp-rhi --features c-abi-plugin
+
+      - name: C-ABI plugin tests (pp-audio)
+        run: cargo test -p pp-audio --features c-abi-plugin
+
+      - name: Headless smoke (pbr-showcase)
+        run: cargo run -p pbr-showcase -- --headless-smoke
+
+      - name: Headless smoke (souls-sandbox)
+        run: cargo run -p souls-sandbox -- --headless-sim-smoke

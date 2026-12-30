@@ -1,6 +1,6 @@
 # Asset Cooking and Binary Formats
 
-PlayPilot separates offline authoring inputs from runtime loading. The `tools/pp-cook` CLI turns directories of assets and canonical JSON manifests into deterministic, checksum-verified `.pppak` containers and `.ppfh` heightfield chunks using codecs shared with `pp-assets` and `pp-base`.
+PlayPilot separates offline authoring inputs from runtime loading. The `tools/pp-cook` CLI turns directories of assets, glTF 2.0 scenes, and canonical JSON manifests into deterministic, checksum-verified `.pppak` containers and typed binary chunks using codecs shared with `pp-assets` and `pp-base`.
 
 ## `pp-cook` CLI
 
@@ -10,18 +10,21 @@ PlayPilot separates offline authoring inputs from runtime loading. The `tools/pp
 # Cook a directory tree into a deterministic .pppak archive
 cargo run -p pp-cook -- cook --input <dir> --output <file.pppak> [--validate-refs]
 
-# Verify header magic, TOC ordering, combined checksum, per-entry checksums, and .ppfh payloads
+# Verify header magic, TOC ordering, combined checksum, per-entry checksums, and chunk payloads
 cargo run -p pp-cook -- verify --input <file.pppak>
 
 # List archive entries (AssetId, kind, normalized logical path, payload byte length)
 cargo run -p pp-cook -- inspect --input <file.pppak>
+
+# Atomically extract and verify a baked .ppworld chunk table to JSON
+cargo run -p pp-cook -- extract-world --input <file.pppak> --path <world.ppworld> --output <out.json>
 
 # Print usage
 cargo run -p pp-cook -- --help
 ```
 
 - `--validate-refs` checks that every asset reference declared inside `"world"`, `"combat"`, or `"boss"` JSON manifests resolves to a cooked entry in the output archive.
-- Output files are written atomically via a temporary sibling file (`sync_all` + `rename`) so interrupted cooks never leave a truncated `.pppak`.
+- Output files are written atomically via a temporary sibling file (`sync_all` + `rename`) so interrupted cooks never leave a truncated `.pppak` or JSON file.
 - If `--output` lives inside `--input`, the cooker skips its own canonical output path while walking files.
 
 ### Input Safety & Determinism Rules
@@ -31,18 +34,35 @@ cargo run -p pp-cook -- --help
 - **Deterministic sorting:** Source files are collected into a `BTreeMap` keyed by normalized logical path, and `PakWriter` stores entries in a `BTreeMap` keyed by `AssetId`. Repeated cooks of identical inputs produce byte-identical `.pppak` output regardless of filesystem directory order.
 - **Asset identification:** Each normalized logical path maps deterministically to a 128-bit `AssetId` derived from dual domain-separated 64-bit FNV-1a hashes (`pp_assets::AssetId::from_path`).
 
-### Supported Canonical JSON Manifests
+### Supported Authoring Inputs & Manifests
 
-JSON files are parsed strictly (`#[serde(deny_unknown_fields)]`, `schema_version = 1`) and tagged by `"schema"`:
+JSON manifests are parsed strictly (`#[serde(deny_unknown_fields)]`, `schema_version = 1`) and tagged by `"schema"`:
 
-| `"schema"` | Output Entry Kind | Behavior |
-|------------|-------------------|----------|
-| `"heightfield"` | `AssetKind::Heightfield` | Validates grid dimensions, finite `f32` samples, and optional positive `cell_size_meters`; cooks directly into a `.ppfh` binary chunk. |
-| `"world"` | `AssetKind::Manifest` | Validates schema version and asset references; packed verbatim. |
-| `"combat"` | `AssetKind::Manifest` | Validates schema version and asset references; packed verbatim. |
-| `"boss"` | `AssetKind::Manifest` | Validates schema version, identifiers, `phase_count >= 1`, and asset references; packed verbatim. |
+| Input | Output Entry Kind | Behavior |
+|-------|-------------------|----------|
+| `"schema": "heightfield"` | `AssetKind::Heightfield` | Validates grid dimensions, finite `f32` samples, and optional positive `cell_size_meters`; cooks directly into a `.ppfh` (`PPHF` v1) binary chunk. |
+| `"schema": "world"` | `AssetKind::Manifest` | Validates schema version and asset references; packed verbatim. |
+| `"schema": "combat"` | `AssetKind::Manifest` | Validates schema version and asset references; packed verbatim. |
+| `"schema": "boss"` | `AssetKind::Manifest` | Validates schema version, identifiers, `phase_count >= 1`, and asset references; packed verbatim. |
+| `*.world-chunks.json` | `.ppworld` (`BAKED_WORLD_VERSION = 1`) | Validates cell size, chunk coordinates, optional heightfield terrain, and visual/active asset references; bakes deterministically into a `.ppworld` streaming table for `pp_world::BakedWorldLoader` (`extract-world` inspects it atomically). |
 
 Other files are classified by extension (`gltf`/`glb`/`obj`/`ppms` -> `mesh`, `png`/`jpg`/`jpeg`/`ktx2`/`dds`/`pptex` -> `texture`, `wgsl`/`hlsl`/`glsl`/`spv` -> `shader`, `ppfh` -> `heightfield`, `scene`/`ppscene` -> `scene`, `luau`/`lua` -> `script`, `wav`/`ogg`/`flac` -> `audio`, else `raw`).
+
+## Cooked Binary Chunk Formats Summary
+
+All binary codecs in `crates/pp-assets/src/` are **little-endian** and terminate with a 32-bit FNV-1a checksum covering all preceding bytes:
+
+| Format | Magic | Version | Module | Purpose |
+|--------|-------|---------|--------|---------|
+| `.pppak` | `PPAK` | `1` | `pak.rs` | GUID-indexed archive container (32-byte header, sorted TOC, zero-copy payload slices). |
+| `.ppfh` | `PPHF` | `1` | `heightfield.rs` | Row-major finite `f32` terrain heightfield chunks (16-byte header). |
+| `.ppmesh` | `PPMH` | `1` | `mesh_codec.rs` | Indexed triangle mesh geometry (`MeshVertex`, bounds, skin flag; 44-byte header). |
+| `.pptex` | `PPTX` | `1` | `tex_codec.rs` | Mipmapped texture payloads (`TexturePixelFormat`; 24-byte header). |
+| `.ppmat` | `PPMT` | `1` | `material_codec.rs` | PBR factors, alpha mode/cutoff, double-sided flag, and texture `AssetId` references. |
+| `.ppbindings` | `PPSB` | `1` / `2` | `material_codec.rs` | Scene mesh/material/skeleton/animation bindings. `PPSB` v2 adds exact `f64` column-major affine glTF node world transforms (`NodeWorldTransform`). |
+| Skeleton | `PPSK` | `1` | `rig_codec.rs` | Joint hierarchy, inverse bind matrices, and rest poses for skinned meshes. |
+| Animation | `PPAN` | `1` | `rig_codec.rs` | Skeletal keyframe clips consumed by `pp-anim::Rig::from_cooked`. (Note: glTF `STEP` keyframe interpolation is a tracked follow-up.) |
+| World Table | JSON (`BAKED_WORLD_VERSION`) | `1` | `baked_world.rs` | Authored `.world-chunks.json` baked to `.ppworld` cell/chunk streaming tables consumed by `BakedWorldLoader`. |
 
 ## `.pppak` Binary Format (`PPAK` v1)
 
@@ -67,7 +87,7 @@ Defined in `crates/pp-assets/src/pak.rs`. All multi-byte integers are **little-e
    | Field | Type | Notes |
    |-------|------|-------|
    | `id` | `[u8; 16]` | Little-endian `u128` `AssetId` |
-   | `kind` | `u8` | `AssetKind` tag (`0..=8`: `mesh`, `texture`, `shader`, `heightfield`, `scene`, `script`, `audio`, `manifest`, `raw`) |
+   | `kind` | `u8` | `AssetKind` tag |
    | `flags` | `u8` | Reserved; must be `0` in version `1` |
    | `name_len` | `u16` | Byte length of `name` (`<= 65535`) |
    | `data_offset` | `u64` | Payload start offset within the file |

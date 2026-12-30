@@ -5,19 +5,20 @@ Clean-room, open-source-oriented native 3D game engine built in **Rust** with sw
 - **Homepage & Live WebGPU Portal:** <https://playpilot.io/> ([Live WebGPU Demo](https://playpilot.io/demo/) | [In-Browser 3D Studio Editor](https://playpilot.io/editor/))
 - **Repository:** <https://github.com/modootoday/playpilot>
 - **License:** Dual-licensed under [`MIT`](LICENSE-MIT) or [`Apache-2.0`](LICENSE-APACHE) (see [`LICENSE`](LICENSE))
-- **Status:** Release Candidate (`0.1.0-rc.1`, SemVer 2.0.0, `PUBLIC` repository, `publish = false`) — all 14 engine crates, `tools/pp-cook` (including glTF 2.0 `.glb`/`.gltf`, `.png`, `PPSK`/`PPAN` skeletal skinning & animation), pinned `CC0-1.0` `gitlink` asset verification, both validation sandboxes, the upgraded `wgpu` PBR renderer (multi-scatter GGX, volumetric clouds, bloom pyramid, LUT grading, FXAA, per-mesh texture sets), `pp-anim` inertialization & foot locking, obstacle-carving layered `pp-nav` crowds, the playable **"PlayPilot: Ashen Gate"** 3-zone 3D demo (native **and** WebGPU + WASM SIMD128 browser target), the AI-Native Studio command/blueprint core (`pp-editor::studio`), and the live GitHub Pages portal (`https://playpilot.io/`, `/demo/`, `/editor/`) are implemented with **0 warnings** (`clippy -D warnings` incl. `native-demo` and `wasm32` + `rustdoc -D warnings`). See [v0.1.0-rc.1 verification evidence](.spec/evidence/20261230100000-v0-1-0-rc1-release-verification/index.evidence.md), [S1](.spec/evidence/20261230050000-s1-kernel-jobs-ecs-scale/index.evidence.md), [S2](.spec/evidence/20261230060000-s2-c-abi-and-core-systems/index.evidence.md), [S3](.spec/evidence/20261230070000-s3-luau-gameplay-runtime/index.evidence.md), [S4](.spec/evidence/20261230080000-s4-ai-studio-blueprint-core/index.evidence.md), [S5](.spec/evidence/20261230090000-s5-integration-webgpu-pages/index.evidence.md), [S6](.spec/evidence/20261230093000-s6-release-readiness/index.evidence.md), and [CHANGELOG.md](CHANGELOG.md). Cross-browser Safari/Firefox WebGPU QA, human owner interactive audio/pointer-lock playtest, Binaryen `>= 119` `wasm-opt` pass, Linux/macOS CI matrix, native C/C++ DLL dynamic loading proof, and `crates.io` publish remain pending owner `A2` sign-off.
+- **Status:** Release Candidate (`0.1.0-rc.2`, SemVer 2.0.0, `PUBLIC` repository, `publish = false`) — all 14 engine crates, `tools/pp-cook` (glTF 2.0 `.glb`/`.gltf`, `.png`, `PPSK`/`PPAN` skeletal skinning & animation, `PPMT` v1 / `PPSB` v1 & v2 node transforms, and authored `.world-chunks.json -> .ppworld` baking + `extract-world`), pinned `CC0-1.0` `gitlink` asset verification, live C11 dynamic shared-library plug-in proofs (`--features c-abi-plugin` on `pp-physics`, `pp-rhi`, and `pp-audio`), the data-driven `playpilot` CLI & headless `ProjectRuntime`, the upgraded `wgpu` PBR renderer (multi-scatter GGX, volumetric clouds, bloom pyramid, LUT grading, FXAA, `GpuPakCache` row-sliced uploads), `pp-anim` rig graphs & limb IK, obstacle-carving layered `pp-nav` crowds, the playable **"PlayPilot: Ashen Gate"** 3-zone 3D demo (native **and** WebGPU + WASM SIMD128 browser target), and the live GitHub Pages portal (`https://playpilot.io/`, `/demo/`, `/editor/`) are implemented with **0 warnings** (`clippy -D warnings` incl. `native-demo` and `wasm32` + `rustdoc -D warnings`). See [v0.1.0-rc.2 verification evidence](.spec/evidence/20261230224000-v0-1-0-rc2-release-verification/index.evidence.md), [v0.1.0-rc.1 verification evidence](.spec/evidence/20261230100000-v0-1-0-rc1-release-verification/index.evidence.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Architecture Overview
 
-1. **Zero-Copy Data & Packaging:** GUID-indexed `.pppak` (`PPAK` v1) asset packs cooked offline by `tools/pp-cook` with `.ppfh` (`PPHF` v1) heightfields, `.ppmesh` (`PPMH` v1) meshes, `.pptex` (`PPTX` v1) mipmapped textures, and glTF 2.0 (`.glb`/`.gltf` + `.png`) import.
+1. **Zero-Copy Data & Packaging:** GUID-indexed `.pppak` (`PPAK` v1) asset packs cooked offline by `tools/pp-cook` with `.ppfh` (`PPHF` v1) heightfields, `.ppmesh` (`PPMH` v1) meshes, `.pptex` (`PPTX` v1) mipmapped textures, `.ppmat` (`PPMT` v1) materials, `.ppbindings` (`PPSB` v1 & v2 with `f64` column-major glTF node world transforms), `PPSK`/`PPAN` skeletal rigs & clips, `.ppworld` baked streaming chunk tables, and glTF 2.0 (`.glb`/`.gltf` + `.png`) import.
 2. **Swappable Low-Level Seams:**
-   - Graphics (`pp-rhi`): `NullRhiBackend` default for headless tests; optional `wgpu-backend` (`wgpu 30.0.1`), C-ABI vtable ready for native Vulkan 1.3 / DX12 Ultimate.
-   - Physics (`pp-physics`): Deterministic `BuiltinPhysicsWorld` default; optional `rapier-backend` (`Rapier3D 0.22.0`), C-ABI vtable ready for `Jolt Physics`.
-   - Navigation (`pp-nav`): Multi-layer 3D NavMesh, A* + SSFA funnel & crowd avoidance; C-ABI vtable ready for `Recast/Detour`.
-   - Audio (`pp-audio`) & Platform (`pp-io`): Multi-bus spatial DSP mixer (`NullAudioBackend`) and platform HAL (`HeadlessPlatformHal`).
+   - Graphics (`pp-rhi`): `NullRhiBackend` default for headless tests; optional `wgpu-backend` (`wgpu 30.0.1`), plus opt-in `c-abi-plugin` dynamic C11 shared-library loader (`RHI_C_ABI_VERSION = 1`).
+   - Physics (`pp-physics`): Deterministic `BuiltinPhysicsWorld` default; optional `rapier-backend` (`Rapier3D 0.22.0`), plus opt-in `c-abi-plugin` dynamic C11 shared-library loader (`PHYSICS_C_ABI_VERSION = 1`).
+   - Audio (`pp-audio`): Multi-bus spatial DSP mixer (`NullAudioBackend`, `cpal`, Web Audio), plus opt-in `c-abi-plugin` dynamic C11 shared-library loader (`AUDIO_C_ABI_VERSION = 1`).
+   - Navigation (`pp-nav`): Multi-layer 3D NavMesh, A* + SSFA funnel & crowd avoidance; locked `NavCAbiVTable` (`NAV_C_ABI_VERSION = 1`).
+   - Platform (`pp-io`): Action maps, input buffering, haptics, and platform HAL (`HeadlessPlatformHal`, optional `windowed`); locked `PlatformCAbiVTable` (`PLATFORM_C_ABI_VERSION = 1`).
 3. **Engine Core Runtime:** `pp-base`, `pp-jobs`, `pp-ecs`, `pp-assets`, `pp-anim`, `pp-render`, `pp-world` (`f64` world coordinates with `f32` camera-relative rendering, deterministic 60 Hz headless simulation).
-4. **Scripting & Modding:** Sandboxed **Luau** VM (`pp-script`) with gradual static typing, `2 ms` tick budget, `16 MiB` heap cap, 3-error quarantine, and transactional hot reload.
-5. **Tooling & Sandboxes:** Editor state/inspector models (`pp-editor`), offline asset cooker (`tools/pp-cook`), and isolated validation sandboxes (`samples/`).
+4. **Scripting & Modding:** Sandboxed **Luau** VM (`pp-script`) with gradual static typing (`PLAYPILOT_HOST_TYPES_LUAU`), `2 ms` tick budget (`ScriptBudget::headless_ci()` for CI), `16 MiB` heap cap, 3-error quarantine, transactional hot reload, and pure-Rust `wasm_vm` parity (`--no-default-features`).
+5. **Tooling & Sandboxes:** Disk-backed `StudioProject`, `playpilot` CLI & headless `ProjectRuntime` (`pp-editor`), offline asset cooker (`tools/pp-cook`), and isolated validation sandboxes (`samples/`).
 
 ## Workspace Layout
 
@@ -25,25 +26,43 @@ Clean-room, open-source-oriented native 3D game engine built in **Rust** with sw
 playpilot/
 ├── crates/
 │   ├── pp-base/      # [implemented — headless host tests] Math, generational handles, arenas, RNG, FNV-1a, diagnostics
-│   ├── pp-jobs/      # [implemented — headless host tests] Work-stealing job system & I/O pool
+│   ├── pp-jobs/      # [implemented — headless host tests] Work-stealing job system, DAG JobGraph & I/O pool
 │   ├── pp-ecs/       # [implemented — headless host tests] Archetype ECS & parallel scheduler
-│   ├── pp-assets/    # [implemented — headless host tests] AssetId registry, .pppak/.ppfh codecs, LRU budget & streaming
-│   ├── pp-rhi/       # [implemented — headless host tests] Low-level GPU RHI, C-ABI vtable & optional wgpu backend
-│   ├── pp-render/    # [implemented — headless host tests] Render Graph (DAG), PBR, CSM, volumetrics, bloom/LUT & hot reload
-│   ├── pp-physics/   # [implemented — headless host tests] Physics C-ABI seam, built-in 60 Hz world & optional Rapier3D
-│   ├── pp-nav/       # [implemented — headless host tests] 3D NavMesh, SSFA funnel, crowd avoidance & C-ABI seam
-│   ├── pp-anim/      # [implemented — headless host tests] AnimGraph, Root Motion, 2-Bone/FABRIK IK & secondary motion
-│   ├── pp-world/     # [implemented — headless host tests] 3-ring streaming, f64 origin, terrain, foliage, saves & traces
-│   ├── pp-audio/     # [implemented — headless host tests] Multi-bus spatial DSP mixer, reverb zones & null backend
-│   ├── pp-script/    # [implemented — headless host tests] Sandboxed Luau VM, budgets, quarantine & hot reload
-│   ├── pp-io/        # [implemented — headless host tests] Input action maps, buffering, haptics & platform HAL
-│   └── pp-editor/    # [implemented — headless host tests] Editor session, undo/redo, blueprints & inspectors
+│   ├── pp-assets/    # [implemented — headless host tests] AssetId registry, .pppak/.ppfh/PPMT/PPSB/PPSK/PPAN/.ppworld codecs, LRU streaming
+│   ├── pp-rhi/       # [implemented — C11 DLL & wgpu tests] Low-level GPU RHI, C-ABI loader & optional wgpu backend
+│   ├── pp-render/    # [implemented — headless & GPU tests] Render Graph (DAG), PBR, CSM, volumetrics, bloom/LUT, GpuPakCache & hot reload
+│   ├── pp-physics/   # [implemented — C11 DLL tests] Physics C-ABI loader, built-in 60 Hz world & optional Rapier3D
+│   ├── pp-nav/       # [implemented — headless host tests] 3D NavMesh, SSFA funnel, crowd avoidance & C-ABI vtable
+│   ├── pp-anim/      # [implemented — headless host tests] AnimGraph, Root Motion, 2-Bone/FABRIK IK, rig graphs & secondary motion
+│   ├── pp-world/     # [implemented — headless host tests] 3-ring streaming, f64 origin, CDLOD terrain, foliage, saves & traces
+│   ├── pp-audio/     # [implemented — C11 DLL tests] Multi-bus spatial DSP mixer, reverb zones & C-ABI loader
+│   ├── pp-script/    # [implemented — Luau & wasm_vm tests] Sandboxed Luau VM, budgets, quarantine & hot reload
+│   ├── pp-io/        # [implemented — headless & windowed tests] Input action maps, buffering, haptics & platform HAL vtable
+│   └── pp-editor/    # [implemented — CLI & E2E tests] StudioProject, AI Studio command bus, ProjectRuntime & playpilot CLI
 ├── tools/
-│   └── pp-cook/      # [implemented — headless host tests] Offline deterministic asset cooker (.pppak/.ppfh)
+│   └── pp-cook/      # [implemented — headless host tests] Offline deterministic asset cooker (.pppak/.ppfh/.ppworld)
 └── samples/
-    ├── pbr-showcase/ # [implemented — headless host tests] Render graph, PBR & hot-reload smoke sandbox
-    └── souls-sandbox/# [implemented — headless host tests] 14-crate + pp-cook deterministic 60 Hz integration sandbox
+    ├── pbr-showcase/ # [implemented — headless & GPU smoke] Render graph, PBR, cooked rig & hot-reload smoke sandbox
+    └── souls-sandbox/# [implemented — 60 Hz & WebGPU demo] 14-crate + pp-cook deterministic integration sandbox
 ```
+
+## `playpilot` Project & AI Studio CLI
+
+Create, inspect, mutate, stage, cook, run, and drive projects over stdio JSON from `pp-editor`:
+
+```bash
+cargo run -p pp-editor --bin playpilot -- new ./my-game --id my-game --name "My Game"
+cargo run -p pp-editor --bin playpilot -- inspect ./my-game
+cargo run -p pp-editor --bin playpilot -- apply ./my-game ./batch.json
+cargo run -p pp-editor --bin playpilot -- stage ./my-game --output ./staging
+cargo run -p pp-editor --bin playpilot -- cook ./my-game --output ./my-game.pppak
+cargo run -p pp-editor --bin playpilot -- run ./my-game.pppak --ticks 60 --stream-budget-mb 64 --render-frames 2 --camera 0,2,6
+cargo run -p pp-editor --bin playpilot -- playtest ./my-game --seed 1 --ticks 60 --target-fps 60
+cargo run -p pp-editor --bin playpilot -- studio-stdio ./my-game
+cargo run -p pp-editor --bin playpilot -- schemas
+```
+
+`playpilot run` currently executes headlessly (`NullRhiBackend` + `NullAudioBackend` + `BuiltinPhysicsWorld` + `CookedScene` + `BakedWorldLoader` + sandboxed Luau). Windowed GPU playback (`playpilot run --windowed`) and standalone `playpilot edit` GUI separation are tracked next.
 
 ## Playable Native 3D Demo: *PlayPilot: Ashen Gate*
 
@@ -109,9 +128,16 @@ Open `http://127.0.0.1:8088/` in a WebGPU-capable browser (Chrome/Edge 113+, Saf
 specfold check
 specfold guard
 cargo fmt --all -- --check
+cargo build -p pp-cook
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p souls-sandbox --all-targets --features native-demo -- -D warnings
+cargo clippy --target wasm32-unknown-unknown -p souls-sandbox --no-default-features --features web-demo --lib -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo test --workspace
-cargo doc --workspace --no-deps
+cargo test -p pp-script --no-default-features
+cargo test -p pp-physics --features c-abi-plugin
+cargo test -p pp-rhi --features c-abi-plugin
+cargo test -p pp-audio --features c-abi-plugin
 cargo run -p pbr-showcase -- --headless-smoke
 cargo run -p souls-sandbox -- --headless-sim-smoke
 cargo run -p souls-sandbox -- --playtest-telemetry
@@ -119,13 +145,15 @@ cargo run -p souls-sandbox -- --playtest-telemetry
 
 ## Current Scope & Verification Notes
 
-- **Observed on `v0.1.0-rc.1` candidate (`main` `816dd05` + handoffs, Windows MSVC `rustc 1.99.0`, Linux GitHub Actions `ci / run`, live Chromium WebView WebGPU on `https://playpilot.io/`):**
+- **Observed on `v0.1.0-rc.2` (`main` post-`a394f3e` / `e8b8aa5`, Windows MSVC `rustc 1.99.0`, GitHub Actions Ubuntu/Windows/macOS CI, live Chromium WebView WebGPU on `https://playpilot.io/`):**
   - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p souls-sandbox --all-targets --features native-demo -- -D warnings`, `wasm32-unknown-unknown` WebGPU `clippy -D warnings`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`: **0 warnings**.
-  - `cargo test --workspace`: **`312 passed, 0 failed, 0 ignored`** plus `cargo test -p pp-script --no-default-features`: **`5 passed, 0 failed, 0 ignored`** (`317` total default + `wasm_vm` test executions).
-  - Headless smoke checks: `pbr-showcase --headless-smoke` (`frames=3`, `passes=9`, `barriers=18`, `leaks=0`), `souls-sandbox --headless-sim-smoke` (`ticks=600`, `digest=0x8d7bc50f71b5858c`, `pak_crc=0x40ce0a8b`, `leaks=0`), and `souls-sandbox --playtest-telemetry` (`passed=true`, `overlap_pairs=0`, `rhi_leaks=0`, `avg_tick_us=5.51`, `within_budget=true`).
-  - Live GitHub Pages portal (`pages.yml` run `52657920698` `success` post-PR `#37`): `https://playpilot.io/`, `/demo/`, and `/editor/` verified HTTP `200`, `0` console errors, `0` failed requests, rendering at `60.0 FPS` (`16.67 ms`) with volumetric clouds, bloom, FXAA, and the docked `PLAYPILOT STUDIO` egui panel.
-  - Supply-chain & static hygiene: `.github/workflows/ci.yml` executes full `cargo deny check` (`advisories`, `licenses`, `bans`, `sources`); `17/17` crates locked to `0.1.0-rc.1` (`publish = false`).
-- **Pending / owner `A2` sign-off:** `v1.0.0` GA prerequisites — cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, hit-flash bloom tuning), Binaryen `>= 119` `wasm-opt` pass, Linux/macOS hosted CI matrix, native C/C++ plug-in DLL swap proof, and `crates.io` publish (`publish = false` -> `true`).
+  - `cargo test --workspace`: **`380 passed, 0 failed, 1 ignored`** (opt-in `PLAYPILOT_WORLD_ACCEPTANCE_PACK`), plus `cargo test -p pp-script --no-default-features` (**`7 passed, 0 failed`**), `cargo test -p pp-physics --features c-abi-plugin` (C11 `.dll`/`.so` dynamic swap `2/2`, `20 passed`), `cargo test -p pp-rhi --features c-abi-plugin` (C11 `.dll`/`.so` dynamic swap `2/2`, `15 passed`), and `cargo test -p pp-audio --features c-abi-plugin` (C11 `.dll`/`.so` dynamic swap + PCM `2/2`, `13 passed`).
+  - Headless smoke checks: `pbr-showcase --headless-smoke` (`frames=3`, `passes=9`, `barriers=18`, `leaks=0`), `souls-sandbox --headless-sim-smoke` (`ticks=600`, `digest=0x8d7bc50f71b5858c`, `pak_crc=0x40ce0a8b`, `leaks=0`), and `souls-sandbox --playtest-telemetry` (`passed=true`, `overlap_pairs=0`, `rhi_leaks=0`, `avg_tick_us=5.26`, `within_budget=true`).
+  - Supply-chain & static hygiene: `.github/workflows/ci.yml` executes full `cargo deny check` (`advisories`, `licenses`, `bans`, `sources`), `c-abi-plugin` C11 dynamic swap suites, `wasm_vm`, `native-demo` clippy, `rustdoc -D warnings`, prebuilt `pp-cook` E2E tests, and Ubuntu/Windows/macOS CI checks; `17/17` crates locked to `0.1.0-rc.2` (`publish = false`).
+  - Live GitHub Pages portal (`https://playpilot.io/`, `/demo/`, `/editor/`): verified HTTP `200`, `0` console errors, `0` failed requests, rendering at `60.0 FPS` (`16.67 ms`) with volumetric clouds, bloom, FXAA, and docked `PLAYPILOT STUDIO` egui panel.
+- **Pending / follow-up & owner `A2` sign-off:**
+  - Engine/tooling follow-ups: glTF `STEP` keyframe interpolation support (`pp-assets`, `pp-cook`, `pp-anim`), windowed GPU player mode (`playpilot run --windowed`), standalone `playpilot edit` GUI separation from `samples/souls-sandbox`, and optional C11 dynamic loaders for `pp-nav` and `pp-io`.
+  - `v1.0.0` GA prerequisites: cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, hit-flash bloom tuning), Binaryen `>= 119` `wasm-opt` pass, post-soak `v0.1.0` tag, and Ring `0 -> 4` `crates.io` publish (`publish = false` -> `true`).
 
 ## Documentation & Community
 
@@ -139,7 +167,7 @@ cargo run -p souls-sandbox -- --playtest-telemetry
 - [Contributing Guide](docs/contributing.md)
 - Community files: [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), [`SECURITY.md`](SECURITY.md)
 - Release & SemVer policy: [`.spec/sot/release-and-versioning.sot.md`](.spec/sot/release-and-versioning.sot.md)
-- Permanent 3-provider AI isolation (`Claude` / `Codex` / `Antigravity`): [`.spec/sot/ai-provider-isolation.sot.md`](.spec/sot/ai-provider-isolation.sot.md)
+- Permanent 2-provider AI isolation (`Codex` / `Antigravity`, `v0.4.0`, `Claude` lane transferred to `Codex`): [`.spec/sot/ai-provider-isolation.sot.md`](.spec/sot/ai-provider-isolation.sot.md)
 - Agent & maintainer governance router: [`AGENTS.md`](AGENTS.md)
 
 ## CC0-1.0 Third-Party Asset Verification

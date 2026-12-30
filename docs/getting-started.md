@@ -1,13 +1,14 @@
 # Getting Started
 
-This guide covers building, testing, launching the playable **"PlayPilot: Ashen Gate"** 3D demo, cooking assets, and running the headless validation sandboxes for **PlayPilot Engine** (`0.1.0`, pre-release).
+This guide covers building, testing, using the `playpilot` CLI, launching the playable **"PlayPilot: Ashen Gate"** 3D demo, cooking assets, and running the headless validation sandboxes for **PlayPilot Engine** (`0.1.0-rc.2`, pre-release).
 
 ## Prerequisites
 
 - **Rust toolchain:** `stable` with `rustfmt` and `clippy` (pinned in [`rust-toolchain.toml`](../rust-toolchain.toml); verified locally on `rustc 1.99.0` / `cargo 1.99.0`).
 - **Windows C++ toolchain (required for `pp-script`):** `mlua` compiles vendored **Luau** (`features = ["luau", "vendored", "send"]`). On Windows, install **Visual Studio 2022 Build Tools** with the **Desktop development with C++** workload (MSVC + Windows SDK).
-- **Linux / macOS:** A standard C++17-capable compiler (`gcc`/`g++` or `clang`/`clang++`) is required for vendored Luau.
+- **Linux / macOS:** A standard C++17-capable compiler (`gcc`/`g++` or `clang`/`clang++`) is required for vendored Luau. On Linux, install `libasound2-dev` and `pkg-config` when building `--features native-demo`.
 - **Optional tools:**
+  - A C11 compiler (`cc`, `gcc`, or `clang`) for opt-in `c-abi-plugin` dynamic shared-library tests.
   - `cargo-deny` for supply-chain and license auditing against [`deny.toml`](../deny.toml).
   - `specfold` for repository documentation and hygiene checks (`specfold check` / `specfold guard`).
 
@@ -19,23 +20,23 @@ The Cargo workspace contains **17 members** arranged in strict acyclic dependenc
 playpilot/
 ├── crates/
 │   ├── pp-base/      # Ring 0: math (f64/f32), handles, arenas, RNG, FNV-1a, diagnostics
-│   ├── pp-jobs/      # Ring 1: work-stealing job system & async I/O worker pool
+│   ├── pp-jobs/      # Ring 1: work-stealing job system, DAG JobGraph & async I/O pool
 │   ├── pp-ecs/       # Ring 1: archetype SoA ECS, parallel queries, transform hierarchy
-│   ├── pp-assets/    # Ring 1: AssetId registry, .pppak/.ppfh codecs, LRU budget, streaming
-│   ├── pp-rhi/       # Ring 2: GPU RHI trait, C-ABI vtable, null & optional wgpu backends
-│   ├── pp-physics/   # Ring 2: physics trait, C-ABI vtable, built-in & optional Rapier3D
+│   ├── pp-assets/    # Ring 1: AssetId registry, .pppak/.ppfh/PPMT/PPSB/PPSK/PPAN/.ppworld codecs, LRU streaming
+│   ├── pp-rhi/       # Ring 2: GPU RHI trait, C-ABI loader/vtable, null & optional wgpu backends
+│   ├── pp-physics/   # Ring 2: physics trait, C-ABI loader/vtable, built-in & optional Rapier3D
 │   ├── pp-nav/       # Ring 2: 3D navmesh, A* + SSFA funnel, crowd avoidance, C-ABI vtable
-│   ├── pp-anim/      # Ring 2: AnimGraph, root motion, 2-bone/FABRIK IK, secondary motion
-│   ├── pp-audio/     # Ring 2: multi-bus spatial DSP mixer, reverb zones, null backend
-│   ├── pp-script/    # Ring 2: sandboxed Luau VM, budgets, quarantine, hot reload
-│   ├── pp-io/        # Ring 2: action maps, input buffering, haptics, platform HAL
-│   ├── pp-render/    # Ring 3: DAG render graph, PBR/CSM/fog/bloom/LUT, shader hot reload
-│   ├── pp-world/     # Ring 3: 3-ring streaming, f64 origin, terrain, foliage, saves, traces
-│   └── pp-editor/    # Ring 4: editor session, undo/redo, scene blueprints, inspectors
+│   ├── pp-anim/      # Ring 2: AnimGraph, root motion, 2-bone/FABRIK IK, cooked rig graphs & secondary motion
+│   ├── pp-audio/     # Ring 2: multi-bus spatial DSP mixer, reverb zones, C-ABI loader/vtable, null backend
+│   ├── pp-script/    # Ring 2: sandboxed Luau VM, budgets, quarantine, hot reload, wasm_vm
+│   ├── pp-io/        # Ring 2: action maps, input buffering, haptics, platform HAL C-ABI vtable
+│   ├── pp-render/    # Ring 3: DAG render graph, PBR/CSM/fog/bloom/LUT, GpuPakCache, shader hot reload
+│   ├── pp-world/     # Ring 3: 3-ring streaming, f64 origin, CDLOD terrain, foliage, saves, traces
+│   └── pp-editor/    # Ring 4: StudioProject, AI Studio command bus, ProjectRuntime, playpilot CLI & inspectors
 ├── tools/
-│   └── pp-cook/      # Ring 4: deterministic offline asset cooker CLI
+│   └── pp-cook/      # Ring 4: deterministic offline asset cooker CLI (.pppak/.ppfh/.ppworld)
 └── samples/
-    ├── pbr-showcase/ # Ring 4: render graph, PBR mood & hot-reload smoke sandbox
+    ├── pbr-showcase/ # Ring 4: render graph, PBR mood, cooked rig & hot-reload smoke sandbox
     └── souls-sandbox/# Ring 4: 14-crate + pp-cook deterministic 60 Hz integration slice
 ```
 
@@ -46,40 +47,65 @@ See [architecture.md](architecture.md) for dependency edges and backend seam con
 Run all standard checks from the repository root (no window, GPU adapter, or audio hardware required):
 
 ```bash
-# Formatting and static lints
+# Formatting, static lints, and API docs
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+# Pre-build pp-cook so pp-editor's cook -> run E2E tests execute
+cargo build -p pp-cook
 
 # Full headless test suite (all 17 workspace members)
 cargo test --workspace
-
-# API documentation
-cargo doc --workspace --no-deps
 ```
 
-### Optional Hardware / Middleware Feature Tests
+### Optional Hardware, `wasm_vm` & C-ABI Plug-In Feature Tests
 
-By default, `pp-rhi`, `pp-render`, `pp-io`, and `pp-physics` compile with deterministic pure-Rust headless backends so CI and local tests stay fast and hardware-free. Run the opt-in hardware/window tests explicitly:
+By default, `pp-rhi`, `pp-render`, `pp-io`, `pp-audio`, and `pp-physics` compile with deterministic pure-Rust headless backends (`#![forbid(unsafe_code)]`) so CI and local tests stay fast and hardware-free. Run the opt-in suites explicitly:
 
 ```bash
-# Live headless wgpu backend lifecycle test (+1 test)
+# Live headless wgpu backend lifecycle test
 cargo test -p pp-rhi --features wgpu-backend
 
-# Offscreen GPU scene renderer tests (+3 tests)
+# Offscreen GPU scene renderer tests
 cargo test -p pp-render --features gpu-renderer
 
-# Windowed input mapping tests (+5 tests)
+# Windowed input mapping tests
 cargo test -p pp-io --features windowed
 
-# Pure-Rust WASM script fallback tests (+4 tests)
+# Pure-Rust WASM script fallback tests (wasm_vm)
 cargo test -p pp-script --no-default-features
 
-# Clippy check for the WebGPU + WASM browser demo target
+# Dynamic C11 shared-library C-ABI swap proofs (requires cc/gcc/clang in PATH)
+cargo test -p pp-physics --features c-abi-plugin
+cargo test -p pp-rhi --features c-abi-plugin
+cargo test -p pp-audio --features c-abi-plugin
+
+# Clippy checks for native-demo and WebGPU + WASM browser demo target
+cargo clippy -p souls-sandbox --all-targets --features native-demo -- -D warnings
 cargo clippy -p souls-sandbox --target wasm32-unknown-unknown --lib --no-default-features --features web-demo -- -D warnings
 
 # Compile-check the Rapier3D physics adapter in pp-physics
 cargo check -p pp-physics --features rapier-backend
 ```
+
+## `playpilot` CLI (Project, Cook, Run & AI Studio Bridge)
+
+Use the `playpilot` binary inside `pp-editor` to scaffold, inspect, edit, stage, cook, run, and bridge game projects over JSON/stdio:
+
+```bash
+cargo run -p pp-editor --bin playpilot -- new ./my-game --id my-game --name "My Game"
+cargo run -p pp-editor --bin playpilot -- inspect ./my-game
+cargo run -p pp-editor --bin playpilot -- apply ./my-game ./batch.json
+cargo run -p pp-editor --bin playpilot -- stage ./my-game --output ./staging
+cargo run -p pp-editor --bin playpilot -- cook ./my-game --output ./my-game.pppak
+cargo run -p pp-editor --bin playpilot -- run ./my-game.pppak --ticks 60 --stream-budget-mb 64 --render-frames 2 --camera 0,2,6
+cargo run -p pp-editor --bin playpilot -- playtest ./my-game --seed 1 --ticks 60 --target-fps 60
+cargo run -p pp-editor --bin playpilot -- studio-stdio ./my-game
+cargo run -p pp-editor --bin playpilot -- schemas
+```
+
+`playpilot run` currently executes headlessly (`ProjectRuntime` with `NullRhiBackend`, `NullAudioBackend`, `BuiltinPhysicsWorld`, `CookedScene`, `BakedWorldLoader`, and sandboxed Luau). Windowed GPU playback (`playpilot run --windowed`) and standalone `playpilot edit` GUI separation remain tracked follow-up milestones.
 
 ## Playable 3D Demo: *PlayPilot: Ashen Gate*
 
@@ -150,6 +176,7 @@ Build or invoke the offline cooker directly via Cargo:
 cargo run -p pp-cook -- cook --input <source-dir> --output <bundle.pppak> --validate-refs
 cargo run -p pp-cook -- verify --input <bundle.pppak>
 cargo run -p pp-cook -- inspect --input <bundle.pppak>
+cargo run -p pp-cook -- extract-world --input <bundle.pppak> --path <world.ppworld> --output <world.json>
 ```
 
 See [asset-cooking.md](asset-cooking.md) for binary format layouts, manifest schemas, and integrity guarantees.
@@ -164,21 +191,29 @@ cargo run -p pbr-showcase -- --headless-smoke
 
 # Full 14-crate + pp-cook deterministic 60 Hz integration run (executed twice and digest-compared)
 cargo run -p souls-sandbox -- --headless-sim-smoke
+
+# Automated playtest balance, collision & tick-budget telemetry harness
+cargo run -p souls-sandbox -- --playtest-telemetry
 ```
 
-### Phase 3 M14 Receipts (Windows MSVC, RTX 2070 SUPER & WebGPU/WASM)
+### `v0.1.0-rc.2` Verification Receipts
 
-On Windows MSVC (`rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `wgpu 30.0.1`, plus Chromium WebView WebGPU on `wasm32-unknown-unknown`; see [M14 Phase 3 evidence](../.spec/evidence/20261230020000-m14-phase3-aaa-verification/index.evidence.md), [M10 WebGPU/WASM evidence](../.spec/evidence/20261230005000-m10-webgpu-wasm-verification/index.evidence.md), and [M9 verification evidence](../.spec/evidence/20261229235000-m9-gpu-demo-verification/index.evidence.md)):
+On Windows MSVC (`rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `wgpu 30.0.1`, plus Chromium WebView WebGPU on `wasm32-unknown-unknown`; see [v0.1.0-rc.2 verification evidence](../.spec/evidence/20261230224000-v0-1-0-rc2-release-verification/index.evidence.md) and [v0.1.0-rc.1 evidence](../.spec/evidence/20261230100000-v0-1-0-rc1-release-verification/index.evidence.md)):
 
-- `cargo build --workspace`: `0` warnings (including `0` MSVC PDB collision warnings).
-- `cargo test --workspace` + `pp-script --no-default-features`: **`228 passed, 0 failed, 0 ignored`** (`224` default + `4` `wasm_vm`), or **`237` unique tests passing** with opt-in hardware/window suites (`wgpu-backend` +1, `gpu-renderer` +3, `windowed` +5).
-- `pbr-showcase --headless-smoke` (exit 0): `leaks=0`.
-- `souls-sandbox --headless-sim-smoke` (exit 0, deterministic replay):
-  `ticks=600 digest=0x8d7bc50f71b5858c pak_entries=5 pak_crc=0x40ce0a8b parries=1 stance_breaks=2 guard_counters=1 ripostes=1 roll_evades=1 swept_hits=2 hot_reload=true phase2=true grace_rest=1 perm_flag=true save_ok=true bloodstain_frames=75 render_frames=3 leaks=0`
-- Offscreen `1280x720` `--release` 60-frame native benchmark (`--bench-frames 60 --shot boss`, 3 warmup + 60 timed frames w/ `egui` HUD, **`13,829`** grass blades, 10-pass graph): **`avg 5.53 ms/frame` (`180.9 equiv FPS`, `min 4.96 ms`, `p95 6.31 ms`, `max 6.53 ms`)**.
-- Optimized WASM SIMD128 bundle (`souls_sandbox_bg.wasm`): `6,339,087 bytes` (`6.05 MiB`) raw / **`1,940,206 bytes` (`1.85 MiB`) gzip-9**; `souls_sandbox.js` `106,286 bytes` (live Chromium WebView `1280x800`, `0` console errors, `0` failed network requests, `F1` Studio docked with zero overlap).
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p souls-sandbox --all-targets --features native-demo -- -D warnings`, `wasm32-unknown-unknown` WebGPU `clippy -D warnings`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`: **`0` warnings**.
+- `cargo test --workspace`: **`380 passed, 0 failed, 1 ignored`** (opt-in `PLAYPILOT_WORLD_ACCEPTANCE_PACK`) at `e8b8aa5` (up from `376` at RC2 tag `a394f3e`), plus:
+  - `cargo test -p pp-script --no-default-features`: **`7 passed, 0 failed, 0 ignored`**
+  - `cargo test -p pp-physics --features c-abi-plugin`: **`20 passed, 0 failed, 0 ignored`** (C11 `.dll`/`.so` dynamic swap `2/2`)
+  - `cargo test -p pp-rhi --features c-abi-plugin`: **`15 passed, 0 failed, 0 ignored`** (C11 `.dll`/`.so` dynamic swap `2/2`)
+  - `cargo test -p pp-audio --features c-abi-plugin`: **`13 passed, 0 failed, 0 ignored`** (C11 `.dll`/`.so` dynamic swap + PCM `2/2`)
+- `pbr-showcase --headless-smoke` (exit 0): `frames=3`, `passes=9`, `barriers=18`, `leaks=0`.
+- `souls-sandbox --headless-sim-smoke` (exit 0, deterministic replay): `ticks=600`, `digest=0x8d7bc50f71b5858c`, `pak_entries=5`, `pak_crc=0x40ce0a8b`, `leaks=0`.
+- `souls-sandbox --playtest-telemetry` (exit 0): `passed=true`, `overlap_pairs=0`, `rhi_leaks=0`, `avg_tick_us=5.26`, `p95_tick_us=5.10`, `within_budget=true`.
+- `GpuPakCache` sliced upload benchmark (RTX 2070 SUPER, 16 MiB texture budget): `sync` median **`37 ms -> 17 ms`** (down from `181–257 ms` unbudgeted) with pixel parity and `0` leaks.
+- Optimized WASM SIMD128 bundle (`souls_sandbox_bg.wasm`): `6,339,087 bytes` (`6.05 MiB`) raw / **`1,940,206 bytes` (`1.85 MiB`) gzip-9**; live Chromium WebView at `https://playpilot.io/` (`0` console errors, `0` failed requests, `F1` Studio docked with zero overlap).
+- Supply chain & CI: `.github/workflows/ci.yml` runs `cargo deny check`, `specfold check/guard`, feature suites, prebuilt `pp-cook` E2E tests, and Ubuntu/Windows/macOS CI checks.
 
-Pending verification / owner `A2` items: cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, swapchain pacing), Binaryen `>= 119` `wasm-opt` pass, Linux/macOS CI matrix, `cargo-deny` advisory database check, native C/C++ plug-in DLL swap proof, `v0.1.0` tag, `crates.io` publish, and `public` visibility flip.
+Pending follow-up / owner `A2` items: glTF `STEP` keyframe interpolation (`pp-assets`, `pp-cook`, `pp-anim`), windowed GPU player (`playpilot run --windowed`), standalone `playpilot edit` GUI separation, optional C11 dynamic loaders for `pp-nav` and `pp-io`, cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, hit-flash bloom tuning), Binaryen `>= 119` `wasm-opt` pass, `v0.1.0` tag, and Ring `0 -> 4` `crates.io` publish (`publish = false` -> `true`).
 
 ## Next Steps
 

@@ -10,7 +10,7 @@ Unless you explicitly state otherwise, any contribution intentionally submitted 
 
 ## Branch & Pull Request Workflow
 
-1. Create a branch from up-to-date `main` (repository lanes use `agy/<lane>/<slug>`; external contributors may use any descriptive branch name).
+1. Create a branch from up-to-date `main` (automated repository lanes use `agy/<lane>/<slug>` or `codex/<lane>/<slug>`; external contributors may use any descriptive branch name).
 2. Keep all tracked files, docs, comments, and commit messages in **English** with Unix **LF** line endings (enforced via `.gitattributes` and automated checks).
 3. Use [Conventional Commits](https://www.conventionalcommits.org/) with concise headers (`<= 72` characters), for example:
    - `feat(pp-render): add shadow cascade clamping`
@@ -27,16 +27,21 @@ Before opening or updating a pull request, run:
 specfold check
 specfold guard
 cargo fmt --all -- --check
+cargo build -p pp-cook
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo doc --workspace --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
-When modifying optional backends, also compile-check their features:
+When modifying optional backends, scripting, or C-ABI plug-in seams, also verify their feature tests:
 
 ```bash
 cargo check -p pp-rhi --features wgpu-backend
 cargo check -p pp-physics --features rapier-backend
+cargo test -p pp-script --no-default-features
+cargo test -p pp-physics --features c-abi-plugin
+cargo test -p pp-rhi --features c-abi-plugin
+cargo test -p pp-audio --features c-abi-plugin
 ```
 
 ## License & Supply-Chain Firewall (`deny.toml`)
