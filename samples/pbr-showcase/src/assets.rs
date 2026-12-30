@@ -1,5 +1,6 @@
 //! Loads pinned CC0 glTF models into the renderer with their authored PBR textures.
 
+use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
 
 use pp_assets::{
@@ -10,11 +11,13 @@ use pp_base::{EngineError, EngineResult, Mat4, Quat, Vec3};
 use pp_cook::{CookedGltfScene, cook_gltf_file};
 use pp_render::{
     GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, GpuTextureSetId, HUMANOID_BONE_COUNT,
-    MaterialAtlasId, MaterialTextures, MeshData, PbrVertex, SceneDrawItem, SkinnedDrawItem,
-    SkinnedMeshData, SkinnedVertex, SurfaceLobe, build_tapered_blade_mesh,
+    HumanoidMeshConfig, MaterialAtlasId, MaterialTextures, MeshData, PbrVertex, SceneDrawItem,
+    SkinnedDrawItem, SkinnedMeshData, SkinnedVertex, SurfaceLobe, build_heater_shield_mesh,
+    build_skinned_humanoid_mesh, build_tapered_blade_mesh,
 };
 
 use crate::knight::FrameDraws;
+use crate::refine::{SmoothNormals, refine};
 
 /// Texture name stem of every FlightHelmet material, in glTF material order.
 const HELMET_MATERIALS: [&str; 6] = [
@@ -194,11 +197,36 @@ impl Helmet {
     }
 }
 
-/// Item a character holds, placed in the bind pose and moved by one joint.
+/// Item a character holds or wears, placed in the bind pose and moved by one joint.
 struct Held {
     mesh: GpuMeshId,
     joint: usize,
     grip: Mat4,
+}
+
+/// Helm of the procedural knight as a rigid mesh.
+fn helm_mesh() -> MeshData {
+    const HEAD: u32 = 2;
+    let body = build_skinned_humanoid_mesh(HumanoidMeshConfig {
+        primary_color: MANNEQUIN_FINISH[0].color,
+        visor_emissive: [0.0; 3],
+        ..HumanoidMeshConfig::default()
+    });
+    let vertices = body.vertices.iter().map(|v| {
+        let [rough, metal, _, ao] = v.rough_metal_mat_ao;
+        let surface = [v.uv[0], v.uv[1], rough, metal];
+        PbrVertex::new(v.pos, v.normal, v.color, surface, v.emissive, ao)
+    });
+    let on_head = |index: &u32| body.vertices[*index as usize].joints[0] == HEAD;
+    let triangles = body.indices.as_chunks::<3>().0.iter();
+    MeshData {
+        vertices: vertices.collect(),
+        indices: triangles
+            .filter(|triangle| triangle.iter().all(on_head))
+            .flatten()
+            .copied()
+            .collect(),
+    }
 }
 
 /// Rigged glTF character with its animation clips.
@@ -208,7 +236,7 @@ pub(crate) struct Character {
     skeleton: SkeletonAssetChunk,
     clips: Vec<AnimationClipChunk>,
     bounds: Bounds,
-    held: Option<Held>,
+    held: Vec<Held>,
     /// Total triangle count.
     pub(crate) triangles: usize,
 }
@@ -232,36 +260,68 @@ impl Character {
             color: [1.0; 4],
             rough_metal_layer: [CHARACTER_ROUGHNESS, 0.0, 0.0],
         };
-        let character = Self::upload(renderer, scene, &[finish])?;
+        let character = Self::upload(renderer, scene, &[finish], false)?;
         for mesh in &character.meshes {
             renderer.set_skinned_mesh_textures(*mesh, Some(set))?;
         }
         Ok(character)
     }
 
-    /// Cooks the human-proportioned mannequin with articulated fingers, plates it in steel
-    /// over dark cloth, and puts a sword in its right hand.
+    /// Cooks the human-proportioned mannequin with articulated fingers, rounds off its facets,
+    /// plates it in steel over dark cloth, and arms it with a sword, a shield, and a helm.
     pub(crate) fn load_swordsman(renderer: &mut GpuSceneRenderer) -> EngineResult<Self> {
         let scene = cook_gltf_file(&third_party(MANNEQUIN)?)?;
-        let mut character = Self::upload(renderer, scene, &MANNEQUIN_FINISH)?;
-        let blade = build_tapered_blade_mesh(1.02, 0.07, 0.02, [0.72, 0.74, 0.78, 1.0], [0.0; 3]);
-        character.held = Some(Held {
-            mesh: renderer.upload_mesh(&blade)?,
-            joint: character.joint("DEF-hand.R")?,
-            grip: character.grip()?,
-        });
+        let mut character = Self::upload(renderer, scene, &MANNEQUIN_FINISH, true)?;
+        let steel = [0.72, 0.74, 0.78, 1.0];
+        let blade = build_tapered_blade_mesh(1.02, 0.07, 0.02, steel, [0.0; 3]);
+        let shield = build_heater_shield_mesh(
+            0.42,
+            0.56,
+            0.05,
+            [0.20, 0.035, 0.035, 1.0],
+            [0.76, 0.58, 0.28, 1.0],
+        );
+        // The shield lies on the back of the forearm, its top past the thumb.
+        let strapped = Mat4::from_cols(
+            Vec3::X.extend(0.0),
+            Vec3::Z.extend(0.0),
+            Vec3::NEG_Y.extend(0.0),
+            Vec3::new(0.66, 1.53, -0.07).extend(1.0),
+        );
+        // The helm is modeled facing the other way and slightly too large.
+        let worn = Mat4::from_scale_rotation_translation(
+            Vec3::splat(0.92),
+            Quat::from_rotation_y(PI),
+            Vec3::new(0.0, 0.145, -0.004),
+        );
+        for (mesh, joint, grip) in [
+            (blade, "DEF-hand.R", character.grip()?),
+            (shield, "DEF-forearm.L", strapped),
+            (helm_mesh(), "DEF-head", worn),
+        ] {
+            character.held.push(Held {
+                joint: character.joint(joint)?,
+                mesh: renderer.upload_mesh(&mesh)?,
+                grip,
+            });
+        }
         Ok(character)
     }
 
-    /// Uploads every mesh of `scene`, finished by its glTF material index.
+    /// Uploads every mesh of `scene`, finished by its glTF material index and optionally
+    /// subdivided into a rounder surface.
     fn upload(
         renderer: &mut GpuSceneRenderer,
         mut scene: CookedGltfScene,
         finishes: &[Finish],
+        rounded: bool,
     ) -> EngineResult<Self> {
         let missing = |part: &str| EngineError::InvalidArgument(format!("model has no {part}"));
         let skeleton = scene.skeletons.pop().ok_or_else(|| missing("skeleton"))?;
         let bounds = Bounds::of(&scene.meshes)?;
+        let corners = scene.meshes.iter().flat_map(|mesh| &mesh.vertices);
+        let normals = SmoothNormals::of(corners.map(|v| (v.pos, v.normal)));
+        let mut triangles = 0;
         let mut meshes = Vec::with_capacity(scene.meshes.len());
         for chunk in &scene.meshes {
             let finish = finishes
@@ -279,20 +339,24 @@ impl Character {
                 joints: v.joints.map(u32::from),
                 weights: v.weights,
             });
-            let data = SkinnedMeshData {
+            let mut data = SkinnedMeshData {
                 vertices: vertices.collect(),
                 indices: chunk.indices.clone(),
                 // Cooked skin matrices already include the inverse bind pose.
                 bind_pose_inv: [Mat4::IDENTITY; HUMANOID_BONE_COUNT],
             };
+            if rounded {
+                data = refine(&data, &normals);
+            }
+            triangles += data.indices.len() / 3;
             meshes.push(renderer.upload_skinned_mesh_with_bones(&data, skeleton.joints.len())?);
         }
         Ok(Self {
             meshes,
             skeleton,
             bounds,
-            held: None,
-            triangles: scene.meshes.iter().map(|m| m.indices.len() / 3).sum(),
+            held: Vec::new(),
+            triangles,
             clips: scene.animations,
         })
     }
@@ -356,7 +420,7 @@ impl Character {
         let model = self
             .bounds
             .stand(placement.base, placement.yaw, placement.height);
-        if let Some(held) = &self.held {
+        for held in &self.held {
             let hand = model * matrices[held.joint] * held.grip;
             frame.items.push(
                 SceneDrawItem::new(held.mesh, hand)
