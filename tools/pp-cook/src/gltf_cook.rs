@@ -8,10 +8,10 @@ use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 
 use pp_assets::{
-    AnimationClipChunk, JointAnimChannel, MAX_ANIM_CHANNELS, MAX_MESH_INDICES, MAX_MESH_NAME_BYTES,
-    MAX_MESH_VERTICES, MAX_SKELETON_JOINTS, MAX_TEX_DIMENSION, MeshAssetChunk, MeshVertex,
-    SkeletonAssetChunk, SkeletonJoint, TextureAssetChunk, TexturePixelFormat,
-    generate_rgba8_mipmaps,
+    AnimationClipChunk, AssetId, JointAnimChannel, MAX_ANIM_CHANNELS, MAX_MESH_INDICES,
+    MAX_MESH_NAME_BYTES, MAX_MESH_VERTICES, MAX_SKELETON_JOINTS, MAX_TEX_DIMENSION,
+    MaterialAlphaMode, MaterialAssetChunk, MeshAssetChunk, MeshVertex, SkeletonAssetChunk,
+    SkeletonJoint, TextureAssetChunk, TexturePixelFormat, generate_rgba8_mipmaps,
 };
 use pp_base::{EngineError, EngineResult};
 
@@ -25,6 +25,8 @@ pub struct CookedTextureAsset {
     pub name: String,
     /// Image index inside the source glTF document.
     pub image_index: usize,
+    /// Deterministic output path scoped to the source document.
+    pub logical_path: String,
     /// Decoded RGBA8 mipmapped texture chunk.
     pub chunk: TextureAssetChunk,
 }
@@ -32,6 +34,10 @@ pub struct CookedTextureAsset {
 /// Complete scene cooked from a `.glb` or `.gltf` file with optional sibling `.bin`/`.png` assets.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CookedGltfScene {
+    /// Source materials in document order, followed by the explicit default material.
+    pub materials: Vec<MaterialAssetChunk>,
+    /// Original node index, primitive indices in cooked mesh order, optional skin index.
+    pub nodes: Vec<CookedNodeBinding>,
     /// Cooked static and skinned triangle mesh primitives (`PPMH` v1).
     pub meshes: Vec<MeshAssetChunk>,
     /// Additional levels in descending detail, indexed by source primitive.
@@ -46,6 +52,14 @@ pub struct CookedGltfScene {
     pub animations: Vec<AnimationClipChunk>,
     /// Skeleton index for each animation in document order.
     pub animation_skins: Vec<usize>,
+}
+
+/// Node-level mesh and skin associations from the source glTF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookedNodeBinding {
+    pub node_index: u32,
+    pub mesh_indices: Vec<usize>,
+    pub skin_index: Option<usize>,
 }
 
 /// Decodes a `.glb` or self-contained `.gltf` buffer strictly in memory (zero
@@ -79,11 +93,19 @@ pub fn cook_gltf_file(path: &Path) -> EngineResult<CookedGltfScene> {
 /// Cooks a scene and fingerprints the exact source and sibling bytes consumed.
 /// The versioned, length-framed FNV digest is for incremental builds only.
 pub fn cook_gltf_file_with_hash(path: &Path) -> EngineResult<(CookedGltfScene, u64)> {
-    let raw_bytes = read_input(path)?;
     let logical_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("asset.gltf");
+    cook_gltf_file_for_path(path, logical_name)
+}
+
+/// The supplied logical path scopes all generated references to the project root.
+pub(crate) fn cook_gltf_file_for_path(
+    path: &Path,
+    logical_name: &str,
+) -> EngineResult<(CookedGltfScene, u64)> {
+    let raw_bytes = read_input(path)?;
     let mut digest = append_input(
         pp_base::fnv1a_64(b"pp-cook/gltf/2"),
         logical_name.as_bytes(),
@@ -115,12 +137,38 @@ pub fn cook_gltf_file_with_hash(path: &Path) -> EngineResult<(CookedGltfScene, u
         mesh_lods.push(levels);
     }
     let textures = extract_png_textures(&gltf, &buffers, &canon_base, logical_name, &mut digest)?;
+    let materials = extract_materials(&gltf, logical_name)?;
+    let mut offset = 0;
+    let mesh_ranges: Vec<_> = gltf
+        .document
+        .meshes()
+        .map(|mesh| {
+            let start = offset;
+            offset += mesh.primitives().len();
+            start..offset
+        })
+        .collect();
+    let nodes = gltf
+        .document
+        .nodes()
+        .filter_map(|node| node.mesh().map(|mesh| (node, mesh)))
+        .map(|(node, mesh)| {
+            Ok(CookedNodeBinding {
+                node_index: u32::try_from(node.index())
+                    .map_err(|_| EngineError::OutOfCapacity("node index overflow".into()))?,
+                mesh_indices: mesh_ranges[mesh.index()].clone().collect(),
+                skin_index: node.skin().map(|skin| skin.index()),
+            })
+        })
+        .collect::<EngineResult<Vec<_>>>()?;
     let (skeletons, node_to_joint) = extract_skeletons(&gltf, &buffers, logical_name)?;
     let (animations, animation_skins) =
         extract_animations(&gltf, &buffers, &node_to_joint, &skeletons, logical_name)?;
 
     Ok((
         CookedGltfScene {
+            materials,
+            nodes,
             meshes,
             mesh_lods,
             mesh_info,
@@ -440,7 +488,13 @@ fn extract_meshes(
                 mesh_base_name.clone()
             };
             let name = truncate_utf8(&raw_name, MAX_MESH_NAME_BYTES);
-            let material_index = primitive.material().index().unwrap_or(0) as u32;
+            let material_index = u32::try_from(
+                primitive
+                    .material()
+                    .index()
+                    .unwrap_or(gltf.document.materials().len()),
+            )
+            .map_err(|_| EngineError::OutOfCapacity("material index overflow".into()))?;
 
             chunks.push(MeshAssetChunk {
                 name,
@@ -1134,9 +1188,19 @@ fn extract_png_textures(
     digest: &mut u64,
 ) -> EngineResult<Vec<CookedTextureAsset>> {
     let mut srgb_images = HashSet::new();
+    let mut linear_images = HashSet::new();
     for mat in gltf.document.materials() {
         if let Some(info) = mat.pbr_metallic_roughness().base_color_texture() {
             srgb_images.insert(info.texture().source().index());
+        }
+        if let Some(info) = mat.normal_texture() {
+            linear_images.insert(info.texture().source().index());
+        }
+        if let Some(info) = mat.occlusion_texture() {
+            linear_images.insert(info.texture().source().index());
+        }
+        if let Some(info) = mat.pbr_metallic_roughness().metallic_roughness_texture() {
+            linear_images.insert(info.texture().source().index());
         }
         if let Some(info) = mat.emissive_texture() {
             srgb_images.insert(info.texture().source().index());
@@ -1179,21 +1243,98 @@ fn extract_png_textures(
             }
         };
 
-        let srgb = srgb_images.contains(&img_idx);
-        let chunk = cook_png_bytes(&bytes, srgb)?;
         let name = image
             .name()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or(fallback_name);
-        textures.push(CookedTextureAsset {
-            name: truncate_utf8(&name, MAX_MESH_NAME_BYTES),
-            image_index: img_idx,
-            chunk,
-        });
+        let srgb = srgb_images.contains(&img_idx);
+        let linear = linear_images.contains(&img_idx) || !srgb;
+        for (use_variant, color) in [(linear, false), (srgb, true)] {
+            if use_variant {
+                textures.push(CookedTextureAsset {
+                    name: truncate_utf8(&name, MAX_MESH_NAME_BYTES),
+                    image_index: img_idx,
+                    logical_path: texture_output_path(logical_name, img_idx, color),
+                    chunk: cook_png_bytes(&bytes, color)?,
+                });
+            }
+        }
     }
     Ok(textures)
+}
+
+fn texture_output_path(logical_name: &str, image: usize, srgb: bool) -> String {
+    let color = if srgb { "srgb" } else { "linear" };
+    format!("{logical_name}.image{image}.{color}.pptex")
+}
+
+fn texture_reference(
+    logical_name: &str,
+    texture: gltf::Texture<'_>,
+    tex_coord: u32,
+    srgb: bool,
+) -> EngineResult<AssetId> {
+    if tex_coord != 0 {
+        return Err(EngineError::InvalidArgument(
+            "material requires unsupported TEXCOORD set (only TEXCOORD_0 is cooked)".into(),
+        ));
+    }
+    Ok(AssetId::from_path(&texture_output_path(
+        logical_name,
+        texture.source().index(),
+        srgb,
+    )))
+}
+
+fn extract_materials(
+    gltf: &gltf::Gltf,
+    logical_name: &str,
+) -> EngineResult<Vec<MaterialAssetChunk>> {
+    let mut materials = Vec::new();
+    for mat in gltf.document.materials() {
+        let pbr = mat.pbr_metallic_roughness();
+        let normal = mat.normal_texture();
+        let occlusion = mat.occlusion_texture();
+        let material = MaterialAssetChunk {
+            base_color_factor: pbr.base_color_factor(),
+            metallic_factor: pbr.metallic_factor(),
+            roughness_factor: pbr.roughness_factor(),
+            emissive_factor: mat.emissive_factor(),
+            alpha_mode: match mat.alpha_mode() {
+                gltf::material::AlphaMode::Opaque => MaterialAlphaMode::Opaque,
+                gltf::material::AlphaMode::Mask => MaterialAlphaMode::Mask,
+                gltf::material::AlphaMode::Blend => MaterialAlphaMode::Blend,
+            },
+            alpha_cutoff: mat.alpha_cutoff().unwrap_or(0.5),
+            double_sided: mat.double_sided(),
+            normal_scale: normal.as_ref().map_or(1.0, |n| n.scale()),
+            occlusion_strength: occlusion.as_ref().map_or(1.0, |o| o.strength()),
+            albedo: pbr
+                .base_color_texture()
+                .map(|t| texture_reference(logical_name, t.texture(), t.tex_coord(), true))
+                .transpose()?,
+            normal: normal
+                .map(|t| texture_reference(logical_name, t.texture(), t.tex_coord(), false))
+                .transpose()?,
+            metallic_roughness: pbr
+                .metallic_roughness_texture()
+                .map(|t| texture_reference(logical_name, t.texture(), t.tex_coord(), false))
+                .transpose()?,
+            occlusion: occlusion
+                .map(|t| texture_reference(logical_name, t.texture(), t.tex_coord(), false))
+                .transpose()?,
+            emissive: mat
+                .emissive_texture()
+                .map(|t| texture_reference(logical_name, t.texture(), t.tex_coord(), true))
+                .transpose()?,
+        };
+        material.validate()?;
+        materials.push(material);
+    }
+    materials.push(MaterialAssetChunk::default());
+    Ok(materials)
 }
 
 type NodeJointMap = HashMap<usize, (usize, u16)>;

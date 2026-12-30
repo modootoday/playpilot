@@ -626,7 +626,7 @@ fn cook_glb_and_png_into_pppak_is_deterministic_and_round_trips() {
     let report_a = cook_directory(&CookConfig::new(&src, &out_a)).expect("cook a");
     let report_b = cook_directory(&CookConfig::new(&src, &out_b)).expect("cook b");
     assert_eq!(report_a, report_b);
-    assert_eq!(report_a.entry_count, 4);
+    assert_eq!(report_a.entry_count, 9);
     assert_eq!(
         report_a.texture_mip_counts["textures/stone_albedo.pptex"],
         3
@@ -847,7 +847,21 @@ fn grid_lods_match_pack_and_repeat_exactly() {
     let counts = &info.triangles_per_level;
     assert_eq!(counts[0], 128);
     assert!(counts.len() > 1 && counts.windows(2).all(|w| w[0] > w[1]));
-    assert_eq!(report.entry_count, counts.len());
+    assert_eq!(report.entry_count, counts.len() + 2);
+    let bindings = pp_assets::decode_scene_bindings(
+        reader
+            .read_bytes(AssetId::from_path("grid.gltf.ppscene"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bindings.meshes[0].mesh, AssetId::from_path("grid.ppmesh"));
+    assert_eq!(bindings.meshes[0].lods.len(), counts.len() - 1);
+    for (i, id) in bindings.meshes[0].lods.iter().enumerate() {
+        assert_eq!(
+            *id,
+            AssetId::from_path(&format!("grid.lod{}.ppmesh", i + 1))
+        );
+    }
     for (n, count) in counts.iter().enumerate() {
         let suffix = if n == 0 {
             String::new()
@@ -863,4 +877,183 @@ fn grid_lods_match_pack_and_repeat_exactly() {
             3 * count
         );
     }
+}
+
+#[test]
+fn external_project_preserves_material_texture_skin_clip_and_scene_bindings() {
+    use pp_assets::{
+        MaterialAlphaMode, decode_animation, decode_material, decode_scene_bindings,
+        decode_skeleton,
+    };
+    let dir = TempDir::new("external_project");
+    let (glb, mut bin) = build_test_skinned_glb_and_bin();
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let mut doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+    let time_offset = bin.len();
+    push_f32s(&mut bin, &[0.0, 1.0]);
+    let translation_offset = bin.len();
+    push_f32s(&mut bin, &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    doc["buffers"] = serde_json::json!([{"byteLength":bin.len(),"uri":"model.bin"}]);
+    let views = doc["bufferViews"].as_array_mut().unwrap();
+    views.push(serde_json::json!({"buffer":0,"byteOffset":time_offset,"byteLength":8}));
+    views.push(serde_json::json!({"buffer":0,"byteOffset":translation_offset,"byteLength":24}));
+    let accessors = doc["accessors"].as_array_mut().unwrap();
+    accessors.push(serde_json::json!({"bufferView":6,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]}));
+    accessors
+        .push(serde_json::json!({"bufferView":7,"componentType":5126,"count":2,"type":"VEC3"}));
+    doc["nodes"] = serde_json::json!([{"children":[1]},{"children":[2]},{"children":[3]},{},{"mesh":0,"skin":0}]);
+    doc["skins"] = serde_json::json!([{"joints":[0,1,2,3],"skeleton":0}]);
+    doc["animations"] = serde_json::json!([{"name":"move","samplers":[{"input":6,"output":7,"interpolation":"LINEAR"}],"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]}]);
+    doc["scenes"] = serde_json::json!([{"nodes":[0,4]}]);
+    doc["scene"] = serde_json::json!(0);
+    doc["images"] =
+        serde_json::json!([{"name":"same","uri":"shared.png"},{"name":"same","uri":"ao.png"}]);
+    doc["textures"] = serde_json::json!([{"source":0},{"source":1}]);
+    doc["materials"] = serde_json::json!([{
+      "name":"paint","pbrMetallicRoughness":{"baseColorFactor":[0.2,0.4,0.6,0.8],"metallicFactor":0.25,"roughnessFactor":0.75,
+      "baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":0}},
+      "normalTexture":{"index":0,"scale":0.6}, "occlusionTexture":{"index":1,"strength":0.4},
+      "emissiveFactor":[0.1,0.2,0.3],"emissiveTexture":{"index":0},"alphaMode":"MASK","alphaCutoff":0.3,"doubleSided":true
+    }]);
+    let mut default_primitive = doc["meshes"][0]["primitives"][0].clone();
+    default_primitive
+        .as_object_mut()
+        .unwrap()
+        .remove("material");
+    doc["meshes"][0]["primitives"]
+        .as_array_mut()
+        .unwrap()
+        .push(default_primitive);
+
+    let blueprint = br#"{"version":1,"name":"External","entities":[{"id":1,"name":"Root","parent_id":null,"position":[250000.001,0,0],"rotation":[0,0,0,1],"scale":[1,1,1]}]}"#;
+    let png = encode_test_png(2, 2, png::ColorType::Rgba, &[128, 64, 32, 255].repeat(4));
+    let json = serde_json::to_vec(&doc).unwrap();
+    let files: [(&str, &[u8]); 6] = [
+        ("assets/model.gltf", &json),
+        ("assets/model.bin", &bin),
+        ("assets/shared.png", &png),
+        ("assets/ao.png", &png),
+        ("scene.blueprint.json", blueprint),
+        ("scripts/player.luau", b"return 42"),
+    ];
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    for &(name, bytes) in &files {
+        write_file(&first, name, bytes);
+    }
+    for &(name, bytes) in files.iter().rev() {
+        write_file(&second, name, bytes);
+    }
+    let a = dir.path().join("a.pppak");
+    let b = dir.path().join("b.pppak");
+    assert_eq!(
+        cook_directory(&CookConfig::new(&first, &a)).unwrap(),
+        cook_directory(&CookConfig::new(&second, &b)).unwrap()
+    );
+    assert_eq!(fs::read(&a).unwrap(), fs::read(&b).unwrap());
+    verify_pak_file(&a).unwrap();
+    let pak = PakReader::open_file(&a).unwrap();
+    let id = AssetId::from_path;
+    assert_eq!(
+        pak.read_bytes(id("scene.blueprint.json")).unwrap(),
+        blueprint
+    );
+    assert_eq!(
+        pak.entry(id("scene.blueprint.json")).unwrap().kind,
+        AssetKind::Scene
+    );
+    assert_eq!(
+        pak.entry(id("scripts/player.luau")).unwrap().kind,
+        AssetKind::Script
+    );
+    assert_eq!(
+        pak.read_bytes(id("scripts/player.luau")).unwrap(),
+        b"return 42"
+    );
+    let metadata =
+        decode_scene_bindings(pak.read_bytes(id("assets/model.gltf.ppscene")).unwrap()).unwrap();
+    assert_eq!(metadata.meshes.len(), 2);
+    assert_eq!(metadata.meshes[0].mesh, id("assets/model_0.ppmesh"));
+    assert_ne!(metadata.meshes[0].material, metadata.meshes[1].material);
+    let material = decode_material(pak.read_bytes(metadata.meshes[0].material).unwrap()).unwrap();
+    assert_eq!(material.base_color_factor, [0.2, 0.4, 0.6, 0.8]);
+    assert_eq!(
+        (material.metallic_factor, material.roughness_factor),
+        (0.25, 0.75)
+    );
+    assert_eq!(material.alpha_mode, MaterialAlphaMode::Mask);
+    assert_eq!(material.alpha_cutoff, 0.3);
+    assert!(material.double_sided);
+    assert_eq!(material.emissive_factor, [0.1, 0.2, 0.3]);
+    assert_eq!(
+        (material.normal_scale, material.occlusion_strength),
+        (0.6, 0.4)
+    );
+    assert_eq!(material.albedo, material.emissive);
+    assert_eq!(material.normal, material.metallic_roughness);
+    assert_ne!(material.albedo, material.normal);
+    assert_ne!(material.occlusion, material.metallic_roughness);
+    for (texture, format) in [
+        (material.albedo, TexturePixelFormat::Rgba8UnormSrgb),
+        (material.normal, TexturePixelFormat::Rgba8Unorm),
+        (material.occlusion, TexturePixelFormat::Rgba8Unorm),
+    ] {
+        let texture = decode_texture(pak.read_bytes(texture.unwrap()).unwrap()).unwrap();
+        assert_eq!(texture.format, format);
+        assert_eq!(texture.mips.len(), 2);
+    }
+    assert_eq!(
+        decode_material(pak.read_bytes(metadata.meshes[1].material).unwrap()).unwrap(),
+        pp_assets::MaterialAssetChunk::default()
+    );
+    assert_eq!(metadata.nodes.len(), 1);
+    assert_eq!(metadata.nodes[0].node_index, 4);
+    assert_eq!(
+        metadata.nodes[0].meshes,
+        metadata.meshes.iter().map(|m| m.mesh).collect::<Vec<_>>()
+    );
+    assert_eq!(metadata.nodes[0].skeleton, Some(metadata.skeletons[0]));
+    assert_eq!(metadata.animations[0].skeleton, metadata.skeletons[0]);
+    assert_eq!(
+        decode_skeleton(pak.read_bytes(metadata.skeletons[0]).unwrap())
+            .unwrap()
+            .joints
+            .len(),
+        4
+    );
+    let clip = decode_animation(pak.read_bytes(metadata.animations[0].clip).unwrap()).unwrap();
+    assert_eq!(
+        clip.channels[0].translations,
+        vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+    );
+}
+
+#[test]
+fn project_rejects_invalid_blueprint_and_dangling_material() {
+    let dir = TempDir::new("invalid_project");
+    let root = dir.path().join("project");
+    write_file(
+        &root,
+        "scene.blueprint.json",
+        br#"{"version":2,"name":"bad","entities":[]}"#,
+    );
+    let output = dir.path().join("bad.pppak");
+    assert!(cook_directory(&CookConfig::new(&root, &output)).is_err());
+    assert!(!output.exists());
+    write_file(
+        &root,
+        "scene.blueprint.json",
+        br#"{"version":1,"name":"ok","entities":[]}"#,
+    );
+    let material = pp_assets::MaterialAssetChunk {
+        albedo: Some(AssetId::from_path("assets/missing.pptex")),
+        ..Default::default()
+    };
+    write_file(
+        &root,
+        "assets/material.ppmat",
+        &pp_assets::encode_material(&material).unwrap(),
+    );
+    assert!(cook_directory(&CookConfig::new(&root, &output)).is_err());
+    assert!(!output.exists());
 }

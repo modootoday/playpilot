@@ -128,6 +128,7 @@ pub enum AssetKind {
     Raw = 8,
     Skeleton = 9,
     Animation = 10,
+    Material = 11,
 }
 
 impl AssetKind {
@@ -152,6 +153,7 @@ impl AssetKind {
             8 => Some(Self::Raw),
             9 => Some(Self::Skeleton),
             10 => Some(Self::Animation),
+            11 => Some(Self::Material),
             _ => None,
         }
     }
@@ -171,6 +173,7 @@ impl AssetKind {
             Self::Raw => "raw",
             Self::Skeleton => "skeleton",
             Self::Animation => "animation",
+            Self::Material => "material",
         }
     }
 }
@@ -388,6 +391,7 @@ mod tests {
             AssetKind::Raw,
             AssetKind::Skeleton,
             AssetKind::Animation,
+            AssetKind::Material,
         ];
         for kind in all {
             assert_eq!(AssetKind::from_u8(kind.to_u8()), Some(kind));

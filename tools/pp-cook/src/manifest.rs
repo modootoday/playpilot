@@ -72,6 +72,9 @@ where
         "audio" => Ok(AssetKind::Audio),
         "manifest" => Ok(AssetKind::Manifest),
         "raw" => Ok(AssetKind::Raw),
+        "skeleton" => Ok(AssetKind::Skeleton),
+        "animation" => Ok(AssetKind::Animation),
+        "material" => Ok(AssetKind::Material),
         other => Err(serde::de::Error::custom(format!(
             "unknown asset kind '{other}'"
         ))),

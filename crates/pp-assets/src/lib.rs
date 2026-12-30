@@ -6,6 +6,7 @@
 pub mod budget;
 pub mod guid;
 pub mod heightfield;
+pub mod material_codec;
 pub mod mesh_codec;
 pub mod pak;
 pub mod rig_codec;
@@ -17,6 +18,11 @@ pub use guid::{AssetId, AssetKind, AssetRegistry, normalize_logical_path};
 pub use heightfield::{
     HEIGHTFIELD_CHECKSUM_SIZE, HEIGHTFIELD_HEADER_SIZE, HEIGHTFIELD_MAGIC, HEIGHTFIELD_VERSION,
     HeightfieldChunk, decode_heightfield, encode_heightfield,
+};
+pub use material_codec::{
+    AnimationAssetBinding, MaterialAlphaMode, MaterialAssetChunk, MeshAssetBinding,
+    SceneAssetBindings, SceneNodeBinding, decode_material, decode_scene_bindings, encode_material,
+    encode_scene_bindings,
 };
 pub use mesh_codec::{
     MAX_MESH_INDICES, MAX_MESH_NAME_BYTES, MAX_MESH_VERTICES, MESH_CHECKSUM_SIZE, MESH_HEADER_SIZE,
