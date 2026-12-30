@@ -137,7 +137,7 @@ impl GpuSceneRenderer {
     /// Uploads the `.pptex` maps of a cooked material with the mips they were cooked with.
     pub fn upload_cooked_textures(
         &mut self,
-        textures: &CookedTextures,
+        textures: &CookedTextures<'_>,
     ) -> EngineResult<GpuTextureSetId> {
         let maps = MaterialMaps::authored(&self.device, &self.queue, textures.maps())?;
         self.insert_texture_set(maps, textures.coverage, textures.emissive.is_some())
