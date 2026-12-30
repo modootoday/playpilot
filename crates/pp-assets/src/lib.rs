@@ -10,6 +10,7 @@ pub mod material_codec;
 pub mod mesh_codec;
 pub mod pak;
 pub mod rig_codec;
+pub mod scene_bundle;
 pub mod stream;
 pub mod tex_codec;
 
@@ -36,6 +37,9 @@ pub use rig_codec::{
     RIG_CHECKSUM_SIZE, SKELETON_MAGIC, SKELETON_VERSION, SkeletonAssetChunk, SkeletonJoint,
     decode_animation, decode_skeleton, encode_animation, encode_skeleton, evaluate_skin_matrices,
     validate_animation, validate_skeleton,
+};
+pub use scene_bundle::{
+    AssetEviction, CookedAsset, PakSceneBundle, PakStreamingResolver, ResolverReport, SelectedMesh,
 };
 pub use stream::{HotReloadEvent, NoopReloadSource, ReloadSource, StepReport, StreamingLoader};
 pub use tex_codec::{

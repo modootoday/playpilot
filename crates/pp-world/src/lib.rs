@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod baked_world;
 pub mod cdlod;
 pub mod foliage;
 pub mod net_trace;
@@ -11,6 +12,10 @@ pub mod state;
 pub mod streaming;
 pub mod terrain;
 
+pub use baked_world::{
+    BAKED_WORLD_VERSION, BakedTerrain, BakedWorld, BakedWorldChunk, BakedWorldLoader,
+    LoadedTerrainView, WorldLoadReport,
+};
 pub use foliage::{FoliageInstance, FoliageSystem, PaintPatchConfig, ScatterConfig};
 pub use net_trace::{
     AsyncTraceHub, BLOODSTAIN_MAX_FRAMES, BLOODSTAIN_SAMPLE_HZ, BLOODSTAIN_WINDOW_SECS,

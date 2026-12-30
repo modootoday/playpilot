@@ -204,6 +204,16 @@ impl WorldStreamer {
 
     /// Updates chunk residency around world position `(player_x, player_z)`.
     pub fn update(&mut self, player_x: f64, player_z: f64) -> StreamTransitions {
+        self.update_filtered(player_x, player_z, |_| true)
+    }
+
+    /// Update only eligible baked chunks. Existing ineligible chunks are unloaded.
+    pub fn update_filtered(
+        &mut self,
+        player_x: f64,
+        player_z: f64,
+        eligible: impl Fn(ChunkCoord) -> bool,
+    ) -> StreamTransitions {
         let mut transitions = StreamTransitions::default();
         if !player_x.is_finite() || !player_z.is_finite() {
             return transitions;
@@ -215,6 +225,11 @@ impl WorldStreamer {
 
         // Phase 1: evaluate currently loaded chunks for promotion, downgrade, or eviction.
         for (&coord, &current) in &self.states {
+            if !eligible(coord) {
+                to_remove.push(coord);
+                transitions.unloaded.push(coord);
+                continue;
+            }
             let dist = chunk_distance(coord, self.cell_size, player_x, player_z);
             match current {
                 ChunkState::Active => {
@@ -267,7 +282,7 @@ impl WorldStreamer {
         for cz in min_z..=max_z {
             for cx in min_x..=max_x {
                 let coord = ChunkCoord::new(cx, cz);
-                if self.states.contains_key(&coord) {
+                if !eligible(coord) || self.states.contains_key(&coord) {
                     continue;
                 }
                 let dist = chunk_distance(coord, self.cell_size, player_x, player_z);
