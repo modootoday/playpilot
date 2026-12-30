@@ -2,7 +2,7 @@
 //! cooking into canonical `PPMH` (`MeshAssetChunk`) and `PPTX`
 //! (`TextureAssetChunk`) representations.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
@@ -13,7 +13,7 @@ use pp_assets::{
     MaterialAlphaMode, MaterialAssetChunk, MeshAssetChunk, MeshVertex, SkeletonAssetChunk,
     SkeletonJoint, TextureAssetChunk, TexturePixelFormat, generate_rgba8_mipmaps,
 };
-use pp_base::{EngineError, EngineResult};
+use pp_base::{DMat4, DQuat, DVec3, EngineError, EngineResult};
 
 const MAX_EMBEDDED_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DOCUMENT_TEXTURE_BYTES: usize = 512 * 1024 * 1024;
@@ -61,12 +61,14 @@ pub struct CookedGltfScene {
     pub approximate_step_channels: usize,
 }
 
-/// Node-level mesh and skin associations from the source glTF.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Node-level mesh, skin and source-scene world transform from glTF.
+#[derive(Debug, Clone, PartialEq)]
 pub struct CookedNodeBinding {
     pub node_index: u32,
     pub mesh_indices: Vec<usize>,
     pub skin_index: Option<usize>,
+    /// Full column-major affine parent*local matrix (f64).
+    pub world_transform: pp_assets::NodeWorldTransform,
 }
 
 /// Decodes a `.glb` or self-contained `.gltf` buffer strictly in memory (zero
@@ -114,7 +116,7 @@ pub(crate) fn cook_gltf_file_for_path(
 ) -> EngineResult<(CookedGltfScene, u64)> {
     let raw_bytes = read_input(path)?;
     let mut digest = append_input(
-        pp_base::fnv1a_64(b"pp-cook/gltf/2"),
+        pp_base::fnv1a_64(b"pp-cook/gltf/3"),
         logical_name.as_bytes(),
     );
     digest = append_input(digest, &raw_bytes);
@@ -134,6 +136,7 @@ pub(crate) fn cook_gltf_file_for_path(
     })?;
 
     validate_layout(&gltf.document)?;
+    let world_transforms = node_world_transforms(&gltf.document)?;
     let buffers = resolve_sandboxed_buffers(&gltf, &canon_base, logical_name, &mut digest)?;
     let (meshes, generated) = extract_meshes(&gltf, &buffers, logical_name)?;
     let mut mesh_lods = Vec::new();
@@ -165,6 +168,7 @@ pub(crate) fn cook_gltf_file_for_path(
                     .map_err(|_| EngineError::OutOfCapacity("node index overflow".into()))?,
                 mesh_indices: mesh_ranges[mesh.index()].clone().collect(),
                 skin_index: node.skin().map(|skin| skin.index()),
+                world_transform: world_transforms[node.index()],
             })
         })
         .collect::<EngineResult<Vec<_>>>()?;
@@ -190,6 +194,87 @@ pub(crate) fn cook_gltf_file_for_path(
     ))
 }
 
+// All document mesh nodes preserve the existing source-order instance policy.
+// Ancestors without meshes still participate in the hierarchy. No recursion:
+// malformed duplicate parent links, cycles and oversized forests fail closed.
+fn node_world_transforms(doc: &gltf::Document) -> EngineResult<Vec<pp_assets::NodeWorldTransform>> {
+    let count = doc.nodes().len();
+    if count > pp_assets::material_codec::MAX_ASSET_BINDINGS {
+        return Err(EngineError::OutOfCapacity(
+            "glTF node count exceeds binding limit".into(),
+        ));
+    }
+    let mut parents = vec![None; count];
+    let mut children = vec![Vec::new(); count];
+    let mut local = Vec::with_capacity(count);
+    for node in doc.nodes() {
+        let index = node.index();
+        let matrix = match node.transform() {
+            gltf::scene::Transform::Matrix { matrix } => {
+                let values = std::array::from_fn(|i| f64::from(matrix[i / 4][i % 4]));
+                DMat4::from_cols_array(&values)
+            }
+            gltf::scene::Transform::Decomposed {
+                translation,
+                rotation,
+                scale,
+            } => {
+                let q = DQuat::from_array(rotation.map(f64::from));
+                let norm = q.length_squared();
+                let translation = DVec3::from_array(translation.map(f64::from));
+                let scale = DVec3::from_array(scale.map(f64::from));
+                if !translation.is_finite()
+                    || !scale.is_finite()
+                    || !norm.is_finite()
+                    || (norm - 1.0).abs() > 1e-3
+                {
+                    return Err(EngineError::InvalidArgument("invalid glTF node TRS".into()));
+                }
+                DMat4::from_scale_rotation_translation(scale, q.normalize(), translation)
+            }
+        };
+        pp_assets::validate_node_world_transform(&matrix.to_cols_array())?;
+        local.push(matrix);
+        for child in node.children() {
+            let child = child.index();
+            if parents
+                .get_mut(child)
+                .ok_or_else(|| EngineError::InvalidArgument("invalid glTF child index".into()))?
+                .replace(index)
+                .is_some()
+            {
+                return Err(EngineError::InvalidArgument(
+                    "glTF node has duplicate or multiple parents".into(),
+                ));
+            }
+            children[index].push(child);
+        }
+    }
+    let mut queue: VecDeque<_> = parents
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.is_none().then_some(i))
+        .collect();
+    let mut world = vec![DMat4::IDENTITY; count];
+    let mut visited = 0usize;
+    while let Some(index) = queue.pop_front() {
+        let matrix = if let Some(parent) = parents[index] {
+            world[parent] * local[index]
+        } else {
+            local[index]
+        };
+        pp_assets::validate_node_world_transform(&matrix.to_cols_array())?;
+        world[index] = matrix;
+        visited += 1;
+        queue.extend(children[index].iter().copied());
+    }
+    if visited != count {
+        return Err(EngineError::InvalidArgument(
+            "glTF node hierarchy contains a cycle".into(),
+        ));
+    }
+    Ok(world.into_iter().map(|m| m.to_cols_array()).collect())
+}
 // Validate declarations before resolving sibling files or constructing typed readers.
 fn validate_layout(doc: &gltf::Document) -> EngineResult<()> {
     let over = || {
@@ -1752,5 +1837,62 @@ mod tests {
         assert!(read_exact_input(&b"abcd"[..], 3).is_err());
         assert!(read_exact_input(&b"ab"[..], 3).is_err());
         assert!(read_exact_input(&b""[..], u64::MAX).is_err());
+    }
+    #[test]
+    fn node_forest_accumulates_trs_and_matrix_without_decomposition() {
+        let json = serde_json::json!({
+            "asset":{"version":"2.0"},
+            "nodes":[
+                {"translation":[1,2,3],"children":[1]},
+                {"matrix":[1,0,0,0,0.5,1,0,0,0,0,1,0,2,0,1,1]},
+                {"translation":[10,20,30],"rotation":[0,0,0.70710677,0.70710677],"scale":[2,3,-4],"children":[0]},
+                {"translation":[250000.0,0.0,0.0]}
+            ]
+        });
+        let gltf = gltf::Gltf::from_slice(json.to_string().as_bytes()).unwrap();
+        let world = node_world_transforms(&gltf.document).unwrap();
+        let approx = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        let expected = [
+            0., 2., 0., 0., -3., 1., 0., 0., 0., 0., -4., 0., 4., 26., 14., 1.,
+        ];
+        assert!(world[1].iter().zip(expected).all(|(&a, b)| approx(a, b)));
+        assert!(
+            world[0][12..15]
+                .iter()
+                .zip([4., 22., 18.])
+                .all(|(&a, b)| approx(a, b))
+        );
+        assert_eq!(world[3][12], 250000.);
+    }
+
+    #[test]
+    fn node_forest_rejects_bad_hierarchy_nonaffine_and_overflow() {
+        let invalid = |nodes: serde_json::Value| {
+            let json = serde_json::json!({"asset":{"version":"2.0"},"nodes":nodes});
+            gltf::Gltf::from_slice(json.to_string().as_bytes())
+                .map_err(|_| EngineError::InvalidArgument("invalid glTF fixture".into()))
+                .and_then(|doc| node_world_transforms(&doc.document))
+                .is_err()
+        };
+        assert!(invalid(
+            serde_json::json!([{"children":[1]},{"children":[0]}])
+        ));
+        assert!(invalid(
+            serde_json::json!([{"children":[2]},{"children":[2]},{}])
+        ));
+        assert!(invalid(serde_json::json!([{"children":[1,1]},{}])));
+        assert!(invalid(
+            serde_json::json!([{"matrix":[1,0,0,1,0,1,0,0,0,0,1,0,0,0,0,1]}])
+        ));
+        assert!(invalid(serde_json::json!([{"rotation":[0,0,0,0]}])));
+        let mut nodes = Vec::new();
+        for i in 0..12 {
+            let mut n = serde_json::json!({"scale":[1e38,1e38,1e38]});
+            if i < 11 {
+                n["children"] = serde_json::json!([i + 1]);
+            }
+            nodes.push(n);
+        }
+        assert!(invalid(serde_json::Value::Array(nodes)));
     }
 }

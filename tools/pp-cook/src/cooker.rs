@@ -10,8 +10,8 @@ use pp_assets::{
     AnimationAssetBinding, AssetId, AssetKind, MeshAssetBinding, PakReader, PakWriter,
     SceneAssetBindings, SceneNodeBinding, decode_animation, decode_heightfield, decode_material,
     decode_mesh, decode_scene_bindings, decode_skeleton, decode_texture, encode_animation,
-    encode_material, encode_mesh, encode_scene_bindings, encode_skeleton, encode_texture,
-    normalize_logical_path,
+    encode_material, encode_mesh, encode_scene_bindings_with_transforms, encode_skeleton,
+    encode_texture, normalize_logical_path,
 };
 use pp_base::{EngineError, EngineResult, fnv1a_32};
 
@@ -372,7 +372,14 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
             out.push((
                 format!("{logical_path}.ppbindings"),
                 AssetKind::Scene,
-                encode_scene_bindings(&bindings)?,
+                encode_scene_bindings_with_transforms(
+                    &bindings,
+                    &scene
+                        .nodes
+                        .iter()
+                        .map(|node| (node.node_index, node.world_transform))
+                        .collect(),
+                )?,
             ));
             out
         } else if has_extension_ci(&logical_path, "ppmat") {

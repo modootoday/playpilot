@@ -22,8 +22,10 @@ pub use heightfield::{
 };
 pub use material_codec::{
     AnimationAssetBinding, MaterialAlphaMode, MaterialAssetChunk, MeshAssetBinding,
-    SceneAssetBindings, SceneNodeBinding, decode_material, decode_scene_bindings, encode_material,
-    encode_scene_bindings,
+    NodeWorldTransform, SceneAssetBindings, SceneAssetBindingsWithTransforms, SceneNodeBinding,
+    SceneNodeInstance, decode_material, decode_scene_bindings,
+    decode_scene_bindings_with_transforms, encode_material, encode_scene_bindings,
+    encode_scene_bindings_with_transforms, validate_node_world_transform,
 };
 pub use mesh_codec::{
     MAX_MESH_INDICES, MAX_MESH_NAME_BYTES, MAX_MESH_VERTICES, MESH_CHECKSUM_SIZE, MESH_HEADER_SIZE,

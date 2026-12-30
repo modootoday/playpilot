@@ -911,6 +911,8 @@ fn external_project_preserves_material_texture_skin_clip_and_scene_bindings() {
             .unwrap()
             .push(serde_json::json!({"mesh":0,"skin":0}));
     }
+    doc["nodes"][4]["translation"] = serde_json::json!([250000.0, 1.0, 2.0]);
+    doc["nodes"][5]["translation"] = serde_json::json!([3.0, 4.0, 5.0]);
     let roots: Vec<_> = std::iter::once(0).chain(4..1028).collect();
     doc["scenes"] = serde_json::json!([{"nodes":roots}]);
     doc["scene"] = serde_json::json!(0);
@@ -1014,6 +1016,20 @@ fn external_project_preserves_material_texture_skin_clip_and_scene_bindings() {
         decode_material(pak.read_bytes(metadata.meshes[1].material).unwrap()).unwrap(),
         pp_assets::MaterialAssetChunk::default()
     );
+    let transformed = pp_assets::decode_scene_bindings_with_transforms(
+        pak.read_bytes(id("assets/model.gltf.ppbindings")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(transformed.bindings, metadata);
+    assert_eq!(
+        &transformed.node_world_transform(4).unwrap()[12..15],
+        &[250000.0, 1.0, 2.0]
+    );
+    assert_eq!(
+        &transformed.node_world_transform(5).unwrap()[12..15],
+        &[3.0, 4.0, 5.0]
+    );
+    assert_eq!(transformed.node_instances().count(), 1024);
     assert_eq!(metadata.nodes.len(), 1024);
     for (index, node) in metadata.nodes.iter().enumerate() {
         assert_eq!(node.node_index, index as u32 + 4);
