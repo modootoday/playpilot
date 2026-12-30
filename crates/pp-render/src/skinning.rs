@@ -6,10 +6,11 @@
 //! `9=right_thigh`, `10=right_shin`, `11=weapon_socket`, `12=shield_socket`,
 //! `13=cape_anchor`.
 
-use core::f32::consts::TAU;
+use core::f32::consts::{PI, TAU};
 
 use pp_base::{Mat4, Vec3};
 
+use crate::armor::{GauntletFinish, Hand, HelmFinish, Part, push_gauntlet, push_helm_details};
 use crate::textures::MaterialAtlasId;
 
 /// Number of bones in the canonical humanoid skeleton.
@@ -33,6 +34,10 @@ const SHOULDER_HALF_WIDTH: f32 = 0.225;
 const SHOULDER_Y: f32 = 0.44;
 const UPPER_ARM_LEN: f32 = 0.30;
 const FOREARM_LEN: f32 = 0.28;
+/// Rest height of both wrists.
+const WRIST_HEIGHT: f32 = HIP_HEIGHT + PELVIS_TO_TORSO_Y + SHOULDER_Y - UPPER_ARM_LEN - FOREARM_LEN;
+/// Dark leather under the gauntlet plates.
+const GLOVE_COLOR: [f32; 4] = [0.045, 0.032, 0.024, 1.0];
 const CAPE_OFFSET_Y: f32 = 0.47;
 const CAPE_OFFSET_Z: f32 = 0.12;
 
@@ -539,6 +544,14 @@ fn tube_profile(rings: &[RingSpec], y: f32) -> Profile {
     }
 }
 
+/// Point `lift` above the tube through `rings`.
+fn tube_surface(rings: &[RingSpec], angle: f32, y: f32, lift: f32) -> Vec3 {
+    let at = |angle, y| tube_profile(rings, y).point(angle, y);
+    let around = at(angle + 0.01, y) - at(angle - 0.01, y);
+    let upward = at(angle, y + 0.002) - at(angle, y - 0.002);
+    at(angle, y) + around.cross(upward).normalize_or(Vec3::Y) * lift
+}
+
 /// Joints and weights a fraction `t` of the way from ring `a` to ring `b`.
 fn blend_rings(a: &RingSpec, b: &RingSpec, t: f32) -> ([u32; 4], [f32; 4]) {
     if (a.j0, a.j1) == (b.j0, b.j1) {
@@ -829,57 +842,36 @@ fn build_greathelm(
             j1: 1,
             w0: 1.0,
         },
+        RingSpec {
+            y: 1.852,
+            rx: 0.020,
+            rz: 0.024,
+            keel: 0.002,
+            z_off: 0.0,
+            color: config.primary_color,
+            rm: steel_rm,
+            ao: 1.0,
+            j0: 2,
+            j1: 1,
+            w0: 1.0,
+        },
     ];
     push_sculpted_tube(mesh, &helm_rings, 0.0, scale, 32, true, true);
 
-    // Glowing recessed visor slit strip facing -Z.
-    let visor_z = -0.140 * scale;
-    let y0 = 1.635 * scale;
-    let y1 = 1.662 * scale;
-    let x_half = 0.082 * scale;
-    let (vj, vw) = norm_pair(2, 1, 1.0);
-    let base = mesh.vertices.len() as u32;
-    let pts = [
-        ([-x_half, y0, visor_z + 0.018 * scale], [-0.35, 0.0, -0.94]),
-        (
-            [0.0, y0 - 0.004 * scale, visor_z - 0.010 * scale],
-            [0.0, 0.0, -1.0],
-        ),
-        ([x_half, y0, visor_z + 0.018 * scale], [0.35, 0.0, -0.94]),
-        ([-x_half, y1, visor_z + 0.018 * scale], [-0.35, 0.0, -0.94]),
-        (
-            [0.0, y1 - 0.004 * scale, visor_z - 0.010 * scale],
-            [0.0, 0.0, -1.0],
-        ),
-        ([x_half, y1, visor_z + 0.018 * scale], [0.35, 0.0, -0.94]),
-    ];
-    for (idx, (p, n)) in pts.iter().enumerate() {
-        mesh.vertices.push(SkinnedVertex {
-            pos: *p,
-            normal: *n,
-            tangent: [1.0, 0.0, 0.0, 1.0],
-            uv: [(idx % 3) as f32 * 0.5, (idx / 3) as f32],
-            color: [1.0, 0.92, 0.72, 1.0],
-            rough_metal_mat_ao: [0.15, 0.0, MaterialAtlasId::HammeredSteel as u32 as f32, 1.0],
-            emissive: config.visor_emissive,
-            joints: vj,
-            weights: vw,
-        });
-    }
-    mesh.indices.extend_from_slice(&[
-        base,
-        base + 4,
-        base + 1,
-        base,
-        base + 3,
-        base + 4,
-        base + 1,
-        base + 5,
-        base + 2,
-        base + 1,
-        base + 4,
-        base + 5,
-    ]);
+    let part = |color, rough_metal_layer| Part {
+        color,
+        rough_metal_layer,
+        emissive: [0.0; 3],
+        bone: 2,
+    };
+    let finish = HelmFinish {
+        steel: part(config.primary_color, steel_rm),
+        trim: part(config.trim_color, trim_rm),
+        glow: config.visor_emissive,
+    };
+    push_helm_details(mesh, &finish, scale, &|angle: f32, y: f32, lift: f32| {
+        tube_surface(&helm_rings, PI + angle, y, lift)
+    });
 
     if config.horned_crown {
         for side in [-1.0_f32, 1.0_f32] {
@@ -1084,27 +1076,41 @@ fn build_arm_tube(
     let bulk = pal.bulk;
 
     let rings = [
+        // Flared gauntlet cuff, open toward the fist.
         RingSpec {
-            y: 0.82,
-            rx: 0.056 * bulk,
-            rz: 0.056 * bulk,
-            keel: 0.008,
-            z_off: -0.01,
-            color: config.primary_color,
-            rm: pal.steel_rm,
+            y: 0.862,
+            rx: 0.066 * bulk,
+            rz: 0.066 * bulk,
+            keel: 0.0,
+            z_off: 0.0,
+            color: config.trim_color,
+            rm: pal.trim_rm,
             ao: 0.88,
             j0: fore,
             j1: upper,
             w0: 1.0,
         },
         RingSpec {
-            y: 0.90,
+            y: 0.885,
             rx: 0.064 * bulk,
             rz: 0.064 * bulk,
-            keel: 0.010,
+            keel: 0.0,
             z_off: 0.0,
-            color: config.trim_color,
-            rm: pal.trim_rm,
+            color: config.primary_color,
+            rm: pal.steel_rm,
+            ao: 0.92,
+            j0: fore,
+            j1: upper,
+            w0: 1.0,
+        },
+        RingSpec {
+            y: 0.935,
+            rx: 0.054 * bulk,
+            rz: 0.054 * bulk,
+            keel: 0.004,
+            z_off: 0.0,
+            color: config.primary_color,
+            rm: pal.steel_rm,
             ao: 0.92,
             j0: fore,
             j1: upper,
@@ -1177,6 +1183,26 @@ fn build_arm_tube(
         },
     ];
     push_sculpted_tube(mesh, &rings, x, pal.scale, 20, true, true);
+
+    // The weapon hand follows the weapon socket, so its fingers always close on the grip.
+    let (hand, bone) = if side < 0.0 {
+        (Hand::Left, fore)
+    } else {
+        (Hand::Right, 11)
+    };
+    let part = |color, rough_metal_layer| Part {
+        color,
+        rough_metal_layer,
+        emissive: [0.0; 3],
+        bone,
+    };
+    let finish = GauntletFinish {
+        steel: part(config.primary_color, pal.steel_rm),
+        trim: part(config.trim_color, pal.trim_rm),
+        glove: part(GLOVE_COLOR, pal.cloth_rm),
+    };
+    let wrist = Vec3::new(x, WRIST_HEIGHT, 0.0);
+    push_gauntlet(mesh, &finish, pal.scale, wrist, hand);
 }
 
 fn build_leg_and_sabaton(

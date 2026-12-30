@@ -57,6 +57,7 @@ impl KnightMeshes {
         let mut body = build_skinned_humanoid_mesh(HumanoidMeshConfig {
             primary_color: [0.40, 0.42, 0.47, 1.0],
             cloth_color: [0.20, 0.035, 0.04, 1.0],
+            visor_emissive: [0.0; 3],
             ..HumanoidMeshConfig::default()
         });
         remove_mantle(&mut body);
