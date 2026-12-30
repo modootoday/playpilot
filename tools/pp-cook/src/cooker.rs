@@ -23,6 +23,39 @@ const MAX_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_PROJECT_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_PROJECT_ENTRIES: usize = 65_536;
 
+fn validate_project_path(path: &str) -> EngineResult<()> {
+    let bad_segment = |segment: &str| {
+        let stem = segment
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        segment.is_empty()
+            || segment == "."
+            || segment.ends_with([' ', '.'])
+            || matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+            || stem
+                .strip_prefix("COM")
+                .or_else(|| stem.strip_prefix("LPT"))
+                .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+    };
+    if validate_logical_path(path)? != path
+        || path.len() > u16::MAX as usize
+        || path.contains(':')
+        || path.chars().any(char::is_control)
+        || path.split('/').any(bad_segment)
+    {
+        return Err(EngineError::InvalidArgument(
+            "invalid portable project path".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn read_bounded(path: &Path, limit: u64) -> EngineResult<Vec<u8>> {
     let mut file = File::open(path)?;
     let meta = file.metadata()?;
@@ -257,7 +290,7 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
             let (scene, _) = cook_gltf_file_for_path(&fs_path, &logical_path)?;
             if scene.unsupported_animation_channels != 0 {
                 return Err(EngineError::InvalidArgument(format!(
-                    "{logical_path}: unsupported non-skeletal or morph animation channels"
+                    "{logical_path}: unsupported non-skeletal, morph or non-linear animation channels"
                 )));
             }
             let stem = strip_extension(&logical_path);
@@ -381,12 +414,10 @@ pub fn cook_directory(config: &CookConfig) -> EngineResult<CookReport> {
                 )));
             }
 
-            if validate_logical_path(&cooked_path)? != cooked_path
-                || cooked_path.len() > u16::MAX as usize
-                || writer.entry_count() >= MAX_PROJECT_ENTRIES
-            {
+            validate_project_path(&cooked_path)?;
+            if writer.entry_count() >= MAX_PROJECT_ENTRIES {
                 return Err(EngineError::OutOfCapacity(
-                    "invalid cooked path or entry limit".into(),
+                    "cooked project entry limit".into(),
                 ));
             }
             output_total = output_total
@@ -469,6 +500,7 @@ pub fn verify_pak_file(path: &Path) -> EngineResult<VerifyReport> {
 fn verify_entries(reader: &PakReader) -> EngineResult<usize> {
     let mut heightfields_verified = 0usize;
     for entry in reader.list_entries() {
+        validate_project_path(&entry.name)?;
         let payload = reader.read_bytes(entry.id)?;
         if entry.kind == AssetKind::Material {
             decode_material(payload)?.verify_references(reader)?;
@@ -520,6 +552,17 @@ fn collect_files(
     skip_canonical: Option<&Path>,
     out: &mut BTreeMap<String, PathBuf>,
 ) -> EngineResult<()> {
+    if current
+        .strip_prefix(root)
+        .map_err(|_| EngineError::InvalidArgument("project path outside root".into()))?
+        .components()
+        .count()
+        > 128
+    {
+        return Err(EngineError::OutOfCapacity(
+            "project directory nesting limit".into(),
+        ));
+    }
     let mut entries: Vec<PathBuf> = Vec::new();
     for item in fs::read_dir(current)? {
         entries.push(item?.path());
@@ -558,17 +601,10 @@ fn collect_files(
                 ))
             })?;
             let normalized = normalize_logical_path(rel_str);
-            if validate_logical_path(&normalized)? != normalized
-                || normalized.contains(':')
-                || normalized.chars().any(char::is_control)
-                || normalized
-                    .split('/')
-                    .any(|s| s.is_empty() || s == "." || s.ends_with([' ', '.']))
-                || normalized.len() > u16::MAX as usize
-                || out.len() >= MAX_PROJECT_ENTRIES
-            {
-                return Err(EngineError::InvalidArgument(
-                    "invalid project path or entry limit".into(),
+            validate_project_path(&normalized)?;
+            if out.len() >= MAX_PROJECT_ENTRIES {
+                return Err(EngineError::OutOfCapacity(
+                    "project source entry limit".into(),
                 ));
             }
             if out.contains_key(&normalized) {

@@ -1,6 +1,6 @@
 //! Versioned little-endian material and scene asset binding chunks.
 //! Both formats end with a FNV-1a 32-bit checksum of all preceding bytes.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pp_base::{EngineError, EngineResult, fnv1a_32};
 
@@ -97,6 +97,14 @@ impl MaterialAssetChunk {
 
     /// Verify texture kinds and payload checksums in the associated pack.
     pub fn verify_references(&self, pak: &PakReader) -> EngineResult<()> {
+        self.verify_with_cache(pak, &mut BTreeMap::new())
+    }
+
+    fn verify_with_cache(
+        &self,
+        pak: &PakReader,
+        cache: &mut BTreeMap<AssetId, TexturePixelFormat>,
+    ) -> EngineResult<()> {
         self.validate()?;
         for (id, expected_format) in [
             (self.albedo, TexturePixelFormat::Rgba8UnormSrgb),
@@ -106,8 +114,14 @@ impl MaterialAssetChunk {
             (self.occlusion, TexturePixelFormat::Rgba8Unorm),
         ] {
             if let Some(id) = id {
-                let texture = decode_texture(verify_ref(pak, id, AssetKind::Texture)?)?;
-                if texture.format != expected_format {
+                let format = if let Some(&format) = cache.get(&id) {
+                    format
+                } else {
+                    let format = decode_texture(verify_ref(pak, id, AssetKind::Texture)?)?.format;
+                    cache.insert(id, format);
+                    format
+                };
+                if format != expected_format {
                     return Err(EngineError::CorruptData(format!(
                         "incorrect texture color encoding for {id}"
                     )));
@@ -210,11 +224,27 @@ impl SceneAssetBindings {
 
     pub fn verify_references(&self, pak: &PakReader) -> EngineResult<()> {
         self.validate()?;
+        // Retain only lightweight summaries after decoding each referenced asset once.
+        let mut mesh_joint_counts = BTreeMap::new();
+        let mut materials = BTreeSet::new();
+        let mut textures = BTreeMap::new();
+        let required_joints = |mesh: &crate::MeshAssetChunk| {
+            mesh.vertices
+                .iter()
+                .flat_map(|v| v.joints.into_iter().zip(v.weights))
+                .filter(|&(_, w)| w > 0.0)
+                .map(|(j, _)| usize::from(j) + 1)
+                .max()
+                .unwrap_or(0)
+        };
         for mesh in &self.meshes {
             let base = decode_mesh(verify_ref(pak, mesh.mesh, AssetKind::Mesh)?)?;
-            decode_material(verify_ref(pak, mesh.material, AssetKind::Material)?)?
-                .verify_references(pak)?;
+            if materials.insert(mesh.material) {
+                decode_material(verify_ref(pak, mesh.material, AssetKind::Material)?)?
+                    .verify_with_cache(pak, &mut textures)?;
+            }
             let mut previous_indices = base.indices.len();
+            let mut joint_count = required_joints(&base);
             for &lod in &mesh.lods {
                 let lod = decode_mesh(verify_ref(pak, lod, AssetKind::Mesh)?)?;
                 if lod.material_index != base.material_index
@@ -226,18 +256,22 @@ impl SceneAssetBindings {
                     ));
                 }
                 previous_indices = lod.indices.len();
+                joint_count = joint_count.max(required_joints(&lod));
             }
+            mesh_joint_counts.insert(mesh.mesh, base.skinned.then_some(joint_count));
         }
+        let mut skeleton_counts = BTreeMap::new();
         for &id in &self.skeletons {
-            decode_skeleton(verify_ref(pak, id, AssetKind::Skeleton)?)?;
+            let rig = decode_skeleton(verify_ref(pak, id, AssetKind::Skeleton)?)?;
+            skeleton_counts.insert(id, rig.joints.len());
         }
         for anim in &self.animations {
             let clip = decode_animation(verify_ref(pak, anim.clip, AssetKind::Animation)?)?;
-            let rig = decode_skeleton(verify_ref(pak, anim.skeleton, AssetKind::Skeleton)?)?;
+            let count = skeleton_counts[&anim.skeleton];
             if clip
                 .channels
                 .iter()
-                .any(|c| usize::from(c.joint_index) >= rig.joints.len())
+                .any(|c| usize::from(c.joint_index) >= count)
             {
                 return Err(EngineError::CorruptData(
                     "clip targets missing skeleton joint".into(),
@@ -245,35 +279,14 @@ impl SceneAssetBindings {
             }
         }
         for node in &self.nodes {
-            let joint_count = node
-                .skeleton
-                .map(|id| {
-                    decode_skeleton(verify_ref(pak, id, AssetKind::Skeleton)?)
-                        .map(|s| s.joints.len())
-                })
-                .transpose()?;
+            let joint_count = node.skeleton.map(|id| skeleton_counts[&id]);
             for &id in &node.meshes {
-                let binding = self
-                    .meshes
-                    .iter()
-                    .find(|mesh| mesh.mesh == id)
-                    .ok_or_else(invalid_binding)?;
-                for id in std::iter::once(id).chain(binding.lods.iter().copied()) {
-                    let mesh = decode_mesh(verify_ref(pak, id, AssetKind::Mesh)?)?;
-                    if mesh.skinned
-                        && joint_count.is_none_or(|count| {
-                            mesh.vertices.iter().any(|v| {
-                                v.joints
-                                    .iter()
-                                    .zip(v.weights)
-                                    .any(|(&j, w)| w > 0.0 && usize::from(j) >= count)
-                            })
-                        })
-                    {
-                        return Err(EngineError::CorruptData(
-                            "skinned node has missing or incompatible skeleton".into(),
-                        ));
-                    }
+                if let Some(required) = mesh_joint_counts[&id]
+                    && joint_count.is_none_or(|count| count < required)
+                {
+                    return Err(EngineError::CorruptData(
+                        "skinned node has missing or incompatible skeleton".into(),
+                    ));
                 }
             }
         }
@@ -607,9 +620,9 @@ mod tests {
         rehash(&mut invalid);
         assert!(decode_scene_bindings(&invalid).is_err());
         let mut invalid = bytes.clone();
-        invalid[32] ^= 1;
+        invalid[12..28].fill(0);
         rehash(&mut invalid);
-        assert_ne!(decode_scene_bindings(&invalid).ok(), Some(bindings.clone()));
+        assert!(decode_scene_bindings(&invalid).is_err());
         bindings.nodes[0].skeleton = Some(AssetId(6));
         assert!(encode_scene_bindings(&bindings).is_err());
         bindings.nodes[0].skeleton = Some(AssetId(4));

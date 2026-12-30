@@ -398,7 +398,7 @@ mod tests {
             assert_eq!(AssetKind::try_from(kind.to_u8()), Ok(kind));
             assert_eq!(kind.to_string(), kind.as_str());
         }
-        assert_eq!(AssetKind::from_u8(11), None);
+        assert_eq!(AssetKind::from_u8(12), None);
         assert!(AssetKind::try_from(255).is_err());
     }
 

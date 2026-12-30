@@ -54,7 +54,7 @@ pub struct CookedGltfScene {
     pub animations: Vec<AnimationClipChunk>,
     /// Skeleton index for each animation in document order.
     pub animation_skins: Vec<usize>,
-    /// Non-skeletal or morph channels not representable by PPAN v1.
+    /// Non-skeletal, morph or non-linear channels not representable by PPAN v1.
     pub unsupported_animation_channels: usize,
 }
 
@@ -1541,7 +1541,9 @@ fn extract_animations(
         let mut target_skin = None;
 
         for channel in anim.channels() {
-            if channel.target().property() == gltf::animation::Property::MorphTargetWeights {
+            if channel.target().property() == gltf::animation::Property::MorphTargetWeights
+                || channel.sampler().interpolation() != gltf::animation::Interpolation::Linear
+            {
                 unsupported_channels += 1;
                 continue;
             }

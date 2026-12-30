@@ -904,7 +904,15 @@ fn external_project_preserves_material_texture_skin_clip_and_scene_bindings() {
     doc["nodes"] = serde_json::json!([{"children":[1]},{"children":[2]},{"children":[3]},{},{"mesh":0,"skin":0}]);
     doc["skins"] = serde_json::json!([{"joints":[0,1,2,3],"skeleton":0}]);
     doc["animations"] = serde_json::json!([{"name":"move","samplers":[{"input":6,"output":7,"interpolation":"LINEAR"}],"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]}]);
-    doc["scenes"] = serde_json::json!([{"nodes":[0,4]}]);
+    // A valid project can instantiate one cooked mesh/skin many times.
+    for _ in 1..1024 {
+        doc["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"mesh":0,"skin":0}));
+    }
+    let roots: Vec<_> = std::iter::once(0).chain(4..1028).collect();
+    doc["scenes"] = serde_json::json!([{"nodes":roots}]);
     doc["scene"] = serde_json::json!(0);
     doc["images"] =
         serde_json::json!([{"name":"same","uri":"shared.png"},{"name":"same","uri":"ao.png"}]);
@@ -1006,13 +1014,15 @@ fn external_project_preserves_material_texture_skin_clip_and_scene_bindings() {
         decode_material(pak.read_bytes(metadata.meshes[1].material).unwrap()).unwrap(),
         pp_assets::MaterialAssetChunk::default()
     );
-    assert_eq!(metadata.nodes.len(), 1);
-    assert_eq!(metadata.nodes[0].node_index, 4);
-    assert_eq!(
-        metadata.nodes[0].meshes,
-        metadata.meshes.iter().map(|m| m.mesh).collect::<Vec<_>>()
-    );
-    assert_eq!(metadata.nodes[0].skeleton, Some(metadata.skeletons[0]));
+    assert_eq!(metadata.nodes.len(), 1024);
+    for (index, node) in metadata.nodes.iter().enumerate() {
+        assert_eq!(node.node_index, index as u32 + 4);
+        assert_eq!(
+            node.meshes,
+            metadata.meshes.iter().map(|m| m.mesh).collect::<Vec<_>>()
+        );
+        assert_eq!(node.skeleton, Some(metadata.skeletons[0]));
+    }
     assert_eq!(metadata.animations[0].skeleton, metadata.skeletons[0]);
     assert_eq!(
         decode_skeleton(pak.read_bytes(metadata.skeletons[0]).unwrap())
@@ -1026,6 +1036,31 @@ fn external_project_preserves_material_texture_skin_clip_and_scene_bindings() {
         clip.channels[0].translations,
         vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
     );
+    // PPAN v1 cannot preserve STEP semantics: directory cooking must fail closed.
+    doc["animations"][0]["samplers"][0]["interpolation"] = serde_json::json!("STEP");
+    write_file(
+        &second,
+        "assets/model.gltf",
+        &serde_json::to_vec(&doc).unwrap(),
+    );
+    let rejected = dir.path().join("rejected.pppak");
+    assert!(cook_directory(&CookConfig::new(&second, &rejected)).is_err());
+    assert!(!rejected.exists());
+
+    // An animated node shared by two different skin tables must not be
+    // silently bound to whichever skin happened to appear first.
+    doc["animations"][0]["samplers"][0]["interpolation"] = serde_json::json!("LINEAR");
+    doc["skins"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"joints":[0,1,2,3],"skeleton":0}));
+    write_file(
+        &second,
+        "assets/model.gltf",
+        &serde_json::to_vec(&doc).unwrap(),
+    );
+    assert!(cook_directory(&CookConfig::new(&second, &rejected)).is_err());
+    assert!(!rejected.exists());
 }
 
 #[test]
