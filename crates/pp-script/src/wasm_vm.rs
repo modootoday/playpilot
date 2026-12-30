@@ -14,8 +14,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use pp_base::{EngineError, EngineResult, WorldTransform};
 use pp_ecs::{EntityId, World};
 
-use crate::config::{BudgetKind, ScriptBudget, ScriptHealth, ScriptId, ScriptValue};
-use crate::host::{EntityCommand, ScriptEvent, ScriptHost, ScriptLogEntry, ScriptLogLevel};
+use crate::config::{BudgetKind, ScriptBudget, ScriptHealth, ScriptId, ScriptStats, ScriptValue};
+use crate::host::{
+    AnimTriggerCommand, AudioCueCommand, CameraCommand, EntityCommand, ScriptCameraState,
+    ScriptEvent, ScriptHost, ScriptLogEntry, ScriptLogLevel, ScriptRaycastHandler,
+};
 
 const BASE_MEMORY_BYTES: usize = 256;
 const SCRIPT_OVERHEAD_BYTES: usize = 512;
@@ -29,6 +32,9 @@ struct ScriptRecord {
     hook_errors: BTreeMap<String, String>,
     mem_bytes: usize,
     consecutive_errors: u32,
+    total_calls: u64,
+    total_errors: u64,
+    reloads: u32,
     health: ScriptHealth,
 }
 
@@ -52,6 +58,9 @@ impl ScriptRecord {
             hook_errors,
             mem_bytes,
             consecutive_errors: 0,
+            total_calls: 0,
+            total_errors: 0,
+            reloads: 0,
             health: ScriptHealth::Active,
         })
     }
@@ -114,6 +123,22 @@ impl LuauRuntime {
         self.scripts.get(id).map(|s| &s.health)
     }
 
+    /// Returns all currently loaded script identifiers in sorted order.
+    pub fn script_ids(&self) -> Vec<ScriptId> {
+        self.scripts.keys().cloned().collect()
+    }
+
+    /// Returns runtime diagnostics for `id`, if loaded.
+    pub fn script_stats(&self, id: &ScriptId) -> Option<ScriptStats> {
+        self.scripts.get(id).map(|s| ScriptStats {
+            health: s.health.clone(),
+            total_calls: s.total_calls,
+            total_errors: s.total_errors,
+            reloads: s.reloads,
+            last_exec_us: 0,
+        })
+    }
+
     /// Validates and registers a script under `id`.
     pub fn load_script(&mut self, id: impl Into<ScriptId>, source: &str) -> EngineResult<()> {
         let id = id.into();
@@ -140,7 +165,8 @@ impl LuauRuntime {
             self.scripts.get(id).cloned().ok_or_else(|| {
                 EngineError::NotFound(format!("script '{}' not loaded", id.as_str()))
             })?;
-        let record = ScriptRecord::from_source(new_source)?;
+        let mut record = ScriptRecord::from_source(new_source)?;
+        record.reloads = previous.reloads.saturating_add(1);
         let next_total = self
             .used_memory_bytes()
             .saturating_sub(previous.mem_bytes)
@@ -190,6 +216,8 @@ impl LuauRuntime {
         }
 
         if let Some(err_msg) = record.hook_errors.get(hook).cloned() {
+            record.total_calls = record.total_calls.saturating_add(1);
+            record.total_errors = record.total_errors.saturating_add(1);
             record.consecutive_errors = record.consecutive_errors.saturating_add(1);
             if record.consecutive_errors >= max_errors {
                 record.health = ScriptHealth::Quarantined {
@@ -205,6 +233,7 @@ impl LuauRuntime {
             return Err(EngineError::InvalidArgument(err_msg));
         }
 
+        record.total_calls = record.total_calls.saturating_add(1);
         record.consecutive_errors = 0;
         if hook == "on_tick"
             && let Some(ScriptValue::Float(dt)) = args.first()
@@ -271,6 +300,51 @@ impl LuauRuntime {
     /// Applies queued entity mutation commands to `world`.
     pub fn apply_commands_to_world(&self, world: &mut World) -> EngineResult<usize> {
         lock_unpoisoned(&self.host).apply_commands_to_world(world)
+    }
+
+    /// Installs or clears the physics raycast callback for API parity with `vm`.
+    pub fn set_raycast_handler(&self, handler: Option<ScriptRaycastHandler>) {
+        lock_unpoisoned(&self.host).set_raycast_handler(handler);
+    }
+
+    /// Sets a boolean world flag from host code without emitting a script mutation.
+    pub fn set_world_flag(&self, key: impl Into<String>, value: bool) -> EngineResult<()> {
+        lock_unpoisoned(&self.host).set_world_flag(key, value, false)
+    }
+
+    /// Reads a boolean world flag (`false` when unset).
+    pub fn get_world_flag(&self, key: &str) -> bool {
+        lock_unpoisoned(&self.host).get_world_flag(key)
+    }
+
+    /// Drains script-originated `(flag, value)` mutations in FIFO order.
+    pub fn drain_flag_mutations(&self) -> Vec<(String, bool)> {
+        lock_unpoisoned(&self.host).drain_flag_mutations()
+    }
+
+    /// Drains queued animation trigger commands in FIFO order.
+    pub fn drain_anim_triggers(&self) -> Vec<AnimTriggerCommand> {
+        lock_unpoisoned(&self.host).drain_anim_triggers()
+    }
+
+    /// Drains queued audio cue commands in FIFO order.
+    pub fn drain_audio_cues(&self) -> Vec<AudioCueCommand> {
+        lock_unpoisoned(&self.host).drain_audio_cues()
+    }
+
+    /// Updates the read-only camera snapshot exposed to scripts.
+    pub fn set_camera_state(&self, state: ScriptCameraState) {
+        lock_unpoisoned(&self.host).set_camera_state(state);
+    }
+
+    /// Returns the current read-only camera snapshot.
+    pub fn camera_state(&self) -> ScriptCameraState {
+        lock_unpoisoned(&self.host).camera_state()
+    }
+
+    /// Drains queued camera directives in FIFO order.
+    pub fn drain_camera_commands(&self) -> Vec<CameraCommand> {
+        lock_unpoisoned(&self.host).drain_camera_commands()
     }
 
     /// No-op garbage collection hook for API parity with the Luau runtime.

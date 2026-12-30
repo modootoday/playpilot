@@ -1,9 +1,11 @@
 #![cfg(feature = "luau")]
 
-use pp_base::{DVec3, EngineError, WorldTransform};
+use pp_base::{DVec3, EngineError, Vec3, WorldTransform};
 use pp_ecs::{LocalTransform, World};
 use pp_script::{
-    BudgetKind, LuauRuntime, ScriptBudget, ScriptHealth, ScriptId, ScriptLogLevel, ScriptValue,
+    BudgetKind, CameraCommand, LuauRuntime, PLAYPILOT_HOST_TYPES_LUAU, ScriptBudget,
+    ScriptCameraState, ScriptHealth, ScriptId, ScriptLogLevel, ScriptRaycastHandler,
+    ScriptRaycastHit, ScriptValue,
 };
 
 #[test]
@@ -462,4 +464,161 @@ fn event_log_and_ecs_transform_bridge_round_trip() {
     assert_eq!(logs[0].source, id);
     assert_eq!(logs[0].level, ScriptLogLevel::Info);
     assert_eq!(logs[0].message, "moving entity");
+}
+
+#[test]
+fn full_gameplay_host_bindings_and_stats_round_trip() {
+    assert!(PLAYPILOT_HOST_TYPES_LUAU.contains("export type PlayPilotHost"));
+    assert!(PLAYPILOT_HOST_TYPES_LUAU.contains("raycast:"));
+
+    let mut world = World::new();
+    let hero = world.spawn().expect("spawn hero");
+    world
+        .insert(
+            hero,
+            LocalTransform::new(WorldTransform::from_position(DVec3::new(0.0, 1.0, 0.0))),
+        )
+        .expect("insert hero transform");
+
+    let mut vm = LuauRuntime::with_default_budget().expect("runtime should initialize");
+    vm.sync_from_world(&world);
+    vm.set_world_flag("gate_open", false).expect("set flag");
+    vm.set_camera_state(ScriptCameraState {
+        position: DVec3::new(0.0, 2.5, 6.0),
+        forward: Vec3::NEG_Z,
+        fov_deg: 65.0,
+    });
+    vm.set_raycast_handler(Some(ScriptRaycastHandler::new(|origin, dir, max_dist| {
+        if dir.z < -0.5 && max_dist >= 5.0 {
+            Some(ScriptRaycastHit {
+                hit_entity_raw: 42,
+                distance: 4.0,
+                point: origin + dir.as_dvec3() * 4.0,
+                normal: Vec3::Z,
+            })
+        } else {
+            None
+        }
+    })));
+
+    let id = ScriptId::new("gameplay_driver");
+    vm.load_script(
+        id.clone(),
+        r#"--!strict
+        function run(idx: number, gen: number): number
+            assert(host.entity_exists(idx, gen), "hero must exist")
+            assert(not host.get_flag("gate_open"), "gate starts closed")
+            host.set_flag("gate_open", true)
+            host.spawn_entity("spark", 3.0, 1.0, -2.0)
+            host.trigger_anim(idx, gen, "slash_light", 0.1)
+            host.play_audio("ui_click", 0.7, 1.0)
+            host.play_audio_3d("parry_ring", 1.0, 1.5, -2.0, 0.9, 1.05)
+
+            local cam = host.get_camera()
+            assert(cam.fov_deg == 65.0, "camera fov mismatch")
+            host.camera_shake(0.35, 0.25)
+            host.camera_set_fov(72.0)
+            host.camera_focus(0.0, 1.5, -4.0, 0.4)
+
+            local hit = host.raycast(0.0, 1.0, 0.0, 0.0, 0.0, -2.0, 10.0)
+            assert(hit ~= nil and hit.entity_raw == 42, "raycast should hit")
+            local miss = host.raycast(0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 10.0)
+            assert(miss == nil, "raycast should miss")
+            return hit.distance
+        end
+
+        function remove_hero(idx: number, gen: number)
+            host.despawn_entity(idx, gen)
+        end
+
+        function bad_fov(): boolean
+            return pcall(function() host.camera_set_fov(500.0) end)
+        end
+
+        function bad_ray(): boolean
+            return pcall(function() host.raycast(0/0, 0, 0, 0, 0, -1, 5) end)
+        end
+        "#,
+    )
+    .expect("script should load");
+
+    let dist = vm
+        .call_hook(
+            &id,
+            "run",
+            &[
+                ScriptValue::Int(i64::from(hero.index())),
+                ScriptValue::Int(i64::from(hero.generation())),
+            ],
+            BudgetKind::Event,
+        )
+        .expect("run should succeed");
+    assert_eq!(dist.as_float(), Some(4.0));
+    assert!(vm.get_world_flag("gate_open"));
+    assert_eq!(
+        vm.drain_flag_mutations(),
+        vec![("gate_open".to_owned(), true)]
+    );
+    assert_eq!(vm.drain_anim_triggers().len(), 1);
+    let cues = vm.drain_audio_cues();
+    assert_eq!(cues.len(), 2);
+    assert!(cues[0].position.is_none());
+    assert_eq!(cues[1].position, Some(DVec3::new(1.0, 1.5, -2.0)));
+
+    let cam_cmds = vm.drain_camera_commands();
+    assert_eq!(cam_cmds.len(), 3);
+    assert!(
+        matches!(cam_cmds[1], CameraCommand::SetFov { fov_deg } if (fov_deg - 72.0).abs() < 1e-4)
+    );
+
+    assert_eq!(
+        vm.call_hook(&id, "bad_fov", &[], BudgetKind::Event)
+            .expect("bad_fov")
+            .as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        vm.call_hook(&id, "bad_ray", &[], BudgetKind::Event)
+            .expect("bad_ray")
+            .as_bool(),
+        Some(false)
+    );
+
+    // Apply Spawn command -> world now has 2 entities.
+    assert_eq!(
+        vm.apply_commands_to_world(&mut world).expect("apply spawn"),
+        1
+    );
+    assert_eq!(world.len(), 2);
+
+    // Apply Despawn command -> hero removed, world back to 1 entity.
+    let _ = vm
+        .call_hook(
+            &id,
+            "remove_hero",
+            &[
+                ScriptValue::Int(i64::from(hero.index())),
+                ScriptValue::Int(i64::from(hero.generation())),
+            ],
+            BudgetKind::Event,
+        )
+        .expect("remove_hero");
+    assert_eq!(
+        vm.apply_commands_to_world(&mut world)
+            .expect("apply despawn"),
+        1
+    );
+    assert!(!world.is_alive(hero));
+    assert_eq!(world.len(), 1);
+
+    assert_eq!(vm.script_ids(), vec![id.clone()]);
+    let stats = vm.script_stats(&id).expect("stats");
+    assert_eq!(stats.health, ScriptHealth::Active);
+    assert_eq!(stats.total_calls, 4);
+    assert_eq!(stats.total_errors, 0);
+    assert_eq!(stats.reloads, 0);
+
+    vm.reload_script(&id, "function ok(): number return 1 end")
+        .expect("reload");
+    assert_eq!(vm.script_stats(&id).expect("stats after reload").reloads, 1);
 }

@@ -1,8 +1,10 @@
 //! Safe, bounded host bridge for script logging, events, and ECS transforms.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fmt;
+use std::sync::Arc;
 
-use pp_base::{DVec3, EngineError, EngineResult, WorldTransform};
+use pp_base::{DVec3, EngineError, EngineResult, Vec3, WorldTransform};
 use pp_ecs::{EntityId, LocalTransform, World};
 
 use crate::config::{ScriptId, ScriptValue};
@@ -15,6 +17,21 @@ pub const DEFAULT_MAX_LOGS: usize = 4096;
 
 /// Default maximum number of buffered entity commands before rejecting new ones.
 pub const DEFAULT_MAX_COMMANDS: usize = 4096;
+
+/// Default maximum number of persistent boolean world flags exposed to scripts.
+pub const DEFAULT_MAX_WORLD_FLAGS: usize = 4096;
+
+/// Default maximum number of buffered animation trigger commands.
+pub const DEFAULT_MAX_ANIM_TRIGGERS: usize = 4096;
+
+/// Default maximum number of buffered audio cue commands.
+pub const DEFAULT_MAX_AUDIO_CUES: usize = 4096;
+
+/// Default maximum number of buffered camera commands.
+pub const DEFAULT_MAX_CAMERA_COMMANDS: usize = 1024;
+
+/// Maximum byte length allowed for world flag, animation trigger, or audio cue keys.
+const MAX_BRIDGE_KEY_LEN: usize = 128;
 
 /// Severity level attached to a script log entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,8 +81,8 @@ pub struct ScriptEvent {
     pub payload: ScriptValue,
 }
 
-/// Deferred ECS transform command emitted by a sandboxed script.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Deferred ECS entity command emitted by a sandboxed script.
+#[derive(Debug, Clone, PartialEq)]
 pub enum EntityCommand {
     /// Replaces an entity's local-space translation.
     SetPosition {
@@ -88,9 +105,140 @@ pub enum EntityCommand {
         /// New local transform.
         transform: WorldTransform,
     },
+    /// Spawns a new entity initialized with a local transform at `position`.
+    Spawn {
+        /// Host-defined spawn tag or archetype label.
+        tag: String,
+        /// Initial double-precision world position.
+        position: DVec3,
+    },
+    /// Despawns an existing entity if still alive.
+    Despawn {
+        /// Target entity handle.
+        entity: EntityId,
+    },
 }
 
-/// Bounded bridge collecting script outputs and serving read-only transform snapshots.
+/// Raycast hit returned to sandboxed scripts from the host physics callback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptRaycastHit {
+    /// Packed `EntityId::to_raw()` handle of the hit entity (or `0` for terrain).
+    pub hit_entity_raw: u64,
+    /// Distance along the normalized ray to the impact point.
+    pub distance: f32,
+    /// Double-precision world-space impact position.
+    pub point: DVec3,
+    /// Outward surface normal at the impact point.
+    pub normal: Vec3,
+}
+
+type RaycastFn = dyn Fn(DVec3, Vec3, f32) -> Option<ScriptRaycastHit> + Send + Sync;
+
+/// Thread-safe physics raycast adapter registered by the host application.
+#[derive(Clone)]
+pub struct ScriptRaycastHandler(Arc<RaycastFn>);
+
+impl ScriptRaycastHandler {
+    /// Wraps a raycast closure receiving `(origin, normalized_direction, max_distance)`.
+    pub fn new(
+        f: impl Fn(DVec3, Vec3, f32) -> Option<ScriptRaycastHit> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(f))
+    }
+
+    /// Invokes the underlying raycast callback.
+    #[inline]
+    pub fn call(
+        &self,
+        origin: DVec3,
+        direction: Vec3,
+        max_distance: f32,
+    ) -> Option<ScriptRaycastHit> {
+        (self.0)(origin, direction, max_distance)
+    }
+}
+
+impl fmt::Debug for ScriptRaycastHandler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ScriptRaycastHandler(..)")
+    }
+}
+
+/// Deferred animation trigger emitted by a sandboxed script.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimTriggerCommand {
+    /// Script that requested the animation trigger.
+    pub source: ScriptId,
+    /// Target entity handle.
+    pub entity: EntityId,
+    /// Trigger or state-machine event name.
+    pub trigger: String,
+    /// Cross-fade duration in seconds (`>= 0.0`).
+    pub blend_sec: f32,
+}
+
+/// Deferred spatial or non-spatial audio cue emitted by a sandboxed script.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioCueCommand {
+    /// Script that requested the audio cue.
+    pub source: ScriptId,
+    /// Logical audio cue identifier.
+    pub cue_id: String,
+    /// Optional double-precision 3D emitter position (`None` for 2D/UI cues).
+    pub position: Option<DVec3>,
+    /// Linear playback gain (`>= 0.0`).
+    pub gain: f32,
+    /// Playback pitch ratio (`> 0.0`).
+    pub pitch: f32,
+}
+
+/// Read-only camera snapshot exposed to sandboxed scripts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptCameraState {
+    /// World-space camera origin in double precision.
+    pub position: DVec3,
+    /// Camera forward direction vector.
+    pub forward: Vec3,
+    /// Vertical field of view in degrees.
+    pub fov_deg: f32,
+}
+
+impl Default for ScriptCameraState {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            position: DVec3::ZERO,
+            forward: Vec3::NEG_Z,
+            fov_deg: 60.0,
+        }
+    }
+}
+
+/// Deferred camera directive emitted by a sandboxed script.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CameraCommand {
+    /// Applies a decaying camera shake impulse.
+    Shake {
+        /// Normalized shake amplitude (`>= 0.0`).
+        intensity: f32,
+        /// Duration of the shake impulse in seconds (`>= 0.0`).
+        duration_sec: f32,
+    },
+    /// Updates the camera vertical field of view in degrees (`10.0..=150.0`).
+    SetFov {
+        /// Target vertical field of view in degrees.
+        fov_deg: f32,
+    },
+    /// Requests blending the camera toward a world-space focus point.
+    FocusTarget {
+        /// Double-precision focus target position.
+        position: DVec3,
+        /// Blend duration in seconds (`>= 0.0`).
+        blend_sec: f32,
+    },
+}
+
+/// Bounded bridge collecting script outputs and serving read-only snapshots.
 #[derive(Debug, Clone)]
 pub struct ScriptHost {
     events: VecDeque<ScriptEvent>,
@@ -101,6 +249,13 @@ pub struct ScriptHost {
     commands: VecDeque<EntityCommand>,
     max_commands: usize,
     transforms: HashMap<EntityId, WorldTransform>,
+    raycast_handler: Option<ScriptRaycastHandler>,
+    world_flags: BTreeMap<String, bool>,
+    flag_mutations: VecDeque<(String, bool)>,
+    anim_triggers: VecDeque<AnimTriggerCommand>,
+    audio_cues: VecDeque<AudioCueCommand>,
+    camera_state: ScriptCameraState,
+    camera_commands: VecDeque<CameraCommand>,
 }
 
 impl Default for ScriptHost {
@@ -126,6 +281,13 @@ impl ScriptHost {
             commands: VecDeque::new(),
             max_commands,
             transforms: HashMap::new(),
+            raycast_handler: None,
+            world_flags: BTreeMap::new(),
+            flag_mutations: VecDeque::new(),
+            anim_triggers: VecDeque::new(),
+            audio_cues: VecDeque::new(),
+            camera_state: ScriptCameraState::default(),
+            camera_commands: VecDeque::new(),
         }
     }
 
@@ -216,10 +378,200 @@ impl ScriptHost {
         }
     }
 
-    /// Drains queued entity transform commands and applies them to `world`.
+    /// Returns `true` if `entity` is currently present in the host snapshot.
+    #[inline]
+    pub fn entity_exists(&self, entity: EntityId) -> bool {
+        self.transforms.contains_key(&entity)
+    }
+
+    /// Installs or clears the physics raycast callback used by scripts.
+    pub fn set_raycast_handler(&mut self, handler: Option<ScriptRaycastHandler>) {
+        self.raycast_handler = handler;
+    }
+
+    /// Clones the currently installed raycast handler so callers can drop locks before invoking it.
+    #[inline]
+    pub fn raycast_handler(&self) -> Option<ScriptRaycastHandler> {
+        self.raycast_handler.clone()
+    }
+
+    /// Validates ray parameters and dispatches through the installed raycast handler.
+    pub fn raycast(
+        &self,
+        origin: DVec3,
+        direction: Vec3,
+        max_distance: f32,
+    ) -> EngineResult<Option<ScriptRaycastHit>> {
+        let dir = validate_ray(origin, direction, max_distance)?;
+        Ok(self
+            .raycast_handler
+            .as_ref()
+            .and_then(|handler| handler.call(origin, dir, max_distance)))
+    }
+
+    /// Sets a boolean world flag, optionally recording the change in the mutation queue.
+    pub fn set_world_flag(
+        &mut self,
+        key: impl Into<String>,
+        value: bool,
+        record_mutation: bool,
+    ) -> EngineResult<()> {
+        let key = validate_bridge_key(key.into(), "world flag")?;
+        if !self.world_flags.contains_key(&key) && self.world_flags.len() >= DEFAULT_MAX_WORLD_FLAGS
+        {
+            return Err(EngineError::OutOfCapacity(format!(
+                "world flag table reached limit of {DEFAULT_MAX_WORLD_FLAGS}"
+            )));
+        }
+        self.world_flags.insert(key.clone(), value);
+        if record_mutation {
+            if self.flag_mutations.len() >= DEFAULT_MAX_WORLD_FLAGS {
+                let _ = self.flag_mutations.pop_front();
+            }
+            self.flag_mutations.push_back((key, value));
+        }
+        Ok(())
+    }
+
+    /// Reads a boolean world flag, returning `false` when unset.
+    #[inline]
+    pub fn get_world_flag(&self, key: &str) -> bool {
+        self.world_flags.get(key).copied().unwrap_or(false)
+    }
+
+    /// Returns a read-only view of all currently stored world flags.
+    #[inline]
+    pub fn world_flags(&self) -> &BTreeMap<String, bool> {
+        &self.world_flags
+    }
+
+    /// Drains all script-originated `(flag, value)` mutations in FIFO order.
+    pub fn drain_flag_mutations(&mut self) -> Vec<(String, bool)> {
+        self.flag_mutations.drain(..).collect()
+    }
+
+    /// Enqueues a validated animation trigger command.
+    pub fn push_anim_trigger(&mut self, cmd: AnimTriggerCommand) -> EngineResult<()> {
+        let _ = validate_bridge_key(cmd.trigger.clone(), "anim trigger")?;
+        if !cmd.blend_sec.is_finite() || cmd.blend_sec < 0.0 {
+            return Err(EngineError::InvalidArgument(
+                "anim trigger blend_sec must be finite and >= 0".to_owned(),
+            ));
+        }
+        if self.anim_triggers.len() >= DEFAULT_MAX_ANIM_TRIGGERS {
+            return Err(EngineError::OutOfCapacity(format!(
+                "anim trigger queue reached limit of {DEFAULT_MAX_ANIM_TRIGGERS}"
+            )));
+        }
+        self.anim_triggers.push_back(cmd);
+        Ok(())
+    }
+
+    /// Drains queued animation trigger commands in FIFO order.
+    pub fn drain_anim_triggers(&mut self) -> Vec<AnimTriggerCommand> {
+        self.anim_triggers.drain(..).collect()
+    }
+
+    /// Enqueues a validated audio cue command.
+    pub fn push_audio_cue(&mut self, cmd: AudioCueCommand) -> EngineResult<()> {
+        let _ = validate_bridge_key(cmd.cue_id.clone(), "audio cue_id")?;
+        if !cmd.gain.is_finite() || cmd.gain < 0.0 {
+            return Err(EngineError::InvalidArgument(
+                "audio cue gain must be finite and >= 0".to_owned(),
+            ));
+        }
+        if !cmd.pitch.is_finite() || cmd.pitch <= 0.0 {
+            return Err(EngineError::InvalidArgument(
+                "audio cue pitch must be finite and > 0".to_owned(),
+            ));
+        }
+        if let Some(pos) = cmd.position
+            && !pos.is_finite()
+        {
+            return Err(EngineError::InvalidArgument(
+                "audio cue position must be finite".to_owned(),
+            ));
+        }
+        if self.audio_cues.len() >= DEFAULT_MAX_AUDIO_CUES {
+            return Err(EngineError::OutOfCapacity(format!(
+                "audio cue queue reached limit of {DEFAULT_MAX_AUDIO_CUES}"
+            )));
+        }
+        self.audio_cues.push_back(cmd);
+        Ok(())
+    }
+
+    /// Drains queued audio cue commands in FIFO order.
+    pub fn drain_audio_cues(&mut self) -> Vec<AudioCueCommand> {
+        self.audio_cues.drain(..).collect()
+    }
+
+    /// Updates the read-only camera snapshot exposed to scripts.
+    #[inline]
+    pub fn set_camera_state(&mut self, state: ScriptCameraState) {
+        self.camera_state = state;
+    }
+
+    /// Returns the current read-only camera snapshot.
+    #[inline]
+    pub const fn camera_state(&self) -> ScriptCameraState {
+        self.camera_state
+    }
+
+    /// Enqueues a validated camera directive.
+    pub fn push_camera_command(&mut self, cmd: CameraCommand) -> EngineResult<()> {
+        match cmd {
+            CameraCommand::Shake {
+                intensity,
+                duration_sec,
+            } => {
+                if !intensity.is_finite()
+                    || intensity < 0.0
+                    || !duration_sec.is_finite()
+                    || duration_sec < 0.0
+                {
+                    return Err(EngineError::InvalidArgument(
+                        "camera shake intensity and duration_sec must be finite and >= 0"
+                            .to_owned(),
+                    ));
+                }
+            }
+            CameraCommand::SetFov { fov_deg } => {
+                if !fov_deg.is_finite() || !(10.0..=150.0).contains(&fov_deg) {
+                    return Err(EngineError::InvalidArgument(
+                        "camera fov_deg must be finite and within [10.0, 150.0]".to_owned(),
+                    ));
+                }
+            }
+            CameraCommand::FocusTarget {
+                position,
+                blend_sec,
+            } => {
+                if !position.is_finite() || !blend_sec.is_finite() || blend_sec < 0.0 {
+                    return Err(EngineError::InvalidArgument(
+                        "camera focus position must be finite and blend_sec >= 0".to_owned(),
+                    ));
+                }
+            }
+        }
+        if self.camera_commands.len() >= DEFAULT_MAX_CAMERA_COMMANDS {
+            return Err(EngineError::OutOfCapacity(format!(
+                "camera command queue reached limit of {DEFAULT_MAX_CAMERA_COMMANDS}"
+            )));
+        }
+        self.camera_commands.push_back(cmd);
+        Ok(())
+    }
+
+    /// Drains queued camera directives in FIFO order.
+    pub fn drain_camera_commands(&mut self) -> Vec<CameraCommand> {
+        self.camera_commands.drain(..).collect()
+    }
+
+    /// Drains queued entity commands and applies them to `world`.
     ///
     /// Commands targeting dead or stale entities are ignored safely. Returns the
-    /// number of commands applied to live entities.
+    /// number of commands applied.
     pub fn apply_commands_to_world(&mut self, world: &mut World) -> EngineResult<usize> {
         let mut applied = 0usize;
         while let Some(command) = self.commands.pop_front() {
@@ -255,6 +607,24 @@ impl ScriptHost {
                     }
                     (entity, transform)
                 }
+                EntityCommand::Spawn { tag: _, position } => {
+                    let spawned = world.spawn()?;
+                    let transform = WorldTransform::from_position(position);
+                    let _ = world.insert(spawned, LocalTransform(transform))?;
+                    self.transforms.insert(spawned, transform);
+                    applied += 1;
+                    continue;
+                }
+                EntityCommand::Despawn { entity } => {
+                    if world.is_alive(entity) {
+                        let _ = world.despawn(entity)?;
+                        self.transforms.remove(&entity);
+                        applied += 1;
+                    } else {
+                        self.transforms.remove(&entity);
+                    }
+                    continue;
+                }
             };
 
             if let Some(existing) = world.get_mut::<LocalTransform>(entity) {
@@ -267,4 +637,42 @@ impl ScriptHost {
         }
         Ok(applied)
     }
+}
+
+pub(crate) fn validate_ray(
+    origin: DVec3,
+    direction: Vec3,
+    max_distance: f32,
+) -> EngineResult<Vec3> {
+    if !origin.is_finite() {
+        return Err(EngineError::InvalidArgument(
+            "raycast origin must be finite".to_owned(),
+        ));
+    }
+    if !direction.is_finite() {
+        return Err(EngineError::InvalidArgument(
+            "raycast direction must be finite".to_owned(),
+        ));
+    }
+    let len = direction.length();
+    if !len.is_finite() || len <= 1.0e-6 {
+        return Err(EngineError::InvalidArgument(
+            "raycast direction must be non-zero".to_owned(),
+        ));
+    }
+    if !max_distance.is_finite() || max_distance <= 0.0 {
+        return Err(EngineError::InvalidArgument(
+            "raycast max_distance must be finite and > 0".to_owned(),
+        ));
+    }
+    Ok(direction / len)
+}
+
+fn validate_bridge_key(raw: String, label: &str) -> EngineResult<String> {
+    if raw.is_empty() || raw.len() > MAX_BRIDGE_KEY_LEN || raw.chars().any(char::is_control) {
+        return Err(EngineError::InvalidArgument(format!(
+            "{label} must be 1..={MAX_BRIDGE_KEY_LEN} non-control characters"
+        )));
+    }
+    Ok(raw)
 }

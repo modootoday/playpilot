@@ -277,3 +277,105 @@ impl ScriptHealth {
         matches!(self, Self::Quarantined { .. })
     }
 }
+
+/// Per-script runtime execution and hot-reload diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptStats {
+    /// Current health state (`Active` or `Quarantined`).
+    pub health: ScriptHealth,
+    /// Total number of hook invocations attempted on this script.
+    pub total_calls: u64,
+    /// Total number of hook invocations that returned an error.
+    pub total_errors: u64,
+    /// Number of successful hot reloads applied since initial load.
+    pub reloads: u32,
+    /// Wall-clock duration of the most recent hook call in microseconds.
+    pub last_exec_us: u64,
+}
+
+/// Canonical `--!strict` Luau type definitions describing PlayPilot's `host` API table.
+pub const PLAYPILOT_HOST_TYPES_LUAU: &str = r#"--!strict
+export type EntityTransform = {
+    px: number,
+    py: number,
+    pz: number,
+    rx: number,
+    ry: number,
+    rz: number,
+    rw: number,
+    sx: number,
+    sy: number,
+    sz: number,
+}
+
+export type RaycastHit = {
+    entity_raw: number,
+    distance: number,
+    px: number,
+    py: number,
+    pz: number,
+    nx: number,
+    ny: number,
+    nz: number,
+}
+
+export type CameraState = {
+    px: number,
+    py: number,
+    pz: number,
+    fx: number,
+    fy: number,
+    fz: number,
+    fov_deg: number,
+}
+
+export type PlayPilotHost = {
+    log: ((message: string) -> ()) & ((level: string, message: string) -> ()),
+    emit_event: (name: string, payload: any?) -> (),
+    get_entity_transform: (index: number, generation: number) -> EntityTransform?,
+    entity_exists: (index: number, generation: number) -> boolean,
+    set_entity_position: (index: number, generation: number, x: number, y: number, z: number) -> (),
+    translate_entity: (index: number, generation: number, dx: number, dy: number, dz: number) -> (),
+    set_entity_transform: (
+        index: number,
+        generation: number,
+        px: number,
+        py: number,
+        pz: number,
+        rx: number,
+        ry: number,
+        rz: number,
+        rw: number,
+        sx: number,
+        sy: number,
+        sz: number
+    ) -> (),
+    spawn_entity: (tag: string, x: number, y: number, z: number) -> (),
+    despawn_entity: (index: number, generation: number) -> (),
+    raycast: (
+        ox: number,
+        oy: number,
+        oz: number,
+        dx: number,
+        dy: number,
+        dz: number,
+        max_distance: number
+    ) -> RaycastHit?,
+    trigger_anim: (index: number, generation: number, trigger: string, blend_sec: number?) -> (),
+    play_audio: (cue_id: string, gain: number?, pitch: number?) -> (),
+    play_audio_3d: (
+        cue_id: string,
+        x: number,
+        y: number,
+        z: number,
+        gain: number?,
+        pitch: number?
+    ) -> (),
+    get_flag: (key: string) -> boolean,
+    set_flag: (key: string, value: boolean) -> (),
+    get_camera: () -> CameraState,
+    camera_shake: (intensity: number, duration_sec: number) -> (),
+    camera_set_fov: (fov_deg: number) -> (),
+    camera_focus: (x: number, y: number, z: number, blend_sec: number) -> (),
+}
+"#;
