@@ -137,6 +137,9 @@ const LOD_DISTANCES: [f64; 8] = [4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0
 /// Bytes after which a sync that spreads its uploads starts no other.
 const UPLOAD_LIMIT: u64 = 16 << 20;
 
+/// Calls of `sync` after which uploads count as stuck.
+const MOST_SYNCS: usize = 10_000;
+
 /// Rounds over all scenes of a pack, each seen from another distance.
 const ROUNDS: [f64; 4] = [2.0, 10.0, 2.0, 100.0];
 
@@ -219,18 +222,18 @@ fn stream_scenes(
         for &scene in &scenes {
             let (meshes, needs) = view_scene(resolver.bundle(), scene, distance)?;
             let mut report = resolver.transition_pins(&pinned, &needs)?;
-            let needs_count = needs.len();
             pinned = needs;
             receipt.evictions += report.evicted.len();
             let mut syncs = 0;
             while syncs == 0 || cache.deferred_count() > 0 {
                 let start = Instant::now();
                 cache.sync(renderer, &resolver, &report)?;
+                renderer.queue().submit([]);
                 let sync_ms = start.elapsed().as_secs_f64() * 1000.0;
                 receipt.slowest_sync_ms = receipt.slowest_sync_ms.max(sync_ms);
                 report = ResolverReport::default();
                 syncs += 1;
-                if syncs > needs_count {
+                if syncs > MOST_SYNCS {
                     return Err(EngineError::Internal("uploads do not finish".into()));
                 }
             }
@@ -478,7 +481,7 @@ mod tests {
         assert_eq!(streamed.shots[..2], streamed.shots[4..6]);
         assert_ne!(streamed.shots[0], streamed.shots[1]);
 
-        // A limit of one byte uploads one asset per call and ends with the same pictures.
+        // The smallest slices end with the same pictures.
         let sliced = stream_scenes(&mut renderer, &studio, Some(1), open).expect("stream");
         assert_eq!((streamed.most_syncs, sliced.leaks), (1, 0));
         assert!(sliced.most_syncs > 1);
@@ -510,13 +513,10 @@ mod tests {
         };
         let mut steps = Vec::new();
         while resolver.pending_count() > 0 || cache.deferred_count() > 0 {
-            let before = renderer.resource_usage();
             let report = resolver.step(1);
             cache.sync(&mut renderer, &resolver, &report).expect("sync");
             steps.push(ready(&cache));
-            // Whatever still waits for another asset must not count as deferred.
-            let idle = renderer.resource_usage() == before;
-            assert!(!idle || cache.deferred_count() == 0, "{steps:?}");
+            assert!(steps.len() < MOST_SYNCS, "uploads do not finish");
         }
         assert_eq!(
             (steps[0], steps.last()),
@@ -524,6 +524,17 @@ mod tests {
             "{steps:?}"
         );
         assert!(steps.is_sorted(), "{steps:?}");
+
+        // Materials whose textures are gone wait for them, but not as deferred.
+        let materials: Vec<_> = wanted.iter().map(|mesh| mesh.material).collect();
+        resolver.transition_pins(&[], &materials).expect("pins");
+        resolver.set_budget(0);
+        cache
+            .sync(&mut renderer, &resolver, &ResolverReport::default())
+            .expect("sync");
+        assert!(materials.iter().all(|&id| resolver.asset(id).is_some()));
+        assert_eq!((cache.materials().len(), cache.deferred_count()), (1, 0));
+        resolver.transition_pins(&materials, &[]).expect("pins");
 
         // Even without the report of an eviction nothing stays on the GPU.
         resolver.set_budget(0);

@@ -1,10 +1,11 @@
 //! GPU side of a streamed pack: what the resolver holds in memory is mirrored on the GPU.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use pp_assets::{
     AssetId, AssetKind, CookedAsset, MaterialAssetChunk, PakStreamingResolver, ResolverReport,
-    SelectedMesh,
+    SelectedMesh, TextureAssetChunk,
 };
 use pp_base::{EngineError, EngineResult, Mat4};
 
@@ -28,7 +29,29 @@ struct CachedMaps {
     /// `None` for a plain material without maps.
     set: Option<GpuTextureSetId>,
     users: BTreeSet<AssetId>,
+    /// Texels that are still to be written. Until then nothing may show the maps.
+    unwritten: Option<Unwritten>,
 }
+
+/// Maps of a texture set that is only partly uploaded.
+#[derive(Debug)]
+struct Unwritten {
+    /// In the order of [`CookedTextures::maps`].
+    sources: [Option<MapSource>; 4],
+    /// Bytes that are done, counted over all maps.
+    written: u64,
+}
+
+#[derive(Debug)]
+enum MapSource {
+    /// A texture as the resolver holds it.
+    Resident(AssetId),
+    /// A texture made from others, kept until it is uploaded.
+    Baked(Arc<TextureAssetChunk>),
+}
+
+/// Texel bytes that one call uploads at least if any are left, so that tiny limits still end.
+const MIN_SLICE: u64 = 1 << 20;
 
 /// Uploaded meshes and materials of a pack that a [`PakStreamingResolver`] streams.
 ///
@@ -57,7 +80,8 @@ impl GpuPakCache {
     /// Creates a cache that starts no further upload in a [`sync`](Self::sync) once it has
     /// uploaded `bytes`.
     ///
-    /// At least one asset is uploaded by every call that has one ready, however large it is.
+    /// Textures are uploaded in slices that keep to the limit, at least 1 MiB in each call. A
+    /// mesh is always uploaded as a whole.
     pub fn with_upload_limit(bytes: u64) -> Self {
         Self {
             upload_limit: Some(bytes),
@@ -87,6 +111,12 @@ impl GpuPakCache {
         self.waiting.extend(&report.loaded);
         self.deferred = 0;
         let mut bytes = 0;
+        for index in 0..self.maps.len() {
+            match self.write_maps(renderer, resolver, index, bytes) {
+                Ok(size) => bytes += size,
+                Err(error) => result = result.and(Err(error)),
+            }
+        }
         for id in std::mem::take(&mut self.waiting) {
             if self.upload_limit.is_some_and(|limit| bytes >= limit) && bytes > 0 {
                 self.waiting.insert(id);
@@ -98,7 +128,7 @@ impl GpuPakCache {
                     self.upload_mesh(renderer, resolver, id)
                 }
                 Some(CookedAsset::Material(material)) if !self.has_material(id) => {
-                    self.upload_material(renderer, resolver, id, material)
+                    self.upload_material(renderer, resolver, id, material, bytes)
                 }
                 _ => Ok(Some(0)),
             };
@@ -110,6 +140,8 @@ impl GpuPakCache {
                 Err(error) => result = result.and(Err(error)),
             }
         }
+        let unwritten = self.maps.iter().filter(|maps| maps.unwritten.is_some());
+        self.deferred += unwritten.map(|maps| maps.users.len()).sum::<usize>();
         self.list_materials(resolver);
         result
     }
@@ -251,12 +283,15 @@ impl GpuPakCache {
     }
 
     /// Returns the uploaded bytes, or `None` if a texture of the material is missing.
+    ///
+    /// Before that, `done` bytes were uploaded in this call.
     fn upload_material(
         &mut self,
         renderer: &mut GpuSceneRenderer,
         resolver: &PakStreamingResolver,
         id: AssetId,
         material: &MaterialAssetChunk,
+        done: u64,
     ) -> EngineResult<Option<u64>> {
         let key = texture_key(material);
         if let Some(maps) = self.maps.iter_mut().find(|maps| maps.key == key) {
@@ -270,23 +305,75 @@ impl GpuPakCache {
             Some(CookedAsset::Texture(texture)) => Ok(CookedMap::from(texture)),
             _ => Err(EngineError::CorruptData(format!("{id} is not a texture"))),
         })?;
-        let set = match textures {
-            Some(textures) => Some(renderer.upload_cooked_textures(&textures)?),
-            None => None,
+        let (set, unwritten) = match textures {
+            Some(textures) => {
+                let set = renderer.allocate_cooked_textures(&textures)?;
+                let ids = [
+                    material.albedo,
+                    material.normal,
+                    material.metallic_roughness.or(material.occlusion),
+                    material.emissive,
+                ];
+                (Some(set), Some(Unwritten::new(textures, ids)))
+            }
+            None => (None, None),
         };
         self.maps.push(CachedMaps {
             key,
             set,
             users: BTreeSet::from([id]),
+            unwritten,
         });
-        let maps = set.and_then(|id| renderer.texture_sets.get(id.0));
-        Ok(Some(maps.map_or(0, |set| set.maps.bytes())))
+        let last = self.maps.len() - 1;
+        self.write_maps(renderer, resolver, last, done).map(Some)
+    }
+
+    /// Uploads as much of the maps at `index` as the limit allows after `done` bytes, and
+    /// returns the number of bytes.
+    fn write_maps(
+        &mut self,
+        renderer: &GpuSceneRenderer,
+        resolver: &PakStreamingResolver,
+        index: usize,
+        done: u64,
+    ) -> EngineResult<u64> {
+        let maps = &mut self.maps[index];
+        let Some(unwritten) = &mut maps.unwritten else {
+            return Ok(0);
+        };
+        let limit = match self.upload_limit {
+            None => u64::MAX,
+            Some(limit) if done == 0 => limit.max(MIN_SLICE),
+            Some(limit) => limit.saturating_sub(done),
+        };
+        let set = maps.set.and_then(|id| renderer.texture_sets.get(id.0));
+        let set = set.ok_or_else(|| EngineError::Internal("texture set was released".into()))?;
+        let mut chunks = [None; 4];
+        for (chunk, source) in chunks.iter_mut().zip(&unwritten.sources) {
+            *chunk = match source {
+                None => None,
+                Some(MapSource::Baked(texture)) => Some(&**texture),
+                Some(MapSource::Resident(id)) => match resolver.asset(*id) {
+                    Some(CookedAsset::Texture(texture)) => Some(texture),
+                    _ => return Err(EngineError::Internal(format!("texture {id} is gone"))),
+                },
+            };
+        }
+        let size = set
+            .maps
+            .write(&renderer.queue, chunks, unwritten.written, limit);
+        unwritten.written += size;
+        let total = chunks.iter().flatten().flat_map(|chunk| &chunk.mips);
+        if unwritten.written >= total.map(|texels| texels.len() as u64).sum() {
+            maps.unwritten = None;
+        }
+        Ok(size)
     }
 
     fn list_materials(&mut self, resolver: &PakStreamingResolver) {
         self.rows.clear();
         self.materials.clear();
-        for maps in &self.maps {
+        for maps in self.maps.iter().filter(|maps| maps.unwritten.is_none()) {
             for &id in &maps.users {
                 if let Some(CookedAsset::Material(material)) = resolver.asset(id) {
                     self.rows.insert(id, self.materials.len() as u32);
@@ -294,6 +381,31 @@ impl GpuPakCache {
                         .push(PbrMaterial::from_cooked(material, maps.set));
                 }
             }
+        }
+    }
+}
+
+impl Unwritten {
+    /// Remembers where the maps of `textures` come from: baked ones are kept, while borrowed
+    /// ones are found again by the `ids` of the material.
+    fn new(textures: CookedTextures<'_>, ids: [Option<AssetId>; 4]) -> Self {
+        let maps = [
+            textures.base_color,
+            textures.normal,
+            textures.occlusion_roughness_metallic,
+            textures.emissive,
+        ];
+        let mut ids = ids.into_iter();
+        let sources = maps.map(|map| {
+            let id = ids.next().flatten();
+            match map? {
+                CookedMap::Shared(texture) => Some(MapSource::Baked(texture)),
+                CookedMap::Borrowed(_) => id.map(MapSource::Resident),
+            }
+        });
+        Self {
+            sources,
+            written: 0,
         }
     }
 }
