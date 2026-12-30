@@ -15,8 +15,8 @@ pub use lod::generate_mesh_lods;
 pub use retarget::{retarget_clip, validate_clip_binding};
 
 pub use cooker::{
-    CookConfig, CookReport, PakInspectionEntry, VerifyReport, cook_directory, inspect_pak_file,
-    verify_pak_file,
+    CookConfig, CookReport, PakInspectionEntry, VerifyReport, cook_directory, extract_world_file,
+    inspect_pak_file, verify_pak_file,
 };
 pub use gltf_cook::{
     CookedGltfScene, CookedNodeBinding, CookedTextureAsset, cook_gltf_bytes, cook_gltf_file,
