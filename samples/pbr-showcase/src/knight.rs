@@ -16,15 +16,20 @@ pub(crate) const STEP_SEC: f32 = 1.0 / 60.0;
 /// Time in which half of an animation change has blended in.
 const INERTIA_HALF_LIFE: f32 = 0.06;
 
-const STRANDS: usize = 7;
+const STRANDS: usize = 9;
 const STRAND_NODES: usize = 10;
 const NODE_SPACING: f32 = 0.122;
 /// Cape width at the shoulders and at the hem.
-const CAPE_WIDTH: [f32; 2] = [0.42, 0.78];
+const CAPE_WIDTH: [f32; 2] = [0.46, 1.02];
 /// Acceleration of the cloth per unit of speed through the air, in 1/s.
 const AIR_DRAG: f32 = 2.2;
 /// Mesh quads between neighboring simulated nodes.
-const CAPE_SUBDIVISION: usize = 3;
+const CAPE_SUBDIVISION: usize = 5;
+/// Pleats across the cape and their depth at the hem.
+const PLEATS: f32 = 6.5;
+const PLEAT_DEPTH: f32 = 0.034;
+/// How much more wind the leeward edge of the cape catches than its middle.
+const WIND_FAN: f32 = 0.9;
 /// Joint that only the rigid mantle of the body mesh follows.
 const CAPE_ANCHOR: u32 = 13;
 /// Cape collar relative to the torso joint.
@@ -264,7 +269,11 @@ impl Cape {
             // Moving through still air feels like wind from ahead, which ripples down the cloth.
             let travel = (anchor - chain.positions()[0]) / STEP_SEC;
             let headwind = travel.clamp_length_max(8.0) * -AIR_DRAG;
-            chain.config_mut().wind = (self.wind + headwind) * gust;
+            let wind = self.wind + headwind;
+            // The leeward edge flies highest, so a side wind fans the cloth out.
+            let across = strand as f32 / (STRANDS - 1) as f32 - 0.5;
+            let leeward = (turn * Vec3::X).dot(wind.normalize_or_zero());
+            chain.config_mut().wind = wind * gust * (1.0 + WIND_FAN * across * leeward);
             chain.update(anchor, turn, STEP_SEC, &colliders);
         }
     }
@@ -332,6 +341,17 @@ fn body_colliders(pose: &HumanoidPose, root: Mat4) -> [SpringSphereCollider; 7] 
     ]
 }
 
+/// Depth of the pleats at a point of the cape and its slope along the width.
+///
+/// Folds are pinned flat at the collar and deepen toward the hem.
+fn pleat(across: f32, along: f32) -> (f32, f32) {
+    let depth = PLEAT_DEPTH * (0.18 + 0.82 * along);
+    let width = CAPE_WIDTH[0] + (CAPE_WIDTH[1] - CAPE_WIDTH[0]) * along;
+    let turns = PLEATS * std::f32::consts::TAU;
+    let (sin, cos) = (across * turns).sin_cos();
+    (depth * sin, depth * cos * turns / width)
+}
+
 /// Two-sided cloth sheet whose vertices blend between the four surrounding strand nodes.
 fn build_cape_mesh() -> SkinnedMeshData {
     let columns = (STRANDS - 1) * CAPE_SUBDIVISION;
@@ -357,15 +377,16 @@ fn build_cape_mesh() -> SkinnedMeshData {
                     (strand + 1, node + 1, s * n),
                 ];
                 let flat: Vec3 = corners.iter().map(|(s, n, w)| cape_rest(*s, *n) * *w).sum();
-                let pos = flat + Vec3::Z * (side * 0.004);
+                let (across, along) = (column as f32 / columns as f32, row as f32 / rows as f32);
+                let (fold, slope) = pleat(across, along);
+                let pos = flat + Vec3::Z * (fold + side * 0.004);
+                let normal = Vec3::new(-slope, 0.0, 1.0).normalize() * side;
+                let tangent = Vec3::new(1.0, 0.0, slope).normalize();
                 vertices.push(SkinnedVertex {
                     pos: pos.to_array(),
-                    normal: [0.0, 0.0, side],
-                    tangent: [1.0, 0.0, 0.0, side],
-                    uv: [
-                        column as f32 / columns as f32 * 3.0,
-                        row as f32 / rows as f32 * 5.0,
-                    ],
+                    normal: normal.to_array(),
+                    tangent: tangent.extend(side).to_array(),
+                    uv: [across * 3.0, along * 5.0],
                     color: [color[0], color[1], color[2], 1.0],
                     rough_metal_mat_ao: [0.86, 0.0, MaterialAtlasId::WovenCloth as u32 as f32, 1.0],
                     emissive: [0.0; 3],
