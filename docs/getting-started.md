@@ -81,6 +81,7 @@ cargo test -p pp-physics --features c-abi-plugin
 cargo test -p pp-rhi --features c-abi-plugin
 cargo test -p pp-audio --features c-abi-plugin
 cargo test -p pp-io --features c-abi-plugin
+cargo test -p pp-nav --features c-abi-plugin
 
 # Clippy checks for native-demo and WebGPU + WASM browser demo target
 cargo clippy -p souls-sandbox --all-targets --features native-demo -- -D warnings
@@ -167,7 +168,7 @@ python -m http.server 8088 --bind 127.0.0.1 --directory samples\souls-sandbox\we
 
 Open `http://127.0.0.1:8088/` in Chrome/Edge 113+, Safari 26+, or Firefox Nightly (`dom.webgpu.enabled = true`).
 
-- **Bundle size (zero `.wasm` committed to git):** `souls_sandbox_bg.wasm` is `6,339,087 bytes` (`6.05 MiB`) raw / **`1,940,206 bytes` (`1.85 MiB`) gzip-9**; `souls_sandbox.js` is `106,286 bytes` (`17,332 bytes` gzip-9).
+- **Bundle size (zero `.wasm` committed to git):** After Binaryen `version_134.a` `wasm-opt -Oz --enable-simd` in `pages.yml` (`52852106648`), `souls_sandbox_bg.wasm` is **`4,212,334 bytes` (`4.02 MiB`) raw / `1,773,064 bytes` (`1.69 MiB`) gzip-9** (down from `6,619,255 B` raw / `2,043,013 B` gzip-9).
 - **Zero COOP/COEP headers:** `pp-jobs` runs inline on `wasm32` and `pp-audio` schedules lookahead stereo PCM through Web Audio `AudioBufferSourceNode`, avoiding `SharedArrayBuffer` and `AudioWorklet`.
 - **Optimizer note:** Binaryen `wasm-opt 117` crashes on Rust 1.99 SIMD128 (`Precompute.cpp:838`). `build-wasm.ps1` gracefully retains the fat-LTO LLVM `wasm-release` output and recommends Binaryen `>= 119` for the post-link pass.
 - **Zero Windows MSVC warnings:** The library target is named `souls_sandbox_core` (`samples/souls-sandbox/Cargo.toml`) while keeping `[[bin]] name = "souls-sandbox"` and `--out-name souls_sandbox` for web output, eliminating PDB filename collisions.
@@ -212,14 +213,15 @@ On Windows MSVC (`rustc 1.99.0`, NVIDIA GeForce RTX 2070 SUPER / `Vulkan` via `w
   - `cargo test -p pp-rhi --features c-abi-plugin`: **`15 passed, 0 failed, 0 ignored`** (C11 `.dll`/`.so` dynamic swap `2/2`)
   - `cargo test -p pp-audio --features c-abi-plugin`: **`13 passed, 0 failed, 0 ignored`** (C11 `.dll`/`.so` dynamic swap + PCM `2/2`)
   - `cargo test -p pp-io --features c-abi-plugin`: **`14 passed, 0 failed, 0 ignored`** (C11 `.dll`/`.so` dynamic swap + 1.5 KiB cloud save `2/2`)
+  - `cargo test -p pp-nav --features c-abi-plugin`: **`24 passed, 0 failed, 0 ignored`** (C11 `.dll`/`.so` dynamic & adversarial swap `4/4`)
 - `pbr-showcase --headless-smoke` (exit 0): `frames=3`, `passes=9`, `barriers=18`, `leaks=0`.
 - `souls-sandbox --headless-sim-smoke` (exit 0, deterministic replay): `ticks=600`, `digest=0x8d7bc50f71b5858c`, `pak_entries=5`, `pak_crc=0x40ce0a8b`, `leaks=0`.
 - `souls-sandbox --playtest-telemetry` (exit 0): `passed=true`, `overlap_pairs=0`, `rhi_leaks=0`, `avg_tick_us=5.91`, `p95_tick_us=5.60`, `within_budget=true`.
 - `GpuPakCache` sliced upload benchmark (RTX 2070 SUPER, 16 MiB texture budget): `sync` median **`37 ms -> 17 ms`** (down from `181–257 ms` unbudgeted) with pixel parity and `0` leaks.
-- Optimized WASM SIMD128 bundle (`souls_sandbox_bg.wasm`): `6,339,087 bytes` (`6.05 MiB`) raw / **`1,940,206 bytes` (`1.85 MiB`) gzip-9**; live Chromium WebView at `https://playpilot.io/` (`0` console errors, `0` failed requests, `F1` Studio docked with zero overlap).
-- Supply chain & CI: `.github/workflows/ci.yml` runs `cargo deny check`, `specfold check/guard`, feature suites, prebuilt `pp-cook` E2E tests, and Ubuntu/Windows/macOS CI checks.
+- Optimized WASM SIMD128 bundle (`souls_sandbox_bg.wasm`, Binaryen `version_134.a` `wasm-opt -Oz` in `pages.yml` run `52852106648`): **`4,212,334 bytes` (`4.02 MiB`) raw / `1,773,064 bytes` (`1.69 MiB`) gzip-9** (down from `6,619,255 B` / `2,043,013 B`); live Chromium WebView at `https://playpilot.io/` (`0` console errors, `0` failed requests, `F1` Studio docked with zero overlap).
+- Supply chain & CI: `.github/workflows/ci.yml` runs `cargo deny check`, `specfold check/guard`, all 5/5 `c-abi-plugin` suites, `wasm_vm`, `native-player`/`native-demo` clippy, `rustdoc -D warnings`, prebuilt `pp-cook` E2E tests, and Ubuntu/Windows/macOS CI checks.
 
-Pending follow-up / owner `A2` items: optional C11 dynamic loader for `pp-nav` (`P-codex`; `c-abi-plugin` manifest & `NavPluginInstance` pre-wired), cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, hit-flash bloom tuning), `v0.1.0` tag, and Ring `0 -> 4` `crates.io` publish (`publish = false` -> `true`).
+Pending owner `A2` items: cross-browser Safari/Firefox WebGPU QA, human owner interactive browser/native playtest confirmation (audio unlock, pointer lock, combat feel, hit-flash bloom tuning), `v0.1.0` tag, and Ring `0 -> 4` `crates.io` publish (`publish = false` -> `true`).
 
 ## Next Steps
 
