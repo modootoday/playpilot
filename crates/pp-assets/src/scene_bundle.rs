@@ -167,6 +167,17 @@ impl PakSceneBundle {
         self.bindings.iter().map(|(&id, table)| (id, table))
     }
 
+    /// Decode transform-bearing metadata on demand. Legacy PPSB v1 returns
+    /// explicit absent transforms; the existing bindings() projection is unchanged.
+    pub fn bindings_with_transforms(
+        &self,
+        id: AssetId,
+    ) -> EngineResult<crate::SceneAssetBindingsWithTransforms> {
+        if !self.bindings.contains_key(&id) {
+            return Err(missing(id));
+        }
+        crate::decode_scene_bindings_with_transforms(self.read_bytes(id)?)
+    }
     pub fn mesh_binding(&self, base: AssetId) -> Option<&MeshAssetBinding> {
         let &(table, index) = self.base_meshes.get(&base)?;
         self.bindings.get(&table)?.meshes.get(index)
