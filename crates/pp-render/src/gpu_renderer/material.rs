@@ -7,7 +7,7 @@ use wgpu::util::DeviceExt;
 
 use super::DEFAULT_ATLAS_SIZE;
 use super::pipelines::{BindLayouts, bind_group};
-use super::types::{MaterialTextures, PbrMaterial};
+use super::types::PbrMaterial;
 use crate::textures::generate_pbr_texture_atlas;
 
 /// Texels of maps that a material leaves out.
@@ -29,6 +29,7 @@ pub(super) struct MaterialRow {
     roughness: f32,
     /// Factor of the emissive map.
     emissive_map: [f32; 3],
+    normal_scale: f32,
 }
 
 impl MaterialRow {
@@ -39,6 +40,7 @@ impl MaterialRow {
         emissive: [0.0; 3],
         roughness: 1.0,
         emissive_map: [1.0; 3],
+        normal_scale: 1.0,
     };
 
     /// Row of `material`, whose emission goes through the emissive map if it has one.
@@ -54,6 +56,7 @@ impl MaterialRow {
             emissive,
             roughness: material.roughness,
             emissive_map,
+            normal_scale: material.normal_scale,
         }
     }
 
@@ -73,7 +76,7 @@ impl MaterialRow {
             mr,
             mg,
             mb,
-            0.0,
+            self.normal_scale,
         ]
     }
 }
@@ -179,11 +182,12 @@ impl MaterialMaps {
         }
     }
 
-    /// Uploads authored maps, replacing missing ones with neutral constants.
+    /// Uploads the base color, normal, occlusion-roughness-metallic, and emissive map,
+    /// replacing missing ones with neutral constants.
     pub(super) fn authored(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        textures: &MaterialTextures<'_>,
+        [base_color, normal, orm, emissive]: [Option<&TextureAssetChunk>; 4],
     ) -> EngineResult<Self> {
         let limit = device.limits().max_texture_dimension_2d;
         let upload = |map: Option<&TextureAssetChunk>, neutral| -> EngineResult<_> {
@@ -209,10 +213,10 @@ impl MaterialMaps {
             }
         };
         Ok(Self {
-            base_color: upload(Some(textures.base_color), NEUTRAL_COLOR)?,
-            normal: upload(textures.normal, NEUTRAL_NORMAL)?,
-            orm: upload(textures.occlusion_roughness_metallic, NEUTRAL_COLOR)?,
-            emissive: upload(textures.emissive, NEUTRAL_EMISSIVE)?,
+            base_color: upload(base_color, NEUTRAL_COLOR)?,
+            normal: upload(normal, NEUTRAL_NORMAL)?,
+            orm: upload(orm, NEUTRAL_COLOR)?,
+            emissive: upload(emissive, NEUTRAL_EMISSIVE)?,
         })
     }
 
