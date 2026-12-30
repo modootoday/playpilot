@@ -29,7 +29,7 @@ Usage:
   playpilot apply <dir> <batch.json>
   playpilot stage <dir> --output <staging-dir>
   playpilot cook <dir> --output <out.pppak> [--cooker <pp-cook-bin>]
-  playpilot run <dir-or-pppak> [--ticks <u32>]
+  playpilot run <dir-or-pppak> [--ticks <u32>] [--stream-budget-mb <u64>] [--render-frames <u32>] [--camera <x,y,z>]
   playpilot playtest <dir> [--seed <u64>] [--ticks <u32>] [--target-fps <f64>]
   playpilot studio-stdio <dir>
   playpilot schemas
@@ -297,10 +297,33 @@ Usage:
         print_stdout(&format!("{out}\n"))
     }
 
+    fn parse_camera_xyz(raw: &str) -> EngineResult<[f64; 3]> {
+        let parts: Vec<&str> = raw.split(',').collect();
+        if parts.len() != 3 {
+            return Err(EngineError::InvalidArgument(format!(
+                "invalid --camera '{raw}': expected <x,y,z>"
+            )));
+        }
+        let mut out = [0.0; 3];
+        for (slot, part) in out.iter_mut().zip(parts) {
+            let val = part.trim().parse::<f64>().map_err(|err| {
+                EngineError::InvalidArgument(format!("invalid --camera value '{part}': {err}"))
+            })?;
+            if !val.is_finite() {
+                return Err(EngineError::InvalidArgument(format!(
+                    "non-finite --camera value '{part}'"
+                )));
+            }
+            *slot = val;
+        }
+        Ok(out)
+    }
+
     fn cmd_run(args: &[String]) -> EngineResult<()> {
         let Some(target) = args.first() else {
             return Err(EngineError::InvalidArgument(
-                "usage: playpilot run <dir-or-pppak> [--ticks <u32>]".to_owned(),
+                "usage: playpilot run <dir-or-pppak> [--ticks <u32>] [--stream-budget-mb <u64>] [--render-frames <u32>] [--camera <x,y,z>]"
+                    .to_owned(),
             ));
         };
         let mut config = ProjectRunConfig::default();
@@ -314,6 +337,42 @@ Usage:
                     config.ticks = val.parse::<u32>().map_err(|err| {
                         EngineError::InvalidArgument(format!("invalid --ticks '{val}': {err}"))
                     })?;
+                    i += 2;
+                }
+                "--stream-budget-mb" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument(
+                            "missing value for --stream-budget-mb".to_owned(),
+                        )
+                    })?;
+                    let mb = val.parse::<u64>().map_err(|err| {
+                        EngineError::InvalidArgument(format!(
+                            "invalid --stream-budget-mb '{val}': {err}"
+                        ))
+                    })?;
+                    config.stream_budget_bytes = mb.checked_mul(1024 * 1024).ok_or_else(|| {
+                        EngineError::InvalidArgument(format!(
+                            "--stream-budget-mb '{val}' overflows u64"
+                        ))
+                    })?;
+                    i += 2;
+                }
+                "--render-frames" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --render-frames".to_owned())
+                    })?;
+                    config.render_frames = val.parse::<u32>().map_err(|err| {
+                        EngineError::InvalidArgument(format!(
+                            "invalid --render-frames '{val}': {err}"
+                        ))
+                    })?;
+                    i += 2;
+                }
+                "--camera" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --camera".to_owned())
+                    })?;
+                    config.camera_position = parse_camera_xyz(val)?;
                     i += 2;
                 }
                 other => {
