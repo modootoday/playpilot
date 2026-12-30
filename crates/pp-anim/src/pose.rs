@@ -107,7 +107,109 @@ pub struct HumanoidPose {
     pub root_pitch: f32,
 }
 
+/// Number of joints in [`HumanoidPose::joints`].
+pub const HUMANOID_JOINT_COUNT: usize = 14;
+
 impl HumanoidPose {
+    /// Returns all joint transforms in skinning order, from pelvis to cape anchor.
+    pub const fn joints(&self) -> [Mat4; HUMANOID_JOINT_COUNT] {
+        [
+            self.pelvis,
+            self.torso,
+            self.head,
+            self.left_upper_arm,
+            self.left_forearm,
+            self.right_upper_arm,
+            self.right_forearm,
+            self.left_thigh,
+            self.left_shin,
+            self.right_thigh,
+            self.right_shin,
+            self.weapon_socket,
+            self.shield_socket,
+            self.cape_anchor,
+        ]
+    }
+
+    /// Rebuilds a pose from transforms in [`joints`](Self::joints) order.
+    pub const fn from_joints(
+        joints: [Mat4; HUMANOID_JOINT_COUNT],
+        root_offset: Vec3,
+        root_pitch: f32,
+    ) -> Self {
+        let [
+            pelvis,
+            torso,
+            head,
+            left_upper_arm,
+            left_forearm,
+            right_upper_arm,
+            right_forearm,
+            left_thigh,
+            left_shin,
+            right_thigh,
+            right_shin,
+            weapon_socket,
+            shield_socket,
+            cape_anchor,
+        ] = joints;
+        Self {
+            pelvis,
+            torso,
+            head,
+            left_upper_arm,
+            left_forearm,
+            right_upper_arm,
+            right_forearm,
+            left_thigh,
+            left_shin,
+            right_thigh,
+            right_shin,
+            weapon_socket,
+            shield_socket,
+            cape_anchor,
+            root_offset,
+            root_pitch,
+        }
+    }
+
+    /// Returns the left and right ankle positions in character space.
+    pub fn ankle_positions(&self) -> [Vec3; 2] {
+        [self.left_shin, self.right_shin]
+            .map(|shin| shin.transform_point3(Vec3::new(0.0, -SHIN_LEN, 0.0)))
+    }
+
+    /// Bends the legs so the left and right ankles reach `targets` in character space.
+    ///
+    /// Knees keep the bend direction and twist they already have. Unreachable targets leave
+    /// the leg fully extended toward them, and non-finite targets are ignored.
+    pub fn place_ankles(&mut self, targets: [Vec3; 2]) {
+        let ankles = self.ankle_positions();
+        let legs = [
+            (&mut self.left_thigh, &mut self.left_shin),
+            (&mut self.right_thigh, &mut self.right_shin),
+        ];
+        for (((thigh, shin), ankle), target) in legs.into_iter().zip(ankles).zip(targets) {
+            if !target.is_finite() {
+                continue;
+            }
+            let hip = thigh.w_axis.truncate();
+            let knee = shin.w_axis.truncate();
+            // A straight leg has no bend direction, so lean its pole toward the knee's front.
+            let pole = knee - thigh.z_axis.truncate() * 0.5;
+            let solved = solve_two_bone_ik(hip, knee, ankle, target, pole);
+            *thigh = aim_limb(thigh, solved.root, solved.mid);
+            *shin = aim_limb(shin, solved.mid, solved.end);
+        }
+    }
+
+    /// Moves every joint by `offset` in character space.
+    pub fn translate_body(&mut self, offset: Vec3) {
+        let shift = Mat4::from_translation(offset);
+        let joints = self.joints().map(|joint| shift * joint);
+        *self = Self::from_joints(joints, self.root_offset, self.root_pitch);
+    }
+
     /// Returns `true` if every transform, offset, and pitch value is finite.
     pub fn is_finite(&self) -> bool {
         self.pelvis.is_finite()
@@ -139,7 +241,8 @@ const SHOULDER_HALF_WIDTH: f32 = 0.225;
 const SHOULDER_Y: f32 = 0.44;
 const UPPER_ARM_LEN: f32 = 0.30;
 const FOREARM_LEN: f32 = 0.28;
-const ANKLE_GROUND_Y: f32 = 0.04;
+/// Ankle height of a foot standing flat on the ground.
+pub(crate) const ANKLE_GROUND_Y: f32 = 0.04;
 const CAPE_LOCAL_OFFSET: Vec3 = Vec3::new(0.0, 0.47, 0.12);
 
 /// Evaluates a sanitized, finite [`HumanoidPose`] for the requested combat/locomotion state.
@@ -163,7 +266,7 @@ pub fn evaluate_humanoid_pose(
     // Default neutral combat-ready parameters.
     let mut pelvis_pos = Vec3::new(0.0, HIP_HEIGHT - 0.03, 0.0);
     let mut pelvis_rot = Quat::IDENTITY;
-    let torso_euler: Vec3;
+    let mut torso_euler: Vec3;
     let head_euler: Vec3;
 
     // Arm Euler angles (pitch X, yaw Y, roll Z) in torso space, applied to -Y limb vector.
@@ -191,9 +294,21 @@ pub fn evaluate_humanoid_pose(
     match kind {
         CombatAnimPoseKind::Idle => {
             let breath = phase.sin();
-            pelvis_pos.y = HIP_HEIGHT - 0.04 + breath * 0.014;
-            torso_euler = Vec3::new(-0.07 + breath * 0.025, 0.12, lean * -0.10);
-            head_euler = Vec3::new(0.05 - breath * 0.02, -0.10, 0.0);
+            // Weight drifts between the feet while the head keeps scanning ahead.
+            let shift = phase.cos();
+            pelvis_pos.x = shift * 0.016;
+            pelvis_pos.y = HIP_HEIGHT - 0.045 + breath * 0.012;
+            pelvis_rot = quat_euler(0.0, shift * 0.03, shift * 0.018);
+            torso_euler = Vec3::new(
+                -0.07 + breath * 0.03,
+                0.12 - shift * 0.02,
+                lean * -0.10 - shift * 0.026,
+            );
+            head_euler = Vec3::new(
+                0.05 - breath * 0.02,
+                -0.10 + (phase * 2.0).sin() * 0.03,
+                0.0,
+            );
             l_uarm = Vec3::new(0.38 + breath * 0.03, 0.28, -0.25);
             l_farm = Vec3::new(1.05, 0.10, 0.0);
             r_uarm = Vec3::new(0.32 - breath * 0.03, -0.20, 0.26);
@@ -204,24 +319,25 @@ pub fn evaluate_humanoid_pose(
             let amp = (spd / 3.5).clamp(0.35, 1.15);
             let s = phase.sin();
             let c = phase.cos();
-            let bob = (phase * 2.0).sin().abs();
-            pelvis_pos.y = HIP_HEIGHT - 0.05 + bob * 0.035 * amp;
+            // The body vaults over the stance leg: highest and furthest sideways at midstance.
+            pelvis_pos.x = c * 0.024 * amp;
+            pelvis_pos.y = HIP_HEIGHT - 0.052 + (phase * 2.0).cos() * 0.016 * amp;
             pelvis_rot = quat_euler(-0.05 * amp, -s * 0.09 * amp, c * 0.04 * amp);
             torso_euler = Vec3::new(-0.12 * amp, s * 0.14 * amp, -lean * 0.25);
             head_euler = Vec3::new(0.09 * amp, -s * 0.08 * amp, 0.0);
 
-            let stride_z = 0.34 * amp;
-            let lift_l = c.max(0.0) * 0.11 * amp;
-            let lift_r = (-c).max(0.0) * 0.11 * amp;
+            let stride_z = walk_stride(spd);
+            let (z_l, lift_l) = gait_foot(t - 0.25, WALK_STANCE, stride_z, 0.12 * amp);
+            let (z_r, lift_r) = gait_foot(t + 0.25, WALK_STANCE, stride_z, 0.12 * amp);
             foot_l_target = Vec3::new(
                 -HIP_HALF_WIDTH - 0.02,
                 ANKLE_GROUND_Y + foot_l_off + lift_l,
-                -s * stride_z,
+                z_l,
             );
             foot_r_target = Vec3::new(
                 HIP_HALF_WIDTH + 0.02,
                 ANKLE_GROUND_Y + foot_r_off + lift_r,
-                s * stride_z,
+                z_r,
             );
 
             l_uarm = Vec3::new(0.36 + s * 0.32 * amp, 0.22, -0.20);
@@ -231,26 +347,20 @@ pub fn evaluate_humanoid_pose(
             weapon_local_rot = quat_euler(-0.85, 0.0, 0.18);
         }
         CombatAnimPoseKind::Sprint => {
-            let amp = (spd / 6.0).clamp(0.75, 1.35);
             let s = phase.sin();
             let c = phase.cos();
-            let bounce = (phase * 2.0).sin();
-            pelvis_pos.y = HIP_HEIGHT - 0.11 + bounce * 0.065;
+            // Both feet leave the ground between strides, where the body rides highest.
+            let bounce = ((t - 0.19) * 2.0 * TAU).cos();
+            pelvis_pos.y = HIP_HEIGHT - 0.11 + bounce * 0.05;
             pelvis_rot = quat_euler(-0.22, -s * 0.16, c * 0.07);
             torso_euler = Vec3::new(-0.42, s * 0.22, -lean * 0.42);
             head_euler = Vec3::new(0.45, -s * 0.12, 0.0);
 
-            let stride_z = 0.50 * amp;
-            foot_l_target = Vec3::new(
-                -HIP_HALF_WIDTH,
-                ANKLE_GROUND_Y + foot_l_off + c.max(0.0) * 0.24,
-                -s * stride_z,
-            );
-            foot_r_target = Vec3::new(
-                HIP_HALF_WIDTH,
-                ANKLE_GROUND_Y + foot_r_off + (-c).max(0.0) * 0.24,
-                s * stride_z,
-            );
+            let stride_z = sprint_stride(spd);
+            let (z_l, lift_l) = gait_foot(t - 0.25, SPRINT_STANCE, stride_z, 0.30);
+            let (z_r, lift_r) = gait_foot(t + 0.25, SPRINT_STANCE, stride_z, 0.30);
+            foot_l_target = Vec3::new(-HIP_HALF_WIDTH, ANKLE_GROUND_Y + foot_l_off + lift_l, z_l);
+            foot_r_target = Vec3::new(HIP_HALF_WIDTH, ANKLE_GROUND_Y + foot_r_off + lift_r, z_r);
 
             l_uarm = Vec3::new(0.25 + s * 0.65, 0.18, -0.26);
             l_farm = Vec3::new(1.30, 0.0, 0.0);
@@ -584,6 +694,13 @@ pub fn evaluate_humanoid_pose(
         }
     }
 
+    // Planted attacks and guards drive their twist from the hips instead of only the spine.
+    if use_leg_ik && !matches!(kind, CombatAnimPoseKind::Walk | CombatAnimPoseKind::Sprint) {
+        let hip_twist = torso_euler.y * 0.34;
+        torso_euler.y -= hip_twist;
+        pelvis_rot *= Quat::from_rotation_y(hip_twist);
+    }
+
     // Build pelvis -> torso -> head chain.
     let root_pitch_quat = Quat::from_rotation_x(root_pitch);
     let pelvis_rot_world = root_pitch_quat * pelvis_rot;
@@ -667,6 +784,62 @@ pub fn evaluate_humanoid_pose(
     }
 }
 
+/// Moves a limb to `from` and turns it by the smallest rotation that points it at `to`.
+fn aim_limb(limb: &Mat4, from: Vec3, to: Vec3) -> Mat4 {
+    let rotation = Quat::from_mat4(limb).normalize();
+    let current = rotation * Vec3::NEG_Y;
+    let wanted = unit_or_fallback(to - from, current);
+    let turn = Quat::from_rotation_arc(current, wanted);
+    Mat4::from_rotation_translation((turn * rotation).normalize(), from)
+}
+
+/// Fraction of the walk cycle each foot spends on the ground.
+const WALK_STANCE: f32 = 0.60;
+/// Fraction of the sprint cycle each foot spends on the ground.
+const SPRINT_STANCE: f32 = 0.38;
+
+/// Distance the walking foot lands ahead of the hips, in meters.
+fn walk_stride(speed: f32) -> f32 {
+    0.34 * (speed / 1.8).clamp(0.4, 1.0)
+}
+
+/// Distance the sprinting foot lands ahead of the hips, in meters.
+fn sprint_stride(speed: f32) -> f32 {
+    0.46 * (speed / 6.0).clamp(0.75, 1.1)
+}
+
+/// Returns the cycles per second at which `kind` moves its stance feet at ground `speed`.
+///
+/// Advancing `normalized_t` of [`evaluate_humanoid_pose`] at this rate keeps feet from
+/// sliding. `speed` is in meters per second for an unscaled character; divide it by the
+/// character scale otherwise. Returns zero for poses without a gait and for invalid speeds.
+pub fn gait_cycles_per_second(kind: CombatAnimPoseKind, speed: f32) -> f32 {
+    let speed = sanitize_range(speed, 0.0, 12.0, 0.0);
+    match kind {
+        CombatAnimPoseKind::Walk => speed * WALK_STANCE / (2.0 * walk_stride(speed)),
+        CombatAnimPoseKind::Sprint => speed * SPRINT_STANCE / (2.0 * sprint_stride(speed)),
+        _ => 0.0,
+    }
+}
+
+/// Fore-aft position and lift of one foot over a gait cycle starting at heel strike.
+///
+/// During stance the foot moves back at constant speed, which matches level ground motion.
+/// The swing continues with the same velocity at both ends, giving toe-off follow-through.
+fn gait_foot(cycle: f32, stance: f32, stride: f32, lift: f32) -> (f32, f32) {
+    let p = cycle.rem_euclid(1.0);
+    if p < stance {
+        return (lerp(-stride, stride, p / stance), 0.0);
+    }
+    let q = (p - stance) / (1.0 - stance);
+    let tangent = 2.0 * stride * (1.0 - stance) / stance;
+    let (q2, q3) = (q * q, q * q * q);
+    let z = (2.0 * q3 - 3.0 * q2 + 1.0) * stride + (q3 - 2.0 * q2 + q) * tangent
+        - (3.0 * q2 - 2.0 * q3) * stride
+        + (q3 - q2) * tangent;
+    (z, lift * (PI * q).sin().powi(2))
+}
+
 fn build_arm_chain(
     torso_origin: Vec3,
     torso_rot: Quat,
@@ -687,7 +860,7 @@ fn build_arm_chain(
 }
 
 fn build_leg_ik(hip_pos: Vec3, foot_target: Vec3, pole_world: Vec3) -> (Mat4, Mat4) {
-    let mid_guess = hip_pos + Vec3::new(0.0, -THIGH_LEN, -0.08);
+    let mid_guess = hip_pos + Vec3::new(0.0, -THIGH_LEN, 0.0);
     let end_guess = mid_guess + Vec3::new(0.0, -SHIN_LEN, 0.0);
     let ik = solve_two_bone_ik(hip_pos, mid_guess, end_guess, foot_target, pole_world);
 

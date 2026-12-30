@@ -7,6 +7,10 @@ use pp_base::{EngineError, EngineResult, Quat, Vec3};
 const EPS: f32 = 1e-6;
 const MAX_AUTO_SUBSTEPS: u32 = 32;
 const MAX_DT_SEC: f32 = 0.1;
+/// Root displacement in meters that is always treated as motion instead of a teleport.
+const MAX_ROOT_STEP: f32 = 2.5;
+/// Common period of every gust frequency, so wrapping the clock is seamless.
+const GUST_PERIOD_SEC: f32 = 20.0;
 
 /// Spherical obstacle collider used to push spring-bone nodes out of bodies.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -96,6 +100,10 @@ pub struct SpringBoneChain {
     local_rest_offsets: Vec<Vec3>,
     local_rest_dirs: Vec<Vec3>,
     config: SpringBoneConfig,
+    /// Root rotation of the previous update, interpolated toward the current one.
+    last_rotation: Option<Quat>,
+    /// Simulated time driving wind gusts, wrapped to stay precise.
+    gust_time: f32,
 }
 
 impl SpringBoneChain {
@@ -135,6 +143,8 @@ impl SpringBoneChain {
             local_rest_offsets,
             local_rest_dirs,
             config,
+            last_rotation: None,
+            gust_time: 0.0,
         })
     }
 
@@ -166,9 +176,24 @@ impl SpringBoneChain {
             self.positions[idx] = pos;
             self.prev_positions[idx] = pos;
         }
+        self.last_rotation = Some(rot);
+    }
+
+    /// Carries the whole chain along when the root jumps further than motion could explain.
+    fn follow_teleport(&mut self, root_position: Vec3) {
+        let jump = root_position - self.positions[0];
+        let reach: f32 = self.lengths.iter().sum();
+        if jump.length() > (reach * 2.0).max(MAX_ROOT_STEP) {
+            for position in self.positions.iter_mut().chain(&mut self.prev_positions) {
+                *position += jump;
+            }
+        }
     }
 
     /// Advances the chain simulation by `dt_sec` using substepped Verlet integration.
+    ///
+    /// The root moves continuously across substeps, so fast characters drag the chain smoothly.
+    /// Configured wind arrives in gusts that travel from the root to the tip.
     pub fn update(
         &mut self,
         root_position: Vec3,
@@ -200,7 +225,9 @@ impl SpringBoneChain {
         } else {
             defaults.stiffness
         };
-        let ext_acc = safe_vec(self.config.gravity) + safe_vec(self.config.wind);
+        let gravity = safe_vec(self.config.gravity);
+        let wind = safe_vec(self.config.wind);
+        let flutter_dir = wind.cross(Vec3::Y);
         let max_angle = if self.config.max_bend_angle_rad.is_finite() {
             self.config
                 .max_bend_angle_rad
@@ -215,23 +242,27 @@ impl SpringBoneChain {
             defaults.point_radius
         };
 
-        let rest_world_dirs: Vec<Vec3> = self
-            .local_rest_dirs
-            .iter()
-            .map(|d| (rot * *d).normalize_or(Vec3::NEG_Y))
-            .collect();
+        self.follow_teleport(root_position);
+        let start_position = self.positions[0];
+        let start_rotation = self.last_rotation.replace(rot).unwrap_or(rot);
 
-        for _ in 0..substeps {
-            // Pin root node to current animated root position.
-            self.positions[0] = root_position;
-            self.prev_positions[0] = root_position;
+        for step in 1..=substeps {
+            let progress = step as f32 / substeps as f32;
+            let root = start_position.lerp(root_position, progress);
+            let step_rotation = start_rotation.slerp(rot, progress);
+            self.gust_time = (self.gust_time + sub_dt) % GUST_PERIOD_SEC;
+            self.positions[0] = root;
+            self.prev_positions[0] = root;
 
             for i in 1..self.positions.len() {
                 let parent = self.positions[i - 1];
                 let curr = self.positions[i];
                 let prev = self.prev_positions[i];
                 let seg_len = self.lengths[i - 1];
-                let rest_dir = rest_world_dirs[i - 1];
+                let rest_dir =
+                    (step_rotation * self.local_rest_dirs[i - 1]).normalize_or(Vec3::NEG_Y);
+                let (gust, flutter) = gust_at(self.gust_time, i);
+                let ext_acc = gravity + wind * gust + flutter_dir * flutter;
 
                 let vel = (curr - prev) * drag;
                 let rest_target = parent + rest_dir * seg_len;
@@ -341,6 +372,15 @@ impl SpringBoneManager {
             chain.reset(root_position, root_rotation);
         }
     }
+}
+
+/// Wind strength multiplier and sideways flutter for a node, delayed toward the chain tip.
+fn gust_at(time: f32, node: usize) -> (f32, f32) {
+    let phase = std::f32::consts::TAU / GUST_PERIOD_SEC * time;
+    let lag = node as f32 * 0.7;
+    let gust = 1.0 + 0.28 * (phase * 7.0 - lag).sin() + 0.17 * (phase * 17.0 - lag * 1.6).sin();
+    let flutter = 0.22 * (phase * 26.0 - lag * 1.3).sin() + 0.12 * (phase * 41.0 - lag * 2.1).sin();
+    (gust, flutter)
 }
 
 fn clamp_direction_cone(dir: Vec3, rest_dir: Vec3, max_angle: f32, max_cos: f32) -> Vec3 {
