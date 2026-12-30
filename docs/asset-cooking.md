@@ -50,7 +50,7 @@ Other files are classified by extension (`gltf`/`glb`/`obj`/`ppms` -> `mesh`, `p
 
 ## Cooked Binary Chunk Formats Summary
 
-All binary codecs in `crates/pp-assets/src/` are **little-endian** and terminate with a 32-bit FNV-1a checksum covering all preceding bytes:
+All binary codecs in `crates/pp-assets/src/` are **little-endian** and terminate with a trailing FNV-1a checksum (`32-bit` for `PPAK`/`PPHF`/`PPMH`/`PPTX`/`PPMT`/`PPSB`; `64-bit` for `PPSK`/`PPAN`):
 
 | Format | Magic | Version | Module | Purpose |
 |--------|-------|---------|--------|---------|
@@ -60,8 +60,8 @@ All binary codecs in `crates/pp-assets/src/` are **little-endian** and terminate
 | `.pptex` | `PPTX` | `1` | `tex_codec.rs` | Mipmapped texture payloads (`TexturePixelFormat`; 24-byte header). |
 | `.ppmat` | `PPMT` | `1` | `material_codec.rs` | PBR factors, alpha mode/cutoff, double-sided flag, and texture `AssetId` references. |
 | `.ppbindings` | `PPSB` | `1` / `2` | `material_codec.rs` | Scene mesh/material/skeleton/animation bindings. `PPSB` v2 adds exact `f64` column-major affine glTF node world transforms (`NodeWorldTransform`). |
-| Skeleton | `PPSK` | `1` | `rig_codec.rs` | Joint hierarchy, inverse bind matrices, and rest poses for skinned meshes. |
-| Animation | `PPAN` | `1` | `rig_codec.rs` | Skeletal keyframe clips consumed by `pp-anim::Rig::from_cooked`. (Note: glTF `STEP` keyframe interpolation is a tracked follow-up.) |
+| Skeleton | `PPSK` | `1` | `rig_codec.rs` | Joint hierarchy, inverse bind matrices, and rest poses for skinned meshes (trailing FNV-1a 64-bit checksum). |
+| Animation | `PPAN` | `2` | `rig_codec.rs` | Skeletal keyframe clips with per-track `LINEAR`/`STEP` interpolation modes independently for translation, rotation, and scale (trailing FNV-1a 64-bit checksum; legacy `PPAN` v1 rejected under no-legacy policy). Consumed by `pp-anim::Rig::from_cooked`. |
 | World Table | JSON (`BAKED_WORLD_VERSION`) | `1` | `baked_world.rs` | Authored `.world-chunks.json` baked to `.ppworld` cell/chunk streaming tables consumed by `BakedWorldLoader`. |
 
 ## `.pppak` Binary Format (`PPAK` v1)
