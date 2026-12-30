@@ -12,9 +12,9 @@ use pp_base::{EngineError, EngineResult, Handle, SlotMap};
 #[cfg(all(not(target_arch = "wasm32"), feature = "wgpu-backend"))]
 use crate::abi::RhiDeviceLimits;
 use crate::abi::{
-    RhiBackendKind, RhiBufferDesc, RhiBufferUsage, RhiCapabilities, RhiCullMode, RhiPipelineDesc,
-    RhiPrimitiveTopology, RhiResourceCounts, RhiShaderDesc, RhiShaderFormat, RhiShaderStage,
-    RhiTextureDesc, RhiTextureFormat, RhiTextureUsage,
+    RhiBackendKind, RhiBufferDesc, RhiBufferUsage, RhiCapabilities, RhiCullMode, RhiLeakReport,
+    RhiPipelineDesc, RhiPrimitiveTopology, RhiResourceCounts, RhiShaderDesc, RhiShaderFormat,
+    RhiShaderStage, RhiTextureDesc, RhiTextureFormat, RhiTextureUsage,
 };
 use crate::device::{RhiCommand, RhiDevice, RhiIndexFormat, RhiRenderPassDesc};
 use crate::handles::{
@@ -131,6 +131,10 @@ pub struct WgpuRhiBackend {
     shaders: ResourceTable<ShaderMarker, ShaderRecord>,
     pipelines: ResourceTable<PipelineMarker, PipelineRecord>,
     tracked_memory_bytes: u64,
+    peak_memory_bytes: u64,
+    allocations: u64,
+    deallocations: u64,
+    invalid_handle_errors: u64,
 }
 
 impl WgpuRhiBackend {
@@ -201,6 +205,10 @@ impl WgpuRhiBackend {
             shaders: ResourceTable::new(),
             pipelines: ResourceTable::new(),
             tracked_memory_bytes: 0,
+            peak_memory_bytes: 0,
+            allocations: 0,
+            deallocations: 0,
+            invalid_handle_errors: 0,
         })
     }
 
@@ -216,11 +224,48 @@ impl WgpuRhiBackend {
         self.backend_kind
     }
 
+    /// Returns a lifetime allocation and leak-tracking snapshot for this backend.
+    pub fn leak_report(&self) -> RhiLeakReport {
+        RhiLeakReport {
+            live_bytes: self.tracked_memory_bytes,
+            peak_bytes: self.peak_memory_bytes,
+            allocations: self.allocations,
+            deallocations: self.deallocations,
+            invalid_handle_errors: self.invalid_handle_errors,
+            counts: self.live_resource_counts(),
+        }
+    }
+
+    /// Verifies that zero live GPU resources and zero tracked bytes remain.
+    pub fn assert_no_leaks(&self) -> EngineResult<()> {
+        let report = self.leak_report();
+        if !report.is_clean() {
+            return Err(EngineError::Internal(format!(
+                "wgpu RHI resource leak detected: {} bytes, buffers={}, textures={}, shaders={}, pipelines={}, bind_groups={}",
+                report.live_bytes,
+                report.counts.buffers,
+                report.counts.textures,
+                report.counts.shaders,
+                report.counts.pipelines,
+                report.counts.bind_groups,
+            )));
+        }
+        Ok(())
+    }
+
+    fn record_invalid_handle(&mut self, msg: &'static str) -> EngineError {
+        self.invalid_handle_errors = self.invalid_handle_errors.saturating_add(1);
+        EngineError::NotFound(msg.to_owned())
+    }
+
     fn add_memory(&mut self, bytes: u64) -> EngineResult<()> {
         self.tracked_memory_bytes = self
             .tracked_memory_bytes
             .checked_add(bytes)
             .ok_or_else(|| EngineError::OutOfCapacity("tracked GPU memory overflow".into()))?;
+        if self.tracked_memory_bytes > self.peak_memory_bytes {
+            self.peak_memory_bytes = self.tracked_memory_bytes;
+        }
         Ok(())
     }
 
@@ -781,16 +826,16 @@ impl RhiDevice for WgpuRhiBackend {
             }
             return Err(err);
         }
+        self.allocations = self.allocations.saturating_add(1);
         Ok(handle)
     }
 
     fn destroy_buffer(&mut self, handle: BufferHandle) -> EngineResult<()> {
         let Some(record) = self.buffers.remove(handle) else {
-            return Err(EngineError::NotFound(
-                "buffer handle is invalid or already destroyed".into(),
-            ));
+            return Err(self.record_invalid_handle("buffer handle is invalid or already destroyed"));
         };
         record.buffer.destroy();
+        self.deallocations = self.deallocations.saturating_add(1);
         self.sub_memory(record.desc.size_bytes)
     }
 
@@ -932,16 +977,18 @@ impl RhiDevice for WgpuRhiBackend {
             }
             return Err(err);
         }
+        self.allocations = self.allocations.saturating_add(1);
         Ok(handle)
     }
 
     fn destroy_texture(&mut self, handle: TextureHandle) -> EngineResult<()> {
         let Some(record) = self.textures.remove(handle) else {
-            return Err(EngineError::NotFound(
-                "texture handle is invalid or already destroyed".into(),
-            ));
+            return Err(
+                self.record_invalid_handle("texture handle is invalid or already destroyed")
+            );
         };
         record.texture.destroy();
+        self.deallocations = self.deallocations.saturating_add(1);
         self.sub_memory(record.estimated_bytes)
     }
 
@@ -1004,19 +1051,20 @@ impl RhiDevice for WgpuRhiBackend {
             )));
         }
 
-        self.shaders.insert(ShaderRecord {
+        let handle = self.shaders.insert(ShaderRecord {
             module,
             stage: desc.stage,
             entry_point: entry_point.to_owned(),
-        })
+        })?;
+        self.allocations = self.allocations.saturating_add(1);
+        Ok(handle)
     }
 
     fn destroy_shader_module(&mut self, handle: ShaderHandle) -> EngineResult<()> {
         if self.shaders.remove(handle).is_none() {
-            return Err(EngineError::NotFound(
-                "shader handle is invalid or already destroyed".into(),
-            ));
+            return Err(self.record_invalid_handle("shader handle is invalid or already destroyed"));
         }
+        self.deallocations = self.deallocations.saturating_add(1);
         Ok(())
     }
 
@@ -1162,7 +1210,9 @@ impl RhiDevice for WgpuRhiBackend {
             )));
         }
 
-        self.pipelines.insert(PipelineRecord::Render(pipeline))
+        let handle = self.pipelines.insert(PipelineRecord::Render(pipeline))?;
+        self.allocations = self.allocations.saturating_add(1);
+        Ok(handle)
     }
 
     fn create_compute_pipeline(&mut self, desc: &RhiPipelineDesc) -> EngineResult<PipelineHandle> {
@@ -1203,15 +1253,18 @@ impl RhiDevice for WgpuRhiBackend {
             )));
         }
 
-        self.pipelines.insert(PipelineRecord::Compute(pipeline))
+        let handle = self.pipelines.insert(PipelineRecord::Compute(pipeline))?;
+        self.allocations = self.allocations.saturating_add(1);
+        Ok(handle)
     }
 
     fn destroy_pipeline(&mut self, handle: PipelineHandle) -> EngineResult<()> {
         if self.pipelines.remove(handle).is_none() {
-            return Err(EngineError::NotFound(
-                "pipeline handle is invalid or already destroyed".into(),
-            ));
+            return Err(
+                self.record_invalid_handle("pipeline handle is invalid or already destroyed")
+            );
         }
+        self.deallocations = self.deallocations.saturating_add(1);
         Ok(())
     }
 

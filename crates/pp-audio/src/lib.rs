@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod abi;
 pub mod backend;
 #[cfg(feature = "native-audio")]
 pub mod cpal_backend;
@@ -12,6 +13,9 @@ pub mod synth;
 #[cfg(all(target_arch = "wasm32", feature = "web-audio"))]
 pub mod web_audio;
 
+pub use abi::{
+    AUDIO_C_ABI_VERSION, AudioBackendKind, AudioCAbiVTable, AudioStatus, AudioVoiceParamsC,
+};
 pub use backend::{
     AudioBackend, MusicStemState, NullAudioBackend, SoundHandle, SoundPlayDesc, SpatialSourceDesc,
     VoiceState,
@@ -20,7 +24,8 @@ pub use backend::{
 pub use cpal_backend::CpalAudioBackend;
 pub use mixer::{AudioBus, AudioMixer, BusState, MixerSnapshot, SoftLimiter};
 pub use spatial::{
-    AudioListener, ReverbSample, ReverbZone, SpatialGains, SpatialParams, compute_spatial_gains,
+    AudioListener, AudioOcclusionParams, ReverbSample, ReverbZone, SPEED_OF_SOUND_MPS,
+    SpatialDspState, SpatialGains, SpatialParams, compute_doppler_ratio, compute_spatial_gains,
     sample_reverb_mix,
 };
 pub use synth::{

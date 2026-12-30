@@ -603,3 +603,45 @@ fn move_character_blocks_fast_vertical_drop_and_long_horizontal_dash() -> Engine
     );
     Ok(())
 }
+
+#[test]
+fn deterministic_fixed_ticks_character_accessors_and_leak_report() -> EngineResult<()> {
+    let mut world_a = BuiltinPhysicsWorld::new();
+    let mut world_b = BuiltinPhysicsWorld::new();
+
+    let body_desc = PhysicsBodyDesc::new(
+        BodyKind::Dynamic,
+        DVec3::new(0.0, 10.0, 0.0),
+        ColliderShapeDesc::sphere(0.5),
+    );
+    let ba = world_a.create_body(&body_desc)?;
+    let bb = world_b.create_body(&body_desc)?;
+    assert_eq!(world_a.step_fixed_ticks(120)?, 120);
+    assert_eq!(world_b.step_fixed_ticks(120)?, 120);
+    assert_eq!(world_a.total_steps(), 120);
+    assert_eq!(world_a.get_body_pose(ba)?, world_b.get_body_pose(bb)?);
+
+    let ch = world_a.create_character(DVec3::new(1.0, 2.0, 3.0), 0.5, 0.35)?;
+    assert_eq!(world_a.character_position(ch)?, DVec3::new(1.0, 2.0, 3.0));
+    world_a.set_character_position(ch, DVec3::new(4.0, 5.0, 6.0))?;
+    assert_eq!(world_a.character_position(ch)?, DVec3::new(4.0, 5.0, 6.0));
+    assert!(matches!(
+        world_a.set_character_position(ch, DVec3::new(f64::NAN, 0.0, 0.0)),
+        Err(EngineError::InvalidArgument(_))
+    ));
+
+    world_a.destroy_character(ch)?;
+    world_a.destroy_body(ba)?;
+    // Double-destroy increments invalid_handle_errors cleanly.
+    assert!(matches!(
+        world_a.destroy_body(ba),
+        Err(EngineError::NotFound(_))
+    ));
+    let report = world_a.leak_report();
+    assert!(report.is_clean());
+    assert_eq!(report.allocations, 2);
+    assert_eq!(report.deallocations, 2);
+    assert_eq!(report.invalid_handle_errors, 1);
+    world_a.assert_no_leaks()?;
+    Ok(())
+}

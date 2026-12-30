@@ -11,8 +11,8 @@ use pp_physics::{
     BodyHandle, BodyKind, BuiltinPhysicsWorld, CharacterHandle, CharacterMoveDesc,
     CharacterMoveResult, ColliderHandle, ColliderShapeDesc, ColliderShapeKind, FIXED_STEP_DT,
     HeightfieldDesc, PHYSICS_C_ABI_VERSION, PhysicsBackend, PhysicsBackendKind, PhysicsBodyDesc,
-    PhysicsBodyPose, PhysicsCAbiVTable, PhysicsHandleCounts, PhysicsRawHandle, PhysicsStatus,
-    RaycastHit, SweepHit, from_raw_handle, to_raw_handle,
+    PhysicsBodyPose, PhysicsCAbiVTable, PhysicsHandleCounts, PhysicsLeakReport, PhysicsRawHandle,
+    PhysicsStatus, RaycastHit, SweepHit, from_raw_handle, to_raw_handle,
 };
 
 /// Asserts that a sequence of `(offset, field_size)` pairs covers `0..total_size`
@@ -194,6 +194,26 @@ fn physics_repr_c_descriptors_have_zero_implicit_padding() {
             (
                 offset_of!(PhysicsHandleCounts, heightfields),
                 size_of::<u32>(),
+            ),
+        ],
+    );
+
+    assert_no_implicit_padding(
+        "PhysicsLeakReport",
+        size_of::<PhysicsLeakReport>(),
+        &[
+            (offset_of!(PhysicsLeakReport, allocations), size_of::<u64>()),
+            (
+                offset_of!(PhysicsLeakReport, deallocations),
+                size_of::<u64>(),
+            ),
+            (
+                offset_of!(PhysicsLeakReport, invalid_handle_errors),
+                size_of::<u64>(),
+            ),
+            (
+                offset_of!(PhysicsLeakReport, counts),
+                size_of::<PhysicsHandleCounts>(),
             ),
         ],
     );
@@ -593,6 +613,21 @@ fn physics_vtable_registers_all_extern_c_slots_and_round_trips_descriptors() -> 
     table.live_handle_counts = Some(stub_live_handle_counts);
 
     assert!(table.is_header_valid());
+    assert!(table.is_complete());
+    table.validate()?;
+
+    let mut missing = table;
+    missing.raycast = None;
+    assert!(!missing.is_complete());
+    assert!(missing.validate().is_err());
+
+    let mut bad_ver = table;
+    bad_ver.abi_version = PHYSICS_C_ABI_VERSION + 1;
+    assert!(bad_ver.validate().is_err());
+
+    let mut bad_sz = table;
+    bad_sz.struct_size = bad_sz.struct_size.saturating_sub(8);
+    assert!(bad_sz.validate().is_err());
     assert!(table.destroy_world.is_some());
     assert!(table.create_body.is_some());
     assert!(table.destroy_body.is_some());

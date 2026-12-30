@@ -321,3 +321,169 @@ pub fn sample_reverb_mix(pos: Vec3, zones: &[ReverbZone]) -> ReverbSample {
         decay_sec: (weighted_decay / total_wet_weight).max(0.0),
     }
 }
+
+/// Approximate speed of sound in dry air at 20 °C (meters per second).
+pub const SPEED_OF_SOUND_MPS: f32 = 343.0;
+
+/// Computes a clamped Doppler pitch multiplier in `[0.5, 2.0]` for a moving
+/// source relative to a moving listener.
+///
+/// Returns `1.0` when `doppler_factor == 0.0`, positions coincide, or any input
+/// is non-finite.
+pub fn compute_doppler_ratio(
+    listener_pos: Vec3,
+    listener_vel: Vec3,
+    source_pos: Vec3,
+    source_vel: Vec3,
+    doppler_factor: f32,
+) -> f32 {
+    if !listener_pos.is_finite()
+        || !listener_vel.is_finite()
+        || !source_pos.is_finite()
+        || !source_vel.is_finite()
+        || !doppler_factor.is_finite()
+        || doppler_factor <= 0.0
+    {
+        return 1.0;
+    }
+
+    let delta = source_pos - listener_pos;
+    let dist = delta.length();
+    if !dist.is_finite() || dist <= 1.0e-5 {
+        return 1.0;
+    }
+    let dir = delta / dist;
+    // Positive when moving toward the other object.
+    let listener_toward = listener_vel.dot(dir) * doppler_factor;
+    let source_away = source_vel.dot(dir) * doppler_factor;
+    let c = SPEED_OF_SOUND_MPS;
+    let num = (c + listener_toward).max(1.0);
+    let den = (c + source_away).max(1.0);
+    let ratio = num / den;
+    if ratio.is_finite() {
+        ratio.clamp(0.5, 2.0)
+    } else {
+        1.0
+    }
+}
+
+/// Occlusion and distance-based air absorption parameters controlling LPF cutoff.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioOcclusionParams {
+    /// Obstruction factor in `[0.0, 1.0]` (`0.0` = clear line of sight, `1.0` = occluded).
+    pub occlusion: f32,
+    /// Air absorption strength in `[0.0, 1.0]` (`0.0` = none, `1.0` = strong).
+    pub air_absorption: f32,
+}
+
+impl Default for AudioOcclusionParams {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            occlusion: 0.0,
+            air_absorption: 0.35,
+        }
+    }
+}
+
+impl AudioOcclusionParams {
+    /// Creates validated [`AudioOcclusionParams`].
+    pub fn new(occlusion: f32, air_absorption: f32) -> EngineResult<Self> {
+        let params = Self {
+            occlusion,
+            air_absorption,
+        };
+        params.validate()?;
+        Ok(params)
+    }
+
+    /// Validates that both parameters are finite and in `[0.0, 1.0]`.
+    pub fn validate(&self) -> EngineResult<()> {
+        if !self.occlusion.is_finite() || !(0.0..=1.0).contains(&self.occlusion) {
+            return Err(EngineError::InvalidArgument(
+                "occlusion must be finite and within [0.0, 1.0]".to_owned(),
+            ));
+        }
+        if !self.air_absorption.is_finite() || !(0.0..=1.0).contains(&self.air_absorption) {
+            return Err(EngineError::InvalidArgument(
+                "air_absorption must be finite and within [0.0, 1.0]".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes a low-pass cutoff frequency in `[400.0, 18000.0]` Hz.
+    pub fn cutoff_hz(&self, distance: f32, max_distance: f32) -> f32 {
+        let d_norm = if distance.is_finite() && max_distance.is_finite() && max_distance > 0.0 {
+            (distance / max_distance).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let occ = if self.occlusion.is_finite() {
+            self.occlusion.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let air = if self.air_absorption.is_finite() {
+            self.air_absorption.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let attenuation = (occ * 0.8 + d_norm * air * 0.7).clamp(0.0, 1.0);
+        // Logarithmic interpolation feels perceptually linear across frequency octaves.
+        const MIN_HZ: f32 = 400.0;
+        const MAX_HZ: f32 = 18_000.0;
+        let ratio = MIN_HZ / MAX_HZ;
+        (MAX_HZ * ratio.powf(attenuation)).clamp(MIN_HZ, MAX_HZ)
+    }
+}
+
+/// Stateful stereo one-pole low-pass filter for spatial occlusion and air absorption.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SpatialDspState {
+    lp_left: f32,
+    lp_right: f32,
+}
+
+impl SpatialDspState {
+    /// Creates a zero-initialized filter state.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            lp_left: 0.0,
+            lp_right: 0.0,
+        }
+    }
+
+    /// Clears filter history to silence.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.lp_left = 0.0;
+        self.lp_right = 0.0;
+    }
+
+    /// Filters a stereo sample frame at `cutoff_hz` and `sample_rate`.
+    ///
+    /// Non-finite inputs are sanitized to `0.0` so filter state never poisons.
+    pub fn process_stereo(
+        &mut self,
+        left: f32,
+        right: f32,
+        cutoff_hz: f32,
+        sample_rate: f32,
+    ) -> (f32, f32) {
+        let in_l = if left.is_finite() { left } else { 0.0 };
+        let in_r = if right.is_finite() { right } else { 0.0 };
+        if !cutoff_hz.is_finite() || !sample_rate.is_finite() || sample_rate <= 0.0 {
+            self.lp_left = in_l;
+            self.lp_right = in_r;
+            return (in_l, in_r);
+        }
+        let clamped_hz = cutoff_hz.clamp(20.0, sample_rate * 0.45);
+        let alpha =
+            (1.0 - (-core::f32::consts::TAU * clamped_hz / sample_rate).exp()).clamp(0.0, 1.0);
+        self.lp_left += alpha * (in_l - self.lp_left);
+        self.lp_right += alpha * (in_r - self.lp_right);
+        (self.lp_left, self.lp_right)
+    }
+}

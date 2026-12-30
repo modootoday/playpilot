@@ -10,9 +10,9 @@ use core::marker::PhantomData;
 use pp_base::{EngineError, EngineResult, Handle, SlotMap, fnv1a_64};
 
 use crate::abi::{
-    RhiBufferDesc, RhiBufferUsage, RhiCapabilities, RhiDeviceLimits, RhiPipelineDesc, RhiRawHandle,
-    RhiResourceCounts, RhiShaderDesc, RhiShaderStage, RhiTextureDesc, RhiTextureFormat,
-    RhiTextureUsage,
+    RhiBufferDesc, RhiBufferUsage, RhiCapabilities, RhiDeviceLimits, RhiLeakReport,
+    RhiPipelineDesc, RhiRawHandle, RhiResourceCounts, RhiShaderDesc, RhiShaderStage,
+    RhiTextureDesc, RhiTextureFormat, RhiTextureUsage,
 };
 use crate::device::{RhiCommand, RhiDevice, RhiRenderPassDesc};
 use crate::handles::{
@@ -99,6 +99,9 @@ pub struct NullRhiBackend {
     shaders: ResourceTable<ShaderMarker, ShaderRecord>,
     pipelines: ResourceTable<PipelineMarker, PipelineRecord>,
     tracked_memory_bytes: u64,
+    peak_memory_bytes: u64,
+    allocations: u64,
+    deallocations: u64,
     command_history: Vec<RhiCommand>,
     submission_count: u64,
     invalid_handle_errors: u64,
@@ -119,6 +122,9 @@ impl NullRhiBackend {
             shaders: ResourceTable::new(),
             pipelines: ResourceTable::new(),
             tracked_memory_bytes: 0,
+            peak_memory_bytes: 0,
+            allocations: 0,
+            deallocations: 0,
             command_history: Vec::new(),
             submission_count: 0,
             invalid_handle_errors: 0,
@@ -167,6 +173,18 @@ impl NullRhiBackend {
         Ok((record.code_hash, &record.entry_point))
     }
 
+    /// Returns a lifetime allocation and leak-tracking snapshot for this backend.
+    pub fn leak_report(&self) -> RhiLeakReport {
+        RhiLeakReport {
+            live_bytes: self.tracked_memory_bytes,
+            peak_bytes: self.peak_memory_bytes,
+            allocations: self.allocations,
+            deallocations: self.deallocations,
+            invalid_handle_errors: self.invalid_handle_errors,
+            counts: self.live_resource_counts(),
+        }
+    }
+
     /// Verifies that zero GPU resources and zero tracked bytes remain live.
     pub fn assert_no_leaks(&self) -> EngineResult<()> {
         let counts = self.live_resource_counts();
@@ -194,6 +212,9 @@ impl NullRhiBackend {
             .tracked_memory_bytes
             .checked_add(bytes)
             .ok_or_else(|| EngineError::OutOfCapacity("tracked GPU memory overflow".into()))?;
+        if self.tracked_memory_bytes > self.peak_memory_bytes {
+            self.peak_memory_bytes = self.tracked_memory_bytes;
+        }
         Ok(())
     }
 
@@ -565,6 +586,7 @@ impl RhiDevice for NullRhiBackend {
             let _ = self.buffers.remove(handle);
             return Err(err);
         }
+        self.allocations = self.allocations.saturating_add(1);
         Ok(handle)
     }
 
@@ -572,6 +594,7 @@ impl RhiDevice for NullRhiBackend {
         let Some(record) = self.buffers.remove(handle) else {
             return Err(self.record_invalid_handle("buffer handle is invalid or already destroyed"));
         };
+        self.deallocations = self.deallocations.saturating_add(1);
         self.sub_memory(record.desc.size_bytes)
     }
 
@@ -675,6 +698,7 @@ impl RhiDevice for NullRhiBackend {
             let _ = self.textures.remove(handle);
             return Err(err);
         }
+        self.allocations = self.allocations.saturating_add(1);
         Ok(handle)
     }
 
@@ -684,6 +708,7 @@ impl RhiDevice for NullRhiBackend {
                 self.record_invalid_handle("texture handle is invalid or already destroyed")
             );
         };
+        self.deallocations = self.deallocations.saturating_add(1);
         self.sub_memory(record.estimated_bytes)
     }
 
@@ -723,17 +748,20 @@ impl RhiDevice for NullRhiBackend {
                 "shader desc.entry_point_len does not match entry_point length".into(),
             ));
         }
-        self.shaders.insert(ShaderRecord {
+        let handle = self.shaders.insert(ShaderRecord {
             stage: desc.stage,
             code_hash: fnv1a_64(code),
             entry_point: entry_point.to_owned(),
-        })
+        })?;
+        self.allocations = self.allocations.saturating_add(1);
+        Ok(handle)
     }
 
     fn destroy_shader_module(&mut self, handle: ShaderHandle) -> EngineResult<()> {
         if self.shaders.remove(handle).is_none() {
             return Err(self.record_invalid_handle("shader handle is invalid or already destroyed"));
         }
+        self.deallocations = self.deallocations.saturating_add(1);
         Ok(())
     }
 
@@ -788,7 +816,11 @@ impl RhiDevice for NullRhiBackend {
                 "render pipeline depth_format must be a depth format or Unknown".into(),
             ));
         }
-        self.pipelines.insert(PipelineRecord { is_compute: false })
+        let handle = self
+            .pipelines
+            .insert(PipelineRecord { is_compute: false })?;
+        self.allocations = self.allocations.saturating_add(1);
+        Ok(handle)
     }
 
     fn create_compute_pipeline(&mut self, desc: &RhiPipelineDesc) -> EngineResult<PipelineHandle> {
@@ -811,7 +843,9 @@ impl RhiDevice for NullRhiBackend {
                 "compute pipeline shader missing COMPUTE stage flag".into(),
             ));
         }
-        self.pipelines.insert(PipelineRecord { is_compute: true })
+        let handle = self.pipelines.insert(PipelineRecord { is_compute: true })?;
+        self.allocations = self.allocations.saturating_add(1);
+        Ok(handle)
     }
 
     fn destroy_pipeline(&mut self, handle: PipelineHandle) -> EngineResult<()> {
@@ -820,6 +854,7 @@ impl RhiDevice for NullRhiBackend {
                 self.record_invalid_handle("pipeline handle is invalid or already destroyed")
             );
         }
+        self.deallocations = self.deallocations.saturating_add(1);
         Ok(())
     }
 

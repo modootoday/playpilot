@@ -162,6 +162,19 @@ impl WebAudioBackend {
         self.synth.trigger_sfx(kind, gain, pan);
     }
 
+    /// Triggers a spatially attenuated and panned procedural sound effect.
+    pub fn trigger_spatial_sfx(
+        &mut self,
+        kind: ProceduralSfxKind,
+        listener: &crate::spatial::AudioListener,
+        source_pos: pp_base::Vec3,
+        params: &crate::spatial::SpatialParams,
+        base_gain: f32,
+    ) -> bool {
+        self.synth
+            .trigger_spatial_sfx(kind, listener, source_pos, params, base_gain)
+    }
+
     /// Sets the ambient/tension intensity in `[0.0, 1.0]`.
     pub fn set_tension(&mut self, tension: f32) {
         self.synth.set_tension(tension);

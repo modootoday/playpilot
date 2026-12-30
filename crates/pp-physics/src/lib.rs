@@ -17,7 +17,8 @@ pub mod world;
 pub use abi::{
     BodyKind, CharacterMoveDesc, CharacterMoveResult, ColliderShapeDesc, ColliderShapeKind,
     HeightfieldDesc, PHYSICS_C_ABI_VERSION, PhysicsBackendKind, PhysicsBodyDesc, PhysicsBodyPose,
-    PhysicsCAbiVTable, PhysicsHandleCounts, PhysicsRawHandle, PhysicsStatus, RaycastHit, SweepHit,
+    PhysicsCAbiVTable, PhysicsHandleCounts, PhysicsLeakReport, PhysicsRawHandle, PhysicsStatus,
+    RaycastHit, SweepHit,
 };
 pub use backend::{
     DEFAULT_GRAVITY, FIXED_STEP_DT, FIXED_STEP_HZ, MAX_SUBSTEPS_PER_CALL, PhysicsBackend,

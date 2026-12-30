@@ -9,7 +9,7 @@ use pp_base::{DVec3, EngineError, EngineResult, Quat, SlotMap, Vec3};
 use crate::abi::{
     BodyKind, CharacterMoveDesc, CharacterMoveResult, ColliderShapeDesc, ColliderShapeKind,
     HeightfieldDesc, PhysicsBackendKind, PhysicsBodyDesc, PhysicsBodyPose, PhysicsHandleCounts,
-    PhysicsRawHandle, RaycastHit, SweepHit,
+    PhysicsLeakReport, PhysicsRawHandle, RaycastHit, SweepHit,
 };
 use crate::backend::{DEFAULT_GRAVITY, FIXED_STEP_HZ, MAX_SUBSTEPS_PER_CALL, PhysicsBackend};
 use crate::handles::{
@@ -132,6 +132,9 @@ pub struct BuiltinPhysicsWorld {
     gravity: Vec3,
     accumulator_sec: f64,
     total_steps: u64,
+    allocations: u64,
+    deallocations: u64,
+    invalid_handle_errors: u64,
     bodies: ResourceTable<BodyMarker, BodyEntry>,
     colliders: ResourceTable<ColliderMarker, ColliderEntry>,
     characters: ResourceTable<CharacterMarker, CharacterEntry>,
@@ -151,6 +154,9 @@ impl BuiltinPhysicsWorld {
             gravity: DEFAULT_GRAVITY,
             accumulator_sec: 0.0,
             total_steps: 0,
+            allocations: 0,
+            deallocations: 0,
+            invalid_handle_errors: 0,
             bodies: ResourceTable::new(),
             colliders: ResourceTable::new(),
             characters: ResourceTable::new(),
@@ -181,6 +187,76 @@ impl BuiltinPhysicsWorld {
     #[inline]
     pub const fn total_steps(&self) -> u64 {
         self.total_steps
+    }
+
+    /// Returns a lifetime handle allocation and leak-tracking report for this world.
+    pub fn leak_report(&self) -> PhysicsLeakReport {
+        PhysicsLeakReport {
+            allocations: self.allocations,
+            deallocations: self.deallocations,
+            invalid_handle_errors: self.invalid_handle_errors,
+            counts: self.live_handle_counts(),
+        }
+    }
+
+    /// Verifies that zero rigid bodies, colliders, characters, or heightfields remain live.
+    pub fn assert_no_leaks(&self) -> EngineResult<()> {
+        let report = self.leak_report();
+        if !report.is_clean() {
+            return Err(EngineError::Internal(format!(
+                "physics leak detected: bodies={}, colliders={}, characters={}, heightfields={}",
+                report.counts.bodies,
+                report.counts.colliders,
+                report.counts.characters,
+                report.counts.heightfields,
+            )));
+        }
+        Ok(())
+    }
+
+    /// Advances the world deterministically by exactly `ticks` fixed 60 Hz steps.
+    pub fn step_fixed_ticks(&mut self, ticks: u32) -> EngineResult<u32> {
+        for _ in 0..ticks {
+            self.step_fixed(FIXED_STEP_DT_F64);
+        }
+        Ok(ticks)
+    }
+
+    /// Returns the current world-space center position of a live character controller.
+    pub fn character_position(&self, handle: CharacterHandle) -> EngineResult<DVec3> {
+        self.characters
+            .get(handle)
+            .map(|entry| entry.position)
+            .ok_or_else(|| {
+                EngineError::NotFound(format!(
+                    "character handle ({}, {}) is invalid",
+                    handle.index(),
+                    handle.generation()
+                ))
+            })
+    }
+
+    /// Teleports a live character controller to a finite world-space `position`.
+    pub fn set_character_position(
+        &mut self,
+        handle: CharacterHandle,
+        position: DVec3,
+    ) -> EngineResult<()> {
+        if !position.is_finite() {
+            return Err(EngineError::InvalidArgument(
+                "character position must be finite".to_owned(),
+            ));
+        }
+        let Some(entry) = self.characters.get_mut(handle) else {
+            self.invalid_handle_errors = self.invalid_handle_errors.saturating_add(1);
+            return Err(EngineError::NotFound(format!(
+                "character handle ({}, {}) is invalid",
+                handle.index(),
+                handle.generation()
+            )));
+        };
+        entry.position = position;
+        Ok(())
     }
 
     /// Advances the world by exactly one fixed 60 Hz simulation sub-step.
@@ -512,12 +588,14 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
                 return Err(err);
             }
         };
+        self.allocations = self.allocations.saturating_add(1);
 
         Ok(body_handle)
     }
 
     fn destroy_body(&mut self, handle: BodyHandle) -> EngineResult<()> {
         let Some(body) = self.bodies.remove(handle) else {
+            self.invalid_handle_errors = self.invalid_handle_errors.saturating_add(1);
             return Err(EngineError::NotFound(format!(
                 "body handle ({}, {}) is invalid or already destroyed",
                 handle.index(),
@@ -525,6 +603,7 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
             )));
         };
         let _ = self.colliders.remove(body.collider);
+        self.deallocations = self.deallocations.saturating_add(1);
         Ok(())
     }
 
@@ -829,21 +908,25 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
                 "character radius must be finite and positive".to_owned(),
             ));
         }
-        self.characters.insert(CharacterEntry {
+        let handle = self.characters.insert(CharacterEntry {
             position,
             half_height,
             radius,
-        })
+        })?;
+        self.allocations = self.allocations.saturating_add(1);
+        Ok(handle)
     }
 
     fn destroy_character(&mut self, handle: CharacterHandle) -> EngineResult<()> {
         if self.characters.remove(handle).is_none() {
+            self.invalid_handle_errors = self.invalid_handle_errors.saturating_add(1);
             return Err(EngineError::NotFound(format!(
                 "character handle ({}, {}) is invalid or already destroyed",
                 handle.index(),
                 handle.generation()
             )));
         }
+        self.deallocations = self.deallocations.saturating_add(1);
         Ok(())
     }
 
@@ -1036,11 +1119,13 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
             let _ = self.colliders.remove(collider);
             return Err(err);
         }
+        self.allocations = self.allocations.saturating_add(1);
         Ok(collider)
     }
 
     fn remove_heightfield(&mut self, handle: ColliderHandle) -> EngineResult<()> {
         let Some(col) = self.colliders.get(handle) else {
+            self.invalid_handle_errors = self.invalid_handle_errors.saturating_add(1);
             return Err(EngineError::NotFound(format!(
                 "heightfield collider handle ({}, {}) is invalid",
                 handle.index(),
@@ -1057,6 +1142,7 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
             .iter()
             .find_map(|(hf_h, hf)| (hf.collider == handle).then_some(hf_h));
         let Some(hf_handle) = target else {
+            self.invalid_handle_errors = self.invalid_handle_errors.saturating_add(1);
             return Err(EngineError::NotFound(format!(
                 "heightfield collider handle ({}, {}) is invalid",
                 handle.index(),
@@ -1065,6 +1151,7 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
         };
         let _ = self.heightfields.remove(hf_handle);
         let _ = self.colliders.remove(handle);
+        self.deallocations = self.deallocations.saturating_add(1);
         Ok(())
     }
 

@@ -874,6 +874,32 @@ impl RhiResourceCounts {
     }
 }
 
+/// Lifetime GPU allocation and leak-tracking report exposed by RHI backends.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub struct RhiLeakReport {
+    /// Currently live tracked GPU memory in bytes.
+    pub live_bytes: u64,
+    /// High-water mark of tracked GPU memory in bytes.
+    pub peak_bytes: u64,
+    /// Total number of successful resource allocations performed.
+    pub allocations: u64,
+    /// Total number of successful resource deallocations performed.
+    pub deallocations: u64,
+    /// Number of rejected stale-handle or double-destroy requests.
+    pub invalid_handle_errors: u64,
+    /// Live resource counts broken down by category.
+    pub counts: RhiResourceCounts,
+}
+
+impl RhiLeakReport {
+    /// Returns `true` when zero live bytes and zero live resource handles remain.
+    #[inline]
+    pub const fn is_clean(&self) -> bool {
+        self.live_bytes == 0 && self.counts.is_empty()
+    }
+}
+
 /// Function-pointer table exposing a foreign C/C++ RHI backend across the C-ABI seam.
 ///
 /// Defining this layout requires no `unsafe` code in Rust. Calling its function
@@ -996,5 +1022,75 @@ impl RhiCAbiVTable {
     #[inline]
     pub const fn is_header_valid(&self) -> bool {
         self.abi_version == RHI_C_ABI_VERSION && self.struct_size as usize == size_of::<Self>()
+    }
+
+    /// Returns `true` when the header matches this crate's ABI and all 14 function slots are set.
+    #[inline]
+    pub const fn is_complete(&self) -> bool {
+        self.is_header_valid()
+            && self.destroy_device.is_some()
+            && self.get_capabilities.is_some()
+            && self.create_buffer.is_some()
+            && self.destroy_buffer.is_some()
+            && self.write_buffer.is_some()
+            && self.create_texture.is_some()
+            && self.destroy_texture.is_some()
+            && self.create_shader_module.is_some()
+            && self.destroy_shader_module.is_some()
+            && self.create_render_pipeline.is_some()
+            && self.create_compute_pipeline.is_some()
+            && self.destroy_pipeline.is_some()
+            && self.tracked_memory_bytes.is_some()
+            && self.live_resource_counts.is_some()
+    }
+
+    /// Validates header version, struct size, and presence of every required callback slot.
+    pub fn validate(&self) -> EngineResult<()> {
+        if self.abi_version != RHI_C_ABI_VERSION {
+            return Err(EngineError::InvalidArgument(format!(
+                "RHI C-ABI version mismatch: expected {RHI_C_ABI_VERSION}, got {}",
+                self.abi_version
+            )));
+        }
+        if self.struct_size as usize != size_of::<Self>() {
+            return Err(EngineError::InvalidArgument(format!(
+                "RHI C-ABI struct size mismatch: expected {}, got {}",
+                size_of::<Self>(),
+                self.struct_size
+            )));
+        }
+        let checks: [(&str, bool); 14] = [
+            ("destroy_device", self.destroy_device.is_some()),
+            ("get_capabilities", self.get_capabilities.is_some()),
+            ("create_buffer", self.create_buffer.is_some()),
+            ("destroy_buffer", self.destroy_buffer.is_some()),
+            ("write_buffer", self.write_buffer.is_some()),
+            ("create_texture", self.create_texture.is_some()),
+            ("destroy_texture", self.destroy_texture.is_some()),
+            ("create_shader_module", self.create_shader_module.is_some()),
+            (
+                "destroy_shader_module",
+                self.destroy_shader_module.is_some(),
+            ),
+            (
+                "create_render_pipeline",
+                self.create_render_pipeline.is_some(),
+            ),
+            (
+                "create_compute_pipeline",
+                self.create_compute_pipeline.is_some(),
+            ),
+            ("destroy_pipeline", self.destroy_pipeline.is_some()),
+            ("tracked_memory_bytes", self.tracked_memory_bytes.is_some()),
+            ("live_resource_counts", self.live_resource_counts.is_some()),
+        ];
+        for (name, present) in checks {
+            if !present {
+                return Err(EngineError::InvalidArgument(format!(
+                    "RHI C-ABI vtable missing required slot '{name}'"
+                )));
+            }
+        }
+        Ok(())
     }
 }

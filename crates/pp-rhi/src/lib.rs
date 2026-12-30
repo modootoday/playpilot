@@ -16,7 +16,7 @@ pub mod wgpu_backend;
 
 pub use abi::{
     RHI_C_ABI_VERSION, RhiBackendKind, RhiBufferDesc, RhiBufferUsage, RhiCAbiVTable,
-    RhiCapabilities, RhiCullMode, RhiDeviceLimits, RhiLoadOp, RhiPipelineDesc,
+    RhiCapabilities, RhiCullMode, RhiDeviceLimits, RhiLeakReport, RhiLoadOp, RhiPipelineDesc,
     RhiPrimitiveTopology, RhiRawHandle, RhiResourceCounts, RhiShaderDesc, RhiShaderFormat,
     RhiShaderStage, RhiStatus, RhiStoreOp, RhiTextureDesc, RhiTextureFormat, RhiTextureUsage,
 };

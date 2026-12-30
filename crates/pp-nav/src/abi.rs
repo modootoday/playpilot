@@ -3,6 +3,8 @@
 
 use core::ffi::c_void;
 
+use pp_base::{EngineError, EngineResult};
+
 /// Current C-ABI contract version for [`NavCAbiVTable`].
 pub const NAV_C_ABI_VERSION: u32 = 1;
 
@@ -36,6 +38,28 @@ pub enum NavStatus {
     InternalError = 5,
 }
 
+impl NavStatus {
+    /// Returns `true` when the status represents success.
+    #[inline]
+    pub const fn is_ok(self) -> bool {
+        matches!(self, Self::Ok)
+    }
+
+    /// Converts this status code into an [`EngineResult`].
+    pub fn into_result(self, context: &str) -> EngineResult<()> {
+        match self {
+            Self::Ok => Ok(()),
+            Self::NotFound => Err(EngineError::NotFound(context.to_owned())),
+            Self::InvalidArgument => Err(EngineError::InvalidArgument(context.to_owned())),
+            Self::BufferTooSmall => Err(EngineError::OutOfCapacity(context.to_owned())),
+            Self::Unsupported => Err(EngineError::InvalidArgument(format!(
+                "unsupported: {context}"
+            ))),
+            Self::InternalError => Err(EngineError::Internal(context.to_owned())),
+        }
+    }
+}
+
 /// C-ABI descriptor summarizing a single navigation polygon.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -52,6 +76,36 @@ pub struct NavPolyDesc {
     pub center: [f32; 3],
     /// Upward-facing unit surface normal `[nx, ny, nz]`.
     pub normal: [f32; 3],
+}
+
+impl NavPolyDesc {
+    /// Validates polygon vertex count, finite centroid, and finite non-zero normal.
+    pub fn validate(&self) -> EngineResult<()> {
+        if self.vertex_count < 3 {
+            return Err(EngineError::InvalidArgument(
+                "nav polygon vertex_count must be >= 3".to_owned(),
+            ));
+        }
+        if self.center.iter().any(|v| !v.is_finite()) {
+            return Err(EngineError::InvalidArgument(
+                "nav polygon center must be finite".to_owned(),
+            ));
+        }
+        if self.normal.iter().any(|v| !v.is_finite()) {
+            return Err(EngineError::InvalidArgument(
+                "nav polygon normal must be finite".to_owned(),
+            ));
+        }
+        let len_sq = self.normal[0] * self.normal[0]
+            + self.normal[1] * self.normal[1]
+            + self.normal[2] * self.normal[2];
+        if len_sq <= 1.0e-12 || !len_sq.is_finite() {
+            return Err(EngineError::InvalidArgument(
+                "nav polygon normal must be non-zero".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// C-ABI steering and collision parameters for a crowd navigation agent.
@@ -88,6 +142,48 @@ impl Default for NavAgentParams {
             avoidance_horizon: 1.5,
             flags: 0,
         }
+    }
+}
+
+impl NavAgentParams {
+    /// Validates all crowd steering and collision parameters.
+    pub fn validate(&self) -> EngineResult<()> {
+        if !self.radius.is_finite() || self.radius <= 0.0 {
+            return Err(EngineError::InvalidArgument(
+                "nav agent radius must be finite and > 0".to_owned(),
+            ));
+        }
+        if !self.height.is_finite() || self.height <= 0.0 {
+            return Err(EngineError::InvalidArgument(
+                "nav agent height must be finite and > 0".to_owned(),
+            ));
+        }
+        if !self.max_speed.is_finite() || self.max_speed <= 0.0 {
+            return Err(EngineError::InvalidArgument(
+                "nav agent max_speed must be finite and > 0".to_owned(),
+            ));
+        }
+        if !self.max_acceleration.is_finite() || self.max_acceleration <= 0.0 {
+            return Err(EngineError::InvalidArgument(
+                "nav agent max_acceleration must be finite and > 0".to_owned(),
+            ));
+        }
+        if !self.separation_weight.is_finite() || self.separation_weight < 0.0 {
+            return Err(EngineError::InvalidArgument(
+                "nav agent separation_weight must be finite and >= 0".to_owned(),
+            ));
+        }
+        if !self.arrival_tolerance.is_finite() || self.arrival_tolerance < 0.0 {
+            return Err(EngineError::InvalidArgument(
+                "nav agent arrival_tolerance must be finite and >= 0".to_owned(),
+            ));
+        }
+        if !self.avoidance_horizon.is_finite() || self.avoidance_horizon < 0.0 {
+            return Err(EngineError::InvalidArgument(
+                "nav agent avoidance_horizon must be finite and >= 0".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -164,10 +260,157 @@ impl NavCAbiVTable {
             && self.sample_height.is_some()
             && self.find_path.is_some()
     }
+
+    /// Validates header ABI version and presence of every required callback slot.
+    pub fn validate(&self) -> EngineResult<()> {
+        if self.abi_version != NAV_C_ABI_VERSION {
+            return Err(EngineError::InvalidArgument(format!(
+                "nav C-ABI version mismatch: expected {NAV_C_ABI_VERSION}, got {}",
+                self.abi_version
+            )));
+        }
+        let checks: [(&str, bool); 4] = [
+            ("poly_count", self.poly_count.is_some()),
+            ("find_nearest_poly", self.find_nearest_poly.is_some()),
+            ("sample_height", self.sample_height.is_some()),
+            ("find_path", self.find_path.is_some()),
+        ];
+        for (name, present) in checks {
+            if !present {
+                return Err(EngineError::InvalidArgument(format!(
+                    "nav C-ABI vtable missing required slot '{name}'"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for NavCAbiVTable {
     fn default() -> Self {
         Self::empty(NavBackendKind::Builtin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    extern "C" fn stub_poly_count(_ctx: *const c_void) -> u32 {
+        0
+    }
+    extern "C" fn stub_find_nearest_poly(
+        _ctx: *const c_void,
+        _query_pos: *const [f32; 3],
+        _max_distance: f32,
+        _out_poly_index: *mut u32,
+        _out_closest: *mut [f32; 3],
+    ) -> NavStatus {
+        NavStatus::NotFound
+    }
+    extern "C" fn stub_sample_height(
+        _ctx: *const c_void,
+        _poly_index: u32,
+        _xz_pos: *const [f32; 2],
+        _out_height: *mut f32,
+    ) -> NavStatus {
+        NavStatus::NotFound
+    }
+    extern "C" fn stub_find_path(
+        _ctx: *const c_void,
+        _start: *const [f32; 3],
+        _goal: *const [f32; 3],
+        _out_waypoints: *mut [f32; 3],
+        _max_waypoints: u32,
+        _out_count: *mut u32,
+    ) -> NavStatus {
+        NavStatus::Unsupported
+    }
+
+    #[test]
+    fn nav_status_and_descriptors_validate() {
+        assert!(NavStatus::Ok.is_ok());
+        assert!(NavStatus::Ok.into_result("ok").is_ok());
+        assert!(!NavStatus::NotFound.is_ok());
+        assert!(matches!(
+            NavStatus::NotFound.into_result("missing"),
+            Err(EngineError::NotFound(_))
+        ));
+        assert!(matches!(
+            NavStatus::BufferTooSmall.into_result("small"),
+            Err(EngineError::OutOfCapacity(_))
+        ));
+
+        let valid_poly = NavPolyDesc {
+            index: 0,
+            vertex_count: 3,
+            area_id: 1,
+            flags: 1,
+            center: [1.0, 0.0, 1.0],
+            normal: [0.0, 1.0, 0.0],
+        };
+        assert!(valid_poly.validate().is_ok());
+        assert!(
+            NavPolyDesc {
+                vertex_count: 2,
+                ..valid_poly
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            NavPolyDesc {
+                normal: [0.0, 0.0, 0.0],
+                ..valid_poly
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            NavPolyDesc {
+                center: [f32::NAN, 0.0, 0.0],
+                ..valid_poly
+            }
+            .validate()
+            .is_err()
+        );
+
+        let params = NavAgentParams::default();
+        assert!(params.validate().is_ok());
+        assert!(
+            NavAgentParams {
+                radius: 0.0,
+                ..params
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            NavAgentParams {
+                max_speed: -1.0,
+                ..params
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            NavAgentParams {
+                separation_weight: -0.5,
+                ..params
+            }
+            .validate()
+            .is_err()
+        );
+
+        let mut table = NavCAbiVTable::empty(NavBackendKind::Recast);
+        assert!(table.validate().is_err());
+        table.poly_count = Some(stub_poly_count);
+        table.find_nearest_poly = Some(stub_find_nearest_poly);
+        table.sample_height = Some(stub_sample_height);
+        table.find_path = Some(stub_find_path);
+        assert!(table.validate().is_ok());
+
+        table.abi_version = NAV_C_ABI_VERSION + 1;
+        assert!(table.validate().is_err());
     }
 }

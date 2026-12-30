@@ -9,7 +9,7 @@ use pp_base::{EngineError, EngineResult};
 use pp_rhi::{
     BufferHandle, NullRhiBackend, PipelineHandle, RHI_C_ABI_VERSION, RhiBackendKind,
     RhiBarrierKind, RhiBufferDesc, RhiBufferUsage, RhiCAbiVTable, RhiCapabilities, RhiClearColor,
-    RhiCommand, RhiCullMode, RhiDevice, RhiDeviceLimits, RhiLoadOp, RhiPipelineDesc,
+    RhiCommand, RhiCullMode, RhiDevice, RhiDeviceLimits, RhiLeakReport, RhiLoadOp, RhiPipelineDesc,
     RhiPrimitiveTopology, RhiRawHandle, RhiResourceCounts, RhiShaderDesc, RhiShaderFormat,
     RhiShaderStage, RhiStatus, RhiStoreOp, RhiTextureDesc, RhiTextureFormat, RhiTextureUsage,
     ShaderHandle, TextureHandle, from_raw_handle, to_raw_handle,
@@ -249,6 +249,25 @@ fn rhi_repr_c_descriptors_have_zero_implicit_padding() {
             (offset_of!(RhiResourceCounts, pipelines), size_of::<u32>()),
             (offset_of!(RhiResourceCounts, bind_groups), size_of::<u32>()),
             (offset_of!(RhiResourceCounts, reserved), size_of::<u32>()),
+        ],
+    );
+
+    assert_no_implicit_padding(
+        "RhiLeakReport",
+        size_of::<RhiLeakReport>(),
+        &[
+            (offset_of!(RhiLeakReport, live_bytes), size_of::<u64>()),
+            (offset_of!(RhiLeakReport, peak_bytes), size_of::<u64>()),
+            (offset_of!(RhiLeakReport, allocations), size_of::<u64>()),
+            (offset_of!(RhiLeakReport, deallocations), size_of::<u64>()),
+            (
+                offset_of!(RhiLeakReport, invalid_handle_errors),
+                size_of::<u64>(),
+            ),
+            (
+                offset_of!(RhiLeakReport, counts),
+                size_of::<RhiResourceCounts>(),
+            ),
         ],
     );
 
@@ -504,5 +523,134 @@ fn rhi_backends_are_swappable_via_trait_object() -> EngineResult<()> {
 
     let mut mock_foreign = MockForeignRhiDevice::new();
     run_rhi_round_trip(&mut mock_foreign, RhiBackendKind::Vulkan)?;
+    Ok(())
+}
+
+extern "C" fn stub_destroy_device(_user_data: *mut core::ffi::c_void) {}
+extern "C" fn stub_get_capabilities(
+    _user_data: *const core::ffi::c_void,
+    _out_caps: *mut RhiCapabilities,
+) -> RhiStatus {
+    RhiStatus::Ok
+}
+extern "C" fn stub_create_buffer(
+    _user_data: *mut core::ffi::c_void,
+    _desc: *const RhiBufferDesc,
+    _out_handle: *mut RhiRawHandle,
+) -> RhiStatus {
+    RhiStatus::Unsupported
+}
+extern "C" fn stub_destroy_buffer(
+    _user_data: *mut core::ffi::c_void,
+    _handle: RhiRawHandle,
+) -> RhiStatus {
+    RhiStatus::InvalidHandle
+}
+extern "C" fn stub_write_buffer(
+    _user_data: *mut core::ffi::c_void,
+    _handle: RhiRawHandle,
+    _offset_bytes: u64,
+    _data_ptr: *const u8,
+    _data_len: u64,
+) -> RhiStatus {
+    RhiStatus::InvalidHandle
+}
+extern "C" fn stub_create_texture(
+    _user_data: *mut core::ffi::c_void,
+    _desc: *const RhiTextureDesc,
+    _out_handle: *mut RhiRawHandle,
+) -> RhiStatus {
+    RhiStatus::Unsupported
+}
+extern "C" fn stub_destroy_texture(
+    _user_data: *mut core::ffi::c_void,
+    _handle: RhiRawHandle,
+) -> RhiStatus {
+    RhiStatus::InvalidHandle
+}
+extern "C" fn stub_create_shader_module(
+    _user_data: *mut core::ffi::c_void,
+    _desc: *const RhiShaderDesc,
+    _code_ptr: *const u8,
+    _entry_ptr: *const u8,
+    _out_handle: *mut RhiRawHandle,
+) -> RhiStatus {
+    RhiStatus::Unsupported
+}
+extern "C" fn stub_destroy_shader_module(
+    _user_data: *mut core::ffi::c_void,
+    _handle: RhiRawHandle,
+) -> RhiStatus {
+    RhiStatus::InvalidHandle
+}
+extern "C" fn stub_create_render_pipeline(
+    _user_data: *mut core::ffi::c_void,
+    _desc: *const RhiPipelineDesc,
+    _out_handle: *mut RhiRawHandle,
+) -> RhiStatus {
+    RhiStatus::Unsupported
+}
+extern "C" fn stub_create_compute_pipeline(
+    _user_data: *mut core::ffi::c_void,
+    _desc: *const RhiPipelineDesc,
+    _out_handle: *mut RhiRawHandle,
+) -> RhiStatus {
+    RhiStatus::Unsupported
+}
+extern "C" fn stub_destroy_pipeline(
+    _user_data: *mut core::ffi::c_void,
+    _handle: RhiRawHandle,
+) -> RhiStatus {
+    RhiStatus::InvalidHandle
+}
+extern "C" fn stub_tracked_memory_bytes(_user_data: *const core::ffi::c_void) -> u64 {
+    0
+}
+extern "C" fn stub_live_resource_counts(
+    _user_data: *const core::ffi::c_void,
+    _out_counts: *mut RhiResourceCounts,
+) -> RhiStatus {
+    RhiStatus::Ok
+}
+
+#[test]
+fn rhi_vtable_registers_all_14_slots_and_validates() -> EngineResult<()> {
+    let mut table = RhiCAbiVTable::empty();
+    assert!(!table.is_complete());
+    assert!(matches!(
+        table.validate(),
+        Err(EngineError::InvalidArgument(_))
+    ));
+
+    table.destroy_device = Some(stub_destroy_device);
+    table.get_capabilities = Some(stub_get_capabilities);
+    table.create_buffer = Some(stub_create_buffer);
+    table.destroy_buffer = Some(stub_destroy_buffer);
+    table.write_buffer = Some(stub_write_buffer);
+    table.create_texture = Some(stub_create_texture);
+    table.destroy_texture = Some(stub_destroy_texture);
+    table.create_shader_module = Some(stub_create_shader_module);
+    table.destroy_shader_module = Some(stub_destroy_shader_module);
+    table.create_render_pipeline = Some(stub_create_render_pipeline);
+    table.create_compute_pipeline = Some(stub_create_compute_pipeline);
+    table.destroy_pipeline = Some(stub_destroy_pipeline);
+    table.tracked_memory_bytes = Some(stub_tracked_memory_bytes);
+    table.live_resource_counts = Some(stub_live_resource_counts);
+
+    assert!(table.is_complete());
+    table.validate()?;
+
+    let mut missing_slot = table;
+    missing_slot.destroy_pipeline = None;
+    assert!(!missing_slot.is_complete());
+    assert!(missing_slot.validate().is_err());
+
+    let mut bad_ver = table;
+    bad_ver.abi_version = RHI_C_ABI_VERSION + 1;
+    assert!(bad_ver.validate().is_err());
+
+    let mut bad_sz = table;
+    bad_sz.struct_size = bad_sz.struct_size.saturating_sub(8);
+    assert!(bad_sz.validate().is_err());
     Ok(())
 }

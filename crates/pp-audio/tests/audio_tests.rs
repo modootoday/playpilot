@@ -1,7 +1,8 @@
 use pp_audio::{
-    AudioBackend, AudioBus, AudioListener, AudioMixer, MAX_SYNTH_VOICES, MusicStemState,
-    NullAudioBackend, ProceduralSfxKind, ProceduralSynth, ReverbZone, SoftLimiter, SoundPlayDesc,
-    SpatialParams, compute_spatial_gains, sample_reverb_mix,
+    AudioBackend, AudioBus, AudioListener, AudioMixer, AudioOcclusionParams, MAX_SYNTH_VOICES,
+    MusicStemState, NullAudioBackend, ProceduralSfxKind, ProceduralSynth, ReverbZone,
+    SPEED_OF_SOUND_MPS, SoftLimiter, SoundPlayDesc, SpatialDspState, SpatialParams,
+    compute_doppler_ratio, compute_spatial_gains, sample_reverb_mix,
 };
 use pp_base::{EngineError, Vec3};
 
@@ -445,4 +446,82 @@ fn procedural_synth_tension_ramp_increases_rms_and_mute_silences_output() {
     intense.set_muted(true);
     intense.render_interleaved_stereo(&mut buf);
     assert!(buf.iter().all(|s| *s == 0.0));
+}
+
+#[test]
+fn doppler_occlusion_dsp_and_spatial_synth_work() {
+    assert!((SPEED_OF_SOUND_MPS - 343.0).abs() < 1e-4);
+
+    // Approaching source pitches up, receding pitches down, clamped to [0.5, 2.0].
+    let approach = compute_doppler_ratio(
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::new(-30.0, 0.0, 0.0),
+        1.0,
+    );
+    let recede = compute_doppler_ratio(
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::new(30.0, 0.0, 0.0),
+        1.0,
+    );
+    assert!(approach > 1.0 && approach <= 2.0);
+    assert!((0.5..1.0).contains(&recede));
+    assert_eq!(
+        compute_doppler_ratio(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::X, 1.0),
+        1.0
+    );
+    assert_eq!(
+        compute_doppler_ratio(
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::ZERO,
+            1.0
+        ),
+        1.0
+    );
+
+    let clear = AudioOcclusionParams::new(0.0, 0.3).unwrap();
+    let blocked = AudioOcclusionParams::new(1.0, 0.8).unwrap();
+    assert!(AudioOcclusionParams::new(1.5, 0.0).is_err());
+    let hz_clear = clear.cutoff_hz(5.0, 50.0);
+    let hz_blocked = blocked.cutoff_hz(25.0, 50.0);
+    assert!(hz_clear > hz_blocked);
+    assert!((400.0..=18_000.0).contains(&hz_blocked));
+
+    // Low-pass filter attenuates rapid alternating signal and sanitizes NaNs.
+    let mut dsp = SpatialDspState::new();
+    let mut peak = 0.0_f32;
+    for i in 0..64 {
+        let s = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let (l, r) = dsp.process_stereo(s, s, 500.0, 48_000.0);
+        assert!(l.is_finite() && r.is_finite());
+        peak = peak.max(l.abs());
+    }
+    assert!(peak < 0.25, "expected LPF attenuation, peak={peak}");
+    let (nl, nr) = dsp.process_stereo(f32::NAN, f32::INFINITY, 500.0, 48_000.0);
+    assert!(nl.is_finite() && nr.is_finite());
+    dsp.reset();
+
+    let mut synth = ProceduralSynth::new(48_000.0);
+    let listener = AudioListener::default();
+    let params = SpatialParams::new(1.0, 20.0, 1.0).unwrap();
+    assert!(synth.trigger_spatial_sfx(
+        ProceduralSfxKind::ParryChime,
+        &listener,
+        Vec3::new(3.0, 0.0, 0.0),
+        &params,
+        1.0
+    ));
+    assert!(!synth.trigger_spatial_sfx(
+        ProceduralSfxKind::ParryChime,
+        &listener,
+        Vec3::new(100.0, 0.0, 0.0),
+        &params,
+        1.0
+    ));
+    assert_eq!(synth.active_voice_count(), 1);
 }

@@ -230,3 +230,133 @@ impl HapticSink for NullHapticSink {
         }
     }
 }
+
+/// Maximum number of concurrent overlapping rumble pulses held by [`HapticMixer`].
+pub const MAX_CONCURRENT_HAPTIC_PULSES: usize = 16;
+
+#[derive(Debug, Clone, Copy)]
+struct ActivePulse {
+    low_freq: f32,
+    high_freq: f32,
+    remaining_sec: f32,
+}
+
+/// Bounded multi-pulse haptic mixer combining overlapping rumble commands via
+/// max-envelope blending and master intensity scaling.
+#[derive(Debug, Clone)]
+pub struct HapticMixer {
+    enabled: bool,
+    master_intensity: f32,
+    pulses: Vec<ActivePulse>,
+}
+
+impl Default for HapticMixer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HapticMixer {
+    /// Creates an enabled mixer at full master intensity (`1.0`).
+    pub fn new() -> Self {
+        Self {
+            enabled: true,
+            master_intensity: 1.0,
+            pulses: Vec::with_capacity(MAX_CONCURRENT_HAPTIC_PULSES),
+        }
+    }
+
+    /// Sets the global rumble multiplier in `[0.0, 1.0]`.
+    pub fn set_master_intensity(&mut self, scale: f32) -> EngineResult<()> {
+        if !scale.is_finite() || !(0.0..=1.0).contains(&scale) {
+            return Err(EngineError::InvalidArgument(
+                "haptic master_intensity must be finite and within 0.0..=1.0".to_owned(),
+            ));
+        }
+        self.master_intensity = scale;
+        Ok(())
+    }
+
+    /// Returns the global rumble intensity multiplier in `[0.0, 1.0]`.
+    #[inline]
+    pub const fn master_intensity(&self) -> f32 {
+        self.master_intensity
+    }
+
+    /// Returns the number of currently active overlapping pulses.
+    #[inline]
+    pub fn active_pulse_count(&self) -> usize {
+        self.pulses.len()
+    }
+
+    /// Returns the blended `(low_freq, high_freq)` motor output scaled by
+    /// [`Self::master_intensity`], or `(0.0, 0.0)` when disabled or idle.
+    pub fn current_output(&self) -> (f32, f32) {
+        if !self.enabled || self.pulses.is_empty() {
+            return (0.0, 0.0);
+        }
+        let mut low = 0.0_f32;
+        let mut high = 0.0_f32;
+        for pulse in &self.pulses {
+            if pulse.low_freq > low {
+                low = pulse.low_freq;
+            }
+            if pulse.high_freq > high {
+                high = pulse.high_freq;
+            }
+        }
+        (
+            (low * self.master_intensity).clamp(0.0, 1.0),
+            (high * self.master_intensity).clamp(0.0, 1.0),
+        )
+    }
+}
+
+impl HapticSink for HapticMixer {
+    fn enqueue(&mut self, command: RumbleCommand) -> EngineResult<()> {
+        let validated = command.validated()?;
+        if !self.enabled || validated.duration_sec <= 0.0 {
+            return Ok(());
+        }
+        if self.pulses.len() >= MAX_CONCURRENT_HAPTIC_PULSES
+            && let Some((evict_idx, _)) = self
+                .pulses
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.remaining_sec.total_cmp(&b.1.remaining_sec))
+        {
+            let _ = self.pulses.swap_remove(evict_idx);
+        }
+        self.pulses.push(ActivePulse {
+            low_freq: validated.low_freq,
+            high_freq: validated.high_freq,
+            remaining_sec: validated.duration_sec,
+        });
+        Ok(())
+    }
+
+    fn stop_all(&mut self) {
+        self.pulses.clear();
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+        if !enabled {
+            self.pulses.clear();
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn tick(&mut self, dt_sec: f32) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 || self.pulses.is_empty() {
+            return;
+        }
+        self.pulses.retain_mut(|pulse| {
+            pulse.remaining_sec -= dt_sec;
+            pulse.remaining_sec > 0.0
+        });
+    }
+}
