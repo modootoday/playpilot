@@ -15,6 +15,7 @@ rel:
   governs:
     - Cargo.toml
     - crates/
+    - tools/
 ---
 
 # Crate architecture, dependency rings, and C-ABI seams
