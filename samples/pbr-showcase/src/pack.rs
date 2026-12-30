@@ -397,18 +397,26 @@ pub(crate) fn render_pack(path: &str, out_dir: &str) -> EngineResult<()> {
 mod tests {
     use super::*;
     use crate::assets::third_party;
+    use pp_anim::{AnimCondition, AnimGraph, AnimStateDef, AnimTransition};
     use pp_cook::{CookConfig, cook_directory};
 
-    /// Cooks pinned glTF sample models the way a project directory is cooked.
-    fn cook(models: &[&str], root: &Path) -> Vec<u8> {
-        for model in models {
-            let source = third_party(&format!("gltf-sample-assets/Models/{model}/glTF"))
-                .expect("workspace root");
-            let target = root.join("assets").join(model.to_ascii_lowercase());
+    /// Cooks pinned glTF directories, given with a name for each, the way a project directory
+    /// is cooked.
+    fn cook(models: &[(&str, &str)], root: &Path) -> Vec<u8> {
+        for (name, source) in models {
+            let source = third_party(source).expect("workspace root");
+            let target = root.join("assets").join(name);
             std::fs::create_dir_all(&target).expect("project directory");
             for entry in std::fs::read_dir(source).expect("pinned model") {
                 let entry = entry.expect("model file");
-                std::fs::copy(entry.path(), target.join(entry.file_name())).expect("copy");
+                let copy = target.join(entry.file_name());
+                if copy.extension().is_some_and(|kind| kind == "gltf") {
+                    // Cooking a directory rejects stepped keys, so they are blended here.
+                    let model = std::fs::read_to_string(entry.path()).expect("glTF text");
+                    std::fs::write(copy, model.replace("\"STEP\"", "\"LINEAR\"")).expect("copy");
+                } else {
+                    std::fs::copy(entry.path(), copy).expect("copy");
+                }
             }
         }
         let pack = root.with_extension("pppak");
@@ -422,7 +430,14 @@ mod tests {
     #[test]
     fn cooked_scenes_load_draw_and_leave_nothing_behind() {
         let root = std::env::temp_dir().join(format!("pp-pack-{}", std::process::id()));
-        let bytes: Arc<[u8]> = cook(&["BoomBox", "SimpleSkin"], &root).into();
+        let bytes: Arc<[u8]> = cook(
+            &[
+                ("boombox", "gltf-sample-assets/Models/BoomBox/glTF"),
+                ("simpleskin", "gltf-sample-assets/Models/SimpleSkin/glTF"),
+            ],
+            &root,
+        )
+        .into();
         let pak = PakReader::from_bytes(Arc::clone(&bytes)).expect("valid pack");
 
         let mut renderer = GpuSceneRenderer::new_headless(WIDTH, HEIGHT).expect("renderer");
@@ -543,5 +558,77 @@ mod tests {
             .expect("sync");
         assert_eq!(ready(&cache), 0);
         assert_eq!(renderer.resource_usage(), empty);
+    }
+
+    /// Lets a graph go from standing to walking, and returns the player after `frames` frames
+    /// with the farthest that a joint moved in one of them.
+    fn walk(rig: &Arc<Rig>, crossfade_sec: f32, frames: usize) -> (RiggedSkeletonPlayer, f32) {
+        const DT: f32 = 1.0 / 60.0;
+        let mut graph = AnimGraph::new();
+        for name in ["Idle_Loop", "Walk_Loop"] {
+            let clip = rig.clip_def(name, true).expect("cooked clip");
+            let state = AnimStateDef::new(name, clip).expect("state");
+            graph.add_state(state).expect("new state");
+        }
+        let start = AnimTransition::new("Idle_Loop", "Walk_Loop", crossfade_sec)
+            .expect("transition")
+            .with_condition(AnimCondition::Trigger("walk".into()));
+        graph.add_transition(start).expect("known states");
+
+        let mut player = RiggedSkeletonPlayer::new(Arc::clone(rig));
+        player.follow(&graph, 0.0).expect("clips");
+        let mut farthest = 0.0_f32;
+        for frame in 0..frames {
+            if frame == 30 {
+                graph.fire_trigger("walk");
+            }
+            let before = player.joint_matrices().to_vec();
+            graph.update(DT);
+            player.follow(&graph, DT).expect("clips");
+            let moved = before.iter().zip(player.joint_matrices());
+            farthest = moved.fold(farthest, |most, (a, b)| {
+                most.max((a.w_axis - b.w_axis).length())
+            });
+        }
+        (player, farthest)
+    }
+
+    #[test]
+    fn a_cooked_rig_follows_a_graph_and_reaches_for_targets() {
+        let root = std::env::temp_dir().join(format!("pp-rig-{}", std::process::id()));
+        let bytes = cook(&[("person", "universal-animation-library/glTF")], &root);
+        let pak = PakReader::from_bytes(bytes.into()).expect("valid pack");
+        let (id, _) = scenes(&pak).next().expect("scene");
+        let scene = CookedScene::from_pak(&pak, id).expect("cooked scene");
+        let cooked = &scene.rigs[0];
+        let rig = Arc::new(Rig::from_cooked(&cooked.skeleton, &cooked.clips).expect("rig"));
+
+        let (_, cut) = walk(&rig, 0.0, 90);
+        let (_, faded) = walk(&rig, 0.3, 90);
+        eprintln!(
+            "joints={} clips={} farthest step: cut {cut:.3} m, crossfade {faded:.3} m",
+            rig.joints().len(),
+            rig.clips().len()
+        );
+        assert!(faded < cut * 0.5, "{faded} against {cut}");
+
+        let (mut reaching, _) = walk(&rig, 0.3, 1);
+        let joint = |name: &str| rig.joint_index(name).expect("joint");
+        let at = |player: &RiggedSkeletonPlayer, joint: usize| {
+            player.joint_matrices()[joint].w_axis.truncate()
+        };
+        let foot = joint("DEF-foot.L");
+        let hand = joint("DEF-hand.R");
+        let step = at(&reaching, foot) + Vec3::new(0.0, 0.3, 0.2);
+        let shelf = at(&reaching, joint("DEF-head")) + Vec3::new(-0.3, 0.1, 0.3);
+        let level = reaching.joint_matrices()[foot];
+        assert!(reaching.reach(foot, step, None).expect("leg"));
+        assert!(reaching.reach(hand, shelf, None).expect("arm"));
+        for (joint, target) in [(foot, step), (hand, shelf)] {
+            let miss = (at(&reaching, joint) - target).length();
+            assert!(miss < 1e-4, "{joint} misses by {miss}");
+        }
+        let turned = reaching.joint_matrices()[foot] - level;
+        assert!(turned.x_axis.length() + turned.y_axis.length() < 1e-4);
     }
 }
