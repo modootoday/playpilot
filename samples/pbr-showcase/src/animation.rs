@@ -364,7 +364,8 @@ fn foot_slide(lock_feet: bool) -> EngineResult<f32> {
         phase = (phase + gait_cycles_per_second(kind, WALK_SPEED) * STEP_SEC).fract();
         knight.step(&pose(kind, phase, WALK_SPEED), stance, flat);
         for (from, to) in before.into_iter().zip(knight.ankles()) {
-            if from.y.max(to.y) < ANKLE_HEIGHT + 0.01 {
+            // A foot above this clearance is still swinging toward its next step.
+            if from.y.max(to.y) < ANKLE_HEIGHT + 0.0005 {
                 slide += (to - from).with_y(0.0).length();
             }
         }
@@ -438,6 +439,6 @@ mod tests {
     fn foot_locking_removes_most_sliding() {
         let raw = foot_slide(false).expect("knight builds");
         let locked = foot_slide(true).expect("knight builds");
-        assert!(locked < raw * 0.35, "locked {locked} against raw {raw}");
+        assert!(locked < raw * 0.1, "locked {locked} against raw {raw}");
     }
 }
