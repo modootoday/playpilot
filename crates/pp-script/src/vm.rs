@@ -15,8 +15,11 @@ use mlua::{
 use pp_base::{DQuat, DVec3, EngineError, EngineResult, Vec3, WorldTransform};
 use pp_ecs::{EntityId, World};
 
-use crate::config::{BudgetKind, ScriptBudget, ScriptHealth, ScriptId, ScriptValue};
-use crate::host::{EntityCommand, ScriptEvent, ScriptHost, ScriptLogEntry, ScriptLogLevel};
+use crate::config::{BudgetKind, ScriptBudget, ScriptHealth, ScriptId, ScriptStats, ScriptValue};
+use crate::host::{
+    AnimTriggerCommand, AudioCueCommand, CameraCommand, EntityCommand, ScriptCameraState,
+    ScriptEvent, ScriptHost, ScriptLogEntry, ScriptLogLevel, ScriptRaycastHandler, validate_ray,
+};
 
 const NO_DEADLINE: u64 = u64::MAX;
 const BUDGET_TIMEOUT_MARKER: &str = "script execution time budget exceeded";
@@ -88,6 +91,10 @@ struct LoadedScript {
     env: RegistryKey,
     exports: Option<RegistryKey>,
     consecutive_errors: u32,
+    total_calls: u64,
+    total_errors: u64,
+    reloads: u32,
+    last_exec_us: u64,
     health: ScriptHealth,
 }
 
@@ -181,6 +188,22 @@ impl LuauRuntime {
         self.scripts.get(id).map(|entry| &entry.health)
     }
 
+    /// Returns all currently loaded script identifiers in sorted order.
+    pub fn script_ids(&self) -> Vec<ScriptId> {
+        self.scripts.keys().cloned().collect()
+    }
+
+    /// Returns runtime diagnostics for `id`, if loaded.
+    pub fn script_stats(&self, id: &ScriptId) -> Option<ScriptStats> {
+        self.scripts.get(id).map(|entry| ScriptStats {
+            health: entry.health.clone(),
+            total_calls: entry.total_calls,
+            total_errors: entry.total_errors,
+            reloads: entry.reloads,
+            last_exec_us: entry.last_exec_us,
+        })
+    }
+
     /// Compiles and registers a script inside its own isolated sandbox environment.
     ///
     /// Executes the script's top-level chunk under [`BudgetKind::Init`]. If a script
@@ -202,12 +225,13 @@ impl LuauRuntime {
     /// before swapping, so a broken reload preserves the previous entry. On success,
     /// consecutive error counts are reset and quarantined scripts become active again.
     pub fn reload_script(&mut self, id: &ScriptId, new_source: &str) -> EngineResult<()> {
-        if !self.scripts.contains_key(id) {
+        let Some(prev_reloads) = self.scripts.get(id).map(|entry| entry.reloads) else {
             return Err(EngineError::NotFound(format!(
                 "script '{id}' is not loaded"
             )));
-        }
-        let new_entry = self.compile_and_init(id, new_source)?;
+        };
+        let mut new_entry = self.compile_and_init(id, new_source)?;
+        new_entry.reloads = prev_reloads.saturating_add(1);
         if let Some(old_entry) = self.scripts.insert(id.clone(), new_entry) {
             self.release_script_keys(old_entry);
             let _ = self.lua.gc_collect();
@@ -258,13 +282,15 @@ impl LuauRuntime {
             }
             Err(err) => {
                 let failure: EngineResult<ScriptValue> = Err(err);
-                self.record_outcome(id, &failure);
+                self.record_outcome(id, &failure, 0);
                 return failure;
             }
         };
 
+        let started = Instant::now();
         let result = self.execute_function(id, hook_fn, args, budget_kind);
-        self.record_outcome(id, &result);
+        let exec_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.record_outcome(id, &result, exec_us);
         result
     }
 
@@ -289,14 +315,16 @@ impl LuauRuntime {
                 Ok(None) => continue,
                 Err(err) => {
                     let failure: EngineResult<ScriptValue> = Err(err);
-                    self.record_outcome(&id, &failure);
+                    self.record_outcome(&id, &failure, 0);
                     continue;
                 }
             };
 
+            let started = Instant::now();
             let result = self.execute_function(&id, hook_fn, &args, BudgetKind::Tick);
+            let exec_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
             let is_ok = result.is_ok();
-            self.record_outcome(&id, &result);
+            self.record_outcome(&id, &result, exec_us);
             if is_ok {
                 succeeded += 1;
             }
@@ -340,9 +368,70 @@ impl LuauRuntime {
         }
     }
 
-    /// Applies all queued entity transform commands to `world`.
+    /// Applies all queued entity commands to `world`.
     pub fn apply_commands_to_world(&self, world: &mut World) -> EngineResult<usize> {
         lock_host(&self.host)?.apply_commands_to_world(world)
+    }
+
+    /// Installs or clears the physics raycast callback used by `host.raycast`.
+    pub fn set_raycast_handler(&self, handler: Option<ScriptRaycastHandler>) {
+        if let Ok(mut host) = lock_host(&self.host) {
+            host.set_raycast_handler(handler);
+        }
+    }
+
+    /// Sets a boolean world flag from host code without emitting a script mutation.
+    pub fn set_world_flag(&self, key: impl Into<String>, value: bool) -> EngineResult<()> {
+        lock_host(&self.host)?.set_world_flag(key, value, false)
+    }
+
+    /// Reads a boolean world flag (`false` when unset).
+    pub fn get_world_flag(&self, key: &str) -> bool {
+        lock_host(&self.host)
+            .map(|host| host.get_world_flag(key))
+            .unwrap_or(false)
+    }
+
+    /// Drains script-originated `(flag, value)` mutations in FIFO order.
+    pub fn drain_flag_mutations(&self) -> Vec<(String, bool)> {
+        lock_host(&self.host)
+            .map(|mut host| host.drain_flag_mutations())
+            .unwrap_or_default()
+    }
+
+    /// Drains queued animation trigger commands in FIFO order.
+    pub fn drain_anim_triggers(&self) -> Vec<AnimTriggerCommand> {
+        lock_host(&self.host)
+            .map(|mut host| host.drain_anim_triggers())
+            .unwrap_or_default()
+    }
+
+    /// Drains queued audio cue commands in FIFO order.
+    pub fn drain_audio_cues(&self) -> Vec<AudioCueCommand> {
+        lock_host(&self.host)
+            .map(|mut host| host.drain_audio_cues())
+            .unwrap_or_default()
+    }
+
+    /// Updates the read-only camera snapshot exposed to scripts.
+    pub fn set_camera_state(&self, state: ScriptCameraState) {
+        if let Ok(mut host) = lock_host(&self.host) {
+            host.set_camera_state(state);
+        }
+    }
+
+    /// Returns the current read-only camera snapshot.
+    pub fn camera_state(&self) -> ScriptCameraState {
+        lock_host(&self.host)
+            .map(|host| host.camera_state())
+            .unwrap_or_default()
+    }
+
+    /// Drains queued camera directives in FIFO order.
+    pub fn drain_camera_commands(&self) -> Vec<CameraCommand> {
+        lock_host(&self.host)
+            .map(|mut host| host.drain_camera_commands())
+            .unwrap_or_default()
     }
 
     /// Reclaims unreachable VM heap allocations via the host GC interface.
@@ -401,6 +490,10 @@ impl LuauRuntime {
             env: env_key,
             exports,
             consecutive_errors: 0,
+            total_calls: 0,
+            total_errors: 0,
+            reloads: 0,
+            last_exec_us: 0,
             health: ScriptHealth::Active,
         })
     }
@@ -594,6 +687,302 @@ impl LuauRuntime {
             host_table.set("set_entity_transform", set_tx_fn)?;
         }
 
+        // entity_exists(index, generation) -> boolean
+        {
+            let host = Arc::clone(&self.host);
+            let exists_fn =
+                self.lua
+                    .create_function(move |_, (index, generation): (u32, u32)| {
+                        let entity = EntityId::new(index, generation);
+                        let guard = host.lock().map_err(|_| {
+                            MluaError::RuntimeError("script host lock poisoned".to_owned())
+                        })?;
+                        Ok(guard.entity_exists(entity))
+                    })?;
+            host_table.set("entity_exists", exists_fn)?;
+        }
+
+        // spawn_entity(tag, x, y, z)
+        {
+            let host = Arc::clone(&self.host);
+            let spawn_fn =
+                self.lua
+                    .create_function(move |_, (tag, x, y, z): (String, f64, f64, f64)| {
+                        ensure_finite_vec3(x, y, z, "spawn_entity")?;
+                        let mut guard = host.lock().map_err(|_| {
+                            MluaError::RuntimeError("script host lock poisoned".to_owned())
+                        })?;
+                        guard
+                            .push_command(EntityCommand::Spawn {
+                                tag,
+                                position: DVec3::new(x, y, z),
+                            })
+                            .map_err(|err| MluaError::RuntimeError(err.to_string()))?;
+                        Ok(())
+                    })?;
+            host_table.set("spawn_entity", spawn_fn)?;
+        }
+
+        // despawn_entity(index, generation)
+        {
+            let host = Arc::clone(&self.host);
+            let despawn_fn =
+                self.lua
+                    .create_function(move |_, (index, generation): (u32, u32)| {
+                        let entity = EntityId::new(index, generation);
+                        let mut guard = host.lock().map_err(|_| {
+                            MluaError::RuntimeError("script host lock poisoned".to_owned())
+                        })?;
+                        guard
+                            .push_command(EntityCommand::Despawn { entity })
+                            .map_err(|err| MluaError::RuntimeError(err.to_string()))?;
+                        Ok(())
+                    })?;
+            host_table.set("despawn_entity", despawn_fn)?;
+        }
+
+        // raycast(ox, oy, oz, dx, dy, dz, max_distance) -> table | nil
+        {
+            let host = Arc::clone(&self.host);
+            let ray_fn =
+                self.lua.create_function(
+                    move |lua,
+                          (ox, oy, oz, dx, dy, dz, max_dist): (
+                        f64,
+                        f64,
+                        f64,
+                        f64,
+                        f64,
+                        f64,
+                        f64,
+                    )| {
+                        let origin = DVec3::new(ox, oy, oz);
+                        let dir_raw = Vec3::new(dx as f32, dy as f32, dz as f32);
+                        let norm_dir = validate_ray(origin, dir_raw, max_dist as f32)
+                            .map_err(|err| MluaError::RuntimeError(err.to_string()))?;
+                        let handler = {
+                            let guard = host.lock().map_err(|_| {
+                                MluaError::RuntimeError("script host lock poisoned".to_owned())
+                            })?;
+                            guard.raycast_handler()
+                        };
+                        let Some(hit) =
+                            handler.and_then(|cb| cb.call(origin, norm_dir, max_dist as f32))
+                        else {
+                            return Ok(MluaValue::Nil);
+                        };
+                        let tbl = lua.create_table()?;
+                        tbl.set("entity_raw", hit.hit_entity_raw)?;
+                        tbl.set("distance", f64::from(hit.distance))?;
+                        tbl.set("px", hit.point.x)?;
+                        tbl.set("py", hit.point.y)?;
+                        tbl.set("pz", hit.point.z)?;
+                        tbl.set("nx", f64::from(hit.normal.x))?;
+                        tbl.set("ny", f64::from(hit.normal.y))?;
+                        tbl.set("nz", f64::from(hit.normal.z))?;
+                        Ok(MluaValue::Table(tbl))
+                    },
+                )?;
+            host_table.set("raycast", ray_fn)?;
+        }
+
+        // trigger_anim(index, generation, trigger, blend_sec?)
+        {
+            let host = Arc::clone(&self.host);
+            let source = id.clone();
+            let anim_fn =
+                self.lua.create_function(
+                    move |_,
+                          (index, generation, trigger, blend_sec): (
+                        u32,
+                        u32,
+                        String,
+                        Option<f64>,
+                    )| {
+                        let mut guard = host.lock().map_err(|_| {
+                            MluaError::RuntimeError("script host lock poisoned".to_owned())
+                        })?;
+                        guard
+                            .push_anim_trigger(AnimTriggerCommand {
+                                source: source.clone(),
+                                entity: EntityId::new(index, generation),
+                                trigger,
+                                blend_sec: blend_sec.unwrap_or(0.15) as f32,
+                            })
+                            .map_err(|err| MluaError::RuntimeError(err.to_string()))?;
+                        Ok(())
+                    },
+                )?;
+            host_table.set("trigger_anim", anim_fn)?;
+        }
+
+        // play_audio(cue_id, gain?, pitch?)
+        {
+            let host = Arc::clone(&self.host);
+            let source = id.clone();
+            let audio_fn = self.lua.create_function(
+                move |_, (cue_id, gain, pitch): (String, Option<f64>, Option<f64>)| {
+                    let mut guard = host.lock().map_err(|_| {
+                        MluaError::RuntimeError("script host lock poisoned".to_owned())
+                    })?;
+                    guard
+                        .push_audio_cue(AudioCueCommand {
+                            source: source.clone(),
+                            cue_id,
+                            position: None,
+                            gain: gain.unwrap_or(1.0) as f32,
+                            pitch: pitch.unwrap_or(1.0) as f32,
+                        })
+                        .map_err(|err| MluaError::RuntimeError(err.to_string()))?;
+                    Ok(())
+                },
+            )?;
+            host_table.set("play_audio", audio_fn)?;
+        }
+
+        // play_audio_3d(cue_id, x, y, z, gain?, pitch?)
+        {
+            let host = Arc::clone(&self.host);
+            let source = id.clone();
+            let audio3d_fn = self.lua.create_function(
+                move |_,
+                      (cue_id, x, y, z, gain, pitch): (
+                    String,
+                    f64,
+                    f64,
+                    f64,
+                    Option<f64>,
+                    Option<f64>,
+                )| {
+                    ensure_finite_vec3(x, y, z, "play_audio_3d")?;
+                    let mut guard = host.lock().map_err(|_| {
+                        MluaError::RuntimeError("script host lock poisoned".to_owned())
+                    })?;
+                    guard
+                        .push_audio_cue(AudioCueCommand {
+                            source: source.clone(),
+                            cue_id,
+                            position: Some(DVec3::new(x, y, z)),
+                            gain: gain.unwrap_or(1.0) as f32,
+                            pitch: pitch.unwrap_or(1.0) as f32,
+                        })
+                        .map_err(|err| MluaError::RuntimeError(err.to_string()))?;
+                    Ok(())
+                },
+            )?;
+            host_table.set("play_audio_3d", audio3d_fn)?;
+        }
+
+        // get_flag(key) -> boolean
+        {
+            let host = Arc::clone(&self.host);
+            let get_flag_fn = self.lua.create_function(move |_, key: String| {
+                let guard = host
+                    .lock()
+                    .map_err(|_| MluaError::RuntimeError("script host lock poisoned".to_owned()))?;
+                Ok(guard.get_world_flag(&key))
+            })?;
+            host_table.set("get_flag", get_flag_fn)?;
+        }
+
+        // set_flag(key, value)
+        {
+            let host = Arc::clone(&self.host);
+            let set_flag_fn =
+                self.lua
+                    .create_function(move |_, (key, value): (String, bool)| {
+                        let mut guard = host.lock().map_err(|_| {
+                            MluaError::RuntimeError("script host lock poisoned".to_owned())
+                        })?;
+                        guard
+                            .set_world_flag(key, value, true)
+                            .map_err(|err| MluaError::RuntimeError(err.to_string()))?;
+                        Ok(())
+                    })?;
+            host_table.set("set_flag", set_flag_fn)?;
+        }
+
+        // get_camera() -> { px, py, pz, fx, fy, fz, fov_deg }
+        {
+            let host = Arc::clone(&self.host);
+            let get_cam_fn = self.lua.create_function(move |lua, ()| {
+                let cam = {
+                    let guard = host.lock().map_err(|_| {
+                        MluaError::RuntimeError("script host lock poisoned".to_owned())
+                    })?;
+                    guard.camera_state()
+                };
+                let tbl = lua.create_table()?;
+                tbl.set("px", cam.position.x)?;
+                tbl.set("py", cam.position.y)?;
+                tbl.set("pz", cam.position.z)?;
+                tbl.set("fx", f64::from(cam.forward.x))?;
+                tbl.set("fy", f64::from(cam.forward.y))?;
+                tbl.set("fz", f64::from(cam.forward.z))?;
+                tbl.set("fov_deg", f64::from(cam.fov_deg))?;
+                Ok(tbl)
+            })?;
+            host_table.set("get_camera", get_cam_fn)?;
+        }
+
+        // camera_shake(intensity, duration_sec)
+        {
+            let host = Arc::clone(&self.host);
+            let shake_fn =
+                self.lua
+                    .create_function(move |_, (intensity, duration_sec): (f64, f64)| {
+                        let mut guard = host.lock().map_err(|_| {
+                            MluaError::RuntimeError("script host lock poisoned".to_owned())
+                        })?;
+                        guard
+                            .push_camera_command(CameraCommand::Shake {
+                                intensity: intensity as f32,
+                                duration_sec: duration_sec as f32,
+                            })
+                            .map_err(|err| MluaError::RuntimeError(err.to_string()))?;
+                        Ok(())
+                    })?;
+            host_table.set("camera_shake", shake_fn)?;
+        }
+
+        // camera_set_fov(fov_deg)
+        {
+            let host = Arc::clone(&self.host);
+            let fov_fn = self.lua.create_function(move |_, fov_deg: f64| {
+                let mut guard = host
+                    .lock()
+                    .map_err(|_| MluaError::RuntimeError("script host lock poisoned".to_owned()))?;
+                guard
+                    .push_camera_command(CameraCommand::SetFov {
+                        fov_deg: fov_deg as f32,
+                    })
+                    .map_err(|err| MluaError::RuntimeError(err.to_string()))?;
+                Ok(())
+            })?;
+            host_table.set("camera_set_fov", fov_fn)?;
+        }
+
+        // camera_focus(x, y, z, blend_sec)
+        {
+            let host = Arc::clone(&self.host);
+            let focus_fn = self.lua.create_function(
+                move |_, (x, y, z, blend_sec): (f64, f64, f64, f64)| {
+                    ensure_finite_vec3(x, y, z, "camera_focus")?;
+                    let mut guard = host.lock().map_err(|_| {
+                        MluaError::RuntimeError("script host lock poisoned".to_owned())
+                    })?;
+                    guard
+                        .push_camera_command(CameraCommand::FocusTarget {
+                            position: DVec3::new(x, y, z),
+                            blend_sec: blend_sec as f32,
+                        })
+                        .map_err(|err| MluaError::RuntimeError(err.to_string()))?;
+                    Ok(())
+                },
+            )?;
+            host_table.set("camera_focus", focus_fn)?;
+        }
+
         host_table.set_readonly(true);
         env.set("host", host_table)?;
         Ok(())
@@ -685,17 +1074,20 @@ impl LuauRuntime {
         map_mlua_error(err, Some(id))
     }
 
-    fn record_outcome(&mut self, id: &ScriptId, result: &EngineResult<ScriptValue>) {
+    fn record_outcome(&mut self, id: &ScriptId, result: &EngineResult<ScriptValue>, exec_us: u64) {
         let max_errors = self.budget.max_consecutive_errors;
         let Some(entry) = self.scripts.get_mut(id) else {
             return;
         };
+        entry.total_calls = entry.total_calls.saturating_add(1);
+        entry.last_exec_us = exec_us;
         match result {
             Ok(_) => {
                 entry.consecutive_errors = 0;
                 entry.health = ScriptHealth::Active;
             }
             Err(err) => {
+                entry.total_errors = entry.total_errors.saturating_add(1);
                 entry.consecutive_errors = entry.consecutive_errors.saturating_add(1);
                 if entry.consecutive_errors >= max_errors {
                     entry.health = ScriptHealth::Quarantined {

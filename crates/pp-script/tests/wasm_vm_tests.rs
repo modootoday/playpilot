@@ -1,8 +1,11 @@
 #![cfg(not(feature = "luau"))]
 
-use pp_base::{DVec3, EngineError, WorldTransform};
+use pp_base::{DVec3, EngineError, Vec3, WorldTransform};
 use pp_ecs::{LocalTransform, World};
-use pp_script::{BudgetKind, LuauRuntime, ScriptBudget, ScriptHealth, ScriptId, ScriptValue};
+use pp_script::{
+    BudgetKind, LuauRuntime, ScriptBudget, ScriptCameraState, ScriptHealth, ScriptId,
+    ScriptRaycastHandler, ScriptValue,
+};
 
 const SAMPLE_SCRIPT_V1: &str = r#"--!strict
 -- Generic PlayPilot test script (revision 1)
@@ -199,4 +202,62 @@ fn world_sync_and_gc_and_command_drain_work() {
     assert!(vm.drain_commands().is_empty());
     assert_eq!(vm.apply_commands_to_world(&mut world).expect("apply"), 0);
     vm.collect_garbage().expect("gc noop");
+}
+
+#[test]
+fn wasm_vm_api_parity_stats_flags_camera_and_reload_recovery() {
+    let budget = ScriptBudget {
+        max_consecutive_errors: 3,
+        memory_limit_bytes: 1536,
+        ..ScriptBudget::default()
+    };
+    let mut vm = LuauRuntime::new(budget).expect("runtime should initialize");
+    let id = ScriptId::new("parity");
+
+    // Source exceeding memory cap is rejected cleanly.
+    let huge = format!("local x = \"{}\"", "a".repeat(2048));
+    assert!(matches!(
+        vm.load_script(id.clone(), &huge),
+        Err(EngineError::BudgetExceeded(_))
+    ));
+
+    vm.load_script(
+        id.clone(),
+        r#"
+        function on_tick(_dt: number)
+            error("fault")
+        end
+        "#,
+    )
+    .expect("load faulty");
+    assert_eq!(vm.script_ids(), vec![id.clone()]);
+    for _ in 0..3 {
+        let _ = vm.tick_all(0.016);
+    }
+    let stats_q = vm.script_stats(&id).expect("stats");
+    assert!(stats_q.health.is_quarantined());
+    assert_eq!(stats_q.total_calls, 3);
+    assert_eq!(stats_q.total_errors, 3);
+
+    vm.reload_script(&id, SAMPLE_SCRIPT_V2)
+        .expect("reload recovers script");
+    let stats_r = vm.script_stats(&id).expect("stats after reload");
+    assert!(stats_r.health.is_active());
+    assert_eq!(stats_r.reloads, 1);
+
+    vm.set_raycast_handler(Some(ScriptRaycastHandler::new(|_, _, _| None)));
+    vm.set_world_flag("boss_defeated", true).expect("set flag");
+    assert!(vm.get_world_flag("boss_defeated"));
+    assert!(vm.drain_flag_mutations().is_empty());
+    assert!(vm.drain_anim_triggers().is_empty());
+    assert!(vm.drain_audio_cues().is_empty());
+
+    let cam = ScriptCameraState {
+        position: DVec3::new(1.0, 2.0, 3.0),
+        forward: Vec3::NEG_Z,
+        fov_deg: 70.0,
+    };
+    vm.set_camera_state(cam);
+    assert_eq!(vm.camera_state(), cam);
+    assert!(vm.drain_camera_commands().is_empty());
 }
