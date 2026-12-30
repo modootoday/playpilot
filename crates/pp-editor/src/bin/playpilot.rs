@@ -1,4 +1,4 @@
-//! PlayPilot project and AI-Native Studio CLI (`new`, `inspect`, `apply`, `playtest`, `studio-stdio`, `schemas`).
+//! PlayPilot project and AI-Native Studio CLI (`new`, `inspect`, `apply`, `stage`, `cook`, `run`, `edit`, `playtest`, `studio-stdio`, `schemas`).
 
 #![forbid(unsafe_code)]
 
@@ -29,7 +29,8 @@ Usage:
   playpilot apply <dir> <batch.json>
   playpilot stage <dir> --output <staging-dir>
   playpilot cook <dir> --output <out.pppak> [--cooker <pp-cook-bin>]
-  playpilot run <dir-or-pppak> [--ticks <u32>] [--stream-budget-mb <u64>] [--render-frames <u32>] [--camera <x,y,z>]
+  playpilot run <dir-or-pppak> [--ticks <u32>] [--stream-budget-mb <u64>] [--render-frames <u32>] [--camera <x,y,z>] [--windowed] [--render-screenshot <out.png>] [--width <u32>] [--height <u32>]
+  playpilot edit <project-dir> [--camera <x,y,z>] [--render-screenshot <out.png>] [--width <u32>] [--height <u32>]
   playpilot playtest <dir> [--seed <u64>] [--ticks <u32>] [--target-fps <f64>]
   playpilot studio-stdio <dir>
   playpilot schemas
@@ -64,6 +65,7 @@ Usage:
             "stage" => cmd_stage(&args[1..]),
             "cook" => cmd_cook(&args[1..]),
             "run" => cmd_run(&args[1..]),
+            "edit" => cmd_edit(&args[1..]),
             "playtest" => cmd_playtest(&args[1..]),
             "studio-stdio" => cmd_studio_stdio(&args[1..]),
             "schemas" => cmd_schemas(&args[1..]),
@@ -322,11 +324,15 @@ Usage:
     fn cmd_run(args: &[String]) -> EngineResult<()> {
         let Some(target) = args.first() else {
             return Err(EngineError::InvalidArgument(
-                "usage: playpilot run <dir-or-pppak> [--ticks <u32>] [--stream-budget-mb <u64>] [--render-frames <u32>] [--camera <x,y,z>]"
+                "usage: playpilot run <dir-or-pppak> [--ticks <u32>] [--stream-budget-mb <u64>] [--render-frames <u32>] [--camera <x,y,z>] [--windowed] [--render-screenshot <out.png>] [--width <u32>] [--height <u32>]"
                     .to_owned(),
             ));
         };
         let mut config = ProjectRunConfig::default();
+        let mut windowed = false;
+        let mut screenshot: Option<String> = None;
+        let mut width = 1280u32;
+        let mut height = 720u32;
         let mut i = 1;
         while i < args.len() {
             match args[i].as_str() {
@@ -375,6 +381,37 @@ Usage:
                     config.camera_position = parse_camera_xyz(val)?;
                     i += 2;
                 }
+                "--windowed" => {
+                    windowed = true;
+                    i += 1;
+                }
+                "--render-screenshot" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument(
+                            "missing value for --render-screenshot".to_owned(),
+                        )
+                    })?;
+                    screenshot = Some(val.clone());
+                    i += 2;
+                }
+                "--width" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --width".to_owned())
+                    })?;
+                    width = val.parse::<u32>().map_err(|err| {
+                        EngineError::InvalidArgument(format!("invalid --width '{val}': {err}"))
+                    })?;
+                    i += 2;
+                }
+                "--height" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --height".to_owned())
+                    })?;
+                    height = val.parse::<u32>().map_err(|err| {
+                        EngineError::InvalidArgument(format!("invalid --height '{val}': {err}"))
+                    })?;
+                    i += 2;
+                }
                 other => {
                     return Err(EngineError::InvalidArgument(format!(
                         "unexpected argument '{other}' for 'run'"
@@ -383,7 +420,27 @@ Usage:
             }
         }
 
+        if windowed && screenshot.is_some() {
+            return Err(EngineError::InvalidArgument(
+                "--windowed and --render-screenshot cannot be combined".to_owned(),
+            ));
+        }
+
         let path = Path::new(target);
+        if windowed {
+            return dispatch_native_window(path, &config, false);
+        }
+        if let Some(out_png) = screenshot {
+            return dispatch_native_screenshot(
+                path,
+                &config,
+                false,
+                Path::new(&out_png),
+                width,
+                height,
+            );
+        }
+
         let report = if path.is_dir() {
             ProjectRuntime::run_project_dir(path, &config)?
         } else {
@@ -399,6 +456,139 @@ Usage:
             )));
         }
         Ok(())
+    }
+
+    fn cmd_edit(args: &[String]) -> EngineResult<()> {
+        let Some(dir) = args.first() else {
+            return Err(EngineError::InvalidArgument(
+                "usage: playpilot edit <project-dir> [--camera <x,y,z>] [--render-screenshot <out.png>] [--width <u32>] [--height <u32>]"
+                    .to_owned(),
+            ));
+        };
+        let mut config = ProjectRunConfig {
+            ticks: 1,
+            ..ProjectRunConfig::default()
+        };
+        let mut screenshot: Option<String> = None;
+        let mut width = 1280u32;
+        let mut height = 720u32;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--camera" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --camera".to_owned())
+                    })?;
+                    config.camera_position = parse_camera_xyz(val)?;
+                    i += 2;
+                }
+                "--render-screenshot" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument(
+                            "missing value for --render-screenshot".to_owned(),
+                        )
+                    })?;
+                    screenshot = Some(val.clone());
+                    i += 2;
+                }
+                "--width" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --width".to_owned())
+                    })?;
+                    width = val.parse::<u32>().map_err(|err| {
+                        EngineError::InvalidArgument(format!("invalid --width '{val}': {err}"))
+                    })?;
+                    i += 2;
+                }
+                "--height" => {
+                    let val = args.get(i + 1).ok_or_else(|| {
+                        EngineError::InvalidArgument("missing value for --height".to_owned())
+                    })?;
+                    height = val.parse::<u32>().map_err(|err| {
+                        EngineError::InvalidArgument(format!("invalid --height '{val}': {err}"))
+                    })?;
+                    i += 2;
+                }
+                other => {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "unexpected argument '{other}' for 'edit'"
+                    )));
+                }
+            }
+        }
+
+        let path = Path::new(dir);
+        if !path.is_dir() {
+            return Err(EngineError::InvalidArgument(
+                "playpilot edit requires a StudioProject directory".to_owned(),
+            ));
+        }
+        if let Some(out_png) = screenshot {
+            dispatch_native_screenshot(path, &config, true, Path::new(&out_png), width, height)
+        } else {
+            dispatch_native_window(path, &config, true)
+        }
+    }
+
+    #[cfg(feature = "native-player")]
+    fn dispatch_native_window(
+        path: &Path,
+        config: &ProjectRunConfig,
+        edit_mode: bool,
+    ) -> EngineResult<()> {
+        let mode = if edit_mode {
+            pp_editor::WindowMode::Edit
+        } else {
+            pp_editor::WindowMode::Play
+        };
+        pp_editor::run_windowed_player(path, config, mode)
+    }
+
+    #[cfg(not(feature = "native-player"))]
+    fn dispatch_native_window(
+        _path: &Path,
+        _config: &ProjectRunConfig,
+        _edit_mode: bool,
+    ) -> EngineResult<()> {
+        Err(EngineError::InvalidArgument(
+            "windowed mode requires building pp-editor with --features native-player".to_owned(),
+        ))
+    }
+
+    #[cfg(feature = "native-player")]
+    fn dispatch_native_screenshot(
+        path: &Path,
+        config: &ProjectRunConfig,
+        edit_mode: bool,
+        out_png: &Path,
+        width: u32,
+        height: u32,
+    ) -> EngineResult<()> {
+        let mode = if edit_mode {
+            pp_editor::WindowMode::Edit
+        } else {
+            pp_editor::WindowMode::Play
+        };
+        let receipt =
+            pp_editor::render_project_screenshot(path, config, mode, out_png, width, height)?;
+        let out = serde_json::to_string_pretty(&receipt)
+            .map_err(|err| EngineError::Internal(format!("failed to serialize receipt: {err}")))?;
+        print_stdout(&format!("{out}\n"))
+    }
+
+    #[cfg(not(feature = "native-player"))]
+    fn dispatch_native_screenshot(
+        _path: &Path,
+        _config: &ProjectRunConfig,
+        _edit_mode: bool,
+        _out_png: &Path,
+        _width: u32,
+        _height: u32,
+    ) -> EngineResult<()> {
+        Err(EngineError::InvalidArgument(
+            "GPU screenshot mode requires building pp-editor with --features native-player"
+                .to_owned(),
+        ))
     }
 
     fn cmd_playtest(args: &[String]) -> EngineResult<()> {

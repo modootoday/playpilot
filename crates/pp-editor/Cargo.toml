@@ -25,6 +25,11 @@ egui-overlay-web = [
     "wgpu/webgpu",
     "wgpu/fragile-send-sync-non-atomic-wasm",
 ]
+native-player = [
+    "egui-overlay",
+    "pp-render/gpu-renderer",
+    "pp-audio/native-audio",
+]
 
 [dependencies]
 pp-base = { path = "../pp-base" }
