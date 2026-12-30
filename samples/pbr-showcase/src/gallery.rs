@@ -13,9 +13,9 @@ use pp_render::{
 use crate::assets::{Character, Helmet, Placement};
 
 /// Width of every gallery render in pixels.
-const WIDTH: u32 = 1280;
+pub(crate) const WIDTH: u32 = 1280;
 /// Height of every gallery render in pixels.
-const HEIGHT: u32 = 720;
+pub(crate) const HEIGHT: u32 = 720;
 /// Top of the round display plinth.
 const PLINTH_TOP: f32 = 0.42;
 const KNIGHT: &str = "blocky_03_knight";
@@ -142,16 +142,26 @@ impl Shot<'_> {
             point_lights: &studio.lights,
             ..SceneFrameInput::default()
         })?;
-        let render_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let path = out_dir.join(self.file);
-        GpuSceneRenderer::save_rgba8_png(&path, WIDTH, HEIGHT, &rgba)?;
-        let luma = LumaStats::of(&rgba);
-        println!(
-            "cc0 render ok: path={} {details} render_ms={render_ms:.2} {luma}",
-            path.display()
-        );
-        Ok(())
+        save_shot(&out_dir.join(self.file), &rgba, start, "cc0", details)
     }
+}
+
+/// Writes one finished picture and prints its receipt line.
+pub(crate) fn save_shot(
+    path: &Path,
+    rgba: &[u8],
+    start: Instant,
+    kind: &str,
+    details: &str,
+) -> EngineResult<()> {
+    let render_ms = start.elapsed().as_secs_f64() * 1000.0;
+    GpuSceneRenderer::save_rgba8_png(path, WIDTH, HEIGHT, rgba)?;
+    let luma = LumaStats::of(rgba);
+    println!(
+        "{kind} render ok: path={} {details} render_ms={render_ms:.2} {luma}",
+        path.display()
+    );
+    Ok(())
 }
 
 /// Rec. 709 luma range of an 8-bit frame.

@@ -1,8 +1,8 @@
 //! PlayPilot PBR showcase.
 //!
 //! The default mode validates the render graph and editor seams without a GPU. With the
-//! `native-demo` feature it also renders the ruins vista, the CC0 asset gallery, and a
-//! frame-time benchmark of the animated ruins on real hardware.
+//! `native-demo` feature it also renders the ruins vista, the CC0 asset gallery, lookdev
+//! comparison sheets, and a frame-time benchmark of the animated ruins on real hardware.
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +10,8 @@
 mod assets;
 #[cfg(feature = "native-demo")]
 mod gallery;
+#[cfg(feature = "native-demo")]
+mod lookdev;
 #[cfg(feature = "native-demo")]
 mod ruins;
 mod smoke;
@@ -25,6 +27,8 @@ enum ShowcaseMode {
     RenderScreenshot(String),
     #[cfg(feature = "native-demo")]
     RenderCc0Test(String),
+    #[cfg(feature = "native-demo")]
+    RenderLookdev(String),
     #[cfg(feature = "native-demo")]
     BenchFrames(u32),
 }
@@ -45,6 +49,10 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<ShowcaseMo
             ShowcaseMode::RenderCc0Test(value_of(&mut args, &arg, "an output directory path")?)
         }
         #[cfg(feature = "native-demo")]
+        "--render-lookdev" => {
+            ShowcaseMode::RenderLookdev(value_of(&mut args, &arg, "an output directory path")?)
+        }
+        #[cfg(feature = "native-demo")]
         "--bench-frames" => {
             let count = value_of(&mut args, &arg, "a frame count")?;
             let count = count.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
@@ -56,7 +64,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<ShowcaseMo
         }
         other => {
             return Err(EngineError::InvalidArgument(format!(
-                "unsupported argument '{other}' (expected --headless-smoke, or with the native-demo feature --render-screenshot <path>, --render-cc0-test <dir>, or --bench-frames <N>)"
+                "unsupported argument '{other}' (expected --headless-smoke, or with the native-demo feature --render-screenshot <path>, --render-cc0-test <dir>, --render-lookdev <dir>, or --bench-frames <N>)"
             )));
         }
     };
@@ -85,6 +93,8 @@ fn run(mode: ShowcaseMode) -> EngineResult<()> {
         ShowcaseMode::RenderScreenshot(path) => ruins::render_screenshot(&path)?,
         #[cfg(feature = "native-demo")]
         ShowcaseMode::RenderCc0Test(dir) => gallery::render_gallery(&dir)?,
+        #[cfg(feature = "native-demo")]
+        ShowcaseMode::RenderLookdev(dir) => lookdev::render_lookdev(&dir)?,
         #[cfg(feature = "native-demo")]
         ShowcaseMode::BenchFrames(count) => ruins::bench_frames(count)?,
     }
@@ -128,5 +138,9 @@ mod tests {
         );
         assert!(parse(&["--bench-frames", "0"]).is_err());
         assert!(parse(&["--render-screenshot"]).is_err());
+        assert_eq!(
+            parse(&["--render-lookdev", "out"]).ok(),
+            Some(ShowcaseMode::RenderLookdev("out".into()))
+        );
     }
 }
