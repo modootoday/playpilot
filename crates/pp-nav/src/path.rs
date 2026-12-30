@@ -47,11 +47,14 @@ impl NavBackend for NavMesh3D {
 
         let mut best: Option<(u32, Vec3, f32)> = None;
         for poly in self.polys() {
+            if !self.is_walkable(poly.index) {
+                continue;
+            }
             let Some(closest) = self.closest_point_on_poly(poly.index, point) else {
                 continue;
             };
             let dist_sq = closest.distance_squared(point);
-            if dist_sq <= max_dist_sq {
+            if dist_sq.is_finite() && dist_sq <= max_dist_sq {
                 let replace = match best {
                     None => true,
                     Some((best_idx, _, best_dist)) => {
@@ -67,6 +70,9 @@ impl NavBackend for NavMesh3D {
     }
 
     fn sample_height(&self, poly_index: u32, pos: Vec3) -> Option<f32> {
+        if !self.is_walkable(poly_index) {
+            return None;
+        }
         self.sample_poly_height(poly_index, pos.x, pos.z)
     }
 
@@ -94,12 +100,12 @@ impl NavBackend for NavMesh3D {
             return Ok(vec![start_pos, goal_pos]);
         }
 
-        let portals = find_polygon_corridor_astar(self, start_poly, goal_poly, goal_pos)
-            .ok_or_else(|| {
+        let portals =
+            find_polygon_corridor_astar(self, start_poly, goal_poly)?.ok_or_else(|| {
                 EngineError::NotFound("no navigable path between start and goal".to_owned())
             })?;
 
-        Ok(smooth_corridor_ssfa(start_pos, goal_pos, &portals))
+        smooth_corridor_ssfa(start_pos, goal_pos, &portals)
     }
 }
 
@@ -134,19 +140,35 @@ impl Ord for OpenEntry {
     }
 }
 
+fn capacity_error(_: std::collections::TryReserveError) -> EngineError {
+    EngineError::OutOfCapacity("navigation query allocation failed".into())
+}
+
+fn scratch<T>(count: usize) -> EngineResult<Vec<T>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(count).map_err(capacity_error)?;
+    Ok(buffer)
+}
+
 fn find_polygon_corridor_astar(
     mesh: &NavMesh3D,
     start_poly: u32,
     goal_poly: u32,
-    goal_pos: Vec3,
-) -> Option<Vec<NavPortal>> {
+) -> EngineResult<Option<Vec<NavPortal>>> {
+    let invalid = || EngineError::CorruptData("invalid polygon in navigation graph".into());
+    // Match the center-to-center edge metric, including a zero heuristic at the goal.
+    let goal_pos = mesh.poly(goal_poly).ok_or_else(invalid)?.center;
     let count = mesh.poly_count();
-    let mut g_score = vec![f32::INFINITY; count];
-    let mut closed = vec![false; count];
-    let mut came_from: Vec<Option<(u32, NavPortal)>> = vec![None; count];
+    let mut g_score = scratch(count)?;
+    g_score.resize(count, f32::INFINITY);
+    let mut closed = scratch(count)?;
+    closed.resize(count, false);
+    let mut came_from: Vec<Option<(u32, NavPortal)>> = scratch(count)?;
+    came_from.resize(count, None);
     let mut open = BinaryHeap::new();
+    open.try_reserve(count).map_err(capacity_error)?;
 
-    let start_center = mesh.poly(start_poly)?.center;
+    let start_center = mesh.poly(start_poly).ok_or_else(invalid)?.center;
     g_score[start_poly as usize] = 0.0;
     open.push(OpenEntry {
         f_score: start_center.distance(goal_pos),
@@ -164,19 +186,20 @@ fn find_polygon_corridor_astar(
             let mut corridor = Vec::new();
             let mut trace = goal_poly;
             while let Some((prev, portal)) = came_from[trace as usize] {
+                corridor.try_reserve(1).map_err(capacity_error)?;
                 corridor.push(portal);
                 trace = prev;
             }
             corridor.reverse();
-            return Some(corridor);
+            return Ok(Some(corridor));
         }
 
-        let cur_poly = mesh.poly(current.poly_index)?;
+        let cur_poly = mesh.poly(current.poly_index).ok_or_else(invalid)?;
         let cur_g = g_score[cur_idx];
 
         for &portal in &cur_poly.portals {
             let next_idx = portal.neighbor as usize;
-            if closed[next_idx] {
+            if closed[next_idx] || !mesh.is_walkable(portal.neighbor) {
                 continue;
             }
             let Some(next_poly) = mesh.poly(portal.neighbor) else {
@@ -187,6 +210,7 @@ fn find_polygon_corridor_astar(
                 g_score[next_idx] = tentative_g;
                 came_from[next_idx] = Some((current.poly_index, portal));
                 let h = next_poly.center.distance(goal_pos);
+                open.try_reserve(1).map_err(capacity_error)?;
                 open.push(OpenEntry {
                     f_score: tentative_g + h,
                     poly_index: portal.neighbor,
@@ -195,13 +219,17 @@ fn find_polygon_corridor_astar(
         }
     }
 
-    None
+    Ok(None)
 }
 
 /// Smooths a sequence of corridor portals using the Simple Stupid Funnel
 /// Algorithm (SSFA), preserving exact 3D surface elevation across slope changes
 /// and multi-layer ramps or bridges.
-fn smooth_corridor_ssfa(start: Vec3, goal: Vec3, corridor: &[NavPortal]) -> Vec<Vec3> {
+fn smooth_corridor_ssfa(
+    start: Vec3,
+    goal: Vec3,
+    corridor: &[NavPortal],
+) -> EngineResult<Vec<Vec3>> {
     // Skip any leading portal whose edge already contains `start` (for example,
     // when `start` sits directly on a shared triangle diagonal).
     let mut first_portal = 0usize;
@@ -215,13 +243,14 @@ fn smooth_corridor_ssfa(start: Vec3, goal: Vec3, corridor: &[NavPortal]) -> Vec<
     }
     let corridor = &corridor[first_portal..];
 
-    let mut portals: Vec<(Vec3, Vec3)> = Vec::with_capacity(corridor.len() + 1);
+    let mut portals: Vec<(Vec3, Vec3)> = scratch(corridor.len() + 1)?;
     for p in corridor {
         portals.push((p.left, p.right));
     }
     portals.push((goal, goal));
 
-    let mut tagged: Vec<(Vec3, usize)> = vec![(start, 0)];
+    let mut tagged = scratch(portals.len() + 1)?;
+    tagged.push((start, 0));
     let mut portal_apex = start;
     let mut portal_left = start;
     let mut portal_right = start;
@@ -289,9 +318,14 @@ fn smooth_corridor_ssfa(start: Vec3, goal: Vec3, corridor: &[NavPortal]) -> Vec<
         i += 1;
     }
 
+    if i < portals.len() {
+        return Err(EngineError::OutOfCapacity(
+            "funnel iteration budget exhausted".into(),
+        ));
+    }
     push_unique_tagged(&mut tagged, goal, portals.len());
     let with_elevation = insert_elevation_points(&tagged, corridor);
-    remove_colinear_3d(with_elevation)
+    Ok(remove_colinear_3d(with_elevation))
 }
 
 /// Removes interior waypoints that lie strictly on the 3D line segment between

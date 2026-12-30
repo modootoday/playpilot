@@ -745,3 +745,46 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn obstacle_carving_is_reversible_and_layer_local() -> EngineResult<()> {
+    let mut mesh = build_stacked_bridge_mesh()?;
+    let lower = Vec3::new(5.0, 0.0, 11.0);
+    let upper = Vec3::new(5.0, 3.0, 11.0);
+    let before = mesh.find_nearest_poly(lower, 0.01);
+    assert!(before.is_some());
+    assert!(mesh.find_nearest_poly(upper, 0.01).is_some());
+    mesh.set_obstacles(&[(lower, 0.5, 1.5)])?;
+    assert!(mesh.find_nearest_poly(lower, 0.01).is_none());
+    assert!(mesh.find_nearest_poly(upper, 0.01).is_some());
+    assert!(mesh.set_obstacles(&[(lower, f32::NAN, 1.0)]).is_err());
+    assert!(mesh.find_nearest_poly(lower, 0.01).is_none());
+    mesh.set_obstacles(&[])?;
+    assert_eq!(mesh.find_nearest_poly(lower, 0.01), before);
+    Ok(())
+}
+#[test]
+fn carved_strip_blocks_corridor_until_cleared() -> EngineResult<()> {
+    let mut mesh = build_flat_grid(7, 1, 1.0, 0.0, NavBuildConfig::default())?;
+    let a = Vec3::new(0.25, 0.0, 0.5);
+    let b = Vec3::new(6.75, 0.0, 0.5);
+    let path = mesh.find_path(a, b)?;
+    mesh.set_obstacles(&[(Vec3::new(3.5, 0.0, 0.5), 0.25, 1.0)])?;
+    assert!(mesh.find_path(a, b).is_err());
+    mesh.set_obstacles(&[])?;
+    assert_eq!(mesh.find_path(a, b)?, path);
+    Ok(())
+}
+
+#[test]
+fn bake_rejects_overflow_and_duplicate_faces() {
+    for (v, indices) in [
+        (
+            [Vec3::ZERO, Vec3::Z * f32::MAX, Vec3::X * f32::MAX],
+            vec![0, 1, 2],
+        ),
+        ([Vec3::ZERO, Vec3::Z, Vec3::X], vec![0, 1, 2, 1, 2, 0]),
+    ] {
+        assert!(build_navmesh_from_triangles(&v, &indices, NavBuildConfig::default()).is_err());
+    }
+}
