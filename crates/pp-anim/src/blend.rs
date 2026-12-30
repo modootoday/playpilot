@@ -114,13 +114,13 @@ pub fn blend_poses(poses: &[(HumanoidPose, f32)]) -> Option<HumanoidPose> {
 
 /// Offset and velocity decaying to zero like a critically damped spring.
 #[derive(Debug, Clone, Copy, Default)]
-struct DecayingOffset {
-    value: Vec3,
-    velocity: Vec3,
+pub(crate) struct DecayingOffset {
+    pub(crate) value: Vec3,
+    pub(crate) velocity: Vec3,
 }
 
 impl DecayingOffset {
-    fn advance(&mut self, half_life: f32, dt: f32) {
+    pub(crate) fn advance(&mut self, half_life: f32, dt: f32) {
         let rate = 2.0 * LN_2 / half_life;
         let drive = self.velocity + self.value * rate;
         let decay = (-rate * dt).exp();
@@ -236,7 +236,7 @@ impl PoseInertializer {
 }
 
 /// Scaled-axis rotation taking `from` to `to` along the shorter arc.
-fn rotation_between(from: Quat, to: Quat) -> Vec3 {
+pub(crate) fn rotation_between(from: Quat, to: Quat) -> Vec3 {
     let delta = to * from.inverse();
     let shortest = if delta.w < 0.0 { -delta } else { delta };
     shortest.to_scaled_axis()
