@@ -11,6 +11,7 @@ publish = false
 
 [features]
 default = []
+c-abi-plugin = []
 native-audio = ["dep:cpal"]
 web-audio = ["dep:wasm-bindgen", "dep:web-sys", "dep:js-sys"]
 

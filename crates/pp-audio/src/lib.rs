@@ -1,13 +1,15 @@
 //! Multi-bus spatial DSP audio mixer, reverb zones, tension-reactive music
 //! stems, and headless verification backend for the PlayPilot engine.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "c-abi-plugin"), forbid(unsafe_code))]
 
 pub mod abi;
 pub mod backend;
 #[cfg(feature = "native-audio")]
 pub mod cpal_backend;
 pub mod mixer;
+#[cfg(all(feature = "c-abi-plugin", not(target_arch = "wasm32")))]
+pub mod plugin;
 pub mod spatial;
 pub mod synth;
 #[cfg(all(target_arch = "wasm32", feature = "web-audio"))]
@@ -23,6 +25,8 @@ pub use backend::{
 #[cfg(feature = "native-audio")]
 pub use cpal_backend::CpalAudioBackend;
 pub use mixer::{AudioBus, AudioMixer, BusState, MixerSnapshot, SoftLimiter};
+#[cfg(all(feature = "c-abi-plugin", not(target_arch = "wasm32")))]
+pub use plugin::{AUDIO_PLUGIN_CREATE_SYMBOL, AudioPluginCreateFn, CAbiAudioPlugin};
 pub use spatial::{
     AudioListener, AudioOcclusionParams, ReverbSample, ReverbZone, SPEED_OF_SOUND_MPS,
     SpatialDspState, SpatialGains, SpatialParams, compute_doppler_ratio, compute_spatial_gains,
