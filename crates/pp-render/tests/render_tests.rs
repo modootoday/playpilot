@@ -5,9 +5,11 @@
 use pp_base::{EngineError, Mat4, Vec3, Vec4};
 use pp_render::{
     AtmosphereParams, BloomParams, ColorGradingPreset, CsmConfig, EnvironmentMood,
-    FrameRenderConfig, GpuParticleConfig, PARTICLE_STATE_STRIDE_BYTES, ParticleBufferDesc,
-    PassKind, PassResourceAccess, RenderGraph, ResourceDesc, ResourceStorage, ShaderRegistry,
-    VolumetricFogParams, aces_tonemap, aces_tonemap_scalar, build_aaa_frame_graph,
+    FrameRenderConfig, GpuParticleConfig, HumanoidMeshConfig, PARTICLE_STATE_STRIDE_BYTES,
+    ParticleBufferDesc, PassKind, PassResourceAccess, RenderGraph, ResourceDesc, ResourceStorage,
+    ShaderRegistry, VolumetricFogParams, aces_tonemap, aces_tonemap_scalar, build_aaa_frame_graph,
+    build_box_mesh, build_cylinder_mesh, build_gothic_pillar_mesh, build_heater_shield_mesh,
+    build_ruin_arch_mesh, build_skinned_humanoid_mesh, build_sphere_mesh, build_tapered_blade_mesh,
     color_grading_params, compute_csm_splits, compute_particle_dispatch, execute,
     henyey_greenstein, interpolate_mood,
 };
@@ -708,4 +710,78 @@ fn dag_rejects_conflicting_read_write_access_modes_in_same_pass() {
             .expect_err("conflicting access modes must fail");
         assert!(matches!(err, EngineError::InvalidArgument(_)));
     }
+}
+
+/// Counts triangles whose winding faces away from the normals of their corners.
+fn inside_out_triangles(indices: &[u32], corner: impl Fn(u32) -> ([f32; 3], [f32; 3])) -> usize {
+    indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|triangle| {
+            let [a, b, c] = triangle.map(|index| {
+                let (position, normal) = corner(index);
+                (Vec3::from_array(position), Vec3::from_array(normal))
+            });
+            (b.0 - a.0).cross(c.0 - a.0).dot(a.1 + b.1 + c.1) < -1e-7
+        })
+        .count()
+}
+
+#[test]
+fn solid_meshes_wind_every_triangle_along_its_normals() {
+    let (gray, dark) = ([0.5, 0.5, 0.5, 1.0], [0.0; 3]);
+    let solids = [
+        ("box", build_box_mesh(Vec3::ONE, gray, 0.5, 0.0, dark)),
+        (
+            "blade",
+            build_tapered_blade_mesh(1.0, 0.07, 0.02, gray, dark),
+        ),
+        (
+            "shield",
+            build_heater_shield_mesh(0.5, 0.7, 0.06, gray, gray),
+        ),
+        (
+            "cylinder",
+            build_cylinder_mesh(0.5, 0.3, 2.0, 12, gray, [0.5, 0.0], dark),
+        ),
+        (
+            "sphere",
+            build_sphere_mesh(1.0, 8, 12, gray, 0.5, 0.0, dark),
+        ),
+        ("pillar", build_gothic_pillar_mesh(0.5, 4.0, true)),
+        ("arch", build_ruin_arch_mesh(3.0, 4.0, 0.6)),
+    ];
+    for (name, mesh) in solids {
+        let flipped = inside_out_triangles(&mesh.indices, |index| {
+            let vertex = &mesh.vertices[index as usize];
+            (vertex.pos, vertex.normal)
+        });
+        assert_eq!(flipped, 0, "{name} of {} triangles", mesh.indices.len() / 3);
+    }
+}
+
+#[test]
+fn humanoid_armor_faces_outward() {
+    let mesh = build_skinned_humanoid_mesh(HumanoidMeshConfig {
+        horned_crown: true,
+        heavy_armor: true,
+        ..HumanoidMeshConfig::default()
+    });
+    // The mantle hangs from the cape anchor and is drawn from both sides.
+    let cape_anchor = 13;
+    let armor: Vec<u32> = mesh
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|t| mesh.vertices[t[2] as usize].joints[1] != cape_anchor)
+        .flatten()
+        .copied()
+        .collect();
+    let flipped = inside_out_triangles(&armor, |index| {
+        let vertex = &mesh.vertices[index as usize];
+        (vertex.pos, vertex.normal)
+    });
+    assert_eq!(flipped, 0, "of {} triangles", armor.len() / 3);
 }

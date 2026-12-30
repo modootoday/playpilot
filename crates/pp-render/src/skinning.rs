@@ -536,7 +536,7 @@ fn push_sculpted_tube(
             let b = a + 1;
             let c = a + stride as u32 + 1;
             let d = a + stride as u32;
-            mesh.indices.extend_from_slice(&[a, d, c, a, c, b]);
+            mesh.indices.extend_from_slice(&[a, c, d, a, b, c]);
         }
     }
 
@@ -558,7 +558,7 @@ fn push_sculpted_tube(
         for si in 0..segs {
             let a = base_vert + si as u32;
             let b = base_vert + si as u32 + 1;
-            mesh.indices.extend_from_slice(&[center_idx, a, b]);
+            mesh.indices.extend_from_slice(&[center_idx, b, a]);
         }
     }
 
@@ -581,7 +581,7 @@ fn push_sculpted_tube(
         for si in 0..segs {
             let a = top_start + si as u32;
             let b = top_start + si as u32 + 1;
-            mesh.indices.extend_from_slice(&[center_idx, b, a]);
+            mesh.indices.extend_from_slice(&[center_idx, a, b]);
         }
     }
 }
@@ -769,17 +769,17 @@ fn build_greathelm(
     }
     mesh.indices.extend_from_slice(&[
         base,
-        base + 1,
         base + 4,
+        base + 1,
         base,
-        base + 4,
         base + 3,
-        base + 1,
-        base + 2,
-        base + 5,
-        base + 1,
-        base + 5,
         base + 4,
+        base + 1,
+        base + 5,
+        base + 2,
+        base + 1,
+        base + 4,
+        base + 5,
     ]);
 
     if config.horned_crown {
@@ -835,8 +835,9 @@ fn push_horn(mesh: &mut SkinnedMeshData, side: f32, scale: f32, color: [f32; 4],
         for si in 0..=segs {
             let ang = si as f32 / segs as f32 * TAU;
             let (sa, ca) = ang.sin_cos();
+            // Mirrored with the horn, which keeps the ring across its axis on both sides.
             let offset = Vec3::new(
-                ca * rad * 0.7,
+                side * ca * rad * 0.7,
                 sa * rad * 0.6,
                 ca * rad * 0.7 + sa * rad * 0.3,
             );
@@ -901,7 +902,7 @@ fn push_spire(
         let a1 = (i + 1) as f32 / segs as f32 * TAU;
         let p0 = c + Vec3::new(a0.cos() * radius * scale, 0.0, a0.sin() * radius * scale);
         let p1 = c + Vec3::new(a1.cos() * radius * scale, 0.0, a1.sin() * radius * scale);
-        let n = (p1 - p0).cross(apex - p0).normalize_or(Vec3::Y);
+        let n = (apex - p0).cross(p1 - p0).normalize_or(Vec3::Y);
         let idx = mesh.vertices.len() as u32;
         for (p, uv) in [(p0, [0.0, 0.0]), (p1, [1.0, 0.0]), (apex, [0.5, 1.0])] {
             mesh.vertices.push(SkinnedVertex {
@@ -916,7 +917,7 @@ fn push_spire(
                 weights,
             });
         }
-        mesh.indices.extend_from_slice(&[idx, idx + 1, idx + 2]);
+        mesh.indices.extend_from_slice(&[idx, idx + 2, idx + 1]);
     }
 }
 

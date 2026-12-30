@@ -807,7 +807,7 @@ pub fn build_heater_shield_mesh(
             let p10 = Vec3::new(u0 * w1, y1, z10 - d * 0.35);
             let p11 = Vec3::new(u1 * w1, y1, z11 - d * 0.35);
 
-            let n_front = safe_normalize((p10 - p00).cross(p01 - p00), Vec3::NEG_Z).to_array();
+            let n_front = safe_normalize((p01 - p00).cross(p10 - p00), Vec3::NEG_Z).to_array();
             let is_edge = c == 0 || c == cols - 1 || r == 0 || r == rows.len() - 2;
             let is_cross_v = (c == 2 || c == 3) && r <= 2;
             let is_cross_h = r == 1 && (1..=4).contains(&c);
@@ -916,10 +916,10 @@ pub fn build_heater_shield_mesh(
                         0.9,
                     ),
                     PbrVertex::new(
-                        b00.to_array(),
+                        p10.to_array(),
                         [-1.0, 0.0, 0.0],
                         trim_color,
-                        [1.0, 0.0, 0.30, 0.90],
+                        [0.0, 1.0, 0.30, 0.90],
                         [0.0; 3],
                         0.9,
                     ),
@@ -932,10 +932,10 @@ pub fn build_heater_shield_mesh(
                         0.9,
                     ),
                     PbrVertex::new(
-                        p10.to_array(),
+                        b00.to_array(),
                         [-1.0, 0.0, 0.0],
                         trim_color,
-                        [0.0, 1.0, 0.30, 0.90],
+                        [1.0, 0.0, 0.30, 0.90],
                         [0.0; 3],
                         0.9,
                     ),
@@ -952,10 +952,10 @@ pub fn build_heater_shield_mesh(
                         0.9,
                     ),
                     PbrVertex::new(
-                        p11.to_array(),
+                        b01.to_array(),
                         [1.0, 0.0, 0.0],
                         trim_color,
-                        [0.0, 1.0, 0.30, 0.90],
+                        [1.0, 0.0, 0.30, 0.90],
                         [0.0; 3],
                         0.9,
                     ),
@@ -968,10 +968,10 @@ pub fn build_heater_shield_mesh(
                         0.9,
                     ),
                     PbrVertex::new(
-                        b01.to_array(),
+                        p11.to_array(),
                         [1.0, 0.0, 0.0],
                         trim_color,
-                        [1.0, 0.0, 0.30, 0.90],
+                        [0.0, 1.0, 0.30, 0.90],
                         [0.0; 3],
                         0.9,
                     ),
@@ -988,10 +988,10 @@ pub fn build_heater_shield_mesh(
                         0.9,
                     ),
                     PbrVertex::new(
-                        p01.to_array(),
+                        b00.to_array(),
                         [0.0, 1.0, 0.0],
                         trim_color,
-                        [1.0, 0.0, 0.30, 0.90],
+                        [0.0, 1.0, 0.30, 0.90],
                         [0.0; 3],
                         0.9,
                     ),
@@ -1004,10 +1004,10 @@ pub fn build_heater_shield_mesh(
                         0.9,
                     ),
                     PbrVertex::new(
-                        b00.to_array(),
+                        p01.to_array(),
                         [0.0, 1.0, 0.0],
                         trim_color,
-                        [0.0, 1.0, 0.30, 0.90],
+                        [1.0, 0.0, 0.30, 0.90],
                         [0.0; 3],
                         0.9,
                     ),
