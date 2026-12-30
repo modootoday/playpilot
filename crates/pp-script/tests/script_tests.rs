@@ -622,3 +622,48 @@ fn full_gameplay_host_bindings_and_stats_round_trip() {
         .expect("reload");
     assert_eq!(vm.script_stats(&id).expect("stats after reload").reloads, 1);
 }
+
+#[test]
+fn headless_ci_profile_is_valid_and_still_aborts_infinite_loops() {
+    let default_budget = ScriptBudget::default();
+    assert_eq!(default_budget.tick_budget_ms, 2.0);
+    assert_eq!(default_budget.event_budget_ms, 10.0);
+    assert_eq!(default_budget.init_budget_ms, 50.0);
+
+    let ci_budget = ScriptBudget::headless_ci();
+    ci_budget
+        .validate()
+        .expect("headless_ci budget must validate");
+    assert_eq!(ci_budget.tick_budget_ms, 50.0);
+    assert_eq!(ci_budget.event_budget_ms, 100.0);
+    assert_eq!(ci_budget.init_budget_ms, 250.0);
+    assert_eq!(
+        ci_budget.memory_limit_bytes,
+        default_budget.memory_limit_bytes
+    );
+    assert_eq!(
+        ci_budget.max_consecutive_errors,
+        default_budget.max_consecutive_errors
+    );
+
+    let mut vm = LuauRuntime::new(ci_budget).expect("runtime should initialize");
+    let id = ScriptId::new("runaway_ci");
+    vm.load_script(
+        id.clone(),
+        r#"
+        function spin()
+            while true do
+            end
+        end
+        "#,
+    )
+    .expect("script should load");
+
+    let err = vm
+        .call_hook(&id, "spin", &[], BudgetKind::Tick)
+        .expect_err("infinite loop must still abort under headless_ci budget");
+    assert!(
+        matches!(err, EngineError::BudgetExceeded(_)),
+        "expected BudgetExceeded, got {err:?}"
+    );
+}

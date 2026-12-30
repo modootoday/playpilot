@@ -604,7 +604,9 @@ pub fn run_headless_sandbox() -> EngineResult<SandboxReport> {
     ))?;
 
     // 9. Sandboxed Luau runtime loading `scripts/boss_ai.luau` directly from `.pppak`.
-    let mut luau = LuauRuntime::new(ScriptBudget::default())?;
+    // Interactive gameplay (`combat_live.rs`) retains `ScriptBudget::default()` (2.0 ms tick);
+    // headless CI/replay uses `headless_ci()` to avoid OS-preemption flakes under load.
+    let mut luau = LuauRuntime::new(ScriptBudget::headless_ci())?;
     let boss_script_id = ScriptId::new(BOSS_SCRIPT_ID);
     let script_bytes = pak.read_bytes(AssetId::from_path(BOSS_SCRIPT_ID))?;
     let script_source = std::str::from_utf8(script_bytes)

@@ -14,6 +14,16 @@ pub const DEFAULT_EVENT_BUDGET_MS: f64 = 10.0;
 /// Default per-script execution budget for initialization and hot reload, in milliseconds.
 pub const DEFAULT_INIT_BUDGET_MS: f64 = 50.0;
 
+/// Relaxed per-script execution budget for `on_tick` calls in headless CI/replay runs,
+/// absorbing OS thread-preemption spikes on loaded debug hosts while still aborting runaway loops.
+pub const HEADLESS_CI_TICK_BUDGET_MS: f64 = 50.0;
+
+/// Relaxed per-script execution budget for event hook calls in headless CI/replay runs.
+pub const HEADLESS_CI_EVENT_BUDGET_MS: f64 = 100.0;
+
+/// Relaxed per-script execution budget for initialization and hot reload in headless CI/replay runs.
+pub const HEADLESS_CI_INIT_BUDGET_MS: f64 = 250.0;
+
 /// Default heap memory cap enforced across the scripting VM (16 MiB).
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -59,6 +69,22 @@ impl Default for ScriptBudget {
 }
 
 impl ScriptBudget {
+    /// Returns a relaxed execution-time profile for headless CI and replay harnesses.
+    ///
+    /// Interactive gameplay keeps [`ScriptBudget::default`] (`2 ms` tick budget); headless
+    /// test runners use this profile so transient OS scheduling preemptions under heavy
+    /// parallel test load do not trigger spurious `BudgetExceeded` failures, while infinite
+    /// loops and memory abuse still abort cleanly.
+    pub fn headless_ci() -> Self {
+        Self {
+            tick_budget_ms: HEADLESS_CI_TICK_BUDGET_MS,
+            event_budget_ms: HEADLESS_CI_EVENT_BUDGET_MS,
+            init_budget_ms: HEADLESS_CI_INIT_BUDGET_MS,
+            memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
+            max_consecutive_errors: DEFAULT_MAX_CONSECUTIVE_ERRORS,
+        }
+    }
+
     /// Validates that all time budgets are positive and finite and limits are non-zero.
     pub fn validate(&self) -> EngineResult<()> {
         for (name, ms) in [

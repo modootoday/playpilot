@@ -12,8 +12,9 @@ pub mod wasm_vm;
 
 pub use config::{
     BudgetKind, DEFAULT_EVENT_BUDGET_MS, DEFAULT_INIT_BUDGET_MS, DEFAULT_MAX_CONSECUTIVE_ERRORS,
-    DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_TICK_BUDGET_MS, PLAYPILOT_HOST_TYPES_LUAU, ScriptBudget,
-    ScriptHealth, ScriptId, ScriptStats, ScriptValue,
+    DEFAULT_MEMORY_LIMIT_BYTES, DEFAULT_TICK_BUDGET_MS, HEADLESS_CI_EVENT_BUDGET_MS,
+    HEADLESS_CI_INIT_BUDGET_MS, HEADLESS_CI_TICK_BUDGET_MS, PLAYPILOT_HOST_TYPES_LUAU,
+    ScriptBudget, ScriptHealth, ScriptId, ScriptStats, ScriptValue,
 };
 pub use host::{
     AnimTriggerCommand, AudioCueCommand, CameraCommand, DEFAULT_MAX_ANIM_TRIGGERS,
