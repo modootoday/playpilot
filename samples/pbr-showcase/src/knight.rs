@@ -21,6 +21,8 @@ const STRAND_NODES: usize = 10;
 const NODE_SPACING: f32 = 0.122;
 /// Cape width at the shoulders and at the hem.
 const CAPE_WIDTH: [f32; 2] = [0.42, 0.78];
+/// Acceleration of the cloth per unit of speed through the air, in 1/s.
+const AIR_DRAG: f32 = 2.2;
 /// Mesh quads between neighboring simulated nodes.
 const CAPE_SUBDIVISION: usize = 3;
 /// Joint that only the rigid mantle of the body mesh follows.
@@ -227,7 +229,7 @@ impl Cape {
     fn new(pose: &HumanoidPose, root: Mat4, yaw: f32, wind: Vec3) -> EngineResult<Self> {
         let config = SpringBoneConfig {
             stiffness: 9.0,
-            damping: 0.018,
+            damping: 0.008,
             wind,
             max_bend_angle_rad: 1.5,
             point_radius: 0.03,
@@ -259,10 +261,10 @@ impl Cape {
             let phase = self.time_sec * 5.2 - strand as f32 * 0.75;
             let gust = 1.0 + 0.45 * phase.sin() + 0.25 * (phase * 2.3).sin();
             let anchor = collar(pose, root, strand);
-            // Moving through still air flaps the cloth sideways like a flag.
+            // Moving through still air feels like wind from ahead, which ripples down the cloth.
             let travel = (anchor - chain.positions()[0]) / STEP_SEC;
-            let flap = turn * Vec3::X * (travel.length().min(8.0) * 1.6 * (phase * 1.7).sin());
-            chain.config_mut().wind = self.wind * gust + flap;
+            let headwind = travel.clamp_length_max(8.0) * -AIR_DRAG;
+            chain.config_mut().wind = (self.wind + headwind) * gust;
             chain.update(anchor, turn, STEP_SEC, &colliders);
         }
     }
