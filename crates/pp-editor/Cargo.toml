@@ -40,8 +40,12 @@ winit = { workspace = true, optional = true }
 web-time = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pp-audio = { path = "../pp-audio" }
 pp-physics = { path = "../pp-physics" }
+pp-render = { path = "../pp-render" }
+pp-rhi = { path = "../pp-rhi" }
 pp-script = { path = "../pp-script" }
+pp-world = { path = "../pp-world" }
 
 [lints]
 workspace = true

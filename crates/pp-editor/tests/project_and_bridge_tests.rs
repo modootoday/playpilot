@@ -9,15 +9,20 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pp_assets::{AssetId, AssetKind, PakWriter};
-use pp_base::{EngineError, EngineResult};
+use pp_assets::{
+    AssetId, AssetKind, MaterialAssetChunk, MeshAssetBinding, MeshAssetChunk, MeshVertex,
+    PakWriter, SceneAssetBindings, SceneNodeBinding, TextureAssetChunk, TexturePixelFormat,
+    encode_heightfield, encode_material, encode_mesh, encode_scene_bindings, encode_texture,
+};
+use pp_base::{DVec3, EngineError, EngineResult, WorldTransform};
 use pp_editor::{
     AiStudioCommand, AiStudioCommandBatch, AiStudioSession, DEFAULT_ENTRY_SCENE,
     DEFAULT_STARTER_SCRIPT, PROJECT_MANIFEST_FILENAME, ProjectManifest, ProjectRunConfig,
-    ProjectRuntime, STUDIO_BRIDGE_VERSION, StudioBridgeRequest, StudioBridgeResponse,
-    StudioPlaytestConfig, StudioProject, StudioScriptAttachment, dispatch_bridge_json,
-    dispatch_bridge_request, validate_project_relative_path,
+    ProjectRuntime, STUDIO_BRIDGE_VERSION, SceneBlueprint, SceneEntityEntry, StudioBridgeRequest,
+    StudioBridgeResponse, StudioPlaytestConfig, StudioProject, StudioScriptAttachment,
+    dispatch_bridge_json, dispatch_bridge_request, validate_project_relative_path,
 };
+use pp_world::{BAKED_WORLD_VERSION, BakedTerrain, BakedWorld, BakedWorldChunk};
 
 struct TempDirGuard {
     path: PathBuf,
@@ -340,7 +345,10 @@ fn project_stage_and_runtime_run_executes_real_luau_from_dir_and_pppak() -> Engi
     let pak_path = temp.path.join("ext_game.pppak");
 
     let project = StudioProject::scaffold(&project_dir, "ext-game", "External Game")?;
-    let cfg = ProjectRunConfig { ticks: 30 };
+    let cfg = ProjectRunConfig {
+        ticks: 30,
+        ..ProjectRunConfig::default()
+    };
 
     let dir_a = ProjectRuntime::run_project_dir(&project_dir, &cfg)?;
     let dir_b = ProjectRuntime::run_project_dir(&project_dir, &cfg)?;
@@ -417,5 +425,216 @@ fn project_stage_and_runtime_run_executes_real_luau_from_dir_and_pppak() -> Engi
         .map_err(|err| EngineError::CorruptData(err.to_string()))?;
     assert_eq!(cli_pak_json["passed"], true);
     assert_eq!(cli_pak_json["state_digest"], dir_a.state_digest);
+    Ok(())
+}
+
+#[test]
+fn project_runtime_full_engine_loop_streams_world_raycasts_audio_and_cooked_scene()
+-> EngineResult<()> {
+    let temp = TempDirGuard::new("full_engine_loop")?;
+    let pak_path = temp.path.join("wave3_full.pppak");
+
+    // 1. Blueprint with a target entity sitting in front of the raycast origin.
+    let mut blueprint = SceneBlueprint::new("wave3-full");
+    blueprint.entities.push(SceneEntityEntry::from_transform(
+        1,
+        "TargetProp",
+        WorldTransform::from_position(DVec3::new(0.0, 1.0, 0.0)),
+    ));
+    let bp_json = blueprint.serialize()?;
+
+    // 2. Typed Luau gameplay script exercising raycast, audio, anim, flags, and camera APIs.
+    let script_src = r#"--!strict
+local fired: boolean = false
+
+function on_tick(_dt: number): ()
+    if fired then
+        return
+    end
+    fired = true
+    local hit = host.raycast(0.0, 1.0, 5.0, 0.0, 0.0, -1.0, 20.0)
+    if hit ~= nil then
+        host.set_flag("wave3_ready", true)
+    end
+    host.play_audio("step", 0.8, 1.0)
+    host.play_audio_3d("torch", 1.0, 1.0, 0.0, 0.7, 1.0)
+    host.trigger_anim(0, 0, "idle", 0.1)
+    host.camera_set_fov(72.0)
+    host.camera_focus(0.0, 1.0, 0.0, 0.2)
+end
+"#;
+
+    // 3. Cooked mesh, texture, material, and .ppbindings entry.
+    let mesh_id = AssetId::from_path("meshes/prop.ppmesh");
+    let tex_id = AssetId::from_path("textures/prop_albedo.pptex");
+    let mat_id = AssetId::from_path("materials/prop.ppmat");
+    let bind_id = AssetId::from_path("scenes/prop.ppbindings");
+    let hf_id = AssetId::from_path("terrain/chunk_0_0.ppfh");
+    let world_id = AssetId::from_path("worlds/main.ppworld");
+
+    let mesh_bytes = encode_mesh(&MeshAssetChunk {
+        name: "prop".to_owned(),
+        vertices: vec![
+            MeshVertex {
+                pos: [0.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                ..MeshVertex::default()
+            },
+            MeshVertex {
+                pos: [1.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                ..MeshVertex::default()
+            },
+            MeshVertex {
+                pos: [0.0, 1.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                ..MeshVertex::default()
+            },
+        ],
+        indices: vec![0, 1, 2],
+        material_index: 0,
+        bounds_center: [0.3, 0.3, 0.0],
+        bounds_radius: 1.0,
+        skinned: false,
+    })?;
+    let tex_bytes = encode_texture(&TextureAssetChunk {
+        width: 1,
+        height: 1,
+        format: TexturePixelFormat::Rgba8UnormSrgb,
+        mips: vec![vec![200, 180, 160, 255]],
+    })?;
+    let mat_bytes = encode_material(&MaterialAssetChunk {
+        albedo: Some(tex_id),
+        ..MaterialAssetChunk::default()
+    })?;
+    let bind_bytes = encode_scene_bindings(&SceneAssetBindings {
+        meshes: vec![MeshAssetBinding {
+            mesh: mesh_id,
+            material: mat_id,
+            lods: Vec::new(),
+        }],
+        nodes: vec![SceneNodeBinding {
+            node_index: 0,
+            meshes: vec![mesh_id],
+            skeleton: None,
+        }],
+        skeletons: Vec::new(),
+        animations: Vec::new(),
+    })?;
+
+    // 4. Baked 5x5 heightfield (4 * 16.0 == 64.0 cell size) + .ppworld table.
+    let hf_bytes = encode_heightfield(5, 5, &[0.0; 25])?;
+    let baked_world = BakedWorld {
+        version: BAKED_WORLD_VERSION,
+        cell_size: 64.0,
+        chunks: vec![BakedWorldChunk {
+            coord: [0, 0],
+            terrain: Some(BakedTerrain {
+                heightfield: hf_id,
+                sample_spacing: 16.0,
+            }),
+            visual_assets: vec![mesh_id],
+            active_assets: Vec::new(),
+        }],
+    };
+    let world_json = serde_json::to_vec(&baked_world)
+        .map_err(|err| EngineError::Internal(format!("serialize baked world: {err}")))?;
+
+    let mut writer = PakWriter::new();
+    writer.add_entry(
+        AssetId::from_path("scene.blueprint.json"),
+        AssetKind::Scene,
+        "scene.blueprint.json",
+        bp_json.into_bytes(),
+    )?;
+    writer.add_entry(
+        AssetId::from_path("scripts/gameplay.luau"),
+        AssetKind::Script,
+        "scripts/gameplay.luau",
+        script_src.as_bytes().to_vec(),
+    )?;
+    writer.add_entry(mesh_id, AssetKind::Mesh, "meshes/prop.ppmesh", mesh_bytes)?;
+    writer.add_entry(
+        tex_id,
+        AssetKind::Texture,
+        "textures/prop_albedo.pptex",
+        tex_bytes,
+    )?;
+    writer.add_entry(
+        mat_id,
+        AssetKind::Material,
+        "materials/prop.ppmat",
+        mat_bytes,
+    )?;
+    writer.add_entry(
+        bind_id,
+        AssetKind::Scene,
+        "scenes/prop.ppbindings",
+        bind_bytes,
+    )?;
+    writer.add_entry(
+        hf_id,
+        AssetKind::Heightfield,
+        "terrain/chunk_0_0.ppfh",
+        hf_bytes,
+    )?;
+    writer.add_entry(world_id, AssetKind::Raw, "worlds/main.ppworld", world_json)?;
+    fs::write(&pak_path, writer.finish()?).map_err(|err| EngineError::Io(err.to_string()))?;
+
+    let cfg = ProjectRunConfig {
+        ticks: 10,
+        stream_budget_bytes: 16 * 1024 * 1024,
+        render_frames: 2,
+        camera_position: [0.0, 2.0, 6.0],
+    };
+    let run_a = ProjectRuntime::run_pak_file(&pak_path, &cfg)?;
+    let run_b = ProjectRuntime::run_pak_file(&pak_path, &cfg)?;
+
+    assert!(run_a.passed);
+    assert_eq!(run_a.quarantined_scripts, 0);
+    assert_eq!(run_a.rhi_leaks, 0);
+    assert_eq!(run_a.cooked_scenes_decoded, 1);
+    assert_eq!(run_a.cooked_parts_decoded, 1);
+    assert_eq!(run_a.cooked_materials_decoded, 1);
+    assert_eq!(run_a.world_chunks_loaded, 1);
+    assert!(run_a.streamed_assets_resident >= 3);
+    assert!(run_a.stream_used_bytes > 0);
+    assert!(run_a.raycasts_served >= 1);
+    assert!(run_a.audio_cues_played >= 2);
+    assert!(run_a.anim_triggers_emitted >= 1);
+    assert!(run_a.camera_commands_applied >= 2);
+    assert_eq!(run_a.world_flags_set, 1);
+    assert_eq!(run_a.render_frames_executed, 2);
+    assert_eq!(run_a.state_digest, run_b.state_digest);
+
+    // Verify `playpilot run` CLI accepts the new Wave 3 flags and matches digest.
+    let bin = env!("CARGO_BIN_EXE_playpilot");
+    let cli_out = Command::new(bin)
+        .args([
+            "run",
+            &pak_path.to_string_lossy(),
+            "--ticks",
+            "10",
+            "--stream-budget-mb",
+            "16",
+            "--render-frames",
+            "2",
+            "--camera",
+            "0,2,6",
+        ])
+        .output()
+        .map_err(|err| EngineError::Io(err.to_string()))?;
+    assert!(
+        cli_out.status.success(),
+        "playpilot run wave3 failed: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_json: serde_json::Value = serde_json::from_slice(&cli_out.stdout)
+        .map_err(|err| EngineError::CorruptData(err.to_string()))?;
+    assert_eq!(cli_json["passed"], true);
+    assert_eq!(cli_json["state_digest"], run_a.state_digest);
+    assert_eq!(cli_json["world_chunks_loaded"], 1);
+    assert_eq!(cli_json["world_flags_set"], 1);
+    assert_eq!(cli_json["rhi_leaks"], 0);
     Ok(())
 }
