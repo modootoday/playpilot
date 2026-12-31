@@ -133,6 +133,7 @@ mod native_runner {
             DemoShot::WorldAtlas => state.setup_world_atlas_shot(),
         }
         super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        renderer.set_static_batching(state.open_world_vista_mode);
 
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
         let draw_count = built.draw_items.len() + built.skinned_draws.len();
@@ -183,13 +184,17 @@ mod native_runner {
         }
         let avg_l = sum_l / pixel_count as f64;
         println!(
-            "souls-sandbox screenshot ok: shot={} path={path} size={width}x{height} adapter=\"{}\" backend={} blades={} draws={} particles={} render_ms={render_ms:.2} total_ms={total_ms:.2} luma_min={min_l:.1} luma_avg={avg_l:.1} luma_max={max_l:.1}",
+            "souls-sandbox screenshot ok: shot={} path={path} size={width}x{height} adapter=\"{}\" backend={} blades={} submitted_draw_items={} particles={} render_ms={render_ms:.2} total_ms={total_ms:.2} luma_min={min_l:.1} luma_avg={avg_l:.1} luma_max={max_l:.1}",
             shot.as_str(),
             renderer.adapter_name(),
             renderer.backend_name(),
             assets.grass_count,
             draw_count,
             built.particles.len(),
+        );
+        println!(
+            "souls-sandbox static receipt: {:?}",
+            renderer.static_frame_receipt()
         );
         Ok(())
     }
@@ -226,6 +231,7 @@ mod native_runner {
             DemoShot::WorldAtlas => state.setup_world_atlas_shot(),
         }
         super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        renderer.set_static_batching(state.open_world_vista_mode);
 
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
         let draw_count = built.draw_items.len() + built.skinned_draws.len();
@@ -294,7 +300,7 @@ mod native_runner {
         };
 
         println!(
-            "souls-sandbox bench ok: shot={} frames={} size={width}x{height} adapter=\"{}\" backend={} blades={} draws={} particles={} min_ms={min_ms:.2} avg_ms={avg_ms:.2} p95_ms={p95_ms:.2} max_ms={max_ms:.2} equiv_fps={equiv_fps:.1}",
+            "souls-sandbox bench ok: shot={} frames={} size={width}x{height} adapter=\"{}\" backend={} blades={} submitted_draw_items={} particles={} min_ms={min_ms:.2} avg_ms={avg_ms:.2} p95_ms={p95_ms:.2} max_ms={max_ms:.2} equiv_fps={equiv_fps:.1}",
             shot.as_str(),
             bench_count,
             renderer.adapter_name(),
@@ -302,6 +308,107 @@ mod native_runner {
             assets.grass_count,
             draw_count,
             particle_count,
+        );
+        println!(
+            "souls-sandbox static receipt: {:?}",
+            renderer.static_frame_receipt()
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn world_vista_static_batching_preserves_pixels_and_streamed_handles() -> EngineResult<()> {
+        let width = 1280;
+        let height = 720;
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.setup_world_vista_shot();
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        let make_input =
+            |built: &super::renderer_bridge::BuiltSceneFrame| (built.camera, built.lighting);
+        let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
+        let (camera, lighting) = make_input(&built);
+        let input = SceneFrameInput {
+            camera,
+            lighting,
+            draw_items: &built.draw_items,
+            skinned_draws: &built.skinned_draws,
+            bone_matrices: &built.bone_matrices,
+            ribbon_vertices: &built.ribbon_vertices,
+            point_lights: &built.point_lights,
+            particles: &built.particles,
+            foliage_mesh: None,
+            debug_lines: built.debug_lines.as_ref(),
+        };
+        let baseline = renderer.render_frame_to_rgba8(&input)?;
+        let before = renderer.static_frame_receipt();
+        let usage = renderer.resource_usage();
+        renderer.set_static_batching(true);
+        let optimized = renderer.render_frame_to_rgba8(&input)?;
+        let after = renderer.static_frame_receipt();
+        let different = baseline
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(optimized.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count();
+        eprintln!(
+            "world vista {}x{}: baseline={before:?}, optimized={after:?}, changed pixels={different}",
+            width, height
+        );
+        assert_eq!(different, 0);
+        assert!(after.scene.solid_draws < before.scene.solid_draws);
+        assert_eq!(renderer.resource_usage(), usage);
+
+        // Exercise the actual sample cell streamer across a cell boundary;
+        // meshes stay shared even while the population changes.
+        let coordinates = |props: &[crate::open_world::StreamedProp]| {
+            props
+                .iter()
+                .map(|p| (p.world_pos.x.to_bits(), p.world_pos.z.to_bits()))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let old = coordinates(state.prop_streamer.props());
+        let x = state.camera_world_pos.x + crate::open_world::CELL_SIZE_M;
+        let z = state.camera_world_pos.z;
+        let local = |x: f32, z: f32| state.terrain.height_at(x, z);
+        state.prop_streamer.update(x, z, Some(&local));
+        let new = coordinates(state.prop_streamer.props());
+        assert!(old.difference(&new).next().is_some());
+        assert!(new.difference(&old).next().is_some());
+        assert!(state.prop_streamer.active_cell_count() <= 49);
+        assert!(state.prop_streamer.props().len() <= 220);
+        let entered = new.difference(&old).count();
+        let left = old.difference(&new).count();
+        let moved = build_scene_frame(&state, &assets, width as f32 / height as f32);
+        let input = SceneFrameInput {
+            camera: moved.camera,
+            lighting: moved.lighting,
+            draw_items: &moved.draw_items,
+            skinned_draws: &moved.skinned_draws,
+            bone_matrices: &moved.bone_matrices,
+            ribbon_vertices: &moved.ribbon_vertices,
+            point_lights: &moved.point_lights,
+            particles: &moved.particles,
+            debug_lines: moved.debug_lines.as_ref(),
+            foliage_mesh: None,
+        };
+        renderer.render_frame_to_rgba8(&input)?;
+        assert_eq!(renderer.resource_usage(), usage);
+        eprintln!(
+            "world vista streamed cell: entered={entered} left={left} receipt={:?}",
+            renderer.static_frame_receipt()
         );
         Ok(())
     }
@@ -797,6 +904,8 @@ mod native_runner {
                         build_scene_frame(&rt.state, &rt.assets, w as f32 / h.max(1) as f32);
                     rt.state.studio.draw_count = built.draw_items.len() + built.skinned_draws.len();
 
+                    rt.renderer
+                        .set_static_batching(rt.state.open_world_vista_mode);
                     let scene_input = SceneFrameInput {
                         camera: built.camera,
                         lighting: built.lighting,
@@ -1335,6 +1444,8 @@ mod web_runner {
                         build_scene_frame(&rt.state, &rt.assets, w as f32 / h.max(1) as f32);
                     rt.state.studio.draw_count = built.draw_items.len() + built.skinned_draws.len();
 
+                    rt.renderer
+                        .set_static_batching(rt.state.open_world_vista_mode);
                     let scene_input = SceneFrameInput {
                         camera: built.camera,
                         lighting: built.lighting,

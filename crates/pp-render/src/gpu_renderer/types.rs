@@ -339,6 +339,40 @@ pub struct SceneFrameInput<'a> {
     pub debug_lines: Option<&'a DebugLineBatch>,
 }
 
+/// Actual encoded opaque/cutout static mesh draws in one render pass.
+/// Excludes skinned, foliage, blended and fullscreen/effects draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StaticPassReceipt {
+    /// Number of solid draw_indexed commands.
+    pub solid_draws: usize,
+    /// Total solid instances submitted by those commands.
+    pub solid_instances: usize,
+    /// Number of cutout draw_indexed commands.
+    pub cutout_draws: usize,
+    /// Total cutout instances submitted by those commands.
+    pub cutout_instances: usize,
+}
+
+/// Actual static instance upload and draw command counts for the last encoded
+/// frame. Byte counts describe this one vertex buffer, not total GPU memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StaticFrameReceipt {
+    /// Caller-provided static items, including blended/invalid items.
+    pub submitted_items: usize,
+    /// Actual static instance rows uploaded once for the frame.
+    pub uploaded_items: usize,
+    /// Instance payload uploaded, not allocation or VRAM use.
+    pub uploaded_bytes: usize,
+    /// Allocated capacity of the dynamic static instance vertex buffer.
+    pub buffer_capacity_bytes: usize,
+    /// Opaque/cutout commands in the depth prepass.
+    pub depth: StaticPassReceipt,
+    /// Opaque/cutout commands in the shaded scene pass.
+    pub scene: StaticPassReceipt,
+    /// Opaque/cutout commands for each directional shadow cascade.
+    pub shadows: [StaticPassReceipt; super::CASCADE_COUNT],
+}
+
 /// Renderer-wide quality and look settings that persist between frames.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderSettings {

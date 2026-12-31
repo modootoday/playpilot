@@ -50,7 +50,7 @@ pub use types::{
     FoliageInstanceGpu, GpuMeshId, GpuResourceUsage, GpuSkinnedMeshId, GpuTextureSetId,
     MaterialTextures, ParticleGpu, PbrMaterial, PointLightGpu, RenderCamera, RenderSettings,
     RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams, SkinnedDrawItem,
-    SurfaceLobe,
+    StaticFrameReceipt, StaticPassReceipt, SurfaceLobe,
 };
 
 const FRAME_UNIFORM_FLOATS: usize = 324;
@@ -74,6 +74,8 @@ struct GpuMesh {
     /// Local-space bounding sphere used for frustum and cascade culling.
     bounds_center: Vec3,
     bounds_radius: f32,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
     /// Authored texture set replacing the procedural atlas.
     textures: Option<GpuTextureSetId>,
 }
@@ -217,6 +219,8 @@ pub struct GpuSceneRenderer {
     foliage_instance_count: u32,
     foliage_instances: DynamicVertexBuffer,
     draw_instances: DynamicVertexBuffer,
+    static_batching: bool,
+    static_receipt: StaticFrameReceipt,
     skinned_instances: DynamicVertexBuffer,
     particle_instances: DynamicVertexBuffer,
     ribbon_vertices: DynamicVertexBuffer,
@@ -532,6 +536,8 @@ impl GpuSceneRenderer {
         Ok(Self {
             foliage_instances: vertices("pp-foliage-instances", 4096 * FOLIAGE_INSTANCE_FLOATS),
             draw_instances: vertices("pp-draw-instances", 256 * DRAW_INSTANCE_FLOATS),
+            static_batching: false,
+            static_receipt: StaticFrameReceipt::default(),
             skinned_instances: vertices("pp-skinned-instances", 64 * DRAW_INSTANCE_FLOATS),
             particle_instances: vertices("pp-particle-instances", 512 * PARTICLE_INSTANCE_FLOATS),
             ribbon_vertices: vertices("pp-ribbon-vertices", 512 * RIBBON_VERTEX_FLOATS),
@@ -618,6 +624,19 @@ impl GpuSceneRenderer {
         self.rebuild_material_bind_groups();
         self.grading_bind_group =
             create_grading_bind_group(&self.device, &self.layouts, &self.targets, &self.color_lut);
+    }
+
+    /// Opt in to compatible solid static batching and conservative affine
+    /// bounds culling. Cutout and blended order is preserved. Solid instances
+    /// may be reordered, so callers needing coplanar draw-order semantics
+    /// should leave the default input-order mode enabled.
+    pub fn set_static_batching(&mut self, enabled: bool) {
+        self.static_batching = enabled;
+    }
+
+    /// Actual static upload/opaque and cutout draw receipt for the last encoded frame.
+    pub fn static_frame_receipt(&self) -> StaticFrameReceipt {
+        self.static_receipt
     }
 
     /// Returns the persistent quality and look settings.
@@ -1293,7 +1312,7 @@ fn write_volume(queue: &wgpu::Queue, texture: &wgpu::Texture, texels: &[u8]) {
 }
 
 /// Smallest sphere centered on the bounding box that contains every position.
-fn bounding_sphere(positions: impl Iterator<Item = [f32; 3]> + Clone) -> (Vec3, f32) {
+fn mesh_bounds(positions: impl Iterator<Item = [f32; 3]> + Clone) -> (Vec3, f32, Vec3, Vec3) {
     let mut lo = Vec3::splat(f32::MAX);
     let mut hi = Vec3::splat(f32::MIN);
     for p in positions.clone() {
@@ -1301,13 +1320,13 @@ fn bounding_sphere(positions: impl Iterator<Item = [f32; 3]> + Clone) -> (Vec3, 
         hi = hi.max(Vec3::from_array(p));
     }
     if lo.x > hi.x {
-        return (Vec3::ZERO, 0.0);
+        return (Vec3::ZERO, 0.0, Vec3::ZERO, Vec3::ZERO);
     }
     let center = (lo + hi) * 0.5;
     let radius_sq = positions.fold(0.0_f32, |acc, p| {
         acc.max((Vec3::from_array(p) - center).length_squared())
     });
-    (center, radius_sq.sqrt())
+    (center, radius_sq.sqrt(), lo, hi)
 }
 
 fn create_mesh_buffers(
@@ -1315,7 +1334,7 @@ fn create_mesh_buffers(
     label: &str,
     vertex_bytes: &[u8],
     indices: &[u32],
-    (bounds_center, bounds_radius): (Vec3, f32),
+    (bounds_center, bounds_radius, bounds_min, bounds_max): (Vec3, f32, Vec3, Vec3),
 ) -> GpuMesh {
     // Zero-sized buffers cannot be bound, so empty meshes keep one unused word.
     let non_empty = |bytes: &[u8]| {
@@ -1347,6 +1366,8 @@ fn create_mesh_buffers(
         index_count: u32::try_from(both_windings.len()).map_or(0, |count| count / 2),
         bounds_center,
         bounds_radius,
+        bounds_min,
+        bounds_max,
         textures: None,
     }
 }
@@ -1362,7 +1383,7 @@ fn upload_mesh_buffers(device: &wgpu::Device, mesh: &MeshData) -> EngineResult<G
         "pp-mesh",
         bytemuck::cast_slice(&mesh.packed_vertices()),
         &mesh.indices,
-        bounding_sphere(mesh.vertices.iter().map(|v| v.pos)),
+        mesh_bounds(mesh.vertices.iter().map(|v| v.pos)),
     ))
 }
 
@@ -1381,7 +1402,7 @@ fn upload_skinned_mesh_buffers(
         "pp-skinned-mesh",
         bytemuck::cast_slice(&mesh.packed_words()),
         &mesh.indices,
-        bounding_sphere(mesh.vertices.iter().map(|v| v.pos)),
+        mesh_bounds(mesh.vertices.iter().map(|v| v.pos)),
     ))
 }
 
