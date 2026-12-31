@@ -91,6 +91,9 @@ impl SimulatedCape {
             .collect::<EngineResult<Vec<_>>>()?;
         let turn = Quat::from_rotation_y(yaw);
         for (strand, chain) in strands.iter_mut().enumerate() {
+            // Preserve the existing damping at 60 Hz with four substeps,
+            // and calibrate attenuation to that duration at other rates.
+            chain.set_damping_reference_step(Some(1.0 / 240.0))?;
             chain.reset(collar(pose, root, strand), turn);
         }
         Ok(Self {
@@ -377,6 +380,22 @@ mod tests {
         let root = character_root(Vec3::ZERO, 0.0, 1.0, &pose);
         let mut fixed = SimulatedCape::new(&pose, root, 0.0, 1.0, Vec3::ZERO)?;
         let mut switched = fixed.clone();
+        let mut per_step_fixed = fixed.clone();
+        let mut per_step_switched = fixed.clone();
+        for chain in per_step_fixed
+            .strands
+            .iter_mut()
+            .chain(&mut per_step_switched.strands)
+        {
+            chain.set_damping_reference_step(None)?;
+        }
+        assert!(
+            fixed
+                .strands
+                .iter()
+                .all(|s| s.damping_reference_step() == Some(1.0 / 240.0))
+        );
+        let mut old_max_hem_distance = 0.0_f32;
         let mut max_hem_distance = 0.0_f32;
         let mut max_collar_drift = 0.0_f32;
         // Same four-second headwind/stop/reversal schedule, with steps split
@@ -391,14 +410,17 @@ mod tests {
                     _ => 32.0,
                 };
             fixed.step(&pose, root, 0.0, Vec3::ZERO, velocity, 1.0 / 60.0);
+            per_step_fixed.step(&pose, root, 0.0, Vec3::ZERO, velocity, 1.0 / 60.0);
             if frame % 2 == 0 {
                 for _ in 0..2 {
                     switched.step(&pose, root, 0.0, Vec3::ZERO, velocity, 1.0 / 120.0);
+                    per_step_switched.step(&pose, root, 0.0, Vec3::ZERO, velocity, 1.0 / 120.0);
                 }
             } else {
                 switched.step(&pose, root, 0.0, Vec3::ZERO, velocity, 1.0 / 60.0);
+                per_step_switched.step(&pose, root, 0.0, Vec3::ZERO, velocity, 1.0 / 60.0);
             }
-            for cape in [&fixed, &switched] {
+            for cape in [&fixed, &switched, &per_step_fixed, &per_step_switched] {
                 let drift = cape.collar_max_drift(&pose, root);
                 max_collar_drift = max_collar_drift.max(drift);
                 assert!(drift < 0.02);
@@ -409,6 +431,23 @@ mod tests {
                         .all(|p| p.is_finite())
                 );
                 assert!(cape.bones(Vec3::ZERO, 0.06).iter().all(|m| m.is_finite()));
+            }
+            for (a, b) in fixed.strands.iter().zip(&per_step_fixed.strands) {
+                for (x, y) in a.positions().iter().zip(b.positions()) {
+                    assert_eq!(
+                        x.to_array().map(f32::to_bits),
+                        y.to_array().map(f32::to_bits)
+                    );
+                }
+            }
+            for (a, b) in per_step_fixed
+                .strands
+                .iter()
+                .zip(&per_step_switched.strands)
+            {
+                let distance = a.positions()[CAPE_STRAND_NODES - 1]
+                    .distance(b.positions()[CAPE_STRAND_NODES - 1]);
+                old_max_hem_distance = old_max_hem_distance.max(distance);
             }
             for (a, b) in fixed.strands.iter().zip(&switched.strands) {
                 let distance = a.positions()[CAPE_STRAND_NODES - 1]
@@ -428,7 +467,7 @@ mod tests {
         }
         assert!((fixed.time_sec - switched.time_sec).abs() < 1e-4);
         println!(
-            "cape matched max_hem_distance={max_hem_distance:.6} max_collar_drift={max_collar_drift:.6}"
+            "cape matched max_hem_distance={max_hem_distance:.6} old_per_step_max_hem_distance={old_max_hem_distance:.6} max_collar_drift={max_collar_drift:.6}"
         );
         Ok(())
     }

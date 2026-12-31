@@ -63,7 +63,9 @@ impl SpringSphereCollider {
 pub struct SpringBoneConfig {
     /// Restoring stiffness pulling each node back toward its rest direction.
     pub stiffness: f32,
-    /// Velocity damping factor per integration substep in `[0.0, 1.0]`.
+    /// Velocity damping loss in `[0.0, 1.0]` per integration substep by default.
+    /// A chain with an explicit damping reference duration interprets this loss
+    /// over that reference duration instead.
     pub damping: f32,
     /// Constant gravitational acceleration in world space.
     pub gravity: Vec3,
@@ -104,6 +106,8 @@ pub struct SpringBoneChain {
     last_rotation: Option<Quat>,
     /// Duration of the substep encoded by the current/previous position pair.
     last_sub_dt: Option<f32>,
+    /// Optional reference duration for the configured damping loss.
+    damping_reference_step: Option<f32>,
     /// Simulated time driving wind gusts, wrapped to stay precise.
     gust_time: f32,
 }
@@ -147,6 +151,7 @@ impl SpringBoneChain {
             config,
             last_rotation: None,
             last_sub_dt: None,
+            damping_reference_step: None,
             gust_time: 0.0,
         })
     }
@@ -164,6 +169,31 @@ impl SpringBoneChain {
     /// Returns a mutable reference to the chain's physics configuration.
     pub fn config_mut(&mut self) -> &mut SpringBoneConfig {
         &mut self.config
+    }
+
+    /// Returns the optional reference duration used to interpret the damping loss.
+    pub fn damping_reference_step(&self) -> Option<f32> {
+        self.damping_reference_step
+    }
+
+    /// Selects elapsed-time damping using a finite, positive reference duration.
+    ///
+    /// With `Some(reference)`, a substep of duration `h` retains
+    /// `(1 - damping)^(h / reference)` of the predictor velocity. The retained
+    /// base is the same f32 factor as the default per-substep mode; the exact
+    /// reference-duration path evaluates the original factor without exponentiation.
+    /// `None` selects the default per-substep damping interpretation. Changing
+    /// this setting does not change existing motion history. Reset clears motion
+    /// history but retains the selected damping interpretation. Invalid reference
+    /// durations are rejected without changing configuration or simulation state.
+    pub fn set_damping_reference_step(&mut self, reference: Option<f32>) -> EngineResult<()> {
+        if reference.is_some_and(|value| !value.is_finite() || value <= 0.0) {
+            return Err(EngineError::InvalidArgument(
+                "spring damping reference duration must be finite and positive".to_owned(),
+            ));
+        }
+        self.damping_reference_step = reference;
+        Ok(())
     }
 
     /// Immediately resets all nodes to the transformed rest pose and zeroes velocity.
@@ -199,7 +229,8 @@ impl SpringBoneChain {
     /// The root moves continuously across substeps, so fast characters drag the chain smoothly.
     /// Configured wind arrives in gusts that travel from the root to the tip.
     /// Predictor history is transported across representable substep durations;
-    /// this does not make forces or per-substep damping independent of timestep.
+    /// force integration remains timestep-dependent, and default damping remains
+    /// per-substep unless a reference duration is explicitly selected.
     /// An unrepresentable duration or ratio leaves the chain unchanged; reset
     /// clears the previous interval if necessary.
     pub fn update(
@@ -242,6 +273,14 @@ impl SpringBoneChain {
             defaults.damping
         };
         let drag = 1.0 - damping;
+        let drag = match self.damping_reference_step {
+            Some(reference) if sub_dt != reference && drag > 0.0 && drag < 1.0 => {
+                // f64 can represent the ratio of any positive finite f32 durations.
+                // Underflow of the final retention to zero is valid attenuation.
+                f64::from(drag).powf(f64::from(sub_dt) / f64::from(reference)) as f32
+            }
+            _ => drag,
+        };
         let stiffness = if self.config.stiffness.is_finite() {
             self.config.stiffness.max(0.0)
         } else {
@@ -619,6 +658,155 @@ mod history_tests {
         assert_eq!(tiny.last_sub_dt, snapshot.last_sub_dt);
         assert_eq!(tiny.last_rotation, snapshot.last_rotation);
         assert_eq!(tiny.gust_time, snapshot.gust_time);
+        Ok(())
+    }
+
+    #[test]
+    fn reference_damping_matches_elapsed_time() -> EngineResult<()> {
+        let h_ref = 1.0_f32 / 240.0;
+        let loss = 0.012_f32;
+        let expected = 3.0_f64 * f64::from(1.0 - loss).powf(0.5 / f64::from(h_ref));
+        let mut max_error = 0.0_f64;
+        for (label, schedule) in [
+            ("30Hz", vec![1.0_f32 / 30.0; 15]),
+            ("60Hz", vec![1.0_f32 / 60.0; 30]),
+            ("120Hz", vec![1.0_f32 / 120.0; 60]),
+            (
+                "alternating",
+                [1.0_f32 / 120.0, 1.0 / 120.0, 1.0 / 60.0].repeat(15),
+            ),
+        ] {
+            let mut chain = seeded_chain(h_ref)?;
+            chain.config_mut().substeps = 4;
+            chain.config_mut().damping = loss;
+            chain.set_damping_reference_step(Some(h_ref))?;
+            let mut per_step = chain.clone();
+            per_step.set_damping_reference_step(None)?;
+            let mut elapsed = 0.0_f64;
+            let mut count = 0_u32;
+            for frame_dt in schedule {
+                let substeps = if frame_dt > 0.03 { 5 } else { 4 };
+                chain.update(Vec3::ZERO, Quat::IDENTITY, frame_dt, &[]);
+                per_step.update(Vec3::ZERO, Quat::IDENTITY, frame_dt, &[]);
+                assert_eq!(chain.last_sub_dt, Some(frame_dt / substeps as f32));
+                count += substeps;
+                elapsed += f64::from(frame_dt);
+            }
+            assert!((elapsed - 0.5).abs() < 1e-6);
+            let actual = encoded_velocity(&chain, chain.last_sub_dt.unwrap());
+            let old = encoded_velocity(&per_step, per_step.last_sub_dt.unwrap());
+            let old_expected = 3.0_f64 * f64::from(1.0 - loss).powi(count as i32);
+            assert!((f64::from(old.x) - old_expected).abs() < 0.001);
+            if label == "60Hz" {
+                assert_eq!(chain.positions, per_step.positions);
+                assert_eq!(chain.prev_positions, per_step.prev_positions);
+            }
+            println!("default per-step {label}: velocity={old:?} expected={old_expected:.9}");
+            let error = (f64::from(actual.x) - expected).abs();
+            max_error = max_error.max(error);
+            println!(
+                "damping {label}: elapsed={elapsed:.9} n={count} velocity={actual:?} expected={expected:.9} error={error:.9}"
+            );
+            assert!(actual.y.abs() < 0.001 && actual.z.abs() < 0.001);
+        }
+        assert!(max_error < 0.001, "elapsed damping error {max_error}");
+        Ok(())
+    }
+
+    #[test]
+    fn reference_damping_configuration_edges_and_fixed_step_parity() -> EngineResult<()> {
+        let h = 1.0 / 240.0;
+        let mut chain = seeded_chain(h)?;
+        assert_eq!(chain.damping_reference_step(), None);
+        let before = chain.clone();
+        chain.set_damping_reference_step(Some(h))?;
+        assert_eq!(chain.positions, before.positions);
+        assert_eq!(chain.prev_positions, before.prev_positions);
+        assert_eq!(chain.last_sub_dt, before.last_sub_dt);
+        for invalid in [0.0, -0.0, -h, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(chain.set_damping_reference_step(Some(invalid)).is_err());
+            assert_eq!(chain.damping_reference_step(), Some(h));
+            assert_eq!(chain.positions, before.positions);
+            assert_eq!(chain.prev_positions, before.prev_positions);
+            assert_eq!(chain.last_sub_dt, before.last_sub_dt);
+            assert_eq!(chain.gust_time, before.gust_time);
+        }
+        assert_eq!(chain.clone().damping_reference_step(), Some(h));
+        chain.reset(Vec3::ZERO, Quat::IDENTITY);
+        assert_eq!(chain.damping_reference_step(), Some(h));
+        assert_eq!(chain.last_sub_dt, None);
+        assert_eq!(chain.positions, chain.prev_positions);
+        chain.set_damping_reference_step(None)?;
+        assert_eq!(chain.damping_reference_step(), None);
+
+        for (loss, expected_loss) in [
+            (0.0, 0.0),
+            (1.0, 1.0),
+            (-0.2, 0.0),
+            (1.2, 1.0),
+            (f32::NAN, SpringBoneConfig::default().damping),
+        ] {
+            let mut chain = seeded_chain(h)?;
+            chain.config_mut().damping = loss;
+            chain.set_damping_reference_step(Some(h))?;
+            chain.update(Vec3::ZERO, Quat::IDENTITY, h / 2.0, &[]);
+            let actual = encoded_velocity(&chain, h / 2.0);
+            let oracle = 3.0 * f64::from(1.0_f32 - expected_loss).sqrt();
+            assert!((f64::from(actual.x) - oracle).abs() < 0.001 && actual.is_finite());
+            if expected_loss == 1.0 {
+                assert_eq!(chain.positions, chain.prev_positions);
+            }
+        }
+
+        for (reference, expected) in [(f32::from_bits(1), 0.0), (f32::MAX, 3.0)] {
+            let mut chain = seeded_chain(h)?;
+            chain.config_mut().damping = 0.012;
+            chain.set_damping_reference_step(Some(reference))?;
+            chain.update(Vec3::ZERO, Quat::IDENTITY, h, &[]);
+            assert!((encoded_velocity(&chain, h).x - expected).abs() < 0.001);
+        }
+
+        // Same actual fixed reference step with nonzero restoring force, gravity,
+        // wind, root motion/rotation, and colliders. Compare all histories per frame.
+        let mut per_step = SpringBoneChain::new(
+            vec![Vec3::ZERO, Vec3::NEG_Y * 0.2, Vec3::NEG_Y * 0.4],
+            SpringBoneConfig {
+                stiffness: 9.0,
+                damping: 0.012,
+                wind: Vec3::new(0.2, 0.0, 1.0),
+                ..SpringBoneConfig::default()
+            },
+        )?;
+        let mut calibrated = per_step.clone();
+        calibrated.set_damping_reference_step(Some(h))?;
+        let mut hash = 0xcbf29ce484222325_u64;
+        for frame in 0..120 {
+            let root = Vec3::new(frame as f32 * 0.025, 0.0, 0.0);
+            let turn = Quat::from_rotation_y(frame as f32 * 0.003);
+            let sphere = SpringSphereCollider::new(root + Vec3::NEG_Y * 0.2, 0.12)?;
+            per_step.update(root, turn, 1.0 / 60.0, &[sphere]);
+            calibrated.update(root, turn, 1.0 / 60.0, &[sphere]);
+            for (a, b) in per_step
+                .positions
+                .iter()
+                .chain(&per_step.prev_positions)
+                .zip(
+                    calibrated
+                        .positions
+                        .iter()
+                        .chain(&calibrated.prev_positions),
+                )
+            {
+                assert_eq!(
+                    a.to_array().map(f32::to_bits),
+                    b.to_array().map(f32::to_bits)
+                );
+                for lane in b.to_array() {
+                    hash = (hash ^ u64::from(lane.to_bits())).wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        println!("reference damping fixed trace hash={hash:#018x}");
         Ok(())
     }
 }
