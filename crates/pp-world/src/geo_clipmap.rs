@@ -176,36 +176,122 @@ fn hole_offset(coarse: [f64; 2], fine: [f64; 2], step: f64) -> EngineResult<[i32
     Ok(result)
 }
 
-fn sample_surface(
-    field: &(impl AnalyticalHeightField + ?Sized),
-    x: f64,
-    z: f64,
-    step: f64,
-) -> EngineResult<(f64, DVec3)> {
-    let e = step * 0.5;
-    if e == 0.0
-        || !(x + e).is_finite()
-        || !(x - e).is_finite()
-        || !(z + e).is_finite()
-        || !(z - e).is_finite()
-        || x + e == x
-        || x - e == x
-        || z + e == z
-        || z - e == z
-    {
-        return Err(invalid("world coordinate cannot represent normal interval"));
+// The one-cell padded grid contains every fine normal sample. A morphing
+// ring additionally caches the sparse outermost coarse-normal halo: only
+// even tangential coordinates on the four sides require a second cell.
+struct RingHeightCache {
+    half: i32,
+    stride: usize,
+    grid: Vec<f64>,
+    halo: Vec<f64>,
+}
+
+impl RingHeightCache {
+    fn build(
+        field: &(impl AnalyticalHeightField + ?Sized),
+        anchor: [f64; 2],
+        step: f64,
+        n: u32,
+        morph: bool,
+    ) -> EngineResult<Self> {
+        let half = (n / 2) as i32;
+        let stride = (n + 3) as usize;
+        let halo_count = if morph { 4 * (n / 2 + 1) as usize } else { 0 };
+        let extent = half + if morph { 2 } else { 1 };
+        for origin in anchor {
+            let mut previous = f64::NEG_INFINITY;
+            for i in -extent..=extent {
+                let coordinate = origin + f64::from(i) * step;
+                if !coordinate.is_finite() || coordinate <= previous {
+                    return Err(invalid(
+                        "world coordinate cannot represent padded clipmap grid",
+                    ));
+                }
+                previous = coordinate;
+            }
+        }
+        let sample = |x: i32, z: i32| -> EngineResult<f64> {
+            let h = field.height_at(
+                anchor[0] + f64::from(x) * step,
+                anchor[1] + f64::from(z) * step,
+            );
+            if !h.is_finite() {
+                return Err(invalid("nonfinite analytical height"));
+            }
+            Ok(h)
+        };
+        let mut grid = Vec::new();
+        grid.try_reserve_exact(stride * stride).map_err(|_| {
+            EngineError::OutOfCapacity("clipmap height cache allocation failed".to_owned())
+        })?;
+        for z in -half - 1..=half + 1 {
+            for x in -half - 1..=half + 1 {
+                grid.push(sample(x, z)?);
+            }
+        }
+        let mut halo = Vec::new();
+        halo.try_reserve_exact(halo_count).map_err(|_| {
+            EngineError::OutOfCapacity("clipmap height halo allocation failed".to_owned())
+        })?;
+        if morph {
+            // Every entry is distinct from the padded grid and from other
+            // halo entries. Both coarse normal derivatives use a 2-step radius.
+            for side in 0..4 {
+                for tangent in (-half..=half).step_by(2) {
+                    let (x, z) = match side {
+                        0 => (-half - 2, tangent),
+                        1 => (half + 2, tangent),
+                        2 => (tangent, -half - 2),
+                        _ => (tangent, half + 2),
+                    };
+                    halo.push(sample(x, z)?);
+                }
+            }
+        }
+        Ok(Self {
+            half,
+            stride,
+            grid,
+            halo,
+        })
     }
-    let h = field.height_at(x, z);
-    let slope = DVec3::new(
-        field.height_at(x - e, z) - field.height_at(x + e, z),
-        2.0 * e,
-        field.height_at(x, z - e) - field.height_at(x, z + e),
-    );
-    let scale = slope.abs().max_element();
-    if !h.is_finite() || !slope.is_finite() || scale <= 0.0 {
-        return Err(invalid("invalid analytical height or derivative"));
+
+    fn height(&self, x: i32, z: i32) -> EngineResult<f64> {
+        let limit = self.half + 1;
+        if x.abs() <= limit && z.abs() <= limit {
+            return Ok(self.grid[(z + limit) as usize * self.stride + (x + limit) as usize]);
+        }
+        let outer = self.half + 2;
+        let (side, tangent) = match (x, z) {
+            (x, z) if x == -outer => (0, z),
+            (x, z) if x == outer => (1, z),
+            (x, z) if z == -outer => (2, x),
+            (x, z) if z == outer => (3, x),
+            _ => return Err(invalid("clipmap cache coordinate outside padded grid")),
+        };
+        if tangent.abs() > self.half || tangent.rem_euclid(2) != 0 {
+            return Err(invalid("invalid coarse clipmap halo coordinate"));
+        }
+        let width = self.half as usize + 1;
+        self.halo
+            .get(side * width + ((tangent + self.half) / 2) as usize)
+            .copied()
+            .ok_or_else(|| invalid("missing coarse clipmap halo sample"))
     }
-    Ok((h, (slope / scale).normalize()))
+
+    fn surface(&self, x: i32, z: i32, step: f64, radius: i32) -> EngineResult<(f64, DVec3)> {
+        let h = self.height(x, z)?;
+        let slope = DVec3::new(
+            self.height(x - radius, z)? - self.height(x + radius, z)?,
+            2.0 * step * f64::from(radius),
+            self.height(x, z - radius)? - self.height(x, z + radius)?,
+        );
+        let scale = slope.abs().max_element();
+        if !slope.is_finite() || scale <= 0.0 {
+            return Err(invalid("invalid analytical derivative"));
+        }
+        Ok((h, (slope / scale).normalize()))
+    }
 }
 
 fn smootherstep(x: f64) -> f64 {
@@ -242,12 +328,12 @@ fn build_at(
     let inner_hole_offset = finer
         .map(|fine| hole_offset(anchor_xz, fine, step))
         .transpose()?;
-    let height = field.height_at(anchor_xz[0], anchor_xz[1]);
-    if !height.is_finite() {
-        return Err(invalid("nonfinite analytical height"));
-    }
-    let anchor = DVec3::new(anchor_xz[0], height, anchor_xz[1]);
     let n = config.grid_cells;
+    let morph = level + 1 < config.ring_count;
+    // Pass one samples each needed world coordinate once, including the
+    // anchor. Pass two consumes the cache for vertices, normals and geomorph.
+    let cache = RingHeightCache::build(field, anchor_xz, step, n, morph)?;
+    let anchor = DVec3::new(anchor_xz[0], cache.height(0, 0)?, anchor_xz[1]);
     let half = (n / 2) as i32;
     let hole = (n / 4) as i32;
     let stride = n + 1;
@@ -266,19 +352,18 @@ fn build_at(
         for x in 0..=n {
             let ix = x as i32 - half;
             let (lx, lz) = (f64::from(ix) * step, f64::from(iz) * step);
-            let (wx, wz) = (anchor.x + lx, anchor.z + lz);
-            let (h, mut normal) = sample_surface(field, wx, wz, step)?;
+            let (h, mut normal) = cache.surface(ix, iz, step, 1)?;
             let mut local_height = h - anchor.y;
             let edge = ix.abs().max(iz.abs());
-            if level + 1 < config.ring_count && edge > half - config.morph_width_cells as i32 {
+            if morph && edge > half - config.morph_width_cells as i32 {
                 // Both anchors are on the same global coarse lattice. Odd
                 // vertices use the exact coarse edge or i00->i11 diagonal.
                 let odd_x = ix.rem_euclid(2) != 0;
                 let odd_z = iz.rem_euclid(2) != 0;
-                let dx = if odd_x { step } else { 0.0 };
-                let dz = if odd_z { step } else { 0.0 };
-                let (ha, na) = sample_surface(field, wx - dx, wz - dz, 2.0 * step)?;
-                let (hb, nb) = sample_surface(field, wx + dx, wz + dz, 2.0 * step)?;
+                let dx = i32::from(odd_x);
+                let dz = i32::from(odd_z);
+                let (ha, na) = cache.surface(ix - dx, iz - dz, step, 2)?;
+                let (hb, nb) = cache.surface(ix + dx, iz + dz, step, 2)?;
                 let t = smootherstep(
                     f64::from(edge - (half - config.morph_width_cells as i32))
                         / f64::from(config.morph_width_cells),

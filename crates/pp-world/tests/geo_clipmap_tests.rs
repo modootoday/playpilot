@@ -258,3 +258,103 @@ fn nonplanar_motion_keeps_exact_coarse_edges_and_three_ring_budget() -> EngineRe
     }
     Ok(())
 }
+
+#[test]
+fn padded_cache_visits_each_coordinate_once_and_preserves_coarse_derivatives() -> EngineResult<()> {
+    use std::{cell::RefCell, collections::BTreeSet};
+
+    let field = |x: f64, z: f64| (x * 0.017).sin() * 9.0 + (z * 0.023).cos() * 7.0;
+    let config = GeoClipmapConfig::default();
+    let mut total = 0;
+    for level in 0..config.ring_count {
+        let sampled = RefCell::new(BTreeSet::new());
+        let counted = |x: f64, z: f64| {
+            assert!(sampled.borrow_mut().insert((x.to_bits(), z.to_bits())));
+            field(x, z)
+        };
+        let ring = build_geo_clipmap_ring(config, &counted, level, [-12345.25, 8765.5])?;
+        let expected = if level + 1 < config.ring_count {
+            2701
+        } else {
+            2601
+        };
+        assert_eq!(sampled.borrow().len(), expected);
+        total += expected;
+
+        // Independent numerical oracle at even corners and odd edge midpoints.
+        // The outer ring differentiates at its own step, all morphing rings
+        // use the actual next-coarser lattice's full step.
+        let n = config.grid_cells as usize;
+        let stride = n + 1;
+        let radius = if level + 1 < config.ring_count {
+            ring.step * 2.0
+        } else {
+            ring.step
+        };
+        let normal_at = |x: f64, z: f64| {
+            DVec3::new(
+                field(x - radius, z) - field(x + radius, z),
+                2.0 * radius,
+                field(x, z - radius) - field(x, z + radius),
+            )
+            .normalize()
+        };
+        for (x, z) in [(0, 0), (n, n), (0, n), (n, 0), (1, 0), (0, n - 1)] {
+            let v = ring.vertices[z * stride + x];
+            let wx = ring.anchor.x + f64::from(v.position[0]);
+            let wz = ring.anchor.z + f64::from(v.position[2]);
+            let dx = if level + 1 < config.ring_count && x % 2 == 1 {
+                ring.step
+            } else {
+                0.0
+            };
+            let dz = if level + 1 < config.ring_count && z % 2 == 1 {
+                ring.step
+            } else {
+                0.0
+            };
+            let expected_normal =
+                (normal_at(wx - dx, wz - dz) + normal_at(wx + dx, wz + dz)).normalize();
+            let expected_height = (field(wx - dx, wz - dz) + field(wx + dx, wz + dz)) * 0.5;
+            assert!((Vec3::from_array(v.normal) - expected_normal.as_vec3()).length() < 1e-6);
+            assert!((ring.anchor.y + f64::from(v.position[1]) - expected_height).abs() < 1e-5);
+        }
+    }
+    assert_eq!(total, 24_209);
+    eprintln!("nine-ring padded cache: {total} field evaluations (previous source count 165654)");
+
+    // The generic maximum grid also has a bounded, duplicate-free halo.
+    let large = GeoClipmapConfig {
+        grid_cells: 256,
+        ring_count: 2,
+        ..config
+    };
+    let sampled = RefCell::new(BTreeSet::new());
+    let large_field = |x: f64, z: f64| {
+        assert!(sampled.borrow_mut().insert((x.to_bits(), z.to_bits())));
+        surface(x, z)
+    };
+    build_geo_clipmap_ring(large, &large_field, 0, [1.0e12, -1.0e12])?;
+    assert_eq!(sampled.borrow().len(), 67_597);
+    Ok(())
+}
+
+#[test]
+fn nonfinite_coarse_halo_preserves_committed_rings() -> EngineResult<()> {
+    let config = GeoClipmapConfig::default();
+    let mut clipmap = GeoClipmap::new(config)?;
+    clipmap.update(&surface, [0.0, 0.0], 3, false)?;
+    let previous = clipmap.rings().to_vec();
+    // This point is outside the fine padded grid, but required by the
+    // coarse derivative at the fine ring's east boundary.
+    let bad = |x: f64, z: f64| {
+        if x == 52.0 && z == 0.0 {
+            f64::NAN
+        } else {
+            surface(x, z)
+        }
+    };
+    assert!(clipmap.update(&bad, [0.0, 0.0], 3, true).is_err());
+    assert_eq!(clipmap.rings(), previous);
+    Ok(())
+}
