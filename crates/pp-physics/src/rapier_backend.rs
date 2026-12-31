@@ -457,6 +457,27 @@ impl PhysicsBackend for RapierPhysicsBackend {
         Ok(())
     }
 
+    fn set_character_position(
+        &mut self,
+        handle: CharacterHandle,
+        position: DVec3,
+    ) -> EngineResult<()> {
+        if !position.is_finite() {
+            return Err(EngineError::InvalidArgument(
+                "character position must be finite".to_owned(),
+            ));
+        }
+        let Some(rec) = self.characters.get_mut(handle) else {
+            return Err(EngineError::NotFound(format!(
+                "character handle ({}, {}) is invalid",
+                handle.index(),
+                handle.generation()
+            )));
+        };
+        rec.position = position;
+        Ok(())
+    }
+
     fn move_character(
         &mut self,
         handle: CharacterHandle,
@@ -472,14 +493,22 @@ impl PhysicsBackend for RapierPhysicsBackend {
         };
         let half_height = desc.half_height.max(rec.half_height);
         let radius = desc.radius.max(rec.radius);
+        let total_foot_offset = f64::from(half_height) + f64::from(radius);
         let shape = SharedShape::capsule_y(half_height, radius);
         let controller = KinematicCharacterController {
+            up: Vector3::y_axis(),
+            offset: rapier3d::control::CharacterLength::Absolute(0.02),
+            slide: true,
             max_slope_climb_angle: desc.max_slope_deg.to_radians(),
+            min_slope_slide_angle: (desc.max_slope_deg + 2.0).to_radians(),
             autostep: Some(rapier3d::control::CharacterAutostep {
                 max_height: rapier3d::control::CharacterLength::Absolute(desc.step_height),
                 min_width: rapier3d::control::CharacterLength::Absolute(radius * 0.5),
                 include_dynamic_bodies: false,
             }),
+            snap_to_ground: Some(rapier3d::control::CharacterLength::Absolute(
+                desc.step_height,
+            )),
             ..Default::default()
         };
 
@@ -497,15 +526,40 @@ impl PhysicsBackend for RapierPhysicsBackend {
             |_| {},
         );
         let applied = na_to_vec3(movement.translation);
-        rec.position += applied.as_dvec3();
+        let mut next_pos = rec.position + applied.as_dvec3();
+        let mut grounded = movement.grounded;
+
+        // Post-move anti-sink guard: if embedded below a static surface, push up cleanly.
+        let probe_origin = point_from_dvec3(DVec3::new(next_pos.x, next_pos.y + 8.0, next_pos.z));
+        let probe_ray = Ray::new(probe_origin, Vector3::new(0.0, -1.0, 0.0));
+        if let Some((_, hit)) = self.query_pipeline.cast_ray_and_get_normal(
+            &self.rigid_bodies,
+            &self.colliders,
+            &probe_ray,
+            16.0,
+            true,
+            QueryFilter::default().exclude_sensors(),
+        ) {
+            let hit_y = f64::from(probe_ray.point_at(hit.time_of_impact).y);
+            let min_center_y = hit_y + total_foot_offset;
+            if next_pos.y < min_center_y {
+                next_pos.y = min_center_y;
+                if hit.normal.y >= desc.max_slope_deg.to_radians().cos() {
+                    grounded = true;
+                }
+            }
+        }
+
+        let final_applied = (next_pos - rec.position).as_vec3();
+        rec.position = next_pos;
         rec.half_height = half_height;
         rec.radius = radius;
 
         Ok(CharacterMoveResult {
             position: [rec.position.x, rec.position.y, rec.position.z],
-            applied_displacement: [applied.x, applied.y, applied.z],
+            applied_displacement: [final_applied.x, final_applied.y, final_applied.z],
             slope_deg: 0.0,
-            grounded: u8::from(movement.grounded),
+            grounded: u8::from(grounded),
             hit_wall: u8::from(movement.is_sliding_down_slope),
             reserved: [0; 6],
         })
