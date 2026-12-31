@@ -3,7 +3,7 @@ id: sot:playpilot/agy-automated-development
 title: Automated and parallel agent development governance
 status: active
 created: 2026-12-29T12:35:00Z
-updated: 2026-12-30T14:26:00Z
+updated: 2026-12-31T03:30:00Z
 owners: [role:engine-owner]
 tags: [agy, claude, codex, parallel, branches, pull-requests, autonomy, ci, main-protection]
 verify: manual
@@ -21,7 +21,7 @@ rel:
 
 # Automated and parallel agent development governance
 
-Version 0.4.0. Normative workflow for branch lifecycle, `main` protection, auto-merge & branch cleanup, provider crate lanes, Pull Requests, CI gates, and autonomy levels in `modootoday/playpilot`.
+Version 0.5.0. Normative workflow for branch lifecycle, `main` protection, auto-merge & branch cleanup, provider crate lanes, Pull Requests, CI gates, and autonomy levels in `modootoday/playpilot`.
 
 ## Rule
 
@@ -44,7 +44,7 @@ The live repository ruleset **`main-history`** (`id: 30811006`, `enforcement: ac
 2. **Linear history** (`required_linear_history`) with **squash-only merges** via Pull Request (`allowed_merge_methods: ["squash"]`).
 3. **Required status check:** `"ci / run"` (GitHub Actions, `integration_id: 15368`) with **`strict_required_status_checks_policy: true`** (branch MUST be up to date with `main` before merging).
 4. **Zero bypass actors:** No agent or human actor bypasses PR or CI checks.
-5. **Merge separation:** `claude/*` and `codex/*` PRs are never self-merged; only the **Antigravity Integrator (`P-agy`)** enables auto-merge / squash-merges green `A0` PRs, while `A1`/`A2` remain owner-gated (see [[sot:playpilot/ai-provider-isolation]]).
+5. **Integrator Gate:** Only the active **`main` Integrator (`P-codex`, sole active owner as of 2026-12-31)** enables auto-merge / squash-merges green `A0` PRs onto an up-to-date `main`, while `A1`/`A2` remain owner-gated (see [[sot:playpilot/ai-provider-isolation]]). If `P-claude` or `P-agy` are reactivated, they open PRs and never self-merge unless explicitly assigned.
 6. **Auto-merge & mandatory branch cleanup:**
    - Repository merge settings enforce `allow_auto_merge=true`, `delete_branch_on_merge=true`, `allow_squash_merge=true`, and `allow_merge_commit=false`.
    - For eligible `A0` PRs under the Integrator Gate, enable auto-merge immediately (`gh pr merge <PR> --auto --squash --delete-branch`) so GitHub squash-merges and deletes the remote branch automatically as soon as `ci / run` passes on an up-to-date base.
@@ -55,13 +55,13 @@ The live repository ruleset **`main-history`** (`id: 30811006`, `enforcement: ac
 
 At most **3 open agent PRs** targeting `main` may exist concurrently (one active wave per provider lane). Two open PRs MUST NOT modify the same crate or Hot File simultaneously.
 
-| Provider Lane | Owned scope (excluding `Cargo.toml` manifests) |
-|---------------|------------------------------------------------|
+| Provider Lane | Owned scope |
+|---------------|-------------|
 | **`P-claude`** (`claude/`) | **Inactive / Transferred to `P-codex`** (historical/reserved prefix) |
-| **`P-codex`** (`codex/`) | `crates/pp-assets/**`, `crates/pp-world/**`, `crates/pp-nav/**` (excl. `src/abi.rs`), `tools/pp-cook/**`, `crates/pp-render/**`, `crates/pp-anim/**`, `samples/pbr-showcase/**`, `site/assets/css/**`, `site/_sass/**` |
-| **`P-agy`** (`agy/`) | `crates/pp-base/**`, `crates/pp-jobs/**`, `crates/pp-ecs/**`, `crates/pp-rhi/**`, `crates/pp-physics/**`, `crates/pp-nav/src/abi.rs`, `crates/pp-audio/**`, `crates/pp-script/**`, `crates/pp-io/**`, `crates/pp-editor/**`, `samples/souls-sandbox/**`, governance, manifests, CI/Pages/docs |
+| **`P-agy`** (`agy/`) | **Inactive / Transferred to `P-codex`** (historical/reserved prefix) |
+| **`P-codex`** (`codex/`) | **Full repository (sole active owner):** all `crates/pp-*` (incl. `crates/pp-nav/src/abi.rs`), `tools/pp-cook/**`, `samples/**`, manifests, governance, `.spec/**`, `.agents/**`, `.claude/**`, `.github/**`, `scripts/**`, `docs/**`, `third_party/**`, root OSS files, and `site/**` |
 
-**Hot-File Lock List (`P-agy` serialized):** `Cargo.toml`, `crates/*/Cargo.toml`, `tools/*/Cargo.toml`, `samples/*/Cargo.toml`, `Cargo.lock`, `spec.toml`, `AGENTS.md`, `deny.toml`, `.spec/sot/crate-architecture.sot.md`, and all `**/abi.rs`.
+**Hot-File Lock List (`P-codex` serialized):** `Cargo.toml`, `crates/*/Cargo.toml`, `tools/*/Cargo.toml`, `samples/*/Cargo.toml`, `Cargo.lock`, `spec.toml`, `AGENTS.md`, `deny.toml`, `.spec/sot/crate-architecture.sot.md`, and all `**/abi.rs`.
 
 ### 4. Two-tier parallelism
 
