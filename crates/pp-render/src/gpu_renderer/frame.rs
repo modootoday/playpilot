@@ -12,8 +12,8 @@ use super::{
     GpuMeshId, GpuSceneRenderer, INITIAL_BONE_CAPACITY, MAX_INTERACTORS, MAX_POINT_LIGHTS,
     PARTICLE_INSTANCE_FLOATS, POST_UNIFORM_FLOATS, ParticleGpu, RIBBON_VERTEX_FLOATS, RibbonVertex,
     SHADOW_MAP_SIZE, SHADOW_UNIFORM_FLOATS, SceneDepthMode, SceneDrawItem, SceneFrameInput,
-    SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt, StaticPreparationReceipt,
-    create_bone_buffer,
+    SceneShader, SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt, StaticPreparationReceipt,
+    StaticSurfaceMode, create_bone_buffer,
 };
 use crate::cooked::SurfaceCoverage;
 use crate::csm::{CsmConfig, CsmSplit, compute_csm_splits, unit_or};
@@ -1127,9 +1127,20 @@ impl GpuSceneRenderer {
                 .emissive_override
                 .map_or([0.0; 4], |em| [em[0], em[1], em[2], 1.0]);
             raw.extend_from_slice(&emissive);
-            let (layer, flags) =
-                self.surface_params(self.meshes.get(item.mesh.0), item.material_id);
-            raw.extend_from_slice(&[layer, 0.0, 0.0, flags]);
+            let mesh = self.meshes.get(item.mesh.0);
+            let (layer, flags) = self.surface_params(mesh, item.material_id);
+            // The static row's y component was unused. Skinned rows retain
+            // their separate bone offset/count packing.
+            let water = mesh.is_some_and(|mesh| {
+                mesh.surface_mode == StaticSurfaceMode::OpaqueWater
+                    && mesh.opaque_vertices
+                    && item.tint[3] == 1.0
+                    && layer == 0.0
+                    && (flags as u32 & 3) == 0
+                    && self.texture_set(mesh, item.material_id).is_none()
+                    && self.shader_sources.is_builtin(SceneShader::PbrScene)
+            });
+            raw.extend_from_slice(&[layer, flag(water), 0.0, flags]);
         }
         let bytes: &[u8] = bytemuck::cast_slice(&raw);
         let grow = bytes.len() > self.draw_instances.capacity_bytes;
@@ -1962,6 +1973,638 @@ mod tests {
         drop(mapped);
         readback.unmap();
         Ok(values)
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    fn read_water_color_depth(renderer: &GpuSceneRenderer) -> EngineResult<Vec<[f32; 4]>> {
+        use std::sync::mpsc;
+        let device = &renderer.device;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("water-hdr-depth-oracle"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+@group(0) @binding(0) var hdr: texture_2d<f32>;
+@group(0) @binding(1) var depth: texture_depth_2d;
+@group(0) @binding(2) var<storage, read_write> result: array<vec4<f32>>;
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) p: vec3<u32>) {
+    let dims = textureDimensions(hdr);
+    if (p.x < dims.x && p.y < dims.y) {
+        let xy = vec2<i32>(p.xy);
+        result[p.y*dims.x+p.x] = vec4<f32>(textureLoad(hdr,xy,0).rgb,textureLoad(depth,xy,0));
+    }
+}
+"#
+                .into(),
+            ),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("water-hdr-depth-oracle"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let size = u64::from(renderer.width) * u64::from(renderer.height) * 16;
+        let storage = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("water-hdr-depth-storage"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("water-hdr-depth-readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("water-hdr-depth-bindings"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&renderer.targets.hdr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&renderer.targets.depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: storage.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(renderer.width.div_ceil(8), renderer.height.div_ceil(8), 1);
+        }
+        encoder.copy_buffer_to_buffer(&storage, 0, &readback, 0, size);
+        renderer.queue.submit(Some(encoder.finish()));
+        let slice = readback.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv()
+            .map_err(|err| pp_base::EngineError::Internal(err.to_string()))?
+            .map_err(|err| pp_base::EngineError::Internal(err.to_string()))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|err| pp_base::EngineError::Internal(err.to_string()))?;
+        let result = bytemuck::cast_slice::<u8, [f32; 4]>(&mapped).to_vec();
+        drop(mapped);
+        readback.unmap();
+        Ok(result)
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    fn read_water_normal_samples(renderer: &GpuSceneRenderer) -> EngineResult<[[f32; 4]; 3]> {
+        use std::sync::mpsc;
+        let device = &renderer.device;
+        let source = format!(
+            "{}\n{}",
+            SceneShader::PbrScene.builtin_source(),
+            r#"
+@group(0) @binding(10) var<storage,read_write> result: array<vec4<f32>,3>;
+@compute @workgroup_size(1) fn water_oracle() {
+    let uv=vec2<f32>(8193.25,4095.75);
+    let n=vec3<f32>(0.0,1.0,0.0);
+    result[0]=vec4<f32>(water_normal(uv,vec2<f32>(0.1,0.0),vec2<f32>(0.0,0.1),n),1.0);
+    result[1]=vec4<f32>(water_normal(uv,vec2<f32>(100.0,0.0),vec2<f32>(0.0,100.0),n),1.0);
+    result[2]=vec4<f32>(water_normal(vec2<f32>(1e8),vec2<f32>(0.1),vec2<f32>(0.1),n),1.0);
+}
+"#
+        );
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("water-normal-oracle"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("water-normal-oracle"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("water_oracle"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let size = 48;
+        let storage = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("water-normal-storage"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("water-normal-readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("water-normal-bindings"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: renderer.frame_uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: storage.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&storage, 0, &readback, 0, size);
+        renderer.queue.submit(Some(encoder.finish()));
+        let slice = readback.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv()
+            .map_err(|err| pp_base::EngineError::Internal(err.to_string()))?
+            .map_err(|err| pp_base::EngineError::Internal(err.to_string()))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|err| pp_base::EngineError::Internal(err.to_string()))?;
+        let result = *bytemuck::from_bytes::<[[f32; 4]; 3]>(&mapped);
+        drop(mapped);
+        readback.unmap();
+        Ok(result)
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    #[test]
+    fn opaque_water_animated_hdr_depth_rebase_and_mode_lifecycle() -> EngineResult<()> {
+        use crate::{
+            GpuResourceUsage, HUMANOID_BONE_COUNT, HumanoidMeshConfig, MaterialTextures, MeshData,
+            PbrMaterial, PbrVertex, RenderCamera, RenderSettings, SceneLightingParams, SurfaceLobe,
+            build_box_mesh, build_skinned_humanoid_mesh,
+        };
+        use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+        let (w, h) = (97, 65);
+        let mut renderer = GpuSceneRenderer::new_headless(w, h)?;
+        renderer.set_settings(RenderSettings {
+            cloud_coverage: 0.0,
+            antialiasing: false,
+            ..Default::default()
+        });
+        renderer.set_static_batching(true);
+        renderer.set_depth_mode(SceneDepthMode::ReverseInfinite);
+        let mut plane = MeshData::new();
+        let v = |x, z| {
+            PbrVertex::new(
+                [x, 0.0, z],
+                [0.0, 1.0, 0.0],
+                [0.022, 0.048, 0.095, 1.0],
+                [8192.0 + x, 4096.0 + z, 0.09, 0.0],
+                [0.0; 3],
+                1.0,
+            )
+        };
+        plane.push_quad(
+            v(-14.0, -18.0),
+            v(-14.0, 18.0),
+            v(14.0, 18.0),
+            v(14.0, -18.0),
+        );
+        let mesh = renderer.upload_mesh(&plane)?;
+        let ordinary = renderer.upload_mesh(&build_box_mesh(
+            Vec3::splat(2.0),
+            [0.5, 0.3, 0.1, 1.0],
+            0.4,
+            0.0,
+            [0.0; 3],
+        ))?;
+        let rig = renderer
+            .upload_skinned_mesh(&build_skinned_humanoid_mesh(HumanoidMeshConfig::default()))?;
+        let mut water = SceneDrawItem::new(mesh, Mat4::IDENTITY);
+        water.casts_shadow = false;
+        let mut box_item =
+            SceneDrawItem::new(ordinary, Mat4::from_translation(Vec3::new(6.0, 2.0, 0.0)));
+        box_item.casts_shadow = false;
+        let mut skin = SkinnedDrawItem::new(rig, Mat4::from_translation(Vec3::new(-5.0, 0.0, 0.0)));
+        skin.bone_offset = 1;
+        let bones = vec![Mat4::IDENTITY; HUMANOID_BONE_COUNT + 1];
+        let camera = RenderCamera {
+            position: Vec3::new(0.0, 9.0, 24.0),
+            target: Vec3::ZERO,
+            ..Default::default()
+        };
+        let mut lighting = SceneLightingParams {
+            enable_ssao: false,
+            enable_god_rays: false,
+            bloom_intensity: 0.0,
+            time_sec: 1.25,
+            color_grading: crate::ColorGradingPreset::Neutral,
+            ..Default::default()
+        };
+        lighting.atmosphere.sun_direction = Vec3::new(0.0, 0.36, -0.93).normalize();
+        lighting.atmosphere.fog_density = 0.0;
+        let render = |r: &mut GpuSceneRenderer,
+                      c: RenderCamera,
+                      light: SceneLightingParams,
+                      items: &[SceneDrawItem],
+                      s: SkinnedDrawItem|
+         -> EngineResult<(Vec<u8>, Vec<[f32; 4]>)> {
+            let image = r.render_frame_to_rgba8(&SceneFrameInput {
+                camera: c,
+                lighting: light,
+                draw_items: items,
+                skinned_draws: &[s],
+                bone_matrices: &bones,
+                ..Default::default()
+            })?;
+            Ok((image, read_water_color_depth(r)?))
+        };
+        let items = [water, box_item];
+        let (_, without) = render(&mut renderer, camera, lighting, &[box_item], skin)?;
+        renderer.render_frame_to_rgba8(&SceneFrameInput {
+            camera,
+            lighting,
+            draw_items: &items,
+            ..Default::default()
+        })?;
+        let no_skin = read_water_color_depth(&renderer)?;
+        let (pbr, pbr_raw) = render(&mut renderer, camera, lighting, &items, skin)?;
+        let usage = renderer.resource_usage();
+        let pbr_counts = renderer.static_frame_receipt();
+        renderer.set_static_surface_mode(mesh, StaticSurfaceMode::OpaqueWater)?;
+        let (animated, raw) = render(&mut renderer, camera, lighting, &items, skin)?;
+        assert_eq!(renderer.static_frame_receipt(), pbr_counts);
+        assert_eq!(renderer.static_preparation_receipt().written_bytes, 112);
+        assert_eq!(renderer.static_preparation_receipt().write_calls, 1);
+        assert_eq!(renderer.resource_usage(), usage);
+        let mask: Vec<_> = pbr_raw
+            .iter()
+            .zip(&without)
+            .map(|(a, b)| a[3] != b[3])
+            .collect();
+        assert!(mask.iter().filter(|m| **m).count() > 100);
+        let mut changed = 0;
+        let mut unchanged_geometry = 0;
+        for (((p, a), original), &water_pixel) in pbr_raw.iter().zip(&raw).zip(&without).zip(&mask)
+        {
+            assert_eq!(p[3], a[3]);
+            assert!(a.iter().all(|x| x.is_finite()));
+            if water_pixel {
+                changed += usize::from(p != a);
+            } else {
+                assert_eq!(p, a);
+                if original[3] > 0.0 {
+                    unchanged_geometry += 1;
+                }
+            }
+        }
+        assert!(changed > 100 && unchanged_geometry > 0);
+        let mut skin_pixels = 0;
+        for ((p, water), absent) in pbr_raw.iter().zip(&raw).zip(&no_skin) {
+            if p[3] != absent[3] {
+                assert_eq!(p, water);
+                skin_pixels += 1;
+            }
+        }
+        assert!(skin_pixels > 0);
+        eprintln!(
+            "water mode unchanged independently identified skinned depth pixels={skin_pixels} (nonzero bone offset)"
+        );
+        let (replay, replay_raw) = render(&mut renderer, camera, lighting, &items, skin)?;
+        assert_eq!(replay, animated);
+        assert_eq!(replay_raw, raw);
+        assert_eq!(renderer.static_preparation_receipt().written_bytes, 0);
+        let later = SceneLightingParams {
+            time_sec: 3.75,
+            ..lighting
+        };
+        let (later_image, later_raw) = render(&mut renderer, camera, later, &items, skin)?;
+        let animated_count = raw
+            .iter()
+            .zip(&later_raw)
+            .zip(&mask)
+            .filter(|((a, b), m)| **m && a != b)
+            .count();
+        assert!(animated_count > 100);
+        assert!(raw.iter().zip(&later_raw).all(|(a, b)| a[3] == b[3]));
+        let wrapped = SceneLightingParams {
+            time_sec: 17.25,
+            ..lighting
+        };
+        let (_, wrapped_raw) = render(&mut renderer, camera, wrapped, &items, skin)?;
+        assert!(
+            raw.iter()
+                .zip(&wrapped_raw)
+                .zip(&mask)
+                .all(|((a, b), m)| !m || a == b)
+        );
+        eprintln!(
+            "opaque water {w}x{h}: water pixels={}, mode changed={changed}, time changed={animated_count}, unchanged nonwater geometry={unchanged_geometry}, mode upload112B/1, repeat0B",
+            mask.iter().filter(|m| **m).count()
+        );
+
+        // Isolate actual canonical wave phase from the shadow maps and
+        // the highly sensitive direct sun lobe. Use a no-caster water plane
+        // and the production normal helper on fixed metre UVs.
+        let shift = Vec3::new(32.0, 0.0, -64.0);
+        let rebased = RenderCamera {
+            position: camera.position - shift,
+            target: camera.target - shift,
+            ..camera
+        };
+        let shifted_water = SceneDrawItem {
+            model: Mat4::from_translation(-shift) * water.model,
+            ..water
+        };
+        // Keep the complete mixed lit scene as a separate diagnostic:
+        // specular/shadow projection and raster interpolation need not be
+        // bit-exact across origins. The phase oracle below isolates them.
+        let shifted_box = SceneDrawItem {
+            model: Mat4::from_translation(-shift) * box_item.model,
+            ..box_item
+        };
+        let shifted_skin = SkinnedDrawItem {
+            model: Mat4::from_translation(-shift) * skin.model,
+            ..skin
+        };
+        let (_, mixed_rebase) = render(
+            &mut renderer,
+            rebased,
+            lighting,
+            &[shifted_water, shifted_box],
+            shifted_skin,
+        )?;
+        let mut mixed_max = 0.0_f32;
+        let mut mixed_pixels = 0;
+        for ((a, b), &m) in raw.iter().zip(&mixed_rebase).zip(&mask) {
+            if m {
+                for i in 0..3 {
+                    mixed_max = mixed_max.max((a[i] - b[i]).abs());
+                }
+                mixed_pixels += usize::from(a[..3] != b[..3]);
+            }
+        }
+        eprintln!(
+            "water mixed lit rebase raw RGB max delta={mixed_max}, differing={mixed_pixels}; not claimed image-exact"
+        );
+        let mut phase_light = lighting;
+        phase_light.atmosphere.sun_intensity = 0.0;
+        let isolated = |r: &mut GpuSceneRenderer, camera, water| -> EngineResult<Vec<[f32; 4]>> {
+            r.render_frame_to_rgba8(&SceneFrameInput {
+                camera,
+                lighting: phase_light,
+                draw_items: &[water],
+                ..Default::default()
+            })?;
+            read_water_color_depth(r)
+        };
+        let before_rebase = isolated(&mut renderer, camera, water)?;
+        let before_normal = read_water_normal_samples(&renderer)?;
+        let rebase_raw = isolated(&mut renderer, rebased, shifted_water)?;
+        let after_normal = read_water_normal_samples(&renderer)?;
+        assert_eq!(before_normal, after_normal);
+        assert_ne!(before_normal[0], [0.0, 1.0, 0.0, 1.0]);
+        assert!(
+            (Vec3::new(
+                before_normal[0][0],
+                before_normal[0][1],
+                before_normal[0][2]
+            )
+            .length()
+                - 1.0)
+                .abs()
+                < 1e-5
+        );
+        assert_eq!(before_normal[1], [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(before_normal[2], [0.0, 1.0, 0.0, 1.0]);
+        let mut max_rgb = 0.0_f32;
+        let mut sum = 0.0_f64;
+        let mut matching = 0usize;
+        let mut differences = 0;
+        for (a, b) in before_rebase.iter().zip(&rebase_raw) {
+            if a[3] > 0.0 && b[3] > 0.0 {
+                for i in 0..3 {
+                    let diff = (a[i] - b[i]).abs();
+                    max_rgb = max_rgb.max(diff);
+                    sum += f64::from(diff);
+                }
+                matching += 1;
+                differences += usize::from(a[..3] != b[..3]);
+            }
+        }
+        assert!(matching > 100);
+        eprintln!(
+            "water no-caster/no-direct-sun rebase: exact canonical normal, matching depth pixels={matching}, RGB max={max_rgb}, mean={}, differing={differences}",
+            sum / (matching * 3) as f64
+        );
+        assert!(max_rgb < 0.01);
+        for c in [
+            RenderCamera {
+                position: Vec3::new(0.0, 1.5, 40.0),
+                target: Vec3::ZERO,
+                ..camera
+            },
+            RenderCamera {
+                position: Vec3::new(0.0, 100.0, 260.0),
+                target: Vec3::ZERO,
+                ..camera
+            },
+        ] {
+            let (_, a) = render(&mut renderer, c, lighting, &items, skin)?;
+            let (_, b) = render(&mut renderer, c, later, &items, skin)?;
+            assert!(
+                a.iter()
+                    .zip(&b)
+                    .all(|(a, b)| a.iter().chain(b).all(|x| x.is_finite()) && a[3] == b[3])
+            );
+            let nonclear = a.iter().filter(|a| a[3] > 0.0).count();
+            assert!(nonclear > 0);
+            eprintln!(
+                "water grazing/distant camera {:?}: {nonclear} depth pixels, finite and depth invariant",
+                c.position
+            );
+        }
+
+        // Both replacement paths retain the requested mode. Invalid
+        // transparency is fail-open on replacement, and a stale ID cannot
+        // opt a future allocation into water.
+        renderer.replace_mesh(mesh, &plane)?;
+        assert_eq!(
+            render(&mut renderer, camera, lighting, &items, skin)?.1,
+            raw
+        );
+        renderer.replace_mesh_batch(&[(mesh, &plane)])?;
+        assert_eq!(
+            render(&mut renderer, camera, lighting, &items, skin)?.1,
+            raw
+        );
+        let mut transparent = plane.clone();
+        transparent.vertices[0].color[3] = 0.5;
+        renderer.replace_mesh(mesh, &transparent)?;
+        assert!(
+            renderer
+                .set_static_surface_mode(mesh, StaticSurfaceMode::OpaqueWater)
+                .is_err()
+        );
+        let fallback = render(&mut renderer, camera, lighting, &items, skin)?.1;
+        renderer.set_static_surface_mode(mesh, StaticSurfaceMode::Pbr)?;
+        assert_eq!(
+            render(&mut renderer, camera, lighting, &items, skin)?.1,
+            fallback
+        );
+        renderer.replace_mesh(mesh, &plane)?;
+        assert_eq!(
+            render(&mut renderer, camera, lighting, &items, skin)?.1,
+            pbr_raw
+        );
+        renderer.set_static_surface_mode(mesh, StaticSurfaceMode::OpaqueWater)?;
+        let tint_items = [
+            SceneDrawItem {
+                tint: [1.0, 1.0, 1.0, 0.7],
+                ..water
+            },
+            box_item,
+        ];
+        let lobe_items = [water.with_lobe(SurfaceLobe::Clearcoat), box_item];
+        let atlas_items = [
+            water.with_material(crate::MaterialAtlasId::MossEarth as u32),
+            box_item,
+        ];
+        let tex = TextureAssetChunk {
+            width: 1,
+            height: 1,
+            format: TexturePixelFormat::Rgba8UnormSrgb,
+            mips: vec![vec![30, 90, 170, 255]],
+        };
+        let set = renderer.upload_texture_set(&MaterialTextures {
+            base_color: &tex,
+            normal: None,
+            occlusion_roughness_metallic: None,
+            emissive: None,
+            coverage: SurfaceCoverage::Cutout,
+        })?;
+        let blend_tex = TextureAssetChunk {
+            mips: vec![vec![30, 90, 170, 128]],
+            ..tex.clone()
+        };
+        let blend = renderer.upload_texture_set(&MaterialTextures {
+            base_color: &blend_tex,
+            normal: None,
+            occlusion_roughness_metallic: None,
+            emissive: None,
+            coverage: SurfaceCoverage::Blended { two_sided: true },
+        })?;
+        renderer.set_materials(&[
+            PbrMaterial {
+                textures: Some(set),
+                ..Default::default()
+            },
+            PbrMaterial {
+                textures: Some(blend),
+                ..Default::default()
+            },
+            PbrMaterial::default(),
+        ])?;
+        let material_items = [water.with_pbr_material(0), box_item];
+        let blended_items = [water.with_pbr_material(1), box_item];
+        let neutral_items = [water.with_pbr_material(2), box_item];
+        for case in [
+            &tint_items,
+            &lobe_items,
+            &atlas_items,
+            &material_items,
+            &blended_items,
+            &neutral_items,
+        ] {
+            renderer.set_static_surface_mode(mesh, StaticSurfaceMode::OpaqueWater)?;
+            let actual = render(&mut renderer, camera, lighting, case, skin)?.1;
+            renderer.set_static_surface_mode(mesh, StaticSurfaceMode::Pbr)?;
+            assert_eq!(
+                render(&mut renderer, camera, lighting, case, skin)?.1,
+                actual
+            );
+        }
+        renderer.set_static_surface_mode(mesh, StaticSurfaceMode::OpaqueWater)?;
+        renderer.set_mesh_textures(mesh, Some(set))?;
+        let textured = render(&mut renderer, camera, lighting, &items, skin)?.1;
+        renderer.set_static_surface_mode(mesh, StaticSurfaceMode::Pbr)?;
+        assert_eq!(
+            render(&mut renderer, camera, lighting, &items, skin)?.1,
+            textured
+        );
+        renderer.set_mesh_textures(mesh, None)?;
+        renderer.set_materials(&[])?;
+        renderer.release_texture_set(set)?;
+        renderer.release_texture_set(blend)?;
+        renderer.set_static_surface_mode(mesh, StaticSurfaceMode::OpaqueWater)?;
+        let custom = format!(
+            "{}\n// custom diagnostic",
+            SceneShader::PbrScene.builtin_source()
+        );
+        renderer.reload_shader(SceneShader::PbrScene, &custom)?;
+        assert_eq!(
+            render(&mut renderer, camera, lighting, &items, skin)?.1,
+            pbr_raw
+        );
+        renderer.reload_shader(
+            SceneShader::PbrScene,
+            SceneShader::PbrScene.builtin_source(),
+        )?;
+        assert_eq!(
+            render(&mut renderer, camera, lighting, &items, skin)?.1,
+            raw
+        );
+        renderer.release_mesh(mesh)?;
+        let replacement = renderer.upload_mesh(&plane)?;
+        assert!(
+            renderer
+                .set_static_surface_mode(mesh, StaticSurfaceMode::OpaqueWater)
+                .is_err()
+        );
+        let new_items = [
+            SceneDrawItem {
+                mesh: replacement,
+                ..water
+            },
+            box_item,
+        ];
+        assert_eq!(
+            render(&mut renderer, camera, lighting, &new_items, skin)?.1,
+            pbr_raw
+        );
+        if let Some(dir) = std::env::var_os("PLAYPILOT_WATER_EVIDENCE_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            for (name, image) in [
+                ("isolated-pbr", &pbr),
+                ("isolated-water", &animated),
+                ("isolated-later", &later_image),
+            ] {
+                GpuSceneRenderer::save_rgba8_png(dir.join(format!("{name}.png")), w, h, image)?;
+            }
+        }
+        renderer.release_mesh(replacement)?;
+        renderer.release_mesh(ordinary)?;
+        renderer.release_skinned_mesh(rig)?;
+        assert_eq!(renderer.resource_usage(), GpuResourceUsage::default());
+        Ok(())
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
