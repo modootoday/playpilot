@@ -5,12 +5,12 @@
 //! and `wasm32-unknown-unknown` builds remain completely free of desktop GPU and
 //! audio hardware requirements.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use pp_assets::ResolverReport;
+use pp_assets::{AssetId, ResolverReport};
 use pp_audio::{CpalAudioBackend, ProceduralSfxKind};
 use pp_base::{DVec3, EngineError, EngineResult, FrameStats, Mat4, Vec3};
 use pp_physics::FIXED_STEP_DT;
@@ -28,7 +28,9 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::egui_overlay::{EguiOverlayRenderer, GameHudFrame, StudioPanelState};
-use crate::live_session::{LiveAudioCue, LiveLightingState, LiveProjectSession};
+use crate::live_session::{
+    LiveAudioCue, LiveCookedDrawSource, LiveLightingState, LiveProjectSession,
+};
 use crate::panels::{HotReloadKind, HotReloadMonitor, ProfilerHistory, RenderGraphInspector};
 use crate::runtime::ProjectRunConfig;
 
@@ -78,7 +80,7 @@ pub struct GpuRenderReceipt {
     pub ticks_executed: u32,
     /// Total static draw items submitted on the captured frame.
     pub draw_calls: usize,
-    /// Number of `.ppbindings` cooked scenes uploaded to GPU.
+    /// Number of retained eager `.ppbindings` scenes uploaded to GPU.
     pub cooked_scenes_uploaded: usize,
     /// Number of `.ppworld` chunks resident at capture time.
     pub streamed_chunks_loaded: usize,
@@ -98,6 +100,9 @@ struct GpuProjectScene {
     entity_box_mesh: GpuMeshId,
     cooked_scenes: Vec<GpuCookedScene>,
     pak_cache: GpuPakCache,
+    synced_resident: Option<BTreeSet<AssetId>>,
+    eager_order: Vec<(usize, LiveCookedDrawSource)>,
+    streamed_order: BTreeMap<AssetId, usize>,
 }
 
 impl GpuProjectScene {
@@ -122,11 +127,24 @@ impl GpuProjectScene {
             cooked_scenes.push(renderer.upload_cooked_scene(scene)?);
         }
 
+        let mut eager_order = Vec::with_capacity(cooked_scenes.len());
+        let mut streamed_order = BTreeMap::new();
+        for (ordinal, &source) in session.cooked_draw_order().iter().enumerate() {
+            match source {
+                LiveCookedDrawSource::Eager(_) => eager_order.push((ordinal, source)),
+                LiveCookedDrawSource::StreamedStatic(root) => {
+                    streamed_order.insert(root, ordinal);
+                }
+            }
+        }
         Ok(Self {
             ground_mesh,
             entity_box_mesh,
             cooked_scenes,
             pak_cache: GpuPakCache::with_upload_limit(STREAM_UPLOAD_LIMIT_BYTES),
+            synced_resident: None,
+            eager_order,
+            streamed_order,
         })
     }
 
@@ -139,11 +157,29 @@ impl GpuProjectScene {
         let Some(loader) = session.world_loader() else {
             return Ok(());
         };
-        let empty_report = ResolverReport::default();
-        let active_report = report.unwrap_or(&empty_report);
-        if report.is_some() || self.pak_cache.deferred_count() > 0 {
+        let resolver = loader.resolver();
+        if report.is_some() || self.synced_resident.is_none() {
+            // Several fixed ticks can precede one GPU frame. Reconcile against
+            // actual current residency, not just the last incremental report.
+            let current: BTreeSet<_> = resolver.resident_ids().collect();
+            let mut combined = report.cloned().unwrap_or_default();
+            combined.loaded.extend(
+                current
+                    .iter()
+                    .filter(|id| {
+                        self.synced_resident
+                            .as_ref()
+                            .is_none_or(|previous| !previous.contains(id))
+                    })
+                    .copied(),
+            );
+            combined.loaded.sort_unstable();
+            combined.loaded.dedup();
+            self.synced_resident = Some(current);
+            self.pak_cache.sync(renderer, resolver, &combined)?;
+        } else if self.pak_cache.deferred_count() > 0 {
             self.pak_cache
-                .sync(renderer, loader.resolver(), active_report)?;
+                .sync(renderer, resolver, &ResolverReport::default())?;
         }
         Ok(())
     }
@@ -194,6 +230,7 @@ impl GpuProjectScene {
             materials.extend_from_slice(&scene.materials);
             cooked_offsets.push(offset);
         }
+        let first_streamed_material = materials.len() as u32;
         if !self.pak_cache.materials().is_empty() {
             materials.extend_from_slice(self.pak_cache.materials());
         }
@@ -231,10 +268,69 @@ impl GpuProjectScene {
             }
         }
 
-        // Uploaded `.ppbindings` cooked scenes positioned in camera-relative space.
+        // Preserve original pack table order across eager and streamed roots,
+        // including the relative order of transparent/equal-depth draws.
         let scene_model = Mat4::from_translation(cam.to_relative(DVec3::ZERO));
-        for (scene, first_mat) in self.cooked_scenes.iter().zip(cooked_offsets) {
-            draws.extend(scene.static_draws(scene_model, first_mat, 0));
+        // Ownership is the union of raw visual roots of resident chunks,
+        // not the resolver's expanded active pins or unpinned LRU entries.
+        let roots: BTreeSet<_> = session
+            .world_loader()
+            .into_iter()
+            .flat_map(|loader| {
+                loader
+                    .resident_chunks()
+                    .filter_map(|(coord, _)| loader.chunk_visual_roots(coord))
+            })
+            .flatten()
+            .copied()
+            .collect();
+        let eye = cam.eye_position();
+        // Only eager tables and current visual roots take part in the frame
+        // ordering. The complete archive table list was indexed once at init.
+        let mut ready_sources = self.eager_order.clone();
+        ready_sources.extend(roots.iter().filter_map(|root| {
+            self.streamed_order
+                .get(root)
+                .map(|&ordinal| (ordinal, LiveCookedDrawSource::StreamedStatic(*root)))
+        }));
+        ready_sources.sort_unstable_by_key(|(ordinal, _)| *ordinal);
+        for (_, source) in ready_sources {
+            match source {
+                LiveCookedDrawSource::Eager(index) => {
+                    let scene = &self.cooked_scenes[index];
+                    draws.extend(scene.static_draws(scene_model, cooked_offsets[index], 0));
+                }
+                LiveCookedDrawSource::StreamedStatic(root) => {
+                    let Some(instances) = session.streamed_static_scene(root) else {
+                        continue;
+                    };
+                    let start = draws.len();
+                    for (selected, canonical) in instances {
+                        let mut relative = *canonical;
+                        relative[12] -= eye.x;
+                        relative[13] -= eye.y;
+                        relative[14] -= eye.z;
+                        let model = Mat4::from_cols_array(&relative.map(|v| v as f32));
+                        let item = model
+                            .is_finite()
+                            .then(|| {
+                                self.pak_cache.static_draw(
+                                    *selected,
+                                    model,
+                                    first_streamed_material,
+                                )
+                            })
+                            .flatten();
+                        let Some(item) = item else {
+                            // Publish only a complete ready root. A missing
+                            // upload can temporarily leave the region unrepresented.
+                            draws.truncate(start);
+                            break;
+                        };
+                        draws.push(item);
+                    }
+                }
+            }
         }
 
         Ok((draws, debug))
@@ -998,5 +1094,651 @@ impl ApplicationHandler for NativePlayerApp {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod streamed_static_tests {
+    use super::*;
+    use pp_assets::{
+        AssetId, AssetKind, MaterialAssetChunk, MeshAssetBinding, MeshAssetChunk, MeshVertex,
+        PakWriter, SceneAssetBindings, SceneNodeBinding, SelectedMesh, TextureAssetChunk,
+        TexturePixelFormat, encode_material, encode_mesh, encode_scene_bindings_with_transforms,
+        encode_texture,
+    };
+    use pp_world::{BAKED_WORLD_VERSION, BakedWorld, BakedWorldChunk};
+
+    struct Fixture {
+        path: PathBuf,
+        a: (AssetId, SelectedMesh),
+        b: (AssetId, SelectedMesh),
+        shared: (AssetId, SelectedMesh),
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn root(
+        writer: &mut PakWriter,
+        name: &str,
+        x_positions: &[f32],
+        color: [u8; 4],
+    ) -> EngineResult<(AssetId, SelectedMesh)> {
+        let mesh_name = format!("meshes/{name}.ppmesh");
+        let mat_name = format!("materials/{name}.ppmat");
+        let tex_name = format!("textures/{name}.pptex");
+        let bind_name = format!("scenes/{name}.ppbindings");
+        let mesh = AssetId::from_path(&mesh_name);
+        let material = AssetId::from_path(&mat_name);
+        let tex = AssetId::from_path(&tex_name);
+        let binding = AssetId::from_path(&bind_name);
+        writer.add_entry(
+            mesh,
+            AssetKind::Mesh,
+            &mesh_name,
+            encode_mesh(&MeshAssetChunk {
+                name: name.to_owned(),
+                vertices: vec![
+                    MeshVertex {
+                        pos: [-0.65, 0.0, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        ..MeshVertex::default()
+                    },
+                    MeshVertex {
+                        pos: [0.65, 0.0, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        ..MeshVertex::default()
+                    },
+                    MeshVertex {
+                        pos: [0.0, 1.5, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        ..MeshVertex::default()
+                    },
+                ],
+                indices: vec![0, 1, 2],
+                material_index: 0,
+                bounds_center: [0.0, 0.6, 0.0],
+                bounds_radius: 1.2,
+                skinned: false,
+            })?,
+        )?;
+        writer.add_entry(
+            tex,
+            AssetKind::Texture,
+            &tex_name,
+            encode_texture(&TextureAssetChunk {
+                width: 1,
+                height: 1,
+                format: TexturePixelFormat::Rgba8UnormSrgb,
+                mips: vec![color.to_vec()],
+            })?,
+        )?;
+        writer.add_entry(
+            material,
+            AssetKind::Material,
+            &mat_name,
+            encode_material(&MaterialAssetChunk {
+                albedo: Some(tex),
+                metallic_factor: 0.0,
+                roughness_factor: 0.8,
+                ..MaterialAssetChunk::default()
+            })?,
+        )?;
+        let bindings = SceneAssetBindings {
+            meshes: vec![MeshAssetBinding {
+                mesh,
+                material,
+                lods: Vec::new(),
+            }],
+            nodes: x_positions
+                .iter()
+                .enumerate()
+                .map(|(index, _)| SceneNodeBinding {
+                    node_index: index as u32,
+                    meshes: vec![mesh],
+                    skeleton: None,
+                })
+                .collect(),
+            skeletons: Vec::new(),
+            animations: Vec::new(),
+        };
+        let transforms = x_positions
+            .iter()
+            .enumerate()
+            .map(|(index, &x)| {
+                (
+                    index as u32,
+                    Mat4::from_scale_rotation_translation(
+                        Vec3::new(0.85, 1.1, 1.0),
+                        pp_base::Quat::IDENTITY,
+                        Vec3::new(x, 0.1, 0.0),
+                    )
+                    .to_cols_array()
+                    .map(f64::from),
+                )
+            })
+            .collect();
+        writer.add_entry(
+            binding,
+            AssetKind::Scene,
+            &bind_name,
+            encode_scene_bindings_with_transforms(&bindings, &transforms)?,
+        )?;
+        Ok((
+            binding,
+            SelectedMesh {
+                base: mesh,
+                mesh,
+                material,
+                level: 0,
+            },
+        ))
+    }
+
+    fn fixture() -> EngineResult<Fixture> {
+        fixture_with_active_b(false)
+    }
+
+    fn fixture_with_active_b(active_b: bool) -> EngineResult<Fixture> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| EngineError::Internal(e.to_string()))?
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "pp_streamed_static_{}_{stamp}.pppak",
+            std::process::id()
+        ));
+        let mut writer = PakWriter::new();
+        let a = root(&mut writer, "region_a", &[0.0], [255, 40, 30, 255])?;
+        // A second canonical node intentionally lies near A although its root
+        // belongs only to B. This makes ownership loss observable in pixels
+        // rather than relying on the far node being outside the frustum.
+        let b = root(&mut writer, "region_b", &[2.0, 160.0], [30, 200, 255, 255])?;
+        let shared = root(&mut writer, "shared", &[-1.3], [50, 255, 30, 255])?;
+        let global = root(&mut writer, "global", &[-2.6], [220, 160, 40, 255])?;
+        let world = BakedWorld {
+            version: BAKED_WORLD_VERSION,
+            cell_size: 16.0,
+            chunks: vec![
+                BakedWorldChunk {
+                    coord: [0, 0],
+                    terrain: None,
+                    visual_assets: vec![a.0, shared.0],
+                    active_assets: if active_b {
+                        vec![b.0, global.0]
+                    } else {
+                        Vec::new()
+                    },
+                },
+                BakedWorldChunk {
+                    coord: [1, 0],
+                    terrain: None,
+                    visual_assets: vec![shared.0],
+                    active_assets: Vec::new(),
+                },
+                BakedWorldChunk {
+                    coord: [10, 0],
+                    terrain: None,
+                    visual_assets: vec![b.0, shared.0],
+                    active_assets: Vec::new(),
+                },
+            ],
+        };
+        let name = "world/main.ppworld";
+        writer.add_entry(
+            AssetId::from_path(name),
+            AssetKind::Raw,
+            name,
+            serde_json::to_vec(&world).map_err(|e| EngineError::Internal(e.to_string()))?,
+        )?;
+        std::fs::write(&path, writer.finish()?).map_err(|e| EngineError::Io(e.to_string()))?;
+        Ok(Fixture { path, a, b, shared })
+    }
+
+    fn readback(
+        renderer: &mut GpuSceneRenderer,
+        session: &LiveProjectSession,
+        draws: &[SceneDrawItem],
+    ) -> EngineResult<Vec<u8>> {
+        renderer.render_frame_to_rgba8(&SceneFrameInput {
+            camera: build_render_camera(session),
+            lighting: build_lighting_params(session.lighting(), 0.0),
+            draw_items: draws,
+            ..SceneFrameInput::default()
+        })
+    }
+
+    #[test]
+    fn external_static_visual_roots_follow_residency_and_hydrate_late_gpu() -> EngineResult<()> {
+        let fixture = fixture()?;
+        let cfg = ProjectRunConfig {
+            camera_position: [0.0, 2.5, 6.5],
+            ..ProjectRunConfig::default()
+        };
+        let mut session = LiveProjectSession::open_pak_file(&fixture.path, &cfg)?;
+        let first = session
+            .step_fixed_tick()?
+            .resolver_report
+            .expect("initial residency");
+        assert!(!first.loaded.is_empty());
+        session.camera_mut().target.x += 0.5;
+        let last = session
+            .step_fixed_tick()?
+            .resolver_report
+            .expect("updated camera");
+        assert!(last.loaded.is_empty());
+        let resolver = session.world_loader().expect("world").resolver();
+        let refs_a = resolver.ref_count(fixture.a.0);
+        let refs_b = resolver.ref_count(fixture.b.0);
+        let refs_shared = resolver.ref_count(fixture.shared.0);
+        assert_eq!((refs_a, refs_b, refs_shared), (1, 0, 2));
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+        let eager = gpu.cooked_scenes.len();
+        let before = renderer.resource_usage();
+        gpu.sync_streamed(&mut renderer, &session, Some(&last))?;
+        let hydrated = gpu
+            .pak_cache
+            .static_draw(fixture.a.1, Mat4::IDENTITY, 0)
+            .is_some();
+        let after = renderer.resource_usage();
+        let (draws, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        let actual = readback(&mut renderer, &session, &draws)?;
+        let eye = session.camera().eye_position();
+        let b_matches = |draw: &SceneDrawItem| {
+            let wx = f64::from(draw.model.w_axis.x) + eye.x;
+            (wx - 2.0).abs() < 1e-4 || (wx - 160.0).abs() < 1e-4
+        };
+        let absent_root_nodes = draws.iter().filter(|draw| b_matches(draw)).count();
+        let expected_draws: Vec<_> = draws
+            .iter()
+            .filter(|draw| !b_matches(draw))
+            .copied()
+            .collect();
+        let expected = readback(&mut renderer, &session, &expected_draws)?;
+        if let Some(dir) = std::env::var_os("PLAYPILOT_STREAMED_STATIC_EVIDENCE_DIR") {
+            let dir = PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).map_err(|e| EngineError::Io(e.to_string()))?;
+            GpuSceneRenderer::save_rgba8_png(dir.join("actual.png"), 320, 180, &actual)?;
+            GpuSceneRenderer::save_rgba8_png(
+                dir.join("ownership-filter-reference.png"),
+                320,
+                180,
+                &expected,
+            )?;
+        }
+        let pixel_delta = actual
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(expected.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        let leaks = gpu.release(&mut renderer)?;
+        assert_eq!(leaks, GpuResourceUsage::default());
+        println!(
+            "late GPU initial_loaded={} last_loaded={} refs_a={refs_a} refs_b={refs_b} refs_shared={refs_shared} eager={eager} before={before:?} after={after:?} hydrated={hydrated} actual_draws={} expected_draws={} absent_root_nodes={absent_root_nodes} pixel_delta={pixel_delta} adapter={} backend={} leaks={leaks:?}",
+            first.loaded.len(),
+            last.loaded.len(),
+            draws.len(),
+            expected_draws.len(),
+            renderer.adapter_name(),
+            renderer.backend_name()
+        );
+        assert!(
+            hydrated
+                && eager == 1
+                && absent_root_nodes == 0
+                && draws.len() == 4
+                && pixel_delta == 0,
+            "resident visual roots must hydrate even after earlier reports and unowned root nodes must not draw"
+        );
+        Ok(())
+    }
+    #[test]
+    fn external_static_roots_transition_retained_and_evicted_cache() -> EngineResult<()> {
+        let fixture = fixture()?;
+        let cfg = ProjectRunConfig {
+            camera_position: [0.0, 2.5, 6.5],
+            ..ProjectRunConfig::default()
+        };
+        let mut session = LiveProjectSession::open_pak_file(&fixture.path, &cfg)?;
+        session.step_fixed_tick()?;
+        let a_budget = session.world_loader().unwrap().resolver().used_bytes();
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+        // A joining GPU can have no current report at all. Limit uploads to
+        // show pending roots do not appear before every resource is ready.
+        gpu.pak_cache = GpuPakCache::with_upload_limit(1);
+        let (cold, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(cold.len(), 2);
+        gpu.sync_streamed(&mut renderer, &session, None)?;
+        let deferred = gpu.pak_cache.deferred_count();
+        assert!(deferred > 0);
+        let (pending, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert!(pending.len() < 4);
+        let mut slices = 1;
+        while gpu.pak_cache.deferred_count() > 0 && slices < 16 {
+            gpu.sync_streamed(&mut renderer, &session, None)?;
+            slices += 1;
+        }
+        assert_eq!(gpu.pak_cache.deferred_count(), 0);
+        let (settled_a, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(settled_a.len(), 4);
+        let mut order = [
+            (fixture.a.0, 0.0_f32),
+            (fixture.shared.0, -1.3),
+            (AssetId::from_path("scenes/global.ppbindings"), -2.6),
+        ];
+        order.sort_by_key(|entry| entry.0);
+        let eye = session.camera().eye_position();
+        for (draw, (_, x)) in settled_a.iter().skip(1).zip(order) {
+            assert_eq!(draw.model.w_axis.x, (f64::from(x) - eye.x) as f32);
+        }
+        let a_pixels = readback(&mut renderer, &session, &settled_a)?;
+        let a_usage = renderer.resource_usage();
+        let mut b_cfg = cfg;
+        b_cfg.camera_position[0] = 160.0;
+        let mut fresh_b = LiveProjectSession::open_pak_file(&fixture.path, &b_cfg)?;
+        fresh_b.step_fixed_tick()?;
+        let b_budget = fresh_b.world_loader().unwrap().resolver().used_bytes();
+        drop(fresh_b);
+
+        session.camera_mut().target.x += 160.0;
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        let resolver = session.world_loader().unwrap().resolver();
+        assert_eq!(
+            (
+                resolver.ref_count(fixture.a.0),
+                resolver.ref_count(fixture.b.0),
+                resolver.ref_count(fixture.shared.0)
+            ),
+            (0, 1, 1)
+        );
+        assert!(resolver.asset(fixture.a.1.mesh).is_some());
+        // A remains cached, but is logically absent. B is not yet GPU ready.
+        let (before_b_sync, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(before_b_sync.len(), 3);
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        let mut b_slices = 1;
+        while gpu.pak_cache.deferred_count() > 0 && b_slices < 16 {
+            gpu.sync_streamed(&mut renderer, &session, None)?;
+            b_slices += 1;
+        }
+        assert_eq!(gpu.pak_cache.deferred_count(), 0);
+        let (settled_b, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(settled_b.len(), 5);
+        assert!(
+            gpu.pak_cache
+                .static_draw(fixture.a.1, Mat4::IDENTITY, 0)
+                .is_some()
+        );
+        let eye = session.camera().eye_position();
+        let a_rel = (-eye.x) as f32;
+        assert!(
+            !settled_b
+                .iter()
+                .skip(1)
+                .any(|draw| draw.model.w_axis.x == a_rel)
+        );
+        // Region B has two distinct authored nodes. Same cache mesh/material,
+        // independently computed camera-relative transform, correct offset3.
+        let mut b_items = Vec::new();
+        for x in [2.0, 160.0] {
+            let model = Mat4::from_scale_rotation_translation(
+                Vec3::new(0.85, 1.1, 1.0),
+                pp_base::Quat::IDENTITY,
+                session
+                    .camera()
+                    .to_relative(DVec3::new(x, f64::from(0.1_f32), 0.0)),
+            );
+            let expected = gpu.pak_cache.static_draw(fixture.b.1, model, 3).unwrap();
+            assert!(settled_b.contains(&expected));
+            b_items.push(expected);
+        }
+        let b_pixels = readback(&mut renderer, &session, &settled_b)?;
+        let without_b: Vec<_> = settled_b
+            .iter()
+            .filter(|d| !b_items.contains(d))
+            .copied()
+            .collect();
+        let absent_b_pixels = readback(&mut renderer, &session, &without_b)?;
+        let b_delta = b_pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(absent_b_pixels.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(b_delta > 0);
+        let b_usage = renderer.resource_usage();
+        assert_eq!(session.step_fixed_tick()?.resolver_report, None);
+        gpu.sync_streamed(&mut renderer, &session, None)?;
+        assert_eq!(renderer.resource_usage(), b_usage);
+        assert_eq!(
+            gpu.build_draws_and_materials(&mut renderer, &session, false)?
+                .0,
+            settled_b
+        );
+        session.camera_mut().target.x -= 160.0;
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        let (returned, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(returned.len(), 4);
+        assert_eq!(readback(&mut renderer, &session, &returned)?, a_pixels);
+        let retained_usage = renderer.resource_usage();
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+
+        // Derive a budget from the actual isolated pinned working sets. A
+        // transition must fit B but evict unpinned A as needed.
+        let budget = a_budget.max(b_budget).max(1024);
+        let mut bounded_cfg = cfg;
+        bounded_cfg.stream_budget_bytes = budget;
+        let mut bounded = LiveProjectSession::open_pak_file(&fixture.path, &bounded_cfg)?;
+        let load = bounded.step_fixed_tick()?.resolver_report.unwrap();
+        let mut gpu = GpuProjectScene::new(&mut renderer, &bounded)?;
+        gpu.sync_streamed(&mut renderer, &bounded, Some(&load))?;
+        let before_use = renderer.resource_usage();
+        let old_mesh = gpu
+            .pak_cache
+            .static_draw(fixture.a.1, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        bounded.camera_mut().target.x += 160.0;
+        let transition = bounded.step_fixed_tick()?.resolver_report.unwrap();
+        assert!(!transition.evicted.is_empty());
+        let resolver = bounded.world_loader().unwrap().resolver();
+        assert!(resolver.used_bytes() <= budget);
+        assert_eq!(resolver.ref_count(fixture.a.0), 0);
+        gpu.sync_streamed(&mut renderer, &bounded, Some(&transition))?;
+        assert!(
+            gpu.pak_cache
+                .static_draw(fixture.a.1, Mat4::IDENTITY, 0)
+                .is_none()
+        );
+        let (bounded_b, _) = gpu.build_draws_and_materials(&mut renderer, &bounded, false)?;
+        assert_eq!(bounded_b.len(), 5);
+        assert!(!bounded_b.iter().any(|draw| draw.mesh == old_mesh));
+        assert_eq!(readback(&mut renderer, &bounded, &bounded_b)?, b_pixels);
+        let after_use = renderer.resource_usage();
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+        println!(
+            "cold={} first_pending={} first_deferred={deferred} slices_a={slices} slices_b={b_slices} A_draws={} pre_B_sync={} B_draws={} B_visible_pixels={b_delta} return_exact=true retained_A={a_usage:?} retained_B={b_usage:?} returned_retained={retained_usage:?} isolated_budget_A={a_budget} B={b_budget} chosen={budget} actual_used={} evictions={} bounded_before={before_use:?} bounded_after={after_use:?} leaks0",
+            cold.len(),
+            pending.len(),
+            settled_a.len(),
+            before_b_sync.len(),
+            settled_b.len(),
+            resolver.used_bytes(),
+            transition.evicted.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn active_dependency_is_not_visual_root_ownership() -> EngineResult<()> {
+        let fixture = fixture_with_active_b(true)?;
+        let mut session =
+            LiveProjectSession::open_pak_file(&fixture.path, &ProjectRunConfig::default())?;
+        let initial = session.step_fixed_tick()?.resolver_report.unwrap();
+        let resolver = session.world_loader().unwrap().resolver();
+        assert_eq!(resolver.ref_count(fixture.b.0), 1); // Active dependency only here.
+        assert_eq!(
+            resolver.ref_count(AssetId::from_path("scenes/global.ppbindings")),
+            1
+        );
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+        assert_eq!(gpu.cooked_scenes.len(), 1); // Active-only never-visual root retains eager behavior.
+        gpu.sync_streamed(&mut renderer, &session, Some(&initial))?;
+        let b_mesh = gpu
+            .pak_cache
+            .static_draw(fixture.b.1, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        let (draws, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(draws.len(), 4);
+        assert!(!draws.iter().any(|d| d.mesh == b_mesh));
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+        println!(
+            "active-only B pin1 and cached GPU ready: B visual draws0; global active-only fallback eager1, actual total4; leaks0"
+        );
+        Ok(())
+    }
+    #[test]
+    fn explicit_mixed_rigged_root_keeps_existing_eager_fallback() -> EngineResult<()> {
+        // Independent mixed typed pack, using the existing fixture's owned
+        // temporary path solely for cleanup.
+        let fixture = fixture()?;
+        let mut writer = PakWriter::new();
+        let material_name = "materials/mixed.ppmat";
+        let material = AssetId::from_path(material_name);
+        writer.add_entry(
+            material,
+            AssetKind::Material,
+            material_name,
+            encode_material(&MaterialAssetChunk::default())?,
+        )?;
+        let skeleton_name = "rigs/mixed.ppskel";
+        let skeleton = AssetId::from_path(skeleton_name);
+        writer.add_entry(
+            skeleton,
+            AssetKind::Skeleton,
+            skeleton_name,
+            pp_assets::encode_skeleton(&pp_assets::SkeletonAssetChunk {
+                name: "rig".into(),
+                joints: vec![pp_assets::SkeletonJoint::default()],
+            })?,
+        )?;
+        let mut meshes = Vec::new();
+        for skinned in [false, true] {
+            let name = if skinned {
+                "meshes/mixed_skin.ppmesh"
+            } else {
+                "meshes/mixed_static.ppmesh"
+            };
+            let mesh = AssetId::from_path(name);
+            let corner = |x, y| MeshVertex {
+                pos: [x, y, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                weights: if skinned {
+                    [1.0, 0.0, 0.0, 0.0]
+                } else {
+                    [0.0; 4]
+                },
+                ..MeshVertex::default()
+            };
+            writer.add_entry(
+                mesh,
+                AssetKind::Mesh,
+                name,
+                encode_mesh(&MeshAssetChunk {
+                    name: name.into(),
+                    vertices: vec![corner(0.0, 0.0), corner(1.0, 0.0), corner(0.0, 1.0)],
+                    indices: vec![0, 1, 2],
+                    material_index: 0,
+                    bounds_center: [0.0; 3],
+                    bounds_radius: 2.0,
+                    skinned,
+                })?,
+            )?;
+            meshes.push(MeshAssetBinding {
+                mesh,
+                material,
+                lods: Vec::new(),
+            });
+        }
+        let bindings = SceneAssetBindings {
+            nodes: vec![
+                SceneNodeBinding {
+                    node_index: 0,
+                    meshes: vec![meshes[0].mesh],
+                    skeleton: None,
+                },
+                SceneNodeBinding {
+                    node_index: 1,
+                    meshes: vec![meshes[1].mesh],
+                    skeleton: Some(skeleton),
+                },
+            ],
+            meshes,
+            skeletons: vec![skeleton],
+            animations: Vec::new(),
+        };
+        let transform = Mat4::IDENTITY.to_cols_array().map(f64::from);
+        let transforms = BTreeMap::from([(0, transform), (1, transform)]);
+        let name = "scenes/mixed.ppbindings";
+        let mixed = AssetId::from_path(name);
+        writer.add_entry(
+            mixed,
+            AssetKind::Scene,
+            name,
+            encode_scene_bindings_with_transforms(&bindings, &transforms)?,
+        )?;
+        let world = BakedWorld {
+            version: BAKED_WORLD_VERSION,
+            cell_size: 16.0,
+            chunks: vec![BakedWorldChunk {
+                coord: [10, 0],
+                terrain: None,
+                visual_assets: vec![mixed],
+                active_assets: Vec::new(),
+            }],
+        };
+        let name = "world/main.ppworld";
+        writer.add_entry(
+            AssetId::from_path(name),
+            AssetKind::Raw,
+            name,
+            serde_json::to_vec(&world).map_err(|e| EngineError::Internal(e.to_string()))?,
+        )?;
+        std::fs::write(&fixture.path, writer.finish()?)
+            .map_err(|e| EngineError::Io(e.to_string()))?;
+        let mut session =
+            LiveProjectSession::open_pak_file(&fixture.path, &ProjectRunConfig::default())?;
+        session.step_fixed_tick()?;
+        assert_eq!(
+            session.world_loader().unwrap().resolver().ref_count(mixed),
+            0
+        );
+        assert!(session.streamed_static_scene(mixed).is_none());
+        assert_eq!(session.cooked_scenes().len(), 1);
+        assert_eq!(session.cooked_scenes()[0].rigs.len(), 1);
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+        gpu.sync_streamed(&mut renderer, &session, None)?;
+        let usage = renderer.resource_usage();
+        let (draws, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(draws.len(), 2); // Existing ground + static part; the old player did not animate skin draws.
+        assert_eq!(usage.skinned_meshes, 1);
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+        println!(
+            "mixed explicit root unowned pin0 retains eager scene1, static ground+part draw2 and skinned upload1 (no new animated draw claim), leaks0"
+        );
+        Ok(())
     }
 }

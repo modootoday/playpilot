@@ -228,6 +228,15 @@ impl BakedWorldLoader {
         self.resolver.set_budget(bytes)
     }
 
+    /// Explicit authored visual roots of a baked chunk, without terrain,
+    /// expanded dependencies or active-only roots. The caller must separately
+    /// check current chunk residency before using these as visual ownership.
+    pub fn chunk_visual_roots(&self, coord: ChunkCoord) -> Option<&[AssetId]> {
+        self.chunks
+            .get(&coord)
+            .map(|chunk| chunk.visual_assets.as_slice())
+    }
+
     /// Read the baked root dependency closure for a chunk and residency state.
     /// Visual ownership includes terrain, material, textures and referenced skins;
     /// Active adds the graph of active roots (including their clip skeletons).

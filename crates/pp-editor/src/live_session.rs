@@ -6,15 +6,15 @@
 //! runs verify every session, ray-picking, transform, undo/redo, persistence,
 //! hot-reload, and streaming invariant directly.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pp_assets::{
-    AssetId, AssetKind, PakReader, PakSceneBundle, ResolverReport,
-    decode_scene_bindings_with_transforms, validate_node_world_transform,
+    AssetId, AssetKind, NodeWorldTransform, PakReader, PakSceneBundle, ResolverReport,
+    SelectedMesh, decode_scene_bindings_with_transforms, validate_node_world_transform,
 };
 use pp_base::{DQuat, DVec3, EngineError, EngineResult, Vec3, WorldTransform, to_camera_relative};
 use pp_ecs::{EntityId, GlobalTransform, LocalTransform, Parent, World, propagate_transforms};
@@ -326,6 +326,15 @@ enum SessionBacking {
     },
 }
 
+/// One cooked table in the original pack scene order. An eager index refers
+/// to [LiveProjectSession::cooked_scenes]; a streamed root to
+/// [LiveProjectSession::streamed_static_scene].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveCookedDrawSource {
+    Eager(usize),
+    StreamedStatic(AssetId),
+}
+
 /// Interactive, frame-steppable session powering both `playpilot run` (headless/windowed)
 /// and standalone `playpilot edit <project_dir>`.
 pub struct LiveProjectSession {
@@ -342,6 +351,8 @@ pub struct LiveProjectSession {
     script_ids: Vec<ScriptId>,
     world_flags: BTreeMap<String, bool>,
     cooked_scenes: Vec<CookedScene>,
+    streamed_static_scenes: BTreeMap<AssetId, Vec<(SelectedMesh, NodeWorldTransform)>>,
+    cooked_draw_order: Vec<LiveCookedDrawSource>,
     world_loader: Option<BakedWorldLoader>,
     last_stream_xz: Option<[f64; 2]>,
     camera: OrbitCamera,
@@ -400,6 +411,8 @@ impl LiveProjectSession {
             SessionBacking::Project(Box::new(project)),
             &blueprint,
             &scripts,
+            Vec::new(),
+            BTreeMap::new(),
             Vec::new(),
             None,
             materials,
@@ -467,22 +480,18 @@ impl LiveProjectSession {
             ));
         };
 
-        let mut cooked_scenes = Vec::with_capacity(binding_ids.len());
-        for binding_id in binding_ids {
-            let scene = CookedScene::from_pak(&reader, binding_id)?;
-            let with_transforms =
-                decode_scene_bindings_with_transforms(reader.read_bytes(binding_id)?)?;
-            for instance in with_transforms.node_instances() {
-                if let Some(matrix) = instance.world_transform {
-                    validate_node_world_transform(matrix)?;
-                }
-            }
-            cooked_scenes.push(scene);
-        }
-
+        let mut authored_visual_roots = BTreeSet::new();
         let world_loader = if let Some(id) = world_id {
-            let bundle = PakSceneBundle::from_reader(reader)?;
+            // The reader shares its immutable pack bytes; the temporary index
+            // copy permits existing per-scene validation below.
+            let bundle = PakSceneBundle::from_reader(reader.clone())?;
             let baked_world = BakedWorld::from_pack(&bundle, id)?;
+            authored_visual_roots.extend(
+                baked_world
+                    .chunks
+                    .iter()
+                    .flat_map(|chunk| chunk.visual_assets.iter().copied()),
+            );
             let cell_size = baked_world.cell_size;
             Some(BakedWorldLoader::new(
                 baked_world,
@@ -496,6 +505,61 @@ impl LiveProjectSession {
             None
         };
 
+        let mut cooked_scenes = Vec::with_capacity(binding_ids.len());
+        let mut streamed_static_scenes = BTreeMap::new();
+        let mut cooked_draw_order = Vec::with_capacity(binding_ids.len());
+        for binding_id in binding_ids {
+            // Keep existing typed scene validation, including all LODs and
+            // texture encoding. A qualifying root discards this temporary
+            // decode instead of retaining the scene or uploading it eagerly.
+            let scene = CookedScene::from_pak(&reader, binding_id)?;
+            let placed = decode_scene_bindings_with_transforms(reader.read_bytes(binding_id)?)?;
+            for instance in placed.node_instances() {
+                if let Some(matrix) = instance.world_transform {
+                    validate_node_world_transform(matrix)?;
+                }
+            }
+            if authored_visual_roots.contains(&binding_id)
+                && placed.node_world_transforms.is_some()
+                && placed.bindings.skeletons.is_empty()
+                && placed.bindings.animations.is_empty()
+                && placed
+                    .bindings
+                    .nodes
+                    .iter()
+                    .all(|node| node.skeleton.is_none())
+                && scene
+                    .parts
+                    .iter()
+                    .all(|part| part.rig.is_none() && part.levels.iter().all(|mesh| !mesh.skinned))
+            {
+                let mut instances = Vec::new();
+                // Same mesh-major/node order as the existing rigid cooked
+                // path. A mesh without an authored node contributes no draw.
+                for binding in &placed.bindings.meshes {
+                    let selected = SelectedMesh {
+                        base: binding.mesh,
+                        mesh: binding.mesh,
+                        material: binding.material,
+                        level: 0,
+                    };
+                    for node in placed
+                        .node_instances()
+                        .filter(|node| node.binding.meshes.contains(&binding.mesh))
+                    {
+                        if let Some(matrix) = node.world_transform {
+                            instances.push((selected, *matrix));
+                        }
+                    }
+                }
+                streamed_static_scenes.insert(binding_id, instances);
+                cooked_draw_order.push(LiveCookedDrawSource::StreamedStatic(binding_id));
+            } else {
+                cooked_draw_order.push(LiveCookedDrawSource::Eager(cooked_scenes.len()));
+                cooked_scenes.push(scene);
+            }
+        }
+
         let project_id = blueprint.name.clone();
         Self::build(
             project_id,
@@ -507,6 +571,8 @@ impl LiveProjectSession {
             &blueprint,
             &scripts,
             cooked_scenes,
+            streamed_static_scenes,
+            cooked_draw_order,
             world_loader,
             BTreeMap::new(),
             LiveLightingState::default(),
@@ -525,6 +591,8 @@ impl LiveProjectSession {
         blueprint: &SceneBlueprint,
         scripts: &BTreeMap<String, String>,
         cooked_scenes: Vec<CookedScene>,
+        streamed_static_scenes: BTreeMap<AssetId, Vec<(SelectedMesh, NodeWorldTransform)>>,
+        cooked_draw_order: Vec<LiveCookedDrawSource>,
         world_loader: Option<BakedWorldLoader>,
         materials: BTreeMap<u64, StudioMaterialSpec>,
         lighting: LiveLightingState,
@@ -577,6 +645,8 @@ impl LiveProjectSession {
             script_ids,
             world_flags: BTreeMap::new(),
             cooked_scenes,
+            streamed_static_scenes,
+            cooked_draw_order,
             world_loader,
             last_stream_xz: None,
             camera,
@@ -810,9 +880,27 @@ impl LiveProjectSession {
         &self.materials
     }
 
-    /// Returns decoded `.ppbindings` cooked scenes from `.pppak` sessions.
+    /// Returns retained decoded scenes using the eager rendering path. Fully
+    /// rigid transform-bearing roots explicitly owned by world visual chunks
+    /// instead use [Self::streamed_static_scene] and the streaming resolver.
     pub fn cooked_scenes(&self) -> &[CookedScene] {
         &self.cooked_scenes
+    }
+
+    /// Base-LOD mesh selections and canonical f64 node matrices of an explicitly
+    /// authored static visual root. This descriptor does not imply residency or
+    /// GPU readiness; the current chunk's visual ownership must be checked.
+    pub fn streamed_static_scene(
+        &self,
+        root: AssetId,
+    ) -> Option<&[(SelectedMesh, NodeWorldTransform)]> {
+        self.streamed_static_scenes.get(&root).map(Vec::as_slice)
+    }
+
+    /// Original pack scene-table order across both retained eager and streamed
+    /// roots, so splitting the upload paths does not reorder ready scene draws.
+    pub fn cooked_draw_order(&self) -> &[LiveCookedDrawSource] {
+        &self.cooked_draw_order
     }
 
     /// Returns the optional `.ppworld` streaming loader.
