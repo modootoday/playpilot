@@ -1065,12 +1065,8 @@ fn grass_palette(weights: [f64; RegionId::COUNT]) -> [f32; 3] {
 
 /// Snaps canonical `f64` world position to the `512 m` floating-origin grid.
 #[inline]
-pub fn snap_render_origin(world_pos: DVec3) -> DVec3 {
-    DVec3::new(
-        (world_pos.x / RENDER_ORIGIN_SNAP_M).round() * RENDER_ORIGIN_SNAP_M,
-        0.0,
-        (world_pos.z / RENDER_ORIGIN_SNAP_M).round() * RENDER_ORIGIN_SNAP_M,
-    )
+pub fn snap_render_origin(world_pos: DVec3) -> Option<DVec3> {
+    pp_world::snap_xz_origin(world_pos, RENDER_ORIGIN_SNAP_M)
 }
 
 /// Converts a world `(wx, wz)` position into normalized atlas map coordinates `[0..1, 0..1]`.
@@ -2445,7 +2441,7 @@ pub fn run_world_tour_smoke() -> EngineResult<WorldTourSmokeReport> {
     let mut prev_pos: Option<DVec3> = None;
     let mut digest = 0xCBF2_9CE4_8422_2325_u64;
 
-    let mut visit = |wx: f64, wz: f64, streamer: &mut CellPropStreamer| {
+    let mut visit = |wx: f64, wz: f64, streamer: &mut CellPropStreamer| -> EngineResult<()> {
         let h = SeoulScaleWorldField::sample_height(wx, wz, None);
         if h.is_finite() {
             elev_min_m = elev_min_m.min(h);
@@ -2455,7 +2451,8 @@ pub fn run_world_tour_smoke() -> EngineResult<WorldTourSmokeReport> {
         regions_seen[region.index()] = true;
 
         let pos = DVec3::new(wx, h, wz);
-        let origin = snap_render_origin(pos);
+        let origin = snap_render_origin(pos)
+            .ok_or_else(|| EngineError::InvalidArgument("invalid tour origin".into()))?;
         let err = (pos.x - origin.x).hypot(pos.z - origin.z);
         if err.is_finite() {
             max_origin_err_m = max_origin_err_m.max(err);
@@ -2474,11 +2471,12 @@ pub fn run_world_tour_smoke() -> EngineResult<WorldTourSmokeReport> {
         digest = digest.wrapping_mul(0x1000_0000_01B3);
         digest ^= region.index() as u64;
         digest = digest.wrapping_mul(0x1000_0000_01B3);
+        Ok(())
     };
 
     // Visit every Site of Grace waypoint.
     for wp in &GRACE_WAYPOINTS {
-        visit(wp.xz[0], wp.xz[1], &mut streamer);
+        visit(wp.xz[0], wp.xz[1], &mut streamer)?;
         clipmap.refresh(wp.xz, CLIPMAP_MAX_REBUILDS_PER_FRAME, true, None)?;
     }
 
@@ -2486,7 +2484,7 @@ pub fn run_world_tour_smoke() -> EngineResult<WorldTourSmokeReport> {
     for step in 0..=200 {
         let t = step as f64 / 200.0;
         let (eye, _) = sample_auto_tour_spline(t);
-        visit(eye.x, eye.z, &mut streamer);
+        visit(eye.x, eye.z, &mut streamer)?;
     }
 
     // Sample peak and riverbed extremes explicitly.
@@ -2598,6 +2596,55 @@ fn catmull_rom_3d(p0: DVec3, p1: DVec3, p2: DVec3, p3: DVec3, t: f64) -> DVec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapped_sample_origin_preserves_authored_world_and_relative_bits() -> EngineResult<()> {
+        let mut count = 0;
+        let mut max_delta = 0.0_f64;
+        let mut check = |eye: DVec3, target: DVec3| -> EngineResult<()> {
+            let old = DVec3::new(
+                (eye.x / RENDER_ORIGIN_SNAP_M).round() * RENDER_ORIGIN_SNAP_M,
+                0.0,
+                (eye.z / RENDER_ORIGIN_SNAP_M).round() * RENDER_ORIGIN_SNAP_M,
+            );
+            let new = snap_render_origin(eye)
+                .ok_or_else(|| EngineError::InvalidArgument("fixture origin".into()))?;
+            assert_eq!(
+                new.to_array().map(f64::to_bits),
+                old.to_array().map(f64::to_bits)
+            );
+            for pos in [eye, target] {
+                assert_eq!(
+                    (pos - new).as_vec3().to_array().map(f32::to_bits),
+                    (pos - old).as_vec3().to_array().map(f32::to_bits)
+                );
+            }
+            max_delta = max_delta.max((eye.x - new.x).hypot(eye.z - new.z));
+            count += 1;
+            Ok(())
+        };
+        for wp in GRACE_WAYPOINTS {
+            let h = SeoulScaleWorldField::sample_height(wp.xz[0], wp.xz[1], None);
+            let eye = DVec3::new(wp.xz[0], h, wp.xz[1]);
+            check(eye, eye + DVec3::new(4.0, 2.0, -3.0))?;
+        }
+        for step in 0..=200 {
+            let (eye, target) = sample_auto_tour_spline(f64::from(step) / 200.0);
+            check(eye, target)?;
+        }
+        for x in -24..=24 {
+            for z in -24..=24 {
+                let eye = DVec3::new(f64::from(x) * 511.75, 143.0, f64::from(z) * 511.75);
+                check(eye, eye + DVec3::new(13.25, -2.5, 8.75))?;
+            }
+        }
+        assert!(max_delta <= 370.0);
+        assert!(snap_render_origin(DVec3::new(f64::INFINITY, 0.0, 0.0)).is_none());
+        eprintln!(
+            "sample snapped origin: {count} exact origins and relative eye/target bits, max horizontal offset {max_delta:.9} m"
+        );
+        Ok(())
+    }
 
     #[inline]
     fn legacy_distance_reference(
@@ -3681,7 +3728,8 @@ mod tests {
         let mut clipmap = SampleClipmap::new()?;
         let mut grass = VistaGrass::default();
         let camera = [-1250.0, 4100.0];
-        let origin = snap_render_origin(DVec3::new(camera[0], 0.0, camera[1]));
+        let origin = snap_render_origin(DVec3::new(camera[0], 0.0, camera[1]))
+            .ok_or_else(|| EngineError::InvalidArgument("invalid grass fixture origin".into()))?;
         clipmap.refresh_with_cover(camera, 3, true, None, true)?;
         let cover_field_evaluations = clipmap.last_field_evaluations();
         let started = std::time::Instant::now();

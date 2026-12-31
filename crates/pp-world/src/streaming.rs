@@ -312,6 +312,30 @@ fn chunk_distance(coord: ChunkCoord, cell_size: f64, player_x: f64, player_z: f6
     dx.hypot(dz)
 }
 
+/// Snaps horizontal world coordinates to a zero-height origin on a square grid.
+///
+/// Uses division, rounding to nearest (ties away from zero), and multiplication
+/// in that order. X/Z signed zeros are retained; Y is ignored and returned as
+/// positive zero. Returns None for invalid spacing, nonfinite X/Z, or overflow
+/// of a quotient or product. At extreme magnitudes the ordinary f64 precision
+/// limits still apply; this is not a general world-position validator.
+pub fn snap_xz_origin(world_pos: DVec3, spacing: f64) -> Option<DVec3> {
+    if !spacing.is_finite()
+        || spacing <= 0.0
+        || !world_pos.x.is_finite()
+        || !world_pos.z.is_finite()
+    {
+        return None;
+    }
+    let x = world_pos.x / spacing;
+    let z = world_pos.z / spacing;
+    if !x.is_finite() || !z.is_finite() {
+        return None;
+    }
+    let origin = DVec3::new(x.round() * spacing, 0.0, z.round() * spacing);
+    origin.is_finite().then_some(origin)
+}
+
 /// Double-precision floating origin that rebases local space whenever the camera
 /// drifts past `threshold`, preserving sub-millimeter `f32` precision at vast distances.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -396,5 +420,82 @@ impl FloatingOrigin {
     #[inline]
     pub fn to_camera_relative_matrix(&self, transform: &WorldTransform) -> Mat4 {
         transform.to_camera_relative_matrix(self.origin)
+    }
+}
+
+#[cfg(test)]
+mod snapped_origin_tests {
+    use super::snap_xz_origin;
+    use pp_base::DVec3;
+
+    #[test]
+    fn ties_signed_zero_and_independent_nearest_grid() {
+        let bits = |v: DVec3| v.to_array().map(f64::to_bits);
+        let mut checked = 0;
+        for k in [0.5_f64, 1.5] {
+            let tie = k * 512.0;
+            let low = f64::from_bits(tie.to_bits() - 1);
+            let high = f64::from_bits(tie.to_bits() + 1);
+            for sign in [-1.0, 1.0] {
+                for (v, index) in [(low, k.floor()), (tie, k.ceil()), (high, k.ceil())] {
+                    let p = DVec3::new(sign * v, f64::NAN, -sign * v);
+                    assert_eq!(
+                        snap_xz_origin(p, 512.0).map(bits),
+                        Some(bits(DVec3::new(
+                            sign * index * 512.0,
+                            0.0,
+                            -sign * index * 512.0
+                        )))
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        for spacing in [0.125_f64, 3.0, 512.0, 1024.0] {
+            for i in -80..=80 {
+                // Independent nearest integer on an exactly representable eighth-cell lattice.
+                let n: i32 = i;
+                let expected = if n < 0 { -((-n + 4) / 8) } else { (n + 4) / 8 };
+                let v = f64::from(n) * spacing / 8.0;
+                let x = f64::from(expected) * spacing;
+                let x = if expected == 0 { x.copysign(v) } else { x };
+                let p = DVec3::new(v, f64::INFINITY, -v);
+                let result = DVec3::new(x, 0.0, -x);
+                assert_eq!(snap_xz_origin(p, spacing).map(bits), Some(bits(result)));
+                assert_eq!(
+                    snap_xz_origin(result, spacing).map(bits),
+                    Some(bits(result))
+                );
+                assert!((v - x).abs() <= spacing / 2.0);
+                checked += 1;
+            }
+        }
+        assert_eq!(
+            snap_xz_origin(DVec3::new(-0.0, f64::NAN, 0.0), 512.0).map(bits),
+            Some(bits(DVec3::new(-0.0, 0.0, 0.0)))
+        );
+        eprintln!("independent snapped origin: {checked} tie/lattice cases");
+    }
+
+    #[test]
+    fn rejects_invalid_horizontal_inputs_and_nonfinite_intermediates() {
+        for spacing in [0.0, -0.0, -1.0, f64::INFINITY, f64::NAN] {
+            assert!(snap_xz_origin(DVec3::ZERO, spacing).is_none());
+        }
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(snap_xz_origin(DVec3::new(v, 0.0, 0.0), 512.0).is_none());
+            assert!(snap_xz_origin(DVec3::new(0.0, 0.0, v), 512.0).is_none());
+        }
+        assert!(snap_xz_origin(DVec3::new(f64::MAX, 0.0, 0.0), f64::MIN_POSITIVE).is_none());
+        assert!(snap_xz_origin(DVec3::new(f64::MAX, 0.0, 0.0), f64::MAX * 0.6).is_none());
+        assert_eq!(
+            snap_xz_origin(DVec3::new(f64::MAX, f64::NAN, -f64::MAX), f64::MAX),
+            Some(DVec3::new(f64::MAX, 0.0, -f64::MAX))
+        );
+        let small = f64::from_bits(1);
+        assert_eq!(
+            snap_xz_origin(DVec3::new(small, 0.0, -small), small),
+            Some(DVec3::new(small, 0.0, -small))
+        );
     }
 }
