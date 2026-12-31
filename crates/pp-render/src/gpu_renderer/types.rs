@@ -256,6 +256,15 @@ pub struct FoliageInstanceGpu {
     pub tip_boost: f32,
 }
 
+/// Actual foliage commands and submitted instances in the last encoded frame.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FoliageFrameReceipt {
+    pub scene_draws: usize,
+    pub scene_instances: usize,
+    pub shadow_draws: usize,
+    pub shadow_instances: usize,
+}
+
 /// Camera-facing billboard particle instance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParticleGpu {

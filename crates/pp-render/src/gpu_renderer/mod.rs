@@ -48,10 +48,11 @@ use types::{MAX_MATERIALS, material_index};
 pub use cooked::{GpuCookedMesh, GpuCookedPart, GpuCookedScene};
 pub use pak_cache::GpuPakCache;
 pub use types::{
-    FoliageInstanceGpu, GpuMeshId, GpuResourceUsage, GpuSkinnedMeshId, GpuTextureSetId,
-    MaterialTextures, ParticleGpu, PbrMaterial, PointLightGpu, RenderCamera, RenderSettings,
-    RibbonVertex, SceneDepthMode, SceneDrawItem, SceneFrameInput, SceneLightingParams,
-    SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt, StaticPreparationReceipt, SurfaceLobe,
+    FoliageFrameReceipt, FoliageInstanceGpu, GpuMeshId, GpuResourceUsage, GpuSkinnedMeshId,
+    GpuTextureSetId, MaterialTextures, ParticleGpu, PbrMaterial, PointLightGpu, RenderCamera,
+    RenderSettings, RibbonVertex, SceneDepthMode, SceneDrawItem, SceneFrameInput,
+    SceneLightingParams, SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt,
+    StaticPreparationReceipt, SurfaceLobe,
 };
 
 const FRAME_UNIFORM_FLOATS: usize = 336;
@@ -219,6 +220,8 @@ pub struct GpuSceneRenderer {
     meshes: SlotMap<GpuMesh>,
     skinned_meshes: SlotMap<GpuMesh>,
     foliage_instance_count: u32,
+    foliage_casts_shadows: bool,
+    foliage_receipt: std::cell::Cell<FoliageFrameReceipt>,
     foliage_instances: DynamicVertexBuffer,
     draw_instances: DynamicVertexBuffer,
     static_batching: bool,
@@ -604,6 +607,8 @@ impl GpuSceneRenderer {
             meshes: SlotMap::new(),
             skinned_meshes: SlotMap::new(),
             foliage_instance_count: 0,
+            foliage_casts_shadows: true,
+            foliage_receipt: std::cell::Cell::new(FoliageFrameReceipt::default()),
         })
     }
 
@@ -1013,6 +1018,18 @@ impl GpuSceneRenderer {
             std::mem::replace(slot, replacement).destroy();
         }
         Ok(())
+    }
+
+    /// Select foliage shadow submission without affecting static mesh shadows.
+    /// Defaults to true, preserving existing users.
+    pub fn set_foliage_shadows(&mut self, enabled: bool) {
+        self.foliage_casts_shadows = enabled;
+    }
+    pub fn foliage_frame_receipt(&self) -> FoliageFrameReceipt {
+        self.foliage_receipt.get()
+    }
+    pub fn foliage_buffer_capacity_bytes(&self) -> usize {
+        self.foliage_instances.capacity_bytes
     }
 
     /// Uploads or replaces the persistent GPU-instanced foliage array.

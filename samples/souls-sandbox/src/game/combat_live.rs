@@ -154,7 +154,7 @@ use crate::game::world_builder::{
 use crate::open_world::{
     CLIPMAP_BASE_STEP_M, CLIPMAP_MAX_REBUILDS_PER_FRAME, CellPropStreamer, DistantForest,
     GRACE_WAYPOINTS, LandmarkKind, MACRO_LANDMARKS, RIVER_WATER_LEVEL_M, RegionId, SampleClipmap,
-    SeoulScaleWorldField, TravelMode, WORLD_HALF_SPAN_M, sample_auto_tour_spline,
+    SeoulScaleWorldField, TravelMode, VistaGrass, WORLD_HALF_SPAN_M, sample_auto_tour_spline,
     sample_unloaded_ground_y, snap_render_origin,
 };
 
@@ -535,6 +535,11 @@ pub struct AshenGameState {
     clipmap_force_refresh: bool,
     pub prop_streamer: CellPropStreamer,
     pub distant_forest: DistantForest,
+    pub vista_grass: VistaGrass,
+    pub vista_grass_cover: bool,
+    pub vista_grass_blades: bool,
+    pub vista_grass_uploaded: bool,
+    pub vista_grass_upload_dirty: bool,
     pub travel_mode: TravelMode,
     pub auto_tour_active: bool,
     pub auto_tour_t: f64,
@@ -1041,6 +1046,11 @@ impl AshenGameState {
             clipmap_force_refresh: false,
             prop_streamer: CellPropStreamer::new(),
             distant_forest: DistantForest::default(),
+            vista_grass: VistaGrass::default(),
+            vista_grass_cover: true,
+            vista_grass_blades: true,
+            vista_grass_uploaded: false,
+            vista_grass_upload_dirty: false,
             travel_mode: TravelMode::Foot,
             auto_tour_active: false,
             auto_tour_t: 0.0,
@@ -1104,17 +1114,20 @@ impl AshenGameState {
         }
     }
 
-    fn refresh_clipmap(&mut self, camera: [f64; 2], force: bool) -> EngineResult<()> {
+    pub(super) fn refresh_clipmap(&mut self, camera: [f64; 2], force: bool) -> EngineResult<()> {
         if self.terrain_dirty {
             self.distant_forest.invalidate();
+            self.vista_grass.invalidate();
+            self.vista_grass_upload_dirty = true;
         }
         let local_fn = |x: f32, z: f32| self.terrain.height_at(x, z);
         let force = force || self.clipmap_force_refresh;
-        let changed = match self.clipmap.refresh(
+        let changed = match self.clipmap.refresh_with_cover(
             camera,
             CLIPMAP_MAX_REBUILDS_PER_FRAME,
             force,
             Some(&local_fn),
+            self.open_world_vista_mode && self.vista_grass_cover,
         ) {
             Ok(changed) => {
                 self.clipmap_force_refresh = false;
