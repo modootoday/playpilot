@@ -558,6 +558,12 @@ impl Character {
         RiggedSkeletonPlayer::new(Arc::clone(&self.rig))
     }
 
+    /// The same model placement used for drawing and world-space foot contact.
+    pub(crate) fn placement_transform(&self, placement: Placement) -> Mat4 {
+        self.bounds
+            .stand(placement.base, placement.yaw, placement.height)
+    }
+
     /// Adds the character to `frame` in the current pose of `player`.
     pub(crate) fn draw_pose(
         &self,
@@ -566,9 +572,7 @@ impl Character {
         frame: &mut FrameDraws,
     ) {
         let matrices = player.skin_matrices();
-        let model = self
-            .bounds
-            .stand(placement.base, placement.yaw, placement.height);
+        let model = self.placement_transform(placement);
         for held in &self.held {
             let hand = model * matrices[held.joint] * held.grip;
             frame.items.push(

@@ -3,12 +3,16 @@
 use std::path::Path;
 use std::time::Instant;
 
-use pp_anim::{RigJointMask, RigPlayback, RigTransition};
+use pp_anim::{
+    FootGroundContact, FootLocker, RigFootSurface, RigJointMask, RigLegs, RigPlayback,
+    RigTransition,
+};
 use pp_base::{EngineError, EngineResult, Mat4, Vec3};
 use pp_render::{
     AtmosphereParams, ColorGradingPreset, EnvironmentMood, GpuMeshId, GpuSceneRenderer,
-    MaterialAtlasId, PointLightGpu, RenderCamera, RenderSettings, SceneDrawItem, SceneFrameInput,
-    SceneLightingParams, SkinnedDrawItem, build_box_mesh, build_cylinder_mesh,
+    MaterialAtlasId, MeshData, PbrVertex, PointLightGpu, RenderCamera, RenderSettings,
+    SceneDrawItem, SceneFrameInput, SceneLightingParams, SkinnedDrawItem, build_box_mesh,
+    build_cylinder_mesh,
 };
 
 use crate::assets::{Character, Helmet, Placement};
@@ -514,6 +518,194 @@ pub(crate) fn render_masked_animation(out_dir: &str) -> EngineResult<()> {
     }
     println!(
         "masked animation: frames=120 pairs={pairs} unselected_local_model_skin_exact={unchanged_checks} selected_skin_changes={upper_matrix_changes} base_clocks_unchanged=true"
+    );
+    Ok(())
+}
+
+/// Neutral posed feet on an analytic plane rendered with exactly the same
+/// geometry and normal as the surface callback. This is a reference-axis
+/// demonstration, not a model of the authored sole mesh's contact patches.
+pub(crate) fn render_slope_feet(out_dir: &str) -> EngineResult<()> {
+    let out_dir = Path::new(out_dir);
+    let mut renderer = GpuSceneRenderer::new_headless(WIDTH, HEIGHT)?;
+    let studio = Studio::new(&mut renderer)?;
+    let person = Character::load(&mut renderer, "blocky_01_hero")?;
+    let rest = person.player();
+    let rig = rest.rig().clone();
+    let legs = RigLegs::new(
+        &rig,
+        "mixamorig:Hips",
+        ["mixamorig:LeftFoot", "mixamorig:RightFoot"],
+    )?;
+    // Calibrate a local reference plane normal from neutral rest-model +Y.
+    let sole_normals = legs.ankles.map(|ankle| {
+        let m = rest.joint_matrices()[ankle];
+        Vec3::new(m.x_axis.y, m.y_axis.y, m.z_axis.y).normalize_or_zero()
+    });
+    let surface = RigFootSurface::new(rig.clone(), legs, sole_normals, 60.0)?;
+    let placement = Placement {
+        base: Vec3::ZERO,
+        yaw: 0.35,
+        height: 1.8,
+    };
+    let root = person.placement_transform(placement);
+    let origin = root.w_axis.truncate();
+    let mut eligible_total = 0;
+    for (label, degrees) in [("flat", 0.0_f32), ("rise", 15.0), ("fall", -35.0)] {
+        let slope = degrees.to_radians().tan();
+        let height = |x: f32| origin.y + slope * (x - origin.x);
+        let normal = Vec3::new(-slope, 1.0, 0.0).normalize();
+        let mut plane = MeshData::new();
+        let vertex = |x: f32, z: f32| {
+            PbrVertex::new(
+                [x, height(x), z],
+                normal.to_array(),
+                [0.27, 0.28, 0.30, 1.0],
+                [x, z, 0.76, 0.0],
+                [0.0; 3],
+                1.0,
+            )
+        };
+        plane.push_quad(
+            vertex(-4.0, -4.0),
+            vertex(-4.0, 4.0),
+            vertex(4.0, 4.0),
+            vertex(4.0, -4.0),
+        );
+        let floor = renderer.upload_mesh(&plane)?;
+        let mut before = person.player();
+        let mut after = person.player();
+        let mut old = FootLocker::default();
+        let mut locker = FootLocker::default();
+        let mut sampled = [0, 0];
+        let on_plane = |x: f32, z: f32| (-4.0..=4.0).contains(&x) && (-4.0..=4.0).contains(&z);
+        for _ in 0..3 {
+            before.advance(0.0);
+            after.advance(0.0);
+            old.apply_to_rig(&mut before, &legs, root, 1.0 / 60.0, |x, z| {
+                sampled[0] += 1;
+                on_plane(x, z).then(|| height(x))
+            })?;
+            locker.apply_to_rig_surface(&mut after, &surface, root, 1.0 / 60.0, |x, z| {
+                sampled[1] += 1;
+                on_plane(x, z).then(|| FootGroundContact {
+                    height: height(x),
+                    normal: Some(normal),
+                })
+            })?;
+        }
+        if old.planted() != [true, true]
+            || locker.planted() != [true, true]
+            || sampled != [6, 6]
+            || before.pose() != after.pose()
+        {
+            return Err(EngineError::InvalidArgument(
+                "slope gallery changed base or stance".into(),
+            ));
+        }
+        let mut comparisons = 0;
+        for (i, joint) in rig.joints().iter().enumerate() {
+            let mut affected = legs.ankles.contains(&i);
+            let mut parent = joint.parent;
+            while let Some(p) = parent {
+                affected |= legs.ankles.contains(&usize::from(p));
+                parent = rig.joints()[usize::from(p)].parent;
+            }
+            if !affected {
+                if before.skin_matrices()[i] != after.skin_matrices()[i]
+                    || before.joint_matrices()[i] != after.joint_matrices()[i]
+                {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "slope gallery unexpected joint {i} change"
+                    )));
+                }
+                comparisons += 1;
+            }
+        }
+        for (i, ankle) in legs.ankles.into_iter().enumerate() {
+            let angle = |player: &pp_anim::RiggedSkeletonPlayer| {
+                let world = root * player.joint_matrices()[ankle];
+                let m = world.inverse();
+                let n = Vec3::new(
+                    m.x_axis.truncate().dot(sole_normals[i]),
+                    m.y_axis.truncate().dot(sole_normals[i]),
+                    m.z_axis.truncate().dot(sole_normals[i]),
+                )
+                .normalize();
+                n.cross(normal).length().atan2(n.dot(normal)).to_degrees()
+            };
+            let a = (root * before.joint_matrices()[ankle]).w_axis.truncate();
+            let b = (root * after.joint_matrices()[ankle]).w_axis.truncate();
+            let drift = a.distance(b);
+            let planted = locker.planted()[i];
+            let old_error = angle(&before);
+            let new_error = angle(&after);
+            if drift > 1.0e-5 || (planted && new_error > 0.5) {
+                return Err(EngineError::InvalidArgument(format!(
+                    "slope gallery ankle {ankle} error {new_error} drift {drift}"
+                )));
+            }
+            if planted {
+                eligible_total += 1;
+            }
+            println!(
+                "slope feet {label}: ankle={ankle} planted={planted} reference_angle_before={old_error:.6} after={new_error:.6} pivot_drift_m={drift:.9}"
+            );
+        }
+        let mut draw = |player: &pp_anim::RiggedSkeletonPlayer| -> EngineResult<Vec<u8>> {
+            let mut frame = FrameDraws {
+                items: vec![SceneDrawItem::new(floor, Mat4::IDENTITY)],
+                ..Default::default()
+            };
+            person.draw_pose(player, placement, &mut frame);
+            let shot = frame.view(
+                "",
+                Vec3::new(0.0, 0.65, 2.5),
+                Vec3::new(0.0, 0.40, 0.0),
+                24.0,
+            );
+            renderer.render_frame_to_rgba8(&shot.input(&studio))
+        };
+        let base = draw(&before)?;
+        let aligned = draw(&after)?;
+        let changed = base
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(aligned.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count();
+        if (degrees == 0.0 && changed != 0) || (degrees != 0.0 && changed == 0) {
+            return Err(EngineError::InvalidArgument(
+                "slope gallery expected exact flat control and a visible nonflat change".into(),
+            ));
+        }
+        GpuSceneRenderer::save_rgba8_png(
+            out_dir.join(format!("slope_{label}_height.png")),
+            WIDTH,
+            HEIGHT,
+            &base,
+        )?;
+        GpuSceneRenderer::save_rgba8_png(
+            out_dir.join(format!("slope_{label}_surface.png")),
+            WIDTH,
+            HEIGHT,
+            &aligned,
+        )?;
+        println!(
+            "slope render {label}: degrees={degrees} joints={} tris={} sampled={sampled:?} unaffected_joints_exact={comparisons} changed_pixels={changed}",
+            person.joints(),
+            person.triangles
+        );
+        renderer.release_mesh(floor)?;
+    }
+    if eligible_total != 6 {
+        return Err(EngineError::InvalidArgument(
+            "slope gallery had too few eligible feet".into(),
+        ));
+    }
+    println!(
+        "surface feet gallery eligible={eligible_total} neutral rest poses; no sole mesh intersection assertion"
     );
     Ok(())
 }

@@ -54,6 +54,8 @@ enum ShowcaseMode {
     #[cfg(feature = "native-demo")]
     RenderMaskedAnimation(String),
     #[cfg(feature = "native-demo")]
+    RenderSlopeFeet(String),
+    #[cfg(feature = "native-demo")]
     BenchFrames(u32),
 }
 
@@ -97,6 +99,10 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<ShowcaseMo
             "an output directory path",
         )?),
         #[cfg(feature = "native-demo")]
+        "--render-slope-feet" => {
+            ShowcaseMode::RenderSlopeFeet(value_of(&mut args, &arg, "an output directory path")?)
+        }
+        #[cfg(feature = "native-demo")]
         "--bench-frames" => {
             let count = value_of(&mut args, &arg, "a frame count")?;
             let count = count.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
@@ -108,7 +114,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<ShowcaseMo
         }
         other => {
             return Err(EngineError::InvalidArgument(format!(
-                "unsupported argument '{other}' (expected --headless-smoke, or with the native-demo feature --render-screenshot <path>, --render-cc0-test <dir>, --render-character <glb> <dir>, --render-pack <pppak> <dir>, --render-lookdev <dir>, --render-anim <dir>, --render-masked-anim <dir>, or --bench-frames <N>)"
+                "unsupported argument '{other}' (expected --headless-smoke, or with the native-demo feature --render-screenshot <path>, --render-cc0-test <dir>, --render-character <glb> <dir>, --render-pack <pppak> <dir>, --render-lookdev <dir>, --render-anim <dir>, --render-masked-anim <dir>, --render-slope-feet <dir>, or --bench-frames <N>)"
             )));
         }
     };
@@ -149,6 +155,8 @@ fn run(mode: ShowcaseMode) -> EngineResult<()> {
         ShowcaseMode::RenderAnimation(dir) => animation::render_animation(&dir)?,
         #[cfg(feature = "native-demo")]
         ShowcaseMode::RenderMaskedAnimation(dir) => gallery::render_masked_animation(&dir)?,
+        #[cfg(feature = "native-demo")]
+        ShowcaseMode::RenderSlopeFeet(dir) => gallery::render_slope_feet(&dir)?,
         #[cfg(feature = "native-demo")]
         ShowcaseMode::BenchFrames(count) => ruins::bench_frames(count)?,
     }
@@ -203,6 +211,11 @@ mod tests {
             Some(ShowcaseMode::RenderMaskedAnimation("out".into()))
         );
         assert!(parse(&["--render-masked-anim"]).is_err());
+        assert_eq!(
+            parse(&["--render-slope-feet", "out"]).ok(),
+            Some(ShowcaseMode::RenderSlopeFeet("out".into()))
+        );
+        assert!(parse(&["--render-slope-feet"]).is_err());
         assert_eq!(
             parse(&["--render-anim", "out"]).ok(),
             Some(ShowcaseMode::RenderAnimation("out".into()))

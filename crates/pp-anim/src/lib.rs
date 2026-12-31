@@ -19,7 +19,7 @@ pub mod root_motion;
 pub mod spring_bone;
 
 pub use blend::{PoseInertializer, blend_poses};
-pub use foot_lock::{FootLockConfig, FootLocker, RigLegs};
+pub use foot_lock::{FootGroundContact, FootLockConfig, FootLocker, RigFootSurface, RigLegs};
 pub use graph::{
     AnimClipDef, AnimCondition, AnimEvent, AnimGraph, AnimLayerSample, AnimStateDef, AnimTransition,
 };
