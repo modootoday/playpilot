@@ -1077,6 +1077,7 @@ impl GpuSceneRenderer {
             [rayleigh, aerosol, settings.camera_altitude_m() as f32, 1.0]
         });
         w.push(&aerial);
+        w.vec(self.procedural_material_origin, 0.0);
         self.queue
             .write_buffer(&self.frame_uniforms, 0, bytemuck::cast_slice(&w.finish()));
 
@@ -2552,6 +2553,26 @@ mod tests {
         );
         renderer.set_mesh_textures(mesh, None)?;
         renderer.set_materials(&[])?;
+        // Origin is a procedural static material coordinate ONLY. Keep the
+        // actual water (canonical UV), skinned (nonzero bone offset) and
+        // authored textured static geometry in one fixed raw scene while
+        // changing the newly appended uniform independently.
+        renderer.set_static_surface_mode(mesh, StaticSurfaceMode::OpaqueWater)?;
+        renderer.set_mesh_textures(ordinary, Some(set))?;
+        renderer.set_procedural_material_origin(pp_base::DVec3::ZERO)?;
+        let anchored_control = render(&mut renderer, camera, lighting, &items, skin)?;
+        renderer.set_procedural_material_origin(pp_base::DVec3::new(512.0, 20.25, -512.0))?;
+        assert_eq!(
+            render(&mut renderer, camera, lighting, &items, skin)?,
+            anchored_control
+        );
+        assert_eq!(renderer.static_preparation_receipt().written_bytes, 0);
+        assert_eq!(renderer.frame_uniforms.size(), 1360);
+        eprintln!(
+            "material origin control: authored texture/cutout, nonzero-offset skin and explicit water raw HDR+depth+RGBA exact, 6305 pixels, zero static row writes, frame uniform1360B"
+        );
+        renderer.set_procedural_material_origin(pp_base::DVec3::ZERO)?;
+        renderer.set_mesh_textures(ordinary, None)?;
         renderer.release_texture_set(set)?;
         renderer.release_texture_set(blend)?;
         renderer.set_static_surface_mode(mesh, StaticSurfaceMode::OpaqueWater)?;
@@ -2604,6 +2625,297 @@ mod tests {
         renderer.release_mesh(ordinary)?;
         renderer.release_skinned_mesh(rig)?;
         assert_eq!(renderer.resource_usage(), GpuResourceUsage::default());
+        Ok(())
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    #[test]
+    fn procedural_material_phase_is_stable_across_origin_rebase() -> EngineResult<()> {
+        use crate::{
+            MaterialAtlasId, MeshData, PbrVertex, RenderCamera, RenderSettings, SceneLightingParams,
+        };
+        let (w, h) = (127, 95);
+        let mut renderer = GpuSceneRenderer::new_headless(w, h)?;
+        renderer.set_settings(RenderSettings {
+            cloud_coverage: 0.0,
+            antialiasing: false,
+            ..Default::default()
+        });
+        renderer.set_depth_mode(SceneDepthMode::ReverseInfinite);
+        renderer.set_static_batching(true);
+        let make_patch = |slope: f32| {
+            let normal = Vec3::new(0.0, 1.0, -slope).normalize();
+            let v = |x, z| {
+                PbrVertex::new(
+                    [x, z * slope, z],
+                    normal.to_array(),
+                    [0.45, 0.40, 0.31, 1.0],
+                    [x, z, 0.78, 0.0],
+                    [0.0; 3],
+                    1.0,
+                )
+            };
+            let mut m = MeshData::new();
+            m.push_quad(v(-4.0, -6.0), v(-4.0, 6.0), v(4.0, 6.0), v(4.0, -6.0));
+            m
+        };
+        let meshes = [
+            renderer.upload_mesh(&make_patch(0.2))?,
+            renderer.upload_mesh(&make_patch(0.8))?,
+            renderer.upload_mesh(&make_patch(0.0))?,
+        ];
+        let center = Vec3::new(18.0, 0.0, -34.0);
+        let camera = RenderCamera {
+            position: center + Vec3::new(0.0, 14.0, 24.0),
+            target: center,
+            ..Default::default()
+        };
+        let mut lighting = SceneLightingParams {
+            enable_ssao: false,
+            enable_god_rays: false,
+            bloom_intensity: 0.0,
+            time_sec: 1.25,
+            ..Default::default()
+        };
+        lighting.atmosphere.sun_intensity = 0.0;
+        lighting.atmosphere.fog_density = 0.0;
+        let source = SceneShader::PbrScene.builtin_source();
+        let target = "return vec4<f32>(max(color, vec3<f32>(0.0)), in.color.a);";
+        assert_eq!(source.matches(target).count(), 1);
+        let mixed_normal = Vec3::new(-0.65, 1.0, 0.8).normalize();
+        let mixed_v = |x, z| {
+            PbrVertex::new(
+                [x, x * 0.65 - z * 0.8, z],
+                mixed_normal.to_array(),
+                [0.45, 0.40, 0.31, 1.0],
+                [x, z, 0.78, 0.0],
+                [0.0; 3],
+                1.0,
+            )
+        };
+        let mut mixed = MeshData::new();
+        mixed.push_quad(
+            mixed_v(-4.0, -6.0),
+            mixed_v(-4.0, 6.0),
+            mixed_v(4.0, 6.0),
+            mixed_v(4.0, -6.0),
+        );
+        let mixed_mesh = renderer.upload_mesh(&mixed)?;
+        let captures = |r: &mut GpuSceneRenderer,
+                        center: pp_base::DVec3,
+                        origin: pp_base::DVec3,
+                        broad: bool|
+         -> EngineResult<Vec<[f32; 4]>> {
+            r.set_procedural_material_origin(origin)?;
+            let mut items = Vec::new();
+            let selected = if broad {
+                [meshes[0], mixed_mesh, meshes[2]]
+            } else {
+                meshes
+            };
+            let materials = if broad {
+                [
+                    MaterialAtlasId::MossEarth,
+                    MaterialAtlasId::MossEarth,
+                    MaterialAtlasId::WeatheredStone,
+                ]
+            } else {
+                [
+                    MaterialAtlasId::MossEarth,
+                    MaterialAtlasId::SlateCliff,
+                    MaterialAtlasId::WeatheredStone,
+                ]
+            };
+            for (i, (mesh, material)) in selected.into_iter().zip(materials).enumerate() {
+                let pos = center + pp_base::DVec3::X * (i as f64 - 1.0) * 9.0 - origin;
+                let mut item = SceneDrawItem::new(mesh, Mat4::from_translation(pos.as_vec3()))
+                    .with_material(material as u32);
+                item.casts_shadow = false;
+                items.push(item);
+            }
+            r.render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: (center + pp_base::DVec3::new(0.0, 14.0, 24.0) - origin).as_vec3(),
+                    target: (center - origin).as_vec3(),
+                    ..camera
+                },
+                lighting,
+                draw_items: &items,
+                ..Default::default()
+            })?;
+            read_water_color_depth(r)
+        };
+        let summarize = |a: &[[f32; 4]], b: &[[f32; 4]]| {
+            let mut count = 0;
+            let mut changed = 0;
+            let mut sum = 0.0_f64;
+            let mut max = 0.0_f32;
+            let mut depth_max = 0.0_f32;
+            let mut errors = Vec::new();
+            for (a, b) in a.iter().zip(b) {
+                if a[3] > 0.0 && b[3] > 0.0 {
+                    count += 1;
+                    changed += usize::from(a[..3] != b[..3]);
+                    depth_max = depth_max.max((a[3] - b[3]).abs());
+                    for c in 0..3 {
+                        let d = (a[c] - b[c]).abs();
+                        sum += f64::from(d);
+                        max = max.max(d);
+                        errors.push(d);
+                    }
+                }
+            }
+            assert!(count > 500);
+            errors.sort_by(f32::total_cmp);
+            (
+                count,
+                changed,
+                max,
+                sum / (count * 3) as f64,
+                errors[(errors.len() - 1) * 95 / 100],
+                depth_max,
+            )
+        };
+        let center = center.as_dvec3();
+        let zero = pp_base::DVec3::ZERO;
+        let shift = pp_base::DVec3::new(512.0, 0.0, -512.0);
+        let diagnostic = source.replace(target, "return vec4<f32>(albedo, 1.0);");
+        renderer.reload_shader(SceneShader::PbrScene, &diagnostic)?;
+        let base = captures(&mut renderer, center, zero, false)?;
+        let shifted = captures(&mut renderer, center, shift, false)?;
+        let (count, changed, max, mean, _, depth) = summarize(&base, &shifted);
+        eprintln!(
+            "canonical material RED/green albedo: common pixels={count}, changed={changed}, RGB max={max}, mean={mean}, depth max={depth}"
+        );
+        assert!(
+            mean < 0.001,
+            "procedural material phase shifted with render origin"
+        );
+        assert_eq!(captures(&mut renderer, center, shift, false)?, shifted);
+        assert_eq!(renderer.static_preparation_receipt().written_bytes, 0);
+        // Compare zero-origin anchored code against the legacy local-material
+        // expression on the same actual GPU output, not assumed equivalence.
+        let local_shader =
+            diagnostic.replace("in.world_pos + frame.material_origin.xyz", "in.world_pos");
+        renderer.reload_shader(SceneShader::PbrScene, &local_shader)?;
+        assert_eq!(captures(&mut renderer, center, zero, false)?, base);
+        let old_shift = captures(&mut renderer, center, shift, false)?;
+        let old_metrics = summarize(&base, &old_shift);
+        assert!(old_metrics.3 > 0.01);
+        eprintln!("legacy local coordinate replay {old_metrics:?}");
+        // A representable but numerically unusable origin falls back to the
+        // local material coordinates with the same frame geometry.
+        renderer.reload_shader(SceneShader::PbrScene, &diagnostic)?;
+        captures(&mut renderer, center, zero, false)?;
+        let extreme = pp_base::DVec3::splat(f64::from(f32::MAX));
+        renderer.set_procedural_material_origin(extreme)?;
+        // Reuse exactly the same local draw and camera, changing only
+        // the appended material origin; draw/camera transforms do not need
+        // to represent that intentionally invalid material coordinate.
+        let extreme_items: Vec<_> = meshes
+            .iter()
+            .zip([
+                MaterialAtlasId::MossEarth,
+                MaterialAtlasId::SlateCliff,
+                MaterialAtlasId::WeatheredStone,
+            ])
+            .enumerate()
+            .map(|(i, (mesh, material))| {
+                let mut item = SceneDrawItem::new(
+                    *mesh,
+                    Mat4::from_translation(center.as_vec3() + Vec3::X * (i as f32 - 1.0) * 9.0),
+                )
+                .with_material(material as u32);
+                item.casts_shadow = false;
+                item
+            })
+            .collect();
+        renderer.render_frame_to_rgba8(&SceneFrameInput {
+            camera,
+            lighting,
+            draw_items: &extreme_items,
+            ..Default::default()
+        })?;
+        assert_eq!(read_water_color_depth(&renderer)?, base);
+        eprintln!(
+            "extreme finite f32 packed origin: actual local material fallback, unchanged depth and albedo"
+        );
+        let moved = pp_base::DVec3::new(21.5, 0.0, 12.0);
+        renderer.reload_shader(SceneShader::PbrScene, &diagnostic)?;
+        let new_world = captures(&mut renderer, center + moved, moved, false)?;
+        let different = summarize(&base, &new_world);
+        assert!(different.3 > 0.01, "absolute material pattern must vary");
+        eprintln!("different absolute position albedo {different:?}");
+        // Directly expose the production material intermediates. The broad
+        // moss patch has nonzero normal components on all axes and invokes
+        // the slope-dependent cliff blend.
+        let noise_source = source
+            .replace(
+                "var n = base_n;",
+                "var n = base_n; var diagnostic_noise = 0.0;",
+            )
+            .replace(
+                "let macro_n = noise3(material_pos * 0.31);",
+                "let macro_n = noise3(material_pos * 0.31); diagnostic_noise = macro_n;",
+            );
+        let far_center = pp_base::DVec3::new(12003.25, 12.5, -12110.75);
+        let far_origin = pp_base::DVec3::new(11776.0, 0.0, -12288.0);
+        for (label, shader) in [
+            ("albedo", diagnostic),
+            (
+                "normal",
+                source.replace(target, "return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);"),
+            ),
+            (
+                "orm",
+                source.replace(target, "return vec4<f32>(ao, rough, metal, 1.0);"),
+            ),
+            (
+                "noise",
+                noise_source.replace(
+                    target,
+                    "return vec4<f32>(vec3<f32>(diagnostic_noise), 1.0);",
+                ),
+            ),
+        ] {
+            renderer.reload_shader(SceneShader::PbrScene, &shader)?;
+            for (site, site_center, origin) in
+                [("local", center, zero), ("far", far_center, far_origin)]
+            {
+                let reference = captures(&mut renderer, site_center, origin, true)?;
+                assert!(
+                    reference.iter().filter(|pixel| pixel[3] > 0.0).count() > count,
+                    "mixed steep moss/cliff fixture must actually cover additional pixels"
+                );
+                for (delta_label, delta) in [
+                    ("+512/-512", shift),
+                    ("-512/+512", -shift),
+                    ("fractional", pp_base::DVec3::new(0.375, 0.25, -0.625)),
+                ] {
+                    let candidate = captures(&mut renderer, site_center, origin + delta, true)?;
+                    let metrics = summarize(&reference, &candidate);
+                    eprintln!(
+                        "material {label} {site} {delta_label}: common/changed/max/mean/p95/depthmax={metrics:?}"
+                    );
+                    assert!(
+                        metrics.3 < 0.001,
+                        "canonical {label} {site} shift {delta_label}"
+                    );
+                }
+            }
+        }
+        let previous = renderer.procedural_material_origin;
+        for invalid in [
+            pp_base::DVec3::new(f64::NAN, 0.0, 0.0),
+            pp_base::DVec3::new(f64::MAX, 0.0, 0.0),
+        ] {
+            assert!(renderer.set_procedural_material_origin(invalid).is_err());
+            assert_eq!(renderer.procedural_material_origin, previous);
+        }
+        renderer.release_mesh(mixed_mesh)?;
+        for id in meshes {
+            renderer.release_mesh(id)?;
+        }
         Ok(())
     }
 
