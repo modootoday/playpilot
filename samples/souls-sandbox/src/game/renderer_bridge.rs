@@ -4,8 +4,8 @@
 use core::f32::consts::TAU;
 
 use pp_anim::{HumanoidPose, evaluate_humanoid_pose};
-use pp_base::{Mat4, Quat, Vec3};
-use pp_editor::GameHudFrame;
+use pp_base::{DVec3, Mat4, Quat, Vec3};
+use pp_editor::{GameHudFrame, WorldAtlasHud, WorldMapMarker, WorldMarkerKind, WorldTelemetryHud};
 use pp_render::{
     DebugLineBatch, HUMANOID_BONE_COUNT, MaterialAtlasId, ParticleGpu, PointLightGpu, RenderCamera,
     RibbonVertex, SceneDrawItem, SceneLightingParams, SkinnedDrawItem,
@@ -17,6 +17,10 @@ use crate::game::systems::WeaponKind;
 use crate::game::world_builder::{
     ARENA_CENTER, ARENA_RADIUS, AshenWorldAssets, BOSS_SCALE, CharacterMeshSet, FOG_GATE_POS,
     WORLD_TREE_POS,
+};
+use crate::open_world::{
+    CLIPMAP_RING_COUNT, GRACE_WAYPOINTS, LandmarkKind, MACRO_LANDMARKS, SeoulScaleWorldField,
+    StreamPropKind, TOTAL_WORLD_CELLS, WORLD_AREA_KM2, WORLD_SPAN_M, world_to_norm_xz,
 };
 
 /// Owned GPU-ready frame snapshot built from [`AshenGameState`].
@@ -40,73 +44,193 @@ pub fn build_scene_frame(
     aspect: f32,
 ) -> BuiltSceneFrame {
     let time = state.sim_time as f32;
-    let mut draw_items = Vec::with_capacity(assets.static_draws.len() + 48);
+    let origin = state.render_origin;
+    let origin_shift = (-origin).as_vec3();
+    let near_sanctuary =
+        state.camera_world_pos.x.abs() < 650.0 && state.camera_world_pos.z.abs() < 650.0;
+    let mut draw_items =
+        Vec::with_capacity(assets.static_draws.len() + state.prop_streamer.props().len() + 96);
     let mut skinned_draws = Vec::with_capacity(5);
     let mut bone_matrices = Vec::with_capacity(5 * HUMANOID_BONE_COUNT);
 
-    // 1. Terrain mesh (index 0 so sculpting replaces cleanly) using MossEarth triplanar atlas.
-    draw_items.push(
-        SceneDrawItem::new(assets.terrain_mesh, Mat4::IDENTITY)
+    // 1. 9-ring camera-snapped concentric Geo-Clipmap spanning the full 604 km^2 continent.
+    for ring_idx in 0..CLIPMAP_RING_COUNT {
+        let anchor = state.clipmap.anchor(ring_idx);
+        let ring_offset = (DVec3::new(anchor[0], 0.0, anchor[1]) - origin).as_vec3();
+        draw_items.push(
+            SceneDrawItem::new(
+                assets.clipmap_ring_meshes[ring_idx],
+                Mat4::from_translation(ring_offset),
+            )
             .with_material(MaterialAtlasId::MossEarth as u32),
-    );
+        );
+    }
 
-    // 2. Static ruins, cathedral, Golden World Tree, braziers embers, causeway slabs, bridge parapets.
-    draw_items.extend_from_slice(&assets.static_draws);
+    // 1b. Meandering reflective Ashen Rift River ribbon across the continent.
+    draw_items.push(SceneDrawItem {
+        mesh: assets.river_water_mesh,
+        model: Mat4::from_translation(origin_shift),
+        tint: [0.42, 0.60, 0.88, 1.0],
+        emissive_override: Some([0.015, 0.032, 0.065]),
+        casts_shadow: false,
+        material_id: MaterialAtlasId::WeatheredStone as u32,
+    });
 
-    // 2b. Editable scene props (Grace pedestal, Floor Message rune, Golden Seed chest, pillars, braziers).
-    for prop in &state.editor.props {
+    // 1c. Always-visible 10 macro-sightline megastructures across the 24.6 km span.
+    let sanctuary_fn = |x: f32, z: f32| state.terrain.height_at(x, z);
+    for lm in &MACRO_LANDMARKS {
+        let base_y = match lm.kind {
+            LandmarkKind::GreatViaduct => -18.0,
+            _ => SeoulScaleWorldField::sample_height(lm.xz[0], lm.xz[1], Some(&sanctuary_fn)),
+        };
+        let lm_pos = (DVec3::new(lm.xz[0], base_y - 6.0, lm.xz[1]) - origin).as_vec3();
+        let (mesh, tint, emissive) = match lm.kind {
+            LandmarkKind::RadiantWorldTree => (
+                assets.macro_world_tree_mesh,
+                [1.15, 0.96, 0.54, 1.0],
+                Some([0.42, 0.30, 0.08]),
+            ),
+            LandmarkKind::ObsidianCitadel => {
+                (assets.macro_citadel_mesh, [0.85, 0.88, 0.95, 1.0], None)
+            }
+            LandmarkKind::GildedSpire => (
+                assets.macro_spire_mesh,
+                [1.0, 0.88, 0.62, 1.0],
+                Some([0.14, 0.08, 0.02]),
+            ),
+            LandmarkKind::SunkenBelltower | LandmarkKind::WeepingBelfry => {
+                (assets.macro_belltower_mesh, [0.82, 0.86, 0.92, 1.0], None)
+            }
+            LandmarkKind::GreatViaduct => {
+                (assets.macro_viaduct_mesh, [0.78, 0.76, 0.74, 1.0], None)
+            }
+            LandmarkKind::CalderaMonolith | LandmarkKind::Watchtower => {
+                (assets.macro_monolith_mesh, [0.76, 0.72, 0.74, 1.0], None)
+            }
+        };
         draw_items.push(SceneDrawItem {
-            mesh: prop.mesh,
-            model: prop.model_matrix(),
-            tint: [1.0, 1.0, 1.0, 1.0],
-            emissive_override: prop.emissive_override,
-            casts_shadow: prop.casts_shadow,
-            material_id: prop.material_id,
+            mesh,
+            model: Mat4::from_rotation_translation(Quat::from_rotation_y(lm.yaw_rad), lm_pos),
+            tint,
+            emissive_override: emissive,
+            casts_shadow: false,
+            material_id: MaterialAtlasId::WeatheredStone as u32,
         });
     }
 
+    // 1d. Golden beacon light pillars marking all 9 Sites of Grace across the continent.
+    for wp in &GRACE_WAYPOINTS {
+        let gy = SeoulScaleWorldField::sample_height(wp.xz[0], wp.xz[1], Some(&sanctuary_fn));
+        let gp = (DVec3::new(wp.xz[0], gy + 130.0, wp.xz[1]) - origin).as_vec3();
+        let dist = state
+            .camera_world_pos
+            .distance(DVec3::new(wp.xz[0], gy, wp.xz[1]));
+        if dist < 24.0 {
+            continue; // keep close-up sanctuary framing uncluttered
+        }
+        draw_items.push(SceneDrawItem {
+            mesh: assets.grace_beacon_mesh,
+            model: Mat4::from_translation(gp),
+            tint: [1.0, 0.90, 0.56, 0.42],
+            emissive_override: Some([2.4, 1.65, 0.42]),
+            casts_shadow: false,
+            material_id: 0,
+        });
+    }
+
+    // 1e. Bounded `7 x 7` cell streamed biome props (`<= 220` props around camera).
+    for prop in state.prop_streamer.props() {
+        let pp = (prop.world_pos - origin).as_vec3();
+        let mesh = match prop.kind {
+            StreamPropKind::SpectralTree => assets.prop_tree_mesh,
+            StreamPropKind::GothicPillar => assets.prop_pillar_mesh,
+            StreamPropKind::RuinedArch => assets.prop_arch_mesh,
+            StreamPropKind::BasaltMonolith => assets.prop_basalt_mesh,
+            StreamPropKind::RoadBrazier => assets.prop_brazier_mesh,
+        };
+        draw_items.push(SceneDrawItem {
+            mesh,
+            model: Mat4::from_scale_rotation_translation(
+                Vec3::splat(prop.scale),
+                Quat::from_rotation_y(prop.yaw_rad),
+                pp,
+            ),
+            tint: prop.tint,
+            emissive_override: None,
+            casts_shadow: false,
+            material_id: MaterialAtlasId::WeatheredStone as u32,
+        });
+    }
+
+    // 2. Sanctuary static ruins, cathedral, braziers, causeway slabs, and bridge parapets.
+    if near_sanctuary {
+        for item in &assets.static_draws {
+            let mut shifted = *item;
+            shifted.model = Mat4::from_translation(origin_shift) * item.model;
+            draw_items.push(shifted);
+        }
+    }
+
+    // 2b. Editable scene props (Grace pedestal, Floor Message rune, Golden Seed chest, pillars, braziers).
+    if near_sanctuary {
+        for prop in &state.editor.props {
+            draw_items.push(SceneDrawItem {
+                mesh: prop.mesh,
+                model: Mat4::from_translation(origin_shift) * prop.model_matrix(),
+                tint: [1.0, 1.0, 1.0, 1.0],
+                emissive_override: prop.emissive_override,
+                casts_shadow: prop.casts_shadow,
+                material_id: prop.material_id,
+            });
+        }
+    }
+
     // 2c. Animated hinged lid on the Zone 2 Golden Seed Chest.
-    let lid_angle = -state.chest_lid_open_t * 1.48;
-    let chest_yaw = Quat::from_rotation_y((-110.0_f32).to_radians());
-    let hinge_local = Vec3::new(0.0, 0.62, 0.44);
-    let lid_model = Mat4::from_rotation_translation(chest_yaw, assets.chest_pos)
-        * Mat4::from_rotation_translation(Quat::from_rotation_x(lid_angle), hinge_local);
-    draw_items.push(SceneDrawItem {
-        mesh: assets.chest_lid_mesh,
-        model: lid_model,
-        tint: [1.0, 1.0, 1.0, 1.0],
-        emissive_override: if !state.chest_opened {
-            Some([0.38, 0.25, 0.05])
-        } else {
-            None
-        },
-        casts_shadow: true,
-        material_id: MaterialAtlasId::FlagstoneBronze as u32,
-    });
+    if near_sanctuary {
+        let lid_angle = -state.chest_lid_open_t * 1.48;
+        let chest_yaw = Quat::from_rotation_y((-110.0_f32).to_radians());
+        let hinge_local = Vec3::new(0.0, 0.62, 0.44);
+        let lid_model = Mat4::from_rotation_translation(chest_yaw, assets.chest_pos + origin_shift)
+            * Mat4::from_rotation_translation(Quat::from_rotation_x(lid_angle), hinge_local);
+        draw_items.push(SceneDrawItem {
+            mesh: assets.chest_lid_mesh,
+            model: lid_model,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            emissive_override: if !state.chest_opened {
+                Some([0.38, 0.25, 0.05])
+            } else {
+                None
+            },
+            casts_shadow: true,
+            material_id: MaterialAtlasId::FlagstoneBronze as u32,
+        });
+    }
 
     // 3. Site of Grace shimmering golden flame core.
-    let grace_bob = (time * 3.1).sin() * 0.08;
-    let grace_spin = time * 1.45;
-    let grace_pulse = 0.92 + (time * 4.8).sin() * 0.14;
-    draw_items.push(SceneDrawItem {
-        mesh: assets.grace_flame_mesh,
-        model: Mat4::from_scale_rotation_translation(
-            Vec3::splat(grace_pulse),
-            Quat::from_rotation_y(grace_spin),
-            assets.grace_flame_pos + Vec3::new(0.0, grace_bob, 0.0),
-        ),
-        tint: [1.0, 0.92, 0.65, 1.0],
-        emissive_override: Some([3.6, 2.35, 0.58]),
-        casts_shadow: false,
-        material_id: 0,
-    });
+    if near_sanctuary {
+        let grace_bob = (time * 3.1).sin() * 0.08;
+        let grace_spin = time * 1.45;
+        let grace_pulse = 0.92 + (time * 4.8).sin() * 0.14;
+        draw_items.push(SceneDrawItem {
+            mesh: assets.grace_flame_mesh,
+            model: Mat4::from_scale_rotation_translation(
+                Vec3::splat(grace_pulse),
+                Quat::from_rotation_y(grace_spin),
+                assets.grace_flame_pos + origin_shift + Vec3::new(0.0, grace_bob, 0.0),
+            ),
+            tint: [1.0, 0.92, 0.65, 1.0],
+            emissive_override: Some([3.6, 2.35, 0.58]),
+            casts_shadow: false,
+            material_id: 0,
+        });
+    }
 
     // 4. Shimmering golden Fog Gate wall.
-    if state.fog_gate_active {
+    if near_sanctuary && state.fog_gate_active {
         let fg_pulse = 0.90 + (time * 2.4).sin() * 0.12;
         draw_items.push(SceneDrawItem {
             mesh: assets.fog_gate_mesh,
-            model: assets.fog_gate_model,
+            model: Mat4::from_translation(origin_shift) * assets.fog_gate_model,
             tint: [0.95, 0.82, 0.45, 0.55],
             emissive_override: Some([1.15 * fg_pulse, 0.78 * fg_pulse, 0.24 * fg_pulse]),
             casts_shadow: false,
@@ -115,11 +239,14 @@ pub fn build_scene_frame(
     }
 
     // 5. Dropped crimson Bloodstain shard.
-    if let Some(bs) = &state.bloodstain {
+    if near_sanctuary && let Some(bs) = &state.bloodstain {
         let bs_pulse = 0.85 + (time * 4.2).sin() * 0.25;
         draw_items.push(SceneDrawItem {
             mesh: assets.bloodstain_mesh,
-            model: Mat4::from_rotation_translation(Quat::from_rotation_y(time * 1.2), bs.position),
+            model: Mat4::from_rotation_translation(
+                Quat::from_rotation_y(time * 1.2),
+                bs.position + origin_shift,
+            ),
             tint: [1.0, 0.22, 0.18, 1.0],
             emissive_override: Some([4.6 * bs_pulse, 0.38 * bs_pulse, 0.24 * bs_pulse]),
             casts_shadow: false,
@@ -128,7 +255,7 @@ pub fn build_scene_frame(
     }
 
     // 6. Translucent crimson Bloodstain phantom ghost replay.
-    if let Some(ghost_pos) = state.ghost_pos {
+    if near_sanctuary && let Some(ghost_pos) = state.ghost_pos {
         let ghost_pose = evaluate_humanoid_pose(
             state.ghost_pose_kind,
             (time * 1.5).rem_euclid(1.0),
@@ -144,7 +271,7 @@ pub fn build_scene_frame(
             &ghost_pose,
             None,
             &CharDrawParams {
-                world_pos: ghost_pos,
+                world_pos: ghost_pos + origin_shift,
                 yaw: state.ghost_yaw,
                 scale: 1.0,
                 tint: [1.0, 0.22, 0.18, 0.58],
@@ -185,67 +312,75 @@ pub fn build_scene_frame(
     } else {
         None
     };
-    push_character(
-        &mut draw_items,
-        &mut skinned_draws,
-        &mut bone_matrices,
-        &active_player_meshes,
-        &player_pose,
-        Some(&state.player_cape),
-        &CharDrawParams {
-            world_pos: state.player_pos,
-            yaw: state.player_yaw,
-            scale: 1.0,
-            tint: p_tint,
-            emissive: p_em,
-            weapon_emissive: match state.equipped_weapon {
-                WeaponKind::ColossalGreatsword => Some([0.85, 0.28, 0.08]),
-                WeaponKind::TwinDaggers => Some([0.52, 0.10, 0.22]),
-                WeaponKind::LongswordShield => None,
-            },
-            casts_shadow: true,
-        },
-    );
-
-    // 8. Two patrolling Hollow Sentinels + taller bronze-silver Pale Bridge Captain!
-    for s in &state.sentinels {
-        let spose = evaluate_humanoid_pose(s.pose_kind, s.pose_t, s.speed, 0.0, [0.0, 0.0]);
-        let s_tint = if s.flash_timer > 0.0 {
-            [1.28, 1.12, 0.98, 1.0]
-        } else {
-            [1.0, 1.0, 1.0, 1.0]
-        };
-        let s_em = if s.flash_timer > 0.0 {
-            Some([0.42, 0.18, 0.06])
-        } else {
-            None
-        };
-        let mesh_set = if s.is_captain {
-            &assets.captain_meshes
-        } else {
-            &assets.sentinel_meshes
-        };
+    if !state.hide_player_mesh {
         push_character(
             &mut draw_items,
             &mut skinned_draws,
             &mut bone_matrices,
-            mesh_set,
-            &spose,
-            if s.alive { Some(&s.cape) } else { None },
+            &active_player_meshes,
+            &player_pose,
+            if near_sanctuary {
+                Some(&state.player_cape)
+            } else {
+                None
+            },
             &CharDrawParams {
-                world_pos: s.position,
-                yaw: s.yaw,
-                scale: s.scale,
-                tint: s_tint,
-                emissive: s_em,
-                weapon_emissive: if s.is_captain {
-                    Some([0.45, 0.32, 0.10])
-                } else {
-                    None
+                world_pos: (state.player_world_pos - origin).as_vec3(),
+                yaw: state.player_yaw,
+                scale: 1.0,
+                tint: p_tint,
+                emissive: p_em,
+                weapon_emissive: match state.equipped_weapon {
+                    WeaponKind::ColossalGreatsword => Some([0.85, 0.28, 0.08]),
+                    WeaponKind::TwinDaggers => Some([0.52, 0.10, 0.22]),
+                    WeaponKind::LongswordShield => None,
                 },
-                casts_shadow: s.alive,
+                casts_shadow: true,
             },
         );
+    }
+
+    // 8. Two patrolling Hollow Sentinels + taller bronze-silver Pale Bridge Captain!
+    if near_sanctuary {
+        for s in &state.sentinels {
+            let spose = evaluate_humanoid_pose(s.pose_kind, s.pose_t, s.speed, 0.0, [0.0, 0.0]);
+            let s_tint = if s.flash_timer > 0.0 {
+                [1.28, 1.12, 0.98, 1.0]
+            } else {
+                [1.0, 1.0, 1.0, 1.0]
+            };
+            let s_em = if s.flash_timer > 0.0 {
+                Some([0.42, 0.18, 0.06])
+            } else {
+                None
+            };
+            let mesh_set = if s.is_captain {
+                &assets.captain_meshes
+            } else {
+                &assets.sentinel_meshes
+            };
+            push_character(
+                &mut draw_items,
+                &mut skinned_draws,
+                &mut bone_matrices,
+                mesh_set,
+                &spose,
+                if s.alive { Some(&s.cape) } else { None },
+                &CharDrawParams {
+                    world_pos: s.position + origin_shift,
+                    yaw: s.yaw,
+                    scale: s.scale,
+                    tint: s_tint,
+                    emissive: s_em,
+                    weapon_emissive: if s.is_captain {
+                        Some([0.45, 0.32, 0.10])
+                    } else {
+                        None
+                    },
+                    casts_shadow: s.alive,
+                },
+            );
+        }
     }
 
     // 9. Colossal 3.6m ASHEN WARDEN OF THE PALE GATE boss!
@@ -267,27 +402,29 @@ pub fn build_scene_frame(
     } else {
         None
     };
-    push_character(
-        &mut draw_items,
-        &mut skinned_draws,
-        &mut bone_matrices,
-        &assets.boss_meshes,
-        &boss_pose,
-        if !state.boss.defeated {
-            Some(&state.boss.cape)
-        } else {
-            None
-        },
-        &CharDrawParams {
-            world_pos: state.boss.position,
-            yaw: state.boss.yaw,
-            scale: BOSS_SCALE,
-            tint: b_tint,
-            emissive: b_em,
-            weapon_emissive: blade_em,
-            casts_shadow: !state.boss.defeated,
-        },
-    );
+    if near_sanctuary {
+        push_character(
+            &mut draw_items,
+            &mut skinned_draws,
+            &mut bone_matrices,
+            &assets.boss_meshes,
+            &boss_pose,
+            if !state.boss.defeated {
+                Some(&state.boss.cape)
+            } else {
+                None
+            },
+            &CharDrawParams {
+                world_pos: state.boss.position + origin_shift,
+                yaw: state.boss.yaw,
+                scale: BOSS_SCALE,
+                tint: b_tint,
+                emissive: b_em,
+                weapon_emissive: blade_em,
+                casts_shadow: !state.boss.defeated,
+            },
+        );
+    }
 
     // 10. Curved HDR weapon slash ribbons (rolling 12-tick blade trails).
     let mut ribbon_vertices = Vec::with_capacity(256);
@@ -428,12 +565,16 @@ pub fn build_scene_frame(
     }
 
     let camera = RenderCamera {
-        position: state.camera_pos,
-        target: state.camera_target,
+        position: state.to_render_space(state.camera_world_pos),
+        target: state.to_render_space(state.camera_world_target),
         up: Vec3::Y,
         fov_y_rad: state.fov_y_rad,
-        near: 0.2,
-        far: 450.0,
+        near: if state.open_world_vista_mode {
+            0.55
+        } else {
+            0.25
+        },
+        far: 18_500.0,
     };
 
     let lighting = SceneLightingParams {
@@ -441,11 +582,15 @@ pub fn build_scene_frame(
         color_grading: state.active_grading,
         bloom_threshold: 0.82,
         bloom_intensity: state.bloom_intensity,
-        height_fog_falloff: 0.062,
+        height_fog_falloff: if state.open_world_vista_mode {
+            0.0038
+        } else {
+            0.062
+        },
         time_sec: time,
         interactors,
         interactor_count: icount,
-        enable_ssao: state.studio.enable_ssao,
+        enable_ssao: state.studio.enable_ssao && !state.open_world_vista_mode,
         enable_god_rays: state.studio.enable_god_rays,
         enable_normal_maps: state.studio.enable_normal_maps,
         ssao_strength: state.studio.ssao_strength,
@@ -568,11 +713,76 @@ pub fn build_scene_frame(
 
     let show_boss_bar = !state.hide_boss_bar_override && state.boss.engaged && !state.boss.defeated;
     let controls_lines = vec![
-        "WASD Move   Shift Sprint   Space Roll".into(),
-        "1/2/3 Weapon   F Skill   LMB Slash / Riposte".into(),
-        "RMB Heavy   C Parry   V Block   R Flask   E Interact".into(),
+        "WASD Move   Shift Boost   Space/V Up/Down   Roll".into(),
+        "M World Atlas   X Steed/Flight   T Auto-Tour   G Grace".into(),
+        "1/2/3 Weapon   F Skill   LMB Slash   C Parry   E Interact".into(),
         "F1 Studio Editor   F2 Reload AI   F3 Mood   F5 NavMesh".into(),
     ];
+
+    // Find nearest macro landmark for telemetry readout.
+    let mut nearest_lm = ("", f64::INFINITY);
+    for lm in &MACRO_LANDMARKS {
+        let d = (state.player_world_pos.x - lm.xz[0]).hypot(state.player_world_pos.z - lm.xz[1]);
+        if d < nearest_lm.1 {
+            nearest_lm = (lm.name, d);
+        }
+    }
+    let world_telemetry = Some(WorldTelemetryHud {
+        region_name: state.current_region.display_name().to_owned(),
+        world_coords_m: [
+            state.player_world_pos.x,
+            state.player_world_pos.y,
+            state.player_world_pos.z,
+        ],
+        world_area_km2: WORLD_AREA_KM2 as f32,
+        travel_mode_label: state.travel_mode.label().to_owned(),
+        active_cells: state.prop_streamer.active_cell_count(),
+        total_cells: TOTAL_WORLD_CELLS,
+        terrain_triangles: state.clipmap.total_triangles(),
+        visible_landmarks: MACRO_LANDMARKS.len() as u32,
+        auto_tour_active: state.auto_tour_active,
+        nearest_landmark: format!("{} ({:.1} km)", nearest_lm.0, nearest_lm.1 / 1000.0),
+    });
+
+    let world_atlas = Some({
+        let mut markers = Vec::with_capacity(GRACE_WAYPOINTS.len() + MACRO_LANDMARKS.len());
+        for wp in &GRACE_WAYPOINTS {
+            let elev = SeoulScaleWorldField::sample_height(wp.xz[0], wp.xz[1], Some(&sanctuary_fn));
+            markers.push(WorldMapMarker {
+                id: wp.id.to_owned(),
+                label: wp.name.to_owned(),
+                region: wp.region.display_name().to_owned(),
+                norm_xz: world_to_norm_xz(wp.xz[0], wp.xz[1]),
+                elevation_m: elev as f32,
+                kind: WorldMarkerKind::FastTravel,
+            });
+        }
+        for lm in &MACRO_LANDMARKS {
+            let elev = SeoulScaleWorldField::sample_height(lm.xz[0], lm.xz[1], Some(&sanctuary_fn));
+            markers.push(WorldMapMarker {
+                id: lm.id.to_owned(),
+                label: lm.name.to_owned(),
+                region: lm.region.display_name().to_owned(),
+                norm_xz: world_to_norm_xz(lm.xz[0], lm.xz[1]),
+                elevation_m: elev as f32,
+                kind: WorldMarkerKind::Landmark,
+            });
+        }
+        WorldAtlasHud {
+            open: state.world_atlas_open,
+            world_title: "THE ASHEN REACH".to_owned(),
+            world_subtitle: "24.6 km × 24.6 km • 604 km² Seoul-Scale Open World • 9 Sites of Grace"
+                .to_owned(),
+            span_meters: WORLD_SPAN_M as f32,
+            area_km2: WORLD_AREA_KM2 as f32,
+            player_norm_xz: world_to_norm_xz(state.player_world_pos.x, state.player_world_pos.z),
+            player_yaw_rad: state.player_yaw,
+            river_polyline_norm: SeoulScaleWorldField::river_polyline_norm(96),
+            markers,
+            active_travel_mode: state.travel_mode as u8,
+            auto_tour_active: state.auto_tour_active,
+        }
+    });
 
     let hud = GameHudFrame {
         hp: state.player_fighter.hp,
@@ -610,6 +820,8 @@ pub fn build_scene_frame(
         show_controls_hint: state.show_controls_hint,
         controls_lines,
         status_badges: state.pending_status_badges.clone(),
+        world_telemetry,
+        world_atlas,
     };
 
     BuiltSceneFrame {

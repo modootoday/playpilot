@@ -106,6 +106,89 @@ pub struct GameHudFrame {
     pub controls_lines: Vec<String>,
     /// Compact status badge labels rendered beneath the player resource bars.
     pub status_badges: Vec<String>,
+    /// Optional open-world telemetry readout displayed along the top center edge.
+    pub world_telemetry: Option<WorldTelemetryHud>,
+    /// Optional interactive world atlas modal state.
+    pub world_atlas: Option<WorldAtlasHud>,
+}
+
+/// Classification for markers rendered on the generic [`WorldAtlasHud`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorldMarkerKind {
+    /// Interactive fast-travel anchor clickable on the atlas map and list.
+    #[default]
+    FastTravel,
+    /// Sightline macro-landmark rendered as a subtle icon and label.
+    Landmark,
+}
+
+/// Generic marker entry rendered inside [`WorldAtlasHud`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorldMapMarker {
+    /// Stable identifier emitted back via [`StudioPanelActions::fast_travel_marker_id`].
+    pub id: String,
+    /// Display name shown on the map tooltip and warp list.
+    pub label: String,
+    /// Region label grouping the marker.
+    pub region: String,
+    /// Normalized map coordinates `[u, v]` in `[0.0..=1.0, 0.0..=1.0]`.
+    pub norm_xz: [f32; 2],
+    /// World elevation in meters.
+    pub elevation_m: f32,
+    /// Marker role (`FastTravel` or `Landmark`).
+    pub kind: WorldMarkerKind,
+}
+
+/// Generic top-center open-world telemetry payload for [`EguiOverlayRenderer`].
+#[derive(Debug, Clone, Default)]
+pub struct WorldTelemetryHud {
+    /// Current biome/region display name.
+    pub region_name: String,
+    /// Canonical `f64` world coordinates `[x, y, z]` in meters.
+    pub world_coords_m: [f64; 3],
+    /// Total continent area in square kilometers.
+    pub world_area_km2: f32,
+    /// Active traversal mode label (for example `"On Foot"`, `"Steed"`, `"Aerial"`).
+    pub travel_mode_label: String,
+    /// Number of currently materialized streaming cells.
+    pub active_cells: u32,
+    /// Total logical cells covering the world grid.
+    pub total_cells: u32,
+    /// Total triangles rendered across all clipmap terrain rings.
+    pub terrain_triangles: u32,
+    /// Number of always-visible macro landmarks.
+    pub visible_landmarks: u32,
+    /// Whether autonomous scenic sightseeing tour mode is active.
+    pub auto_tour_active: bool,
+    /// Display label and distance hint for the nearest major landmark.
+    pub nearest_landmark: String,
+}
+
+/// Generic interactive atlas modal state for [`EguiOverlayRenderer`].
+#[derive(Debug, Clone, Default)]
+pub struct WorldAtlasHud {
+    /// Whether the atlas modal is currently open.
+    pub open: bool,
+    /// Primary atlas header title.
+    pub world_title: String,
+    /// Secondary atlas subtitle (dimensions, scale, lore tag).
+    pub world_subtitle: String,
+    /// World edge length in meters.
+    pub span_meters: f32,
+    /// World area in square kilometers.
+    pub area_km2: f32,
+    /// Player normalized map coordinates `[u, v]` in `[0.0..=1.0, 0.0..=1.0]`.
+    pub player_norm_xz: [f32; 2],
+    /// Player world yaw angle in radians (`0` faces `-Z` north on the atlas).
+    pub player_yaw_rad: f32,
+    /// Optional river centerline polyline in normalized `[u, v]` coordinates.
+    pub river_polyline_norm: Vec<[f32; 2]>,
+    /// Markers drawn on the atlas canvas and fast-travel panel.
+    pub markers: Vec<WorldMapMarker>,
+    /// Selected traversal mode index (`0`, `1`, `2`).
+    pub active_travel_mode: u8,
+    /// Whether autonomous sightseeing cruise is enabled.
+    pub auto_tour_active: bool,
 }
 
 /// Mutable state backing the docked PlayPilot Studio inspector panel (`F1`).
@@ -238,6 +321,14 @@ pub struct StudioPanelActions {
     pub import_scene_json: bool,
     /// Set to `Some(new_index)` when the user selects a different mood preset.
     pub mood_changed: Option<usize>,
+    /// Set to `Some(marker_id)` when the user clicks a fast-travel beacon in the world atlas.
+    pub fast_travel_marker_id: Option<String>,
+    /// Set to `Some(mode_index)` when the user selects a traversal mode in the world atlas.
+    pub set_travel_mode: Option<u8>,
+    /// Requests toggling autonomous sightseeing tour mode.
+    pub toggle_auto_tour: bool,
+    /// Requests closing the open-world atlas modal.
+    pub close_world_atlas: bool,
 }
 
 /// Renders the game-agnostic HUD and PlayPilot Studio inspector via `egui` and `wgpu`.
@@ -465,6 +556,7 @@ impl EguiOverlayRenderer {
 
             draw_player_hud(&painter, viewport, hud);
             draw_currency_plate(&painter, viewport, hud, studio.visible);
+            draw_world_telemetry_plate(&painter, viewport, hud, studio.visible);
             draw_lock_on_reticle(&painter, viewport, hud);
             draw_boss_bar(&painter, viewport, hud);
             draw_interaction_prompt(&painter, viewport, hud);
@@ -480,6 +572,11 @@ impl EguiOverlayRenderer {
                     hot_reload,
                     &mut actions,
                 );
+            }
+            if let Some(atlas) = hud.world_atlas.as_ref()
+                && atlas.open
+            {
+                draw_world_atlas_modal(ui, viewport, atlas, &mut actions);
             }
         });
 
@@ -1885,6 +1982,411 @@ fn draw_script_section(
             ui.label(RichText::new(err).size(10.0).color(STATUS_ERR));
         }
     }
+}
+
+fn draw_world_telemetry_plate(
+    painter: &Painter,
+    viewport: Rect,
+    hud: &GameHudFrame,
+    studio_visible: bool,
+) {
+    let Some(t) = hud.world_telemetry.as_ref() else {
+        return;
+    };
+    if studio_visible || hud.world_atlas.as_ref().is_some_and(|a| a.open) {
+        return;
+    }
+
+    let plate_w = (viewport.width() * 0.36).clamp(320.0, 480.0);
+    let plate_h = 46.0;
+    let rect = Rect::from_min_size(
+        Pos2::new(viewport.center().x - plate_w * 0.5, viewport.top() + 18.0),
+        Vec2::new(plate_w, plate_h),
+    );
+
+    painter.rect_filled(
+        rect.expand(2.0),
+        CornerRadius::same(2),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 118),
+    );
+    painter.rect_filled(rect, CornerRadius::same(2), OBSIDIAN_BG);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0, GOLD_DIM),
+        StrokeKind::Inside,
+    );
+
+    let mode_tag = if t.auto_tour_active {
+        "AUTO-TOUR".to_owned()
+    } else {
+        t.travel_mode_label.to_ascii_uppercase()
+    };
+    let top_line = format!(
+        "{}   •   {}   •   {:.0} km2",
+        t.region_name.to_ascii_uppercase(),
+        mode_tag,
+        t.world_area_km2
+    );
+    painter.text(
+        Pos2::new(rect.center().x, rect.top() + 14.0),
+        Align2::CENTER_CENTER,
+        top_line,
+        FontId::proportional(11.0),
+        GOLD_BRIGHT,
+    );
+
+    let coords_km_x = t.world_coords_m[0] / 1000.0;
+    let coords_km_z = t.world_coords_m[2] / 1000.0;
+    let bottom_line = format!(
+        "X {:+.2}km  Z {:+.2}km  Elev {:.0}m   |   Tris {}k   Cells {}/{}   Landmarks {}",
+        coords_km_x,
+        coords_km_z,
+        t.world_coords_m[1],
+        t.terrain_triangles / 1000,
+        t.active_cells,
+        format_with_commas(u64::from(t.total_cells)),
+        t.visible_landmarks
+    );
+    painter.text(
+        Pos2::new(rect.center().x, rect.top() + 32.0),
+        Align2::CENTER_CENTER,
+        bottom_line,
+        FontId::proportional(9.8),
+        IVORY_SOFT,
+    );
+}
+
+fn draw_world_atlas_modal(
+    ui: &mut egui::Ui,
+    viewport: Rect,
+    atlas: &WorldAtlasHud,
+    actions: &mut StudioPanelActions,
+) {
+    let win_frame = Frame::new()
+        .fill(OBSIDIAN_PANEL)
+        .stroke(Stroke::new(1.5, GOLD_MID))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(16, 14));
+
+    ui.painter().rect_filled(
+        viewport,
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(4, 4, 7, 148),
+    );
+    let modal_w = 736.0_f32.min((viewport.width() - 32.0).max(320.0));
+    let modal_h = 504.0_f32.min((viewport.height() - 32.0).max(240.0));
+    let modal_rect = Rect::from_center_size(viewport.center(), Vec2::new(modal_w, modal_h));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(modal_rect), |ui| {
+        win_frame.show(ui, |ui| {
+            // Header row
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(space_uppercase(&atlas.world_title))
+                            .size(16.0)
+                            .strong()
+                            .color(GOLD_BRIGHT),
+                    );
+                    ui.label(
+                        RichText::new(&atlas.world_subtitle)
+                            .size(10.5)
+                            .color(IVORY_MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Close [M]").clicked() {
+                        actions.close_world_atlas = true;
+                    }
+                });
+            });
+            draw_gold_rule(ui);
+
+            ui.horizontal(|ui| {
+                // Left: Interactive procedural world map canvas
+                let map_size = Vec2::splat(412.0);
+                let (map_rect, map_response) =
+                    ui.allocate_exact_size(map_size, egui::Sense::click());
+                let painter = ui.painter_at(map_rect);
+
+                painter.rect_filled(map_rect, CornerRadius::same(2), OBSIDIAN_DEEP);
+                painter.rect_stroke(
+                    map_rect,
+                    CornerRadius::same(2),
+                    Stroke::new(1.0, GOLD_DIM),
+                    StrokeKind::Inside,
+                );
+
+                // Coordinate grid (6 divisions -> ~4.1 km per cell)
+                let grid_divs = 6_usize;
+                for i in 1..grid_divs {
+                    let frac = i as f32 / grid_divs as f32;
+                    let gx = map_rect.left() + frac * map_rect.width();
+                    let gy = map_rect.top() + frac * map_rect.height();
+                    let grid_col = Color32::from_rgba_unmultiplied(120, 102, 68, 42);
+                    painter.line_segment(
+                        [
+                            Pos2::new(gx, map_rect.top()),
+                            Pos2::new(gx, map_rect.bottom()),
+                        ],
+                        Stroke::new(0.8, grid_col),
+                    );
+                    painter.line_segment(
+                        [
+                            Pos2::new(map_rect.left(), gy),
+                            Pos2::new(map_rect.right(), gy),
+                        ],
+                        Stroke::new(0.8, grid_col),
+                    );
+                }
+
+                // Cardinal labels
+                for (lbl, pos, align) in [
+                    (
+                        "N",
+                        Pos2::new(map_rect.center().x, map_rect.top() + 8.0),
+                        Align2::CENTER_TOP,
+                    ),
+                    (
+                        "S",
+                        Pos2::new(map_rect.center().x, map_rect.bottom() - 8.0),
+                        Align2::CENTER_BOTTOM,
+                    ),
+                    (
+                        "W",
+                        Pos2::new(map_rect.left() + 8.0, map_rect.center().y),
+                        Align2::LEFT_CENTER,
+                    ),
+                    (
+                        "E",
+                        Pos2::new(map_rect.right() - 8.0, map_rect.center().y),
+                        Align2::RIGHT_CENTER,
+                    ),
+                ] {
+                    painter.text(pos, align, lbl, FontId::proportional(10.5), GOLD_DIM);
+                }
+
+                // River polyline
+                if atlas.river_polyline_norm.len() >= 2 {
+                    let pts: Vec<Pos2> = atlas
+                        .river_polyline_norm
+                        .iter()
+                        .map(|&[u, v]| {
+                            Pos2::new(
+                                map_rect.left() + u.clamp(0.0, 1.0) * map_rect.width(),
+                                map_rect.top() + v.clamp(0.0, 1.0) * map_rect.height(),
+                            )
+                        })
+                        .collect();
+                    for seg in pts.windows(2) {
+                        painter.line_segment(
+                            [seg[0], seg[1]],
+                            Stroke::new(14.0, Color32::from_rgba_unmultiplied(44, 62, 92, 96)),
+                        );
+                        painter.line_segment(
+                            [seg[0], seg[1]],
+                            Stroke::new(5.5, Color32::from_rgba_unmultiplied(88, 126, 174, 155)),
+                        );
+                    }
+                }
+
+                // Draw landmarks first, then clickable fast-travel beacons
+                let pointer_pos = map_response.hover_pos();
+                let clicked_pos = if map_response.clicked() {
+                    map_response.interact_pointer_pos()
+                } else {
+                    None
+                };
+
+                for marker in &atlas.markers {
+                    let mp = Pos2::new(
+                        map_rect.left() + marker.norm_xz[0].clamp(0.02, 0.98) * map_rect.width(),
+                        map_rect.top() + marker.norm_xz[1].clamp(0.02, 0.98) * map_rect.height(),
+                    );
+                    match marker.kind {
+                        WorldMarkerKind::Landmark => {
+                            draw_diamond(
+                                &painter,
+                                mp,
+                                5.5,
+                                Color32::from_rgba_unmultiplied(128, 114, 92, 165),
+                                Stroke::new(1.0, IVORY_MUTED),
+                            );
+                        }
+                        WorldMarkerKind::FastTravel => {
+                            let hovered = pointer_pos.is_some_and(|p| p.distance(mp) <= 13.0);
+                            if clicked_pos.is_some_and(|p| p.distance(mp) <= 13.0) {
+                                actions.fast_travel_marker_id = Some(marker.id.clone());
+                            }
+                            let halo_r = if hovered { 13.0 } else { 9.5 };
+                            painter.circle_filled(
+                                mp,
+                                halo_r,
+                                Color32::from_rgba_unmultiplied(
+                                    228,
+                                    184,
+                                    86,
+                                    if hovered { 92 } else { 44 },
+                                ),
+                            );
+                            draw_diamond(
+                                &painter,
+                                mp,
+                                if hovered { 6.5 } else { 5.2 },
+                                GOLD_BRIGHT,
+                                Stroke::new(1.0, OBSIDIAN_DEEP),
+                            );
+                            let (lbl_pos, lbl_align) = if marker.norm_xz[1] > 0.56
+                                && marker.norm_xz[1] < 0.64
+                                && marker.norm_xz[0] > 0.45
+                            {
+                                (Pos2::new(mp.x + 8.0, mp.y + 10.5), Align2::LEFT_TOP)
+                            } else if marker.norm_xz[0] < 0.25 {
+                                (Pos2::new(mp.x + 10.0, mp.y), Align2::LEFT_CENTER)
+                            } else {
+                                (Pos2::new(mp.x, mp.y - 10.5), Align2::CENTER_BOTTOM)
+                            };
+                            painter.text(
+                                lbl_pos,
+                                lbl_align,
+                                &marker.label,
+                                FontId::proportional(if hovered { 10.5 } else { 9.0 }),
+                                if hovered { Color32::WHITE } else { IVORY_SOFT },
+                            );
+                        }
+                    }
+                }
+
+                // Player directional chevron
+                let pp = Pos2::new(
+                    map_rect.left() + atlas.player_norm_xz[0].clamp(0.02, 0.98) * map_rect.width(),
+                    map_rect.top() + atlas.player_norm_xz[1].clamp(0.02, 0.98) * map_rect.height(),
+                );
+                let sin_y = atlas.player_yaw_rad.sin();
+                let cos_y = atlas.player_yaw_rad.cos();
+                let fwd = Vec2::new(-sin_y, -cos_y);
+                let side = Vec2::new(cos_y, -sin_y);
+                let chevron = vec![
+                    pp + fwd * 10.0,
+                    pp - fwd * 6.0 + side * 6.0,
+                    pp - fwd * 2.0,
+                    pp - fwd * 6.0 - side * 6.0,
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    chevron,
+                    Color32::from_rgb(92, 224, 188),
+                    Stroke::new(1.2, OBSIDIAN_DEEP),
+                ));
+
+                // Scale bar bottom-left
+                let sb_y = map_rect.bottom() - 16.0;
+                let sb_x = map_rect.left() + 14.0;
+                let sb_len = map_rect.width() * 0.20;
+                painter.line_segment(
+                    [Pos2::new(sb_x, sb_y), Pos2::new(sb_x + sb_len, sb_y)],
+                    Stroke::new(1.6, GOLD_BRIGHT),
+                );
+                painter.text(
+                    Pos2::new(sb_x, sb_y - 4.0),
+                    Align2::LEFT_BOTTOM,
+                    format!(
+                        "{:.1} km  ({:.1} km span • {:.0} km2)",
+                        (atlas.span_meters * 0.20) / 1000.0,
+                        atlas.span_meters / 1000.0,
+                        atlas.area_km2
+                    ),
+                    FontId::proportional(9.5),
+                    IVORY_SOFT,
+                );
+
+                ui.add_space(12.0);
+
+                // Right: Fast-travel directory & travel mode selector
+                ui.vertical(|ui| {
+                    ui.set_min_width(248.0);
+                    ui.set_max_width(268.0);
+
+                    section_heading(ui, "Traversal Mode [X]");
+                    ui.horizontal(|ui| {
+                        for (idx, label) in [(0_u8, "On Foot"), (1, "Steed"), (2, "Aerial")] {
+                            let selected = atlas.active_travel_mode == idx;
+                            let btn = egui::Button::new(
+                                RichText::new(label).size(11.0).color(if selected {
+                                    GOLD_BRIGHT
+                                } else {
+                                    IVORY_SOFT
+                                }),
+                            );
+                            if ui.add(btn).clicked() {
+                                actions.set_travel_mode = Some(idx);
+                            }
+                        }
+                    });
+                    let tour_label = if atlas.auto_tour_active {
+                        "Stop Auto-Tour [T]"
+                    } else {
+                        "Start Auto-Tour [T]"
+                    };
+                    if ui.button(tour_label).clicked() {
+                        actions.toggle_auto_tour = true;
+                    }
+
+                    ui.add_space(8.0);
+                    section_heading(ui, "Sites of Grace — Click to Warp");
+
+                    ScrollArea::vertical()
+                        .id_salt("atlas_warp_list")
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            for marker in atlas
+                                .markers
+                                .iter()
+                                .filter(|m| m.kind == WorldMarkerKind::FastTravel)
+                            {
+                                let du = marker.norm_xz[0] - atlas.player_norm_xz[0];
+                                let dv = marker.norm_xz[1] - atlas.player_norm_xz[1];
+                                let dist_km =
+                                    (du * du + dv * dv).sqrt() * atlas.span_meters / 1000.0;
+                                Frame::new()
+                                    .fill(OBSIDIAN_CARD)
+                                    .stroke(Stroke::new(0.8, GOLD_DIM))
+                                    .corner_radius(CornerRadius::same(2))
+                                    .inner_margin(Margin::symmetric(8, 5))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(&marker.label)
+                                                        .size(11.5)
+                                                        .color(GOLD_BRIGHT),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} • {:.1} km • {:.0}m",
+                                                        marker.region, dist_km, marker.elevation_m
+                                                    ))
+                                                    .size(9.5)
+                                                    .color(IVORY_MUTED),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui.button("Warp").clicked() {
+                                                        actions.fast_travel_marker_id =
+                                                            Some(marker.id.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        });
+                });
+            });
+        });
+    });
 }
 
 fn draw_encounter_actions_section(ui: &mut egui::Ui, actions: &mut StudioPanelActions) {

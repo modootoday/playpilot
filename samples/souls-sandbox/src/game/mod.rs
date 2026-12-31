@@ -43,18 +43,24 @@ mod native_runner {
         Phase2,
         /// Live `F1` PlayPilot Studio Panel open with selected pillar cyan-gold AABB & `F5` NavMesh.
         Editor,
+        /// Panoramic Seoul-scale (`604 km^2`) open-world vista over the Ashen Rift River.
+        WorldVista,
+        /// Open-world vista with the interactive `[M]` World Atlas modal displayed.
+        WorldAtlas,
     }
 
     impl DemoShot {
-        /// Parses a CLI shot name (`overview`, `boss`, `phase2`, `editor`).
+        /// Parses a CLI shot name (`overview`, `boss`, `phase2`, `editor`, `world_vista`, `world_atlas`).
         pub fn parse(name: &str) -> EngineResult<Self> {
             match name {
                 "overview" => Ok(Self::Overview),
                 "boss" => Ok(Self::Boss),
                 "phase2" => Ok(Self::Phase2),
                 "editor" => Ok(Self::Editor),
+                "world_vista" => Ok(Self::WorldVista),
+                "world_atlas" => Ok(Self::WorldAtlas),
                 other => Err(EngineError::InvalidArgument(format!(
-                    "unsupported shot '{other}' (expected overview, boss, phase2, or editor)"
+                    "unsupported shot '{other}' (expected overview, boss, phase2, editor, world_vista, or world_atlas)"
                 ))),
             }
         }
@@ -66,6 +72,8 @@ mod native_runner {
                 Self::Boss => "boss",
                 Self::Phase2 => "phase2",
                 Self::Editor => "editor",
+                Self::WorldVista => "world_vista",
+                Self::WorldAtlas => "world_atlas",
             }
         }
     }
@@ -97,6 +105,12 @@ mod native_runner {
             DemoShot::Boss => state.setup_boss_shot(),
             DemoShot::Phase2 => state.setup_phase2_shot(),
             DemoShot::Editor => state.setup_editor_shot(),
+            DemoShot::WorldVista => state.setup_world_vista_shot(),
+            DemoShot::WorldAtlas => state.setup_world_atlas_shot(),
+        }
+        for ring_idx in state.take_dirty_clipmap_rings() {
+            let mesh = state.rebuild_clipmap_ring_mesh(ring_idx);
+            let _ = renderer.replace_mesh(assets.clipmap_ring_meshes[ring_idx], &mesh);
         }
 
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
@@ -112,7 +126,11 @@ mod native_runner {
             ribbon_vertices: &built.ribbon_vertices,
             point_lights: &built.point_lights,
             particles: &built.particles,
-            foliage_mesh: Some(assets.grass_mesh),
+            foliage_mesh: if state.open_world_vista_mode {
+                None
+            } else {
+                Some(assets.grass_mesh)
+            },
             debug_lines: built.debug_lines.as_ref(),
         };
 
@@ -183,6 +201,12 @@ mod native_runner {
             DemoShot::Boss => state.setup_boss_shot(),
             DemoShot::Phase2 => state.setup_phase2_shot(),
             DemoShot::Editor => state.setup_editor_shot(),
+            DemoShot::WorldVista => state.setup_world_vista_shot(),
+            DemoShot::WorldAtlas => state.setup_world_atlas_shot(),
+        }
+        for ring_idx in state.take_dirty_clipmap_rings() {
+            let mesh = state.rebuild_clipmap_ring_mesh(ring_idx);
+            let _ = renderer.replace_mesh(assets.clipmap_ring_meshes[ring_idx], &mesh);
         }
 
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
@@ -199,7 +223,11 @@ mod native_runner {
             ribbon_vertices: &built.ribbon_vertices,
             point_lights: &built.point_lights,
             particles: &built.particles,
-            foliage_mesh: Some(assets.grass_mesh),
+            foliage_mesh: if state.open_world_vista_mode {
+                None
+            } else {
+                Some(assets.grass_mesh)
+            },
             debug_lines: built.debug_lines.as_ref(),
         };
 
@@ -577,7 +605,11 @@ mod native_runner {
                                 || rt.input_state.is_key_down("RCTRL");
                             match code {
                                 KeyCode::Escape => {
-                                    if rt.state.studio.visible {
+                                    if rt.state.world_atlas_open {
+                                        rt.state.world_atlas_open = false;
+                                        rt.input_state.cursor_grabbed = true;
+                                        Self::set_cursor_grabbed(&rt.window, true);
+                                    } else if rt.state.studio.visible {
                                         rt.state.studio.visible = false;
                                         rt.input_state.cursor_grabbed = true;
                                         Self::set_cursor_grabbed(&rt.window, true);
@@ -629,6 +661,15 @@ mod native_runner {
                                 KeyCode::KeyR => rt.pending_edges.heal_pressed = true,
                                 KeyCode::KeyE => rt.pending_edges.interact_pressed = true,
                                 KeyCode::KeyQ => rt.pending_edges.lock_on_pressed = true,
+                                KeyCode::KeyM => {
+                                    let open = !rt.state.world_atlas_open;
+                                    rt.state.world_atlas_open = open;
+                                    rt.input_state.cursor_grabbed = !open;
+                                    Self::set_cursor_grabbed(&rt.window, !open);
+                                }
+                                KeyCode::KeyX => rt.pending_edges.cycle_travel_mode_pressed = true,
+                                KeyCode::KeyT => rt.pending_edges.toggle_auto_tour_pressed = true,
+                                KeyCode::KeyG => rt.pending_edges.cycle_grace_pressed = true,
                                 _ => {}
                             }
                         }
@@ -699,6 +740,10 @@ mod native_runner {
                     frame_input.block_held = rt.input_state.is_key_down("V")
                         || rt.input_state.is_key_down("LCTRL")
                         || rt.input_state.is_key_down("RCTRL");
+                    frame_input.ascend_held = rt.input_state.is_key_down("SPACE");
+                    frame_input.descend_held = rt.input_state.is_key_down("V")
+                        || rt.input_state.is_key_down("LCTRL")
+                        || rt.input_state.is_key_down("RCTRL");
                     frame_input.lmb_held = rt.input_state.is_key_down("MouseLeft");
                     let [mdx, mdy] = rt.input_state.take_mouse_delta();
                     frame_input.mouse_dx = mdx;
@@ -711,6 +756,12 @@ mod native_runner {
                             let _ = rt.renderer.replace_mesh(rt.assets.terrain_mesh, &mesh);
                         }
                         rt.state.terrain_dirty = false;
+                    }
+                    for ring_idx in rt.state.take_dirty_clipmap_rings() {
+                        let mesh = rt.state.rebuild_clipmap_ring_mesh(ring_idx);
+                        let _ = rt
+                            .renderer
+                            .replace_mesh(rt.assets.clipmap_ring_meshes[ring_idx], &mesh);
                     }
 
                     let (w, h) = rt.renderer.size();
@@ -728,7 +779,11 @@ mod native_runner {
                         ribbon_vertices: &built.ribbon_vertices,
                         point_lights: &built.point_lights,
                         particles: &built.particles,
-                        foliage_mesh: Some(rt.assets.grass_mesh),
+                        foliage_mesh: if rt.state.open_world_vista_mode {
+                            None
+                        } else {
+                            Some(rt.assets.grass_mesh)
+                        },
                         debug_lines: built.debug_lines.as_ref(),
                     };
 
@@ -758,7 +813,12 @@ mod native_runner {
                     if let Err(err) = render_res {
                         eprintln!("render error: {err}");
                     }
+                    let was_atlas_open = rt.state.world_atlas_open;
                     rt.state.apply_studio_actions(&actions);
+                    if was_atlas_open && !rt.state.world_atlas_open && !rt.state.studio.visible {
+                        rt.input_state.cursor_grabbed = true;
+                        Self::set_cursor_grabbed(&rt.window, true);
+                    }
                 }
                 _ => {}
             }
@@ -1061,7 +1121,9 @@ mod web_runner {
                                 || rt.input_state.is_key_down("RCTRL");
                             match code {
                                 KeyCode::Escape => {
-                                    if rt.state.studio.visible {
+                                    if rt.state.world_atlas_open {
+                                        rt.state.world_atlas_open = false;
+                                    } else if rt.state.studio.visible {
                                         rt.state.studio.visible = false;
                                     } else {
                                         rt.input_state.cursor_grabbed = false;
@@ -1112,6 +1174,15 @@ mod web_runner {
                                 KeyCode::KeyR => rt.pending_edges.heal_pressed = true,
                                 KeyCode::KeyE => rt.pending_edges.interact_pressed = true,
                                 KeyCode::KeyQ => rt.pending_edges.lock_on_pressed = true,
+                                KeyCode::KeyM => {
+                                    let open = !rt.state.world_atlas_open;
+                                    rt.state.world_atlas_open = open;
+                                    rt.input_state.cursor_grabbed = !open;
+                                    Self::set_cursor_grabbed(&rt.window, !open);
+                                }
+                                KeyCode::KeyX => rt.pending_edges.cycle_travel_mode_pressed = true,
+                                KeyCode::KeyT => rt.pending_edges.toggle_auto_tour_pressed = true,
+                                KeyCode::KeyG => rt.pending_edges.cycle_grace_pressed = true,
                                 _ => {}
                             }
                         }
@@ -1198,6 +1269,10 @@ mod web_runner {
                     frame_input.block_held = rt.input_state.is_key_down("V")
                         || rt.input_state.is_key_down("LCTRL")
                         || rt.input_state.is_key_down("RCTRL");
+                    frame_input.ascend_held = rt.input_state.is_key_down("SPACE");
+                    frame_input.descend_held = rt.input_state.is_key_down("V")
+                        || rt.input_state.is_key_down("LCTRL")
+                        || rt.input_state.is_key_down("RCTRL");
                     frame_input.lmb_held = rt.input_state.is_key_down("MouseLeft");
                     let [mdx, mdy] = rt.input_state.take_mouse_delta();
                     frame_input.mouse_dx = mdx;
@@ -1210,6 +1285,12 @@ mod web_runner {
                             let _ = rt.renderer.replace_mesh(rt.assets.terrain_mesh, &mesh);
                         }
                         rt.state.terrain_dirty = false;
+                    }
+                    for ring_idx in rt.state.take_dirty_clipmap_rings() {
+                        let mesh = rt.state.rebuild_clipmap_ring_mesh(ring_idx);
+                        let _ = rt
+                            .renderer
+                            .replace_mesh(rt.assets.clipmap_ring_meshes[ring_idx], &mesh);
                     }
 
                     let (w, h) = rt.renderer.size();
@@ -1227,7 +1308,11 @@ mod web_runner {
                         ribbon_vertices: &built.ribbon_vertices,
                         point_lights: &built.point_lights,
                         particles: &built.particles,
-                        foliage_mesh: Some(rt.assets.grass_mesh),
+                        foliage_mesh: if rt.state.open_world_vista_mode {
+                            None
+                        } else {
+                            Some(rt.assets.grass_mesh)
+                        },
                         debug_lines: built.debug_lines.as_ref(),
                     };
 
@@ -1256,7 +1341,12 @@ mod web_runner {
                     ) {
                         set_status(&format!("Render error: {err}"), true);
                     }
+                    let was_atlas_open = rt.state.world_atlas_open;
                     rt.state.apply_studio_actions(&actions);
+                    if was_atlas_open && !rt.state.world_atlas_open && !rt.state.studio.visible {
+                        rt.input_state.cursor_grabbed = true;
+                        Self::set_cursor_grabbed(&rt.window, true);
+                    }
                     rt.window.request_redraw();
                 }
                 _ => {}

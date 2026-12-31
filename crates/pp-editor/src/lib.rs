@@ -28,7 +28,10 @@ pub use bridge::{
     dispatch_bridge_request, request_mutates_document,
 };
 #[cfg(feature = "egui-overlay")]
-pub use egui_overlay::{EguiOverlayRenderer, GameHudFrame, StudioPanelActions, StudioPanelState};
+pub use egui_overlay::{
+    EguiOverlayRenderer, GameHudFrame, StudioPanelActions, StudioPanelState, WorldAtlasHud,
+    WorldMapMarker, WorldMarkerKind, WorldTelemetryHud,
+};
 pub use gizmo::{
     DEFAULT_HISTORY_CAPACITY, GizmoMode, GizmoSnap, TransformCommand, UndoRedoStack,
     ray_aabb_intersect, screen_to_world_ray,

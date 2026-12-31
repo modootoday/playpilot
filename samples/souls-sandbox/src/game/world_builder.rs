@@ -14,6 +14,10 @@ use pp_render::{
 use pp_world::{FoliageSystem, HeightmapTerrain, ScatterConfig};
 
 use crate::game::cape::{CAPE_BONE_COUNT, build_skinned_cape_mesh, remove_rigid_mantle};
+use crate::open_world::{
+    CLIPMAP_RING_COUNT, RIVER_WATER_LEVEL_M, SeoulScaleWorldField, WORLD_HALF_SPAN_M, WORLD_SPAN_M,
+    build_clipmap_ring_mesh,
+};
 
 /// Terrain grid resolution (129x129 vertices).
 pub const TERRAIN_GRID: u32 = 129;
@@ -399,6 +403,21 @@ pub struct AshenWorldAssets {
     pub boss_meshes: CharacterMeshSet,
     pub grass_count: usize,
     pub foliage_system: FoliageSystem,
+    // Seoul-scale open-world assets (`The Ashen Reach`, `603.98 km^2`)
+    pub clipmap_ring_meshes: [GpuMeshId; CLIPMAP_RING_COUNT],
+    pub river_water_mesh: GpuMeshId,
+    pub grace_beacon_mesh: GpuMeshId,
+    pub macro_world_tree_mesh: GpuMeshId,
+    pub macro_citadel_mesh: GpuMeshId,
+    pub macro_spire_mesh: GpuMeshId,
+    pub macro_belltower_mesh: GpuMeshId,
+    pub macro_viaduct_mesh: GpuMeshId,
+    pub macro_monolith_mesh: GpuMeshId,
+    pub prop_tree_mesh: GpuMeshId,
+    pub prop_pillar_mesh: GpuMeshId,
+    pub prop_arch_mesh: GpuMeshId,
+    pub prop_basalt_mesh: GpuMeshId,
+    pub prop_brazier_mesh: GpuMeshId,
 }
 
 /// Default foliage scatter budget (`~6,500` final blades on `wasm32`, `~13,829` on native).
@@ -885,6 +904,32 @@ pub fn build_and_upload_world_with_grass(
     let captain_meshes = upload_bridge_captain_meshes(renderer)?;
     let boss_meshes = upload_boss_warden_meshes(renderer)?;
 
+    // Upload Seoul-scale open-world concentric Geo-Clipmap rings, river ribbon, Grace beacons,
+    // macro-sightline megastructures, and reusable biome streaming props.
+    let sanctuary_fn = |x: f32, z: f32| terrain.height_at(x, z);
+    let mut clipmap_ring_meshes = [terrain_mesh; CLIPMAP_RING_COUNT];
+    for (ring_idx, slot) in clipmap_ring_meshes.iter_mut().enumerate() {
+        let ring_data = build_clipmap_ring_mesh(ring_idx, [0.0, 0.0], Some(&sanctuary_fn));
+        *slot = renderer.upload_mesh(&ring_data)?;
+    }
+    let river_water_mesh = renderer.upload_mesh(&build_ashen_river_mesh())?;
+    let grace_beacon_mesh = renderer.upload_mesh(&build_grace_beacon_mesh())?;
+    let macro_world_tree_mesh = renderer.upload_mesh(&build_spectral_tree_mesh(
+        720.0,
+        [0.44, 0.30, 0.12, 1.0],
+        [1.45, 0.96, 0.28],
+    ))?;
+    let macro_citadel_mesh = renderer.upload_mesh(&build_macro_citadel_mesh())?;
+    let macro_spire_mesh = renderer.upload_mesh(&build_macro_spire_mesh())?;
+    let macro_belltower_mesh = renderer.upload_mesh(&build_macro_belltower_mesh())?;
+    let macro_viaduct_mesh = renderer.upload_mesh(&build_macro_viaduct_mesh())?;
+    let macro_monolith_mesh = renderer.upload_mesh(&build_macro_monolith_mesh())?;
+    let prop_tree_mesh = renderer.upload_mesh(&build_spectral_tree_mesh(
+        14.0,
+        [0.24, 0.18, 0.10, 1.0],
+        [0.72, 0.50, 0.18],
+    ))?;
+
     Ok(AshenWorldAssets {
         terrain_mesh,
         grass_mesh,
@@ -913,6 +958,20 @@ pub fn build_and_upload_world_with_grass(
         boss_meshes,
         grass_count,
         foliage_system,
+        clipmap_ring_meshes,
+        river_water_mesh,
+        grace_beacon_mesh,
+        macro_world_tree_mesh,
+        macro_citadel_mesh,
+        macro_spire_mesh,
+        macro_belltower_mesh,
+        macro_viaduct_mesh,
+        macro_monolith_mesh,
+        prop_tree_mesh,
+        prop_pillar_mesh: pillar_tall,
+        prop_arch_mesh: arch_med,
+        prop_basalt_mesh: monolith,
+        prop_brazier_mesh: brazier_stand,
     })
 }
 
@@ -1816,6 +1875,230 @@ fn build_bridge_parapet_mesh() -> MeshData {
 #[inline]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+/// Builds the reflective Ashen Rift River ribbon spanning the entire `24.6 km` continent.
+fn build_ashen_river_mesh() -> MeshData {
+    let segs = 128_usize;
+    let y = RIVER_WATER_LEVEL_M as f32;
+    let mut vertices = Vec::with_capacity((segs + 1) * 2);
+    let mut indices = Vec::with_capacity(segs * 6);
+    let water_col = [0.022_f32, 0.048, 0.095, 1.0];
+    let emissive = [0.01, 0.025, 0.05];
+    for i in 0..=segs {
+        let t = i as f64 / segs as f64;
+        let wx = -WORLD_HALF_SPAN_M + t * WORLD_SPAN_M;
+        let cz = SeoulScaleWorldField::river_center_z(wx);
+        let hw = SeoulScaleWorldField::river_half_width(wx) * 1.18;
+        let u = t as f32 * 24.0;
+        vertices.push(PbrVertex::new(
+            [wx as f32, y, (cz - hw) as f32],
+            [0.0, 1.0, 0.0],
+            water_col,
+            [u, 0.0, 0.09, 0.62],
+            emissive,
+            1.0,
+        ));
+        vertices.push(PbrVertex::new(
+            [wx as f32, y, (cz + hw) as f32],
+            [0.0, 1.0, 0.0],
+            water_col,
+            [u, 1.0, 0.09, 0.62],
+            emissive,
+            1.0,
+        ));
+    }
+    for i in 0..segs as u32 {
+        let i0 = i * 2;
+        let i1 = i0 + 1;
+        let i2 = i0 + 2;
+        let i3 = i0 + 3;
+        indices.extend_from_slice(&[i0, i1, i3, i0, i3, i2]);
+    }
+    MeshData { vertices, indices }
+}
+
+/// Tall translucent golden light pillar marking each Site of Grace from kilometers away.
+fn build_grace_beacon_mesh() -> MeshData {
+    build_cylinder_mesh(
+        1.2,
+        4.2,
+        280.0,
+        8,
+        [1.0, 0.85, 0.42, 0.52],
+        [0.4, 0.0],
+        [2.8, 1.9, 0.52],
+    )
+}
+
+/// Monumental tiered obsidian citadel crowning Crownspire Ridge (`+836 m` peak).
+fn build_macro_citadel_mesh() -> MeshData {
+    let mut m = MeshData::new();
+    let stone = [0.10, 0.11, 0.14, 1.0];
+    let trim = [0.58, 0.46, 0.24, 1.0];
+    let base = build_box_mesh(Vec3::new(110.0, 62.0, 88.0), stone, 0.78, 0.15, [0.0; 3]);
+    m.append_transformed(
+        &base,
+        Mat4::from_translation(Vec3::new(0.0, 56.0, 0.0)),
+        None,
+        None,
+    );
+    let keep = build_box_mesh(Vec3::new(56.0, 118.0, 52.0), stone, 0.72, 0.20, [0.0; 3]);
+    m.append_transformed(
+        &keep,
+        Mat4::from_translation(Vec3::new(0.0, 148.0, 0.0)),
+        None,
+        None,
+    );
+    let spire = build_cylinder_mesh(28.0, 4.5, 110.0, 8, stone, [0.65, 0.25], [0.0; 3]);
+    m.append_transformed(
+        &spire,
+        Mat4::from_translation(Vec3::new(0.0, 224.0, 0.0)),
+        None,
+        None,
+    );
+    let crown = build_cylinder_mesh(10.0, 14.0, 16.0, 8, trim, [0.35, 0.85], [1.6, 1.1, 0.35]);
+    m.append_transformed(
+        &crown,
+        Mat4::from_translation(Vec3::new(0.0, 265.0, 0.0)),
+        None,
+        None,
+    );
+    for (ox, oz) in [(-92.0, -58.0), (92.0, -58.0), (-92.0, 58.0), (92.0, 58.0)] {
+        let turret = build_cylinder_mesh(18.0, 13.0, 145.0, 8, stone, [0.78, 0.16], [0.0; 3]);
+        m.append_transformed(
+            &turret,
+            Mat4::from_translation(Vec3::new(ox, 68.0, oz)),
+            None,
+            None,
+        );
+    }
+    m
+}
+
+/// Towering `555 m` gilded needle anchor for Cindersteppe Citadel.
+fn build_macro_spire_mesh() -> MeshData {
+    let mut m = MeshData::new();
+    let obsidian = [0.11, 0.09, 0.09, 1.0];
+    let gold = [0.82, 0.58, 0.22, 1.0];
+    let podium = build_cylinder_mesh(78.0, 56.0, 86.0, 12, obsidian, [0.75, 0.22], [0.0; 3]);
+    m.append_transformed(
+        &podium,
+        Mat4::from_translation(Vec3::new(0.0, 36.0, 0.0)),
+        None,
+        None,
+    );
+    let shaft = build_cylinder_mesh(44.0, 14.0, 360.0, 10, obsidian, [0.58, 0.35], [0.0; 3]);
+    m.append_transformed(
+        &shaft,
+        Mat4::from_translation(Vec3::new(0.0, 248.0, 0.0)),
+        None,
+        None,
+    );
+    let tip = build_cylinder_mesh(16.0, 1.5, 145.0, 8, gold, [0.32, 0.88], [1.4, 0.82, 0.24]);
+    m.append_transformed(
+        &tip,
+        Mat4::from_translation(Vec3::new(0.0, 488.0, 0.0)),
+        None,
+        None,
+    );
+    m
+}
+
+/// Misty belltower silhouette anchored on Sunken Isle and Mire of Weeping Bells.
+fn build_macro_belltower_mesh() -> MeshData {
+    let mut m = MeshData::new();
+    let stone = [0.18, 0.19, 0.21, 1.0];
+    let bronze = [0.64, 0.48, 0.24, 1.0];
+    let body = build_box_mesh(Vec3::new(28.0, 78.0, 28.0), stone, 0.84, 0.08, [0.0; 3]);
+    m.append_transformed(
+        &body,
+        Mat4::from_translation(Vec3::new(0.0, 72.0, 0.0)),
+        None,
+        None,
+    );
+    let belfry = build_cylinder_mesh(24.0, 18.0, 46.0, 8, stone, [0.80, 0.12], [0.0; 3]);
+    m.append_transformed(
+        &belfry,
+        Mat4::from_translation(Vec3::new(0.0, 146.0, 0.0)),
+        None,
+        None,
+    );
+    let bell = build_sphere_mesh(9.0, 10, 6, bronze, 0.32, 0.88, [0.95, 0.65, 0.22]);
+    m.append_transformed(
+        &bell,
+        Mat4::from_translation(Vec3::new(0.0, 144.0, 0.0)),
+        None,
+        None,
+    );
+    let cap = build_cylinder_mesh(20.0, 2.0, 44.0, 8, stone, [0.76, 0.12], [0.0; 3]);
+    m.append_transformed(
+        &cap,
+        Mat4::from_translation(Vec3::new(0.0, 188.0, 0.0)),
+        None,
+        None,
+    );
+    m
+}
+
+/// Colossal multi-pier stone viaduct spanning the Ashen Rift River.
+fn build_macro_viaduct_mesh() -> MeshData {
+    let mut m = MeshData::new();
+    let stone = [0.22, 0.21, 0.20, 1.0];
+    let deck = build_box_mesh(Vec3::new(22.0, 9.0, 560.0), stone, 0.88, 0.05, [0.0; 3]);
+    m.append_transformed(
+        &deck,
+        Mat4::from_translation(Vec3::new(0.0, 62.0, 0.0)),
+        None,
+        None,
+    );
+    for pz in [-420.0_f32, -280.0, -140.0, 0.0, 140.0, 280.0, 420.0] {
+        let pier = build_box_mesh(Vec3::new(28.0, 54.0, 22.0), stone, 0.90, 0.04, [0.0; 3]);
+        m.append_transformed(
+            &pier,
+            Mat4::from_translation(Vec3::new(0.0, 16.0, pz)),
+            None,
+            None,
+        );
+    }
+    m
+}
+
+/// Jagged volcanic monolith crowning Duskcrag Caldera and northern watchtowers.
+fn build_macro_monolith_mesh() -> MeshData {
+    let mut m = MeshData::new();
+    let basalt = [0.10, 0.09, 0.11, 1.0];
+    let core = build_cylinder_mesh(
+        42.0,
+        14.0,
+        230.0,
+        6,
+        basalt,
+        [0.80, 0.14],
+        [0.18, 0.06, 0.04],
+    );
+    m.append_transformed(
+        &core,
+        Mat4::from_translation(Vec3::new(0.0, 108.0, 0.0)),
+        None,
+        None,
+    );
+    let ember_ring = build_cylinder_mesh(
+        22.0,
+        20.0,
+        8.0,
+        8,
+        [0.95, 0.42, 0.14, 1.0],
+        [0.4, 0.2],
+        [2.4, 0.95, 0.22],
+    );
+    m.append_transformed(
+        &ember_ring,
+        Mat4::from_translation(Vec3::new(0.0, 198.0, 0.0)),
+        None,
+        None,
+    );
+    m
 }
 
 #[inline]
