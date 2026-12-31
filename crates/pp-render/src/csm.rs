@@ -73,6 +73,36 @@ pub fn compute_csm_splits(
     camera_view_inv: Mat4,
     sun_dir: Vec3,
 ) -> EngineResult<Vec<CsmSplit>> {
+    compute_csm_splits_with_fit(config, fov_y_rad, aspect, camera_view_inv, sun_dir, false)
+}
+
+/// The built-in scene shader samples the following cascade during the final
+/// tenth of the current split and requires an interior PCF footprint. This
+/// renderer-specific fit keeps the public generic partition API unchanged.
+#[cfg(any(feature = "gpu-renderer", feature = "webgpu"))]
+pub(crate) fn compute_scene_csm_splits(
+    config: &CsmConfig,
+    fov_y_rad: f32,
+    aspect: f32,
+    camera_view_inv: Mat4,
+    sun_dir: Vec3,
+) -> EngineResult<Vec<CsmSplit>> {
+    if config.shadow_map_size <= 16 {
+        return Err(EngineError::InvalidArgument(
+            "scene CSM resolution must exceed the filter guard".into(),
+        ));
+    }
+    compute_csm_splits_with_fit(config, fov_y_rad, aspect, camera_view_inv, sun_dir, true)
+}
+
+fn compute_csm_splits_with_fit(
+    config: &CsmConfig,
+    fov_y_rad: f32,
+    aspect: f32,
+    camera_view_inv: Mat4,
+    sun_dir: Vec3,
+    scene_filter: bool,
+) -> EngineResult<Vec<CsmSplit>> {
     validate_csm_inputs(config, fov_y_rad, aspect, &camera_view_inv, sun_dir)?;
 
     let light_dir = sun_dir.normalize();
@@ -104,8 +134,13 @@ pub fn compute_csm_splits(
         let slice_far = far.max(slice_near + 1e-4);
         prev_far = slice_far;
 
+        let fit_near = if scene_filter && i > 1 {
+            (slice_near * 0.90).max(config.near)
+        } else {
+            slice_near
+        };
         let corners = slice_frustum_corners_world(
-            slice_near,
+            fit_near,
             slice_far,
             half_tan_x,
             half_tan_y,
@@ -121,6 +156,12 @@ pub fn compute_csm_splits(
         let mut radius = 0.0_f32;
         for c in &corners {
             radius = radius.max((*c - center).length());
+        }
+        if scene_filter {
+            // Receiver offset <= 2.6 + 1.2 texels, floor snap < 1 texel,
+            // and the shader rejects the outer 3 texels. Reserve eight
+            // texels per side in the final projection, before rounding.
+            radius /= 1.0 - 16.0 / config.shadow_map_size as f32;
         }
         // Round up slightly to keep cascade extents steady across floating-point jitter.
         let radius = (radius * 16.0).ceil() / 16.0;

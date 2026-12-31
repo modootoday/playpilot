@@ -16,7 +16,7 @@ use super::{
     StaticSurfaceMode, create_bone_buffer,
 };
 use crate::cooked::SurfaceCoverage;
-use crate::csm::{CsmConfig, CsmSplit, compute_csm_splits, unit_or};
+use crate::csm::{CsmConfig, CsmSplit, compute_scene_csm_splits, unit_or};
 use crate::frame_plan::{FrameFeatures, FramePass};
 use crate::mesh::DebugLineBatch;
 use crate::post::color_grading_params;
@@ -88,7 +88,7 @@ impl FrameView {
             Vec3::new(0.4, 0.5, -0.6),
         );
         let (near, far) = camera.clip_planes();
-        let cascades = compute_csm_splits(
+        let cascades = compute_scene_csm_splits(
             &CsmConfig {
                 cascades: CASCADE_COUNT as u32,
                 near,
@@ -1275,6 +1275,518 @@ impl GpuSceneRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csm_blend_receivers_fit_both_maps() -> EngineResult<()> {
+        let camera = super::super::RenderCamera {
+            position: Vec3::ZERO,
+            target: -Vec3::Z,
+            fov_y_rad: 0.1,
+            near: 0.2,
+            far: 95.0,
+            ..Default::default()
+        };
+        let mut input = SceneFrameInput {
+            camera,
+            ..Default::default()
+        };
+        input.lighting.atmosphere.sun_direction = Vec3::Y;
+        let view = FrameView::new(&input, 1.0, SceneDepthMode::ForwardFinite)?;
+        let mut min_margin = f32::INFINITY;
+        for i in 0..2 {
+            let d = view.cascades[i].far * 0.93;
+            let p = Vec3::new(0.0, 0.0, -d);
+            let c = &view.cascades[i + 1];
+            let lp = c.light_proj
+                * c.light_view
+                * (p + Vec3::Y * (1.2 * c.ortho_extents.world_units_per_texel)).extend(1.0);
+            let margin = (1.0 - lp.x.abs().max(lp.y.abs())) * 0.5 * SHADOW_MAP_SIZE as f32;
+            println!(
+                "CSM overlap {i}: receiver depth={d:.6} next margin={margin:.4} texels, next z={:.6}",
+                lp.z
+            );
+            min_margin = min_margin.min(margin);
+        }
+        assert!(
+            min_margin >= 3.0,
+            "positive-weight receivers require the actual shader margin: {min_margin}"
+        );
+        Ok(())
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    #[test]
+    fn csm_blend_gpu_shadow_interior() -> EngineResult<()> {
+        use crate::{MeshData, PbrVertex, RenderCamera, RenderSettings, SceneLightingParams};
+        let (w, h) = (193, 193);
+        let mut renderer = GpuSceneRenderer::new_headless(w, h)?;
+        renderer.set_settings(RenderSettings {
+            cloud_coverage: 0.0,
+            antialiasing: false,
+            ..Default::default()
+        });
+        renderer.set_static_batching(true);
+        let mut plane = MeshData::new();
+        let v = |x, z| {
+            PbrVertex::new(
+                [x, 0.0, z],
+                [0.0, 1.0, 0.0],
+                [0.5, 0.5, 0.5, 1.0],
+                [x, z, 0.8, 0.0],
+                [0.0; 3],
+                1.0,
+            )
+        };
+        plane.push_quad(
+            v(-10.0, -100.0),
+            v(-10.0, -1.0),
+            v(10.0, -1.0),
+            v(10.0, -100.0),
+        );
+        let floor = renderer.upload_mesh(&plane)?;
+        let mut caster_mesh = MeshData::new();
+        caster_mesh.push_quad(v(-5.0, -40.0), v(-5.0, -3.0), v(5.0, -3.0), v(5.0, -40.0));
+        let roof = renderer.upload_mesh(&caster_mesh)?;
+        let mut ground = SceneDrawItem::new(floor, Mat4::IDENTITY);
+        ground.casts_shadow = false;
+        let mut caster = SceneDrawItem::new(roof, Mat4::from_translation(Vec3::Y * 2.0));
+        caster.casts_shadow = true;
+        let camera = RenderCamera {
+            position: Vec3::Y * 0.45,
+            target: Vec3::new(0.0, 0.405, -1.0),
+            fov_y_rad: 0.1,
+            near: 0.2,
+            far: 95.0,
+            ..Default::default()
+        };
+        let mut lighting = SceneLightingParams {
+            enable_ssao: false,
+            enable_god_rays: false,
+            bloom_intensity: 0.0,
+            time_sec: 1.0,
+            ..Default::default()
+        };
+        lighting.atmosphere.sun_direction = Vec3::Y;
+        lighting.atmosphere.fog_density = 0.0;
+        let source = SceneShader::PbrScene.builtin_source();
+        let target = "return vec4<f32>(max(color, vec3<f32>(0.0)), in.color.a);";
+        assert_eq!(source.matches(target).count(), 1);
+        let diagnostic = source.replace(target, "return vec4<f32>(sun_vis, sample_cascade(in.world_pos, base_n, l_sun, 0), sample_cascade(in.world_pos, base_n, l_sun, 1), 1.0);");
+        renderer.reload_shader(SceneShader::PbrScene, &diagnostic)?;
+        let items = [ground, caster];
+        let input = SceneFrameInput {
+            camera,
+            lighting,
+            draw_items: &items,
+            ..Default::default()
+        };
+        let frame = FrameView::new(&input, 1.0, SceneDepthMode::ForwardFinite)?;
+        renderer.render_frame_to_rgba8(&input)?;
+        let shadow = read_water_color_depth(&renderer)?;
+        let open_input = SceneFrameInput {
+            draw_items: &[ground],
+            ..input
+        };
+        renderer.render_frame_to_rgba8(&open_input)?;
+        let open = read_water_color_depth(&renderer)?;
+        if let Some(dir) = std::env::var_os("PLAYPILOT_CSM_EVIDENCE_DIR") {
+            // Direct raw visibility visualization, without the post pipeline.
+            for (name, pixels) in [("narrow-shadow", &shadow), ("narrow-open", &open)] {
+                let image: Vec<u8> = pixels
+                    .iter()
+                    .flat_map(|p| {
+                        let gray = (p[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                        [gray, gray, gray, 255]
+                    })
+                    .collect();
+                GpuSceneRenderer::save_rgba8_png(
+                    std::path::Path::new(&dir).join(format!("{name}.png")),
+                    w,
+                    h,
+                    &image,
+                )?;
+            }
+        }
+        let f = (camera.target - camera.position).normalize();
+        let right = f.cross(Vec3::Y).normalize();
+        let up = right.cross(f);
+        let tan = (camera.fov_y_rad * 0.5).tan();
+        let mut count = [0usize; 2];
+        let mut max_visibility = [0.0f32; 2];
+        let mut bad = [0usize; 2];
+        let mut open_min = 1.0f32;
+        for y in 0..h {
+            for x in 0..w {
+                let nx = 2.0 * (x as f32 + 0.5) / w as f32 - 1.0;
+                let ny = 1.0 - 2.0 * (y as f32 + 0.5) / h as f32;
+                let ray = f + (right * nx + up * ny) * tan;
+                if ray.y >= 0.0 {
+                    continue;
+                }
+                let d = -camera.position.y / ray.y;
+                let point = camera.position + ray * d;
+                // Ray-to-sun lands well inside the known overhead opaque
+                // caster footprint; keep away from rasterized boundary taps.
+                if point.x.abs() >= 4.0 || point.z >= -4.0 || point.z <= -39.0 {
+                    continue;
+                }
+                let idx = (y * w + x) as usize;
+                if shadow[idx][3] >= 1.0 || open[idx][3] >= 1.0 {
+                    continue;
+                }
+                for i in 0..2 {
+                    let far = frame.cascades[i].far;
+                    if d > 0.91 * far && d < 0.99 * far {
+                        count[i] += 1;
+                        max_visibility[i] = max_visibility[i].max(shadow[idx][0]);
+                        bad[i] += usize::from(shadow[idx][0] > 0.02);
+                        open_min = open_min.min(open[idx][0]);
+                    }
+                }
+            }
+        }
+        println!(
+            "CSM GPU interior: counts={count:?} false-light={bad:?} max-vis={max_visibility:?} no-caster min={open_min}"
+        );
+        assert!(
+            count.iter().all(|&n| n > 100),
+            "independent overlap receiver oracle must cover both bands"
+        );
+        assert!(open_min > 0.99, "no-caster receiver control");
+        assert_eq!(
+            bad,
+            [0, 0],
+            "opaque interior must not become light in either blend band"
+        );
+        renderer.release_mesh(floor)?;
+        renderer.release_mesh(roof)?;
+        assert_eq!(
+            renderer.resource_usage(),
+            crate::GpuResourceUsage::default()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn csm_blend_frustum_grid_covers_bias_and_preserves_logical_splits() -> EngineResult<()> {
+        use pp_base::DVec3;
+        let mut points = 0usize;
+        let mut min_margin = f64::INFINITY;
+        let mut depth_range = [f64::INFINITY, f64::NEG_INFINITY];
+        let mut texel_increase = [0.0f32; 3];
+        let mut retained_depth = true;
+        for (fov, aspect) in [(0.1, 1.0), (0.91, 16.0 / 9.0), (0.91, 0.6), (2.4, 2.5)] {
+            for (eye, direction) in [
+                (Vec3::ZERO, -Vec3::Z),
+                (
+                    Vec3::new(12.003, 3.7, -19.002),
+                    Vec3::new(0.23, -0.34, -1.0),
+                ),
+                (Vec3::new(-512.0, 21.0, 512.0), Vec3::new(-0.41, 0.18, -1.0)),
+            ] {
+                for light in [Vec3::Y, -Vec3::Y, Vec3::new(0.35, 0.65, -0.45).normalize()] {
+                    for (near, far) in [(0.2, 95.0), (0.25, 42.0)] {
+                        let camera = super::super::RenderCamera {
+                            position: eye,
+                            target: eye + direction,
+                            fov_y_rad: fov,
+                            near,
+                            far,
+                            ..Default::default()
+                        };
+                        let mut input = SceneFrameInput {
+                            camera,
+                            ..Default::default()
+                        };
+                        input.lighting.atmosphere.sun_direction = light;
+                        let frame =
+                            FrameView::new(&input, aspect, SceneDepthMode::ReverseInfinite)?;
+                        let nominal = crate::compute_csm_splits(
+                            &CsmConfig {
+                                cascades: 3,
+                                near,
+                                max_far: far,
+                                split_lambda: SHADOW_SPLIT_LAMBDA,
+                                shadow_map_size: SHADOW_MAP_SIZE,
+                            },
+                            fov,
+                            aspect,
+                            camera.view_matrix().inverse(),
+                            light,
+                        )?;
+                        let f = (camera.target - camera.position).as_dvec3().normalize();
+                        let right = f.cross(DVec3::Y).normalize();
+                        let up = right.cross(f);
+                        let tan = (f64::from(fov) * 0.5).tan();
+                        for (i, (c, old)) in frame.cascades.iter().zip(&nominal).enumerate() {
+                            assert_eq!((c.near, c.far), (old.near, old.far));
+                            texel_increase[i] = texel_increase[i].max(
+                                c.ortho_extents.world_units_per_texel
+                                    / old.ortho_extents.world_units_per_texel
+                                    - 1.0,
+                            );
+                            retained_depth &= c.ortho_extents.min.z <= old.ortho_extents.min.z
+                                && c.ortho_extents.max.z >= old.ortho_extents.max.z;
+                            let start = if i == 0 {
+                                near
+                            } else {
+                                (0.90 * frame.cascades[i - 1].far).max(near)
+                            };
+                            let vp = (c.light_proj * c.light_view).to_cols_array().map(f64::from);
+                            let l = light.as_dvec3();
+                            let t = f64::from(c.ortho_extents.world_units_per_texel);
+                            for j in 0..=8 {
+                                let d = f64::from(start)
+                                    + f64::from(c.far - start) * f64::from(j) / 8.0;
+                                for a in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+                                    for b in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+                                        let p = eye.as_dvec3()
+                                            + (f + (right * a * f64::from(aspect) + up * b) * tan)
+                                                * d;
+                                        for n in [
+                                            DVec3::Y,
+                                            DVec3::X,
+                                            -DVec3::Z,
+                                            DVec3::new(0.4, 0.1, 0.8).normalize(),
+                                        ] {
+                                            let ndl = n.dot(l).clamp(0.0, 1.0);
+                                            let q = p
+                                                + n * (2.6 * t * (1.0 - ndl * ndl).sqrt())
+                                                + l * (1.2 * t);
+                                            let clip = |k: usize| {
+                                                vp[k] * q.x
+                                                    + vp[k + 4] * q.y
+                                                    + vp[k + 8] * q.z
+                                                    + vp[k + 12]
+                                            };
+                                            let margin = (1.0 - clip(0).abs().max(clip(1).abs()))
+                                                * 0.5
+                                                * f64::from(SHADOW_MAP_SIZE);
+                                            min_margin = min_margin.min(margin);
+                                            let z = clip(2);
+                                            depth_range[0] = depth_range[0].min(z);
+                                            depth_range[1] = depth_range[1].max(z);
+                                            points += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "CSM grid {points} samples min-margin={min_margin:.6} texels depth={depth_range:?}, max texel expansion={texel_increase:?}, old caster-z retained={retained_depth}"
+        );
+        assert!(min_margin >= 3.0 && depth_range[0] >= 0.0 && depth_range[1] <= 1.0);
+        assert!(
+            retained_depth,
+            "sampled configurations retain old light-depth caster bounds"
+        );
+        // Preserve the generic public partition even for tiny caller-owned maps.
+        let generic = crate::compute_csm_splits(
+            &CsmConfig {
+                shadow_map_size: 1,
+                ..Default::default()
+            },
+            0.7,
+            1.0,
+            Mat4::IDENTITY,
+            Vec3::Y,
+        )?;
+        assert_eq!(generic.len(), 4);
+        Ok(())
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    #[test]
+    fn csm_blend_normal_fov_rebase_and_last_fade() -> EngineResult<()> {
+        use crate::{MeshData, PbrVertex, RenderCamera, RenderSettings, SceneLightingParams};
+        let (w, h) = (193, 193);
+        let mut renderer = GpuSceneRenderer::new_headless(w, h)?;
+        renderer.set_settings(RenderSettings {
+            cloud_coverage: 0.0,
+            antialiasing: false,
+            ..Default::default()
+        });
+        renderer.set_static_batching(true);
+        let mesh = |half: f32, near: f32, far: f32| {
+            let v = |x, z| {
+                PbrVertex::new(
+                    [x, 0.0, z],
+                    [0.0, 1.0, 0.0],
+                    [0.5, 0.5, 0.5, 1.0],
+                    [x, z, 0.8, 0.0],
+                    [0.0; 3],
+                    1.0,
+                )
+            };
+            let mut m = MeshData::new();
+            m.push_quad(
+                v(-half, -far),
+                v(-half, -near),
+                v(half, -near),
+                v(half, -far),
+            );
+            m
+        };
+        let floor = renderer.upload_mesh(&mesh(100.0, 0.2, 110.0))?;
+        let roof = renderer.upload_mesh(&mesh(80.0, 0.2, 110.0))?;
+        let eye = Vec3::Y * 4.0;
+        let angle = 0.48f32;
+        let f = Vec3::new(0.0, -angle.sin(), -angle.cos());
+        let camera = RenderCamera {
+            position: eye,
+            target: eye + f,
+            fov_y_rad: 52.0_f32.to_radians(),
+            near: 0.2,
+            far: 100.0,
+            ..Default::default()
+        };
+        let mut lighting = SceneLightingParams {
+            enable_ssao: false,
+            enable_god_rays: false,
+            bloom_intensity: 0.0,
+            time_sec: 1.0,
+            ..Default::default()
+        };
+        lighting.atmosphere.sun_direction = Vec3::Y;
+        lighting.atmosphere.fog_density = 0.0;
+        let source = SceneShader::PbrScene.builtin_source();
+        let target = "return vec4<f32>(max(color, vec3<f32>(0.0)), in.color.a);";
+        assert_eq!(source.matches(target).count(), 1);
+        let diagnostic = source.replace(target, "return vec4<f32>(vec3<f32>(sun_vis), 1.0);");
+        renderer.reload_shader(SceneShader::PbrScene, &diagnostic)?;
+        let original = SceneFrameInput {
+            camera,
+            lighting,
+            ..Default::default()
+        };
+        let frame = FrameView::new(&original, 1.0, SceneDepthMode::ForwardFinite)?;
+        let right = f.cross(Vec3::Y).normalize();
+        let up = right.cross(f);
+        let tan = (camera.fov_y_rad * 0.5).tan();
+        let mut oracle = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let nx = 2.0 * (x as f32 + 0.5) / w as f32 - 1.0;
+                let ny = 1.0 - 2.0 * (y as f32 + 0.5) / h as f32;
+                let ray = f + (right * nx + up * ny) * tan;
+                if ray.y >= 0.0 {
+                    continue;
+                }
+                let d = -eye.y / ray.y;
+                let p = eye + ray * d;
+                if p.x.abs() >= 78.0 || p.z >= -2.0 || p.z <= -108.0 || d >= 99.0 {
+                    continue;
+                }
+                for (i, c) in frame.cascades.iter().enumerate() {
+                    if d > 0.91 * c.far && d < 0.99 * c.far {
+                        let s = ((d - 0.90 * c.far) / (0.10 * c.far)).clamp(0.0, 1.0);
+                        let expected = if i == 2 { s * s * (3.0 - 2.0 * s) } else { 0.0 };
+                        oracle.push(((y * w + x) as usize, i, expected));
+                    }
+                }
+            }
+        }
+        let mut counts = [0usize; 3];
+        for &(_, i, _) in &oracle {
+            counts[i] += 1;
+        }
+        assert!(
+            counts.iter().all(|&n| n > 0),
+            "normal-FOV oracle must cover both blends and final fade"
+        );
+        let mut baseline: Vec<f32> = Vec::new();
+        for (mode, shift) in [
+            (SceneDepthMode::ForwardFinite, Vec3::ZERO),
+            (SceneDepthMode::ReverseInfinite, Vec3::ZERO),
+            (
+                SceneDepthMode::ReverseInfinite,
+                Vec3::new(512.0, 0.0, -512.0),
+            ),
+        ] {
+            renderer.set_depth_mode(mode);
+            let mut ground = SceneDrawItem::new(floor, Mat4::from_translation(shift));
+            ground.casts_shadow = false;
+            let mut caster =
+                SceneDrawItem::new(roof, Mat4::from_translation(shift + Vec3::Y * 6.0));
+            caster.casts_shadow = true;
+            let camera = RenderCamera {
+                position: camera.position + shift,
+                target: camera.target + shift,
+                ..camera
+            };
+            let items = [ground, caster];
+            let input = SceneFrameInput {
+                camera,
+                lighting,
+                draw_items: &items,
+                ..Default::default()
+            };
+            let image = renderer.render_frame_to_rgba8(&input)?;
+            let raw = read_water_color_depth(&renderer)?;
+            let receipt = renderer.static_frame_receipt();
+            assert_eq!(
+                receipt.scene.solid_instances, 1,
+                "roof is above the camera frustum"
+            );
+            assert!(
+                receipt.shadows.iter().all(|p| p.solid_instances == 1),
+                "off-camera roof must cast into every cascade"
+            );
+            let mut max = [0.0f32; 3];
+            let mut delta = 0.0f32;
+            for &(idx, i, expected) in &oracle {
+                assert!(
+                    if mode == SceneDepthMode::ForwardFinite {
+                        raw[idx][3] < 1.0
+                    } else {
+                        raw[idx][3] > 0.0
+                    },
+                    "oracle receiver missing"
+                );
+                max[i] = max[i].max((raw[idx][0] - expected).abs());
+                if !baseline.is_empty() {
+                    delta = delta.max((raw[idx][0] - baseline[idx]).abs());
+                }
+            }
+            println!(
+                "CSM normal FOV {mode:?} shift={shift:?}: counts={counts:?}, errors={max:?}, baseline visibility delta={delta:.8}, scene={:?}, shadows={:?}",
+                receipt.scene, receipt.shadows
+            );
+            assert!(
+                max[0] < 0.02 && max[1] < 0.02 && max[2] < 0.02,
+                "actual shader must retain both shadows and intentional final fade"
+            );
+            if baseline.is_empty() {
+                baseline = raw.iter().map(|p| p[0]).collect();
+            }
+            if let Some(dir) = std::env::var_os("PLAYPILOT_CSM_EVIDENCE_DIR") {
+                let name = if shift != Vec3::ZERO {
+                    "normal-rebased"
+                } else if mode == SceneDepthMode::ForwardFinite {
+                    "normal-forward"
+                } else {
+                    "normal-reverse"
+                };
+                GpuSceneRenderer::save_rgba8_png(
+                    std::path::Path::new(&dir).join(format!("{name}.png")),
+                    w,
+                    h,
+                    &image,
+                )?;
+            }
+        }
+        renderer.release_mesh(floor)?;
+        renderer.release_mesh(roof)?;
+        assert_eq!(
+            renderer.resource_usage(),
+            crate::GpuResourceUsage::default()
+        );
+        Ok(())
+    }
 
     #[test]
     fn reverse_infinite_projects_near_to_one_and_retains_finite_world_culling() -> EngineResult<()>
