@@ -196,6 +196,37 @@ impl Rig {
     }
 }
 
+/// Per-joint weights for one explicit clip override, bound to a shared rig.
+///
+/// Joint order matches [Rig::joints]. A mask belongs to the exact shared
+/// rig instance, not merely a skeleton of the same length.
+#[derive(Debug, Clone)]
+pub struct RigJointMask {
+    rig: Arc<Rig>,
+    weights: Vec<f32>,
+}
+
+impl RigJointMask {
+    /// Checks one finite weight in [0, 1] per joint.
+    pub fn new(rig: Arc<Rig>, weights: Vec<f32>) -> EngineResult<Self> {
+        if weights.len() != rig.joints.len()
+            || weights
+                .iter()
+                .any(|w| !w.is_finite() || !(0.0..=1.0).contains(w))
+        {
+            return Err(invalid(
+                "mask needs one finite [0, 1] weight per rig joint".into(),
+            ));
+        }
+        Ok(Self { rig, weights })
+    }
+
+    /// Weights in joint order; descendants do not inherit selection automatically.
+    pub fn weights(&self) -> &[f32] {
+        &self.weights
+    }
+}
+
 /// A negative or non-finite time step counts as zero.
 fn valid_step(dt_sec: f32) -> f32 {
     if dt_sec.is_finite() {
@@ -377,6 +408,66 @@ enum Change {
     Inertialize,
 }
 
+/// Scratch for an opt-in override. Staged data is never published on error.
+#[derive(Debug, Clone)]
+struct OverrideScratch {
+    staged: Vec<JointPose>,
+    applied: Vec<JointPose>,
+    seen: Vec<[bool; 3]>,
+    joints: Vec<Mat4>,
+    skins: Vec<Mat4>,
+}
+
+impl OverrideScratch {
+    fn new(count: usize) -> Self {
+        Self {
+            staged: vec![JointPose::IDENTITY; count],
+            applied: vec![JointPose::IDENTITY; count],
+            seen: vec![[false; 3]; count],
+            joints: vec![Mat4::IDENTITY; count],
+            skins: vec![Mat4::IDENTITY; count],
+        }
+    }
+
+    fn stage_base(&mut self, base: &[JointPose]) {
+        self.staged.copy_from_slice(base);
+        self.seen.fill([false; 3]);
+    }
+
+    fn compose(&mut self, rig: &Rig) -> EngineResult<()> {
+        for &index in &rig.order {
+            let index = usize::from(index);
+            let joint = &rig.joints[index];
+            let pose = self.staged[index];
+            if !valid_override_pose(pose) {
+                return Err(invalid(format!("override produced invalid joint {index}")));
+            }
+            let local = pose.to_mat4();
+            let model = match joint.parent {
+                Some(parent) => self.joints[usize::from(parent)] * local,
+                None => local,
+            };
+            let skin = model * joint.inverse_bind;
+            if !model.is_finite() || !skin.is_finite() {
+                return Err(invalid(format!(
+                    "override matrices overflow at joint {index}"
+                )));
+            }
+            self.joints[index] = model;
+            self.skins[index] = skin;
+        }
+        Ok(())
+    }
+}
+
+fn valid_override_rotation(rotation: Quat) -> bool {
+    rotation.is_finite() && (rotation.length_squared() - 1.0).abs() <= 1.0e-4
+}
+
+fn valid_override_pose(pose: JointPose) -> bool {
+    pose.is_finite() && valid_override_rotation(pose.rotation)
+}
+
 /// Plays the clips of a [`Rig`] and keeps its joint and skin matrices.
 ///
 /// Results depend only on the calls made, and advancing allocates nothing.
@@ -399,6 +490,8 @@ pub struct RiggedSkeletonPlayer {
     skin_matrices: Vec<Mat4>,
     /// Marks the joints below one that is adjusted.
     below: Vec<bool>,
+    override_scratch: Option<OverrideScratch>,
+    override_active: bool,
 }
 
 impl RiggedSkeletonPlayer {
@@ -419,6 +512,8 @@ impl RiggedSkeletonPlayer {
             joint_matrices: vec![Mat4::IDENTITY; count],
             skin_matrices: vec![Mat4::IDENTITY; count],
             below: vec![false; count],
+            override_scratch: None,
+            override_active: false,
         };
         player.compose();
         player
@@ -508,6 +603,174 @@ impl RiggedSkeletonPlayer {
         self.apply_offsets(valid_step(dt_sec));
         self.compose();
         Ok(())
+    }
+
+    /// Applies one explicit masked clip override after base evaluation and before
+    /// model-space IK, foot locking, or secondary motion.
+    ///
+    /// The clip time is sampled with the existing hold/STEP/LINEAR rules. The
+    /// independent alpha and joint weights are multiplied, not renormalized
+    /// against the base. Missing properties preserve the base; if channels
+    /// overlap, the last channel containing that property wins. Each property
+    /// is blended once, from the current base pose, never from a prior override.
+    ///
+    /// Changes only effective locals and display matrices. Base pose, temporal
+    /// history, and clip clocks remain untouched. Call again after each base
+    /// advance/show. A zero/no-contribution call clears a previous override;
+    /// applying after matrix-only constraints intentionally recomposes them away.
+    /// Invalid requests or nonfinite staged output leave published state intact.
+    pub fn override_masked(
+        &mut self,
+        clip: usize,
+        time_sec: f32,
+        mask: &RigJointMask,
+        alpha: f32,
+    ) -> EngineResult<()> {
+        if !Arc::ptr_eq(&self.rig, &mask.rig) {
+            return Err(invalid("joint mask belongs to another rig".into()));
+        }
+        let clip = self
+            .rig
+            .clips
+            .get(clip)
+            .ok_or_else(|| invalid("override clip is outside rig".into()))?;
+        if !time_sec.is_finite() || !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
+            return Err(invalid(
+                "override needs finite time and alpha in [0, 1]".into(),
+            ));
+        }
+        if !self.pose.iter().copied().all(valid_override_pose) {
+            return Err(invalid("override base pose is invalid".into()));
+        }
+        if alpha == 0.0 || mask.weights.iter().all(|&w| w == 0.0) {
+            return self.clear_masked_override();
+        }
+
+        let scratch = self
+            .override_scratch
+            .get_or_insert_with(|| OverrideScratch::new(self.pose.len()));
+        scratch.stage_base(&self.pose);
+        let mut contributed = false;
+        // Reverse scan resolves last nonempty properties before sampling them.
+        for channel in clip.channels.iter().rev() {
+            let i = usize::from(channel.joint);
+            let weight = alpha * mask.weights[i];
+            if weight == 0.0 {
+                continue;
+            }
+            let pose = &mut scratch.staged[i];
+            let seen = &mut scratch.seen[i];
+            if !seen[0]
+                && let Some(value) = sample(
+                    &channel.translations,
+                    time_sec,
+                    channel.interpolation.translation,
+                    Vec3::lerp,
+                )
+            {
+                if !value.is_finite() {
+                    return Err(invalid("override translation sample is nonfinite".into()));
+                }
+                pose.translation = if weight == 1.0 {
+                    value
+                } else {
+                    pose.translation.lerp(value, weight)
+                };
+                seen[0] = true;
+                contributed = true;
+            }
+            if !seen[1]
+                && let Some(value) = sample(
+                    &channel.rotations,
+                    time_sec,
+                    channel.interpolation.rotation,
+                    |a, b, share| {
+                        if valid_override_rotation(a)
+                            && valid_override_rotation(b)
+                            && share.is_finite()
+                        {
+                            a.slerp(b, share)
+                        } else {
+                            Quat::from_xyzw(f32::NAN, 0.0, 0.0, 0.0)
+                        }
+                    },
+                )
+            {
+                if !valid_override_rotation(value) {
+                    return Err(invalid("override rotation sample is invalid".into()));
+                }
+                pose.rotation = if weight == 1.0 {
+                    value
+                } else {
+                    pose.rotation.slerp(value, weight).normalize()
+                };
+                seen[1] = true;
+                contributed = true;
+            }
+            if !seen[2]
+                && let Some(value) = sample(
+                    &channel.scales,
+                    time_sec,
+                    channel.interpolation.scale,
+                    Vec3::lerp,
+                )
+            {
+                if !value.is_finite() {
+                    return Err(invalid("override scale sample is nonfinite".into()));
+                }
+                pose.scale = if weight == 1.0 {
+                    value
+                } else {
+                    pose.scale.lerp(value, weight)
+                };
+                seen[2] = true;
+                contributed = true;
+            }
+        }
+        if !contributed && !self.override_active {
+            return self.clear_masked_override();
+        }
+        scratch.compose(&self.rig)?;
+        std::mem::swap(&mut self.joint_matrices, &mut scratch.joints);
+        std::mem::swap(&mut self.skin_matrices, &mut scratch.skins);
+        std::mem::swap(&mut scratch.applied, &mut scratch.staged);
+        self.override_active = contributed;
+        Ok(())
+    }
+
+    /// Removes a previously applied override, restoring the current base matrices.
+    /// Before any override, this is a no-op (including existing matrix-only edits).
+    pub fn clear_masked_override(&mut self) -> EngineResult<()> {
+        if !self.override_active {
+            if !self.pose.iter().copied().all(valid_override_pose)
+                || !self.joint_matrices.iter().all(Mat4::is_finite)
+                || !self.skin_matrices.iter().all(Mat4::is_finite)
+            {
+                return Err(invalid("override base matrices are invalid".into()));
+            }
+            return Ok(());
+        }
+        let scratch = self
+            .override_scratch
+            .get_or_insert_with(|| OverrideScratch::new(self.pose.len()));
+        scratch.stage_base(&self.pose);
+        scratch.compose(&self.rig)?;
+        std::mem::swap(&mut self.joint_matrices, &mut scratch.joints);
+        std::mem::swap(&mut self.skin_matrices, &mut scratch.skins);
+        self.override_active = false;
+        Ok(())
+    }
+
+    /// Parent-local pose after the optional override, before matrix-only constraints.
+    /// Unlike this accessor, [Self::pose] always exposes the temporal base pose.
+    pub fn effective_pose(&self) -> &[JointPose] {
+        if self.override_active
+            && let Some(scratch) = &self.override_scratch
+        {
+            &scratch.applied
+        } else {
+            &self.pose
+        }
     }
 
     /// Turns a joint and everything below it around its origin, by a rotation in model space.
@@ -643,6 +906,7 @@ impl RiggedSkeletonPlayer {
 
     /// Derives the matrices of the current pose.
     fn compose(&mut self) {
+        self.override_active = false;
         for &index in &self.rig.order {
             let index = usize::from(index);
             let joint = &self.rig.joints[index];
@@ -862,6 +1126,280 @@ mod tests {
             player.advance(DT);
             assert!((tip(&player) - before).length() < 1e-4);
         }
+    }
+
+    #[test]
+    fn masked_override_samples_each_present_property_once_and_keeps_base() -> EngineResult<()> {
+        let joints = vec![
+            joint("hand", Some(2), Vec3::X),
+            joint("leg", Some(3), -Vec3::Y),
+            joint("torso", Some(3), Vec3::Y),
+            joint("root", None, Vec3::ZERO),
+        ];
+        let base_rotation = Quat::from_rotation_x(0.7);
+        let overlay_rotation = Quat::from_rotation_z(1.2);
+        let base = RigClip {
+            name: "base".into(),
+            duration_sec: 1.0,
+            channels: vec![
+                RigChannel {
+                    joint: 3,
+                    rotations: vec![(0.0, Quat::from_rotation_y(0.9))],
+                    ..Default::default()
+                },
+                RigChannel {
+                    joint: 2,
+                    translations: vec![(0.0, Vec3::new(2.0, 3.0, 4.0))],
+                    rotations: vec![(0.0, base_rotation)],
+                    scales: vec![(0.0, Vec3::splat(2.0))],
+                    ..Default::default()
+                },
+            ],
+        };
+        let overlay = RigClip {
+            name: "overlay".into(),
+            duration_sec: 1.0,
+            channels: vec![
+                RigChannel {
+                    joint: 2,
+                    translations: vec![(0.0, Vec3::splat(99.0))],
+                    rotations: vec![(0.0, overlay_rotation)],
+                    ..Default::default()
+                },
+                RigChannel {
+                    joint: 2,
+                    interpolation: pp_assets::JointTrackInterpolation {
+                        translation: pp_assets::TrackInterpolation::Step,
+                        ..Default::default()
+                    },
+                    translations: vec![
+                        (0.0, Vec3::new(6.0, 7.0, 8.0)),
+                        (1.0, Vec3::new(10.0, 11.0, 12.0)),
+                    ],
+                    ..Default::default()
+                },
+                RigChannel {
+                    joint: 0,
+                    scales: vec![(0.0, Vec3::splat(3.0))],
+                    ..Default::default()
+                },
+                RigChannel {
+                    joint: 1,
+                    translations: vec![(0.0, Vec3::splat(42.0))],
+                    ..Default::default()
+                },
+            ],
+        };
+        let mut sign_overlay = overlay.clone();
+        sign_overlay.channels[0].rotations[0].1 = -overlay_rotation;
+        let empty = RigClip {
+            name: "empty".into(),
+            duration_sec: 1.0,
+            ..Default::default()
+        };
+        let overflow = RigClip {
+            name: "overflow".into(),
+            duration_sec: 1.0,
+            channels: vec![RigChannel {
+                joint: 0,
+                scales: vec![(0.0, Vec3::splat(f32::MAX))],
+                ..Default::default()
+            }],
+        };
+        let rig = Arc::new(Rig::new(
+            joints,
+            vec![base, overlay, sign_overlay, empty, overflow],
+        )?);
+        let mask = RigJointMask::new(Arc::clone(&rig), vec![1.0, 0.0, 0.5, 0.0])?;
+        let full = RigJointMask::new(Arc::clone(&rig), vec![1.0, 0.0, 1.0, 0.0])?;
+        let mut p = RiggedSkeletonPlayer::new(Arc::clone(&rig));
+        p.show(
+            &[RigSample {
+                clip: 0,
+                time_sec: 0.0,
+                weight: 1.0,
+            }],
+            0.0,
+        )?;
+        let base = p.pose().to_vec();
+        let base_model = p.joint_matrices().to_vec();
+        let base_skin = p.skin_matrices().to_vec();
+        p.override_masked(1, 0.5, &mask, 0.5)?;
+        let effective = p.effective_pose().to_vec();
+        assert_eq!(p.pose(), base);
+        assert_eq!(effective[2].translation, Vec3::new(3.0, 4.0, 5.0));
+        assert_eq!(effective[2].scale, base[2].scale);
+        assert_eq!(effective[0].rotation, base[0].rotation);
+        assert_eq!(effective[0].translation, base[0].translation);
+        assert_eq!(effective[0].scale, Vec3::splat(2.0));
+        let expected = base[2]
+            .rotation
+            .slerp(rig.clips()[1].channels[0].rotations[0].1, 0.25);
+        assert!(effective[2].rotation.dot(expected).abs() > 0.99999);
+        let expected_model = base_model[3] * effective[2].to_mat4();
+        assert_eq!(p.joint_matrices()[2], expected_model);
+        assert_eq!(
+            p.joint_matrices()[0],
+            expected_model * effective[0].to_mat4()
+        );
+        for i in [1, 3] {
+            assert_eq!(effective[i], base[i]);
+            assert_eq!(p.joint_matrices()[i], base_model[i]);
+            assert_eq!(p.skin_matrices()[i], base_skin[i]);
+        }
+        let displayed = p.skin_matrices().to_vec();
+        p.override_masked(1, 0.5, &mask, 0.5)?;
+        assert_eq!(p.skin_matrices(), displayed);
+        p.override_masked(2, 0.5, &mask, 0.5)?;
+        assert!(
+            p.effective_pose()[2]
+                .rotation
+                .dot(effective[2].rotation)
+                .abs()
+                > 0.99999
+        );
+
+        // Reject a foreign equal rig, bad arguments and a finite-input matrix overflow
+        // without mutating the previously displayed pose, matrices or base state.
+        let foreign = RigJointMask::new(Arc::new((*rig).clone()), vec![1.0; 4])?;
+        assert!(RigJointMask::new(Arc::clone(&rig), vec![1.0; 3]).is_err());
+        assert!(RigJointMask::new(Arc::clone(&rig), vec![f32::NAN; 4]).is_err());
+        let pose_before = p.effective_pose().to_vec();
+        let skin_before = p.skin_matrices().to_vec();
+        let model_before = p.joint_matrices().to_vec();
+        for (clip, time, mask, alpha) in [
+            (1, 0.5, &foreign, 0.0),
+            (9, 0.0, &full, 0.0),
+            (1, f32::NAN, &full, 0.0),
+            (1, 0.0, &full, 1.1),
+            (4, 0.0, &full, 1.0),
+        ] {
+            assert!(p.override_masked(clip, time, mask, alpha).is_err());
+            assert_eq!(p.effective_pose(), pose_before);
+            assert_eq!(p.skin_matrices(), skin_before);
+            assert_eq!(p.joint_matrices(), model_before);
+            assert_eq!(p.pose(), base);
+        }
+        p.override_masked(1, 1.0, &full, 1.0)?;
+        assert_eq!(
+            p.effective_pose()[2].translation,
+            Vec3::new(10.0, 11.0, 12.0)
+        );
+        assert_eq!(
+            p.effective_pose()[2].rotation,
+            rig.clips()[1].channels[0].rotations[0].1
+        );
+        p.override_masked(1, 0.5, &full, 1.0)?;
+        assert_eq!(p.effective_pose()[2].translation, Vec3::new(6.0, 7.0, 8.0));
+        p.override_masked(3, 0.0, &full, 1.0)?;
+        assert_eq!(p.effective_pose(), base);
+        assert_eq!(p.skin_matrices(), base_skin);
+        p.override_masked(1, 0.5, &full, 1.0)?;
+        p.override_masked(1, 0.5, &full, 0.0)?;
+        assert_eq!(p.joint_matrices(), base_model);
+        assert_eq!(p.skin_matrices(), base_skin);
+        p.override_masked(1, 0.5, &full, 0.5)?;
+        let mut clone = p.clone();
+        clone.clear_masked_override()?;
+        assert_eq!(clone.skin_matrices(), base_skin);
+        assert_ne!(p.skin_matrices(), base_skin);
+        p.clear_masked_override()?;
+        assert_eq!(p.effective_pose(), base);
+        assert_eq!(p.skin_matrices(), base_skin);
+        Ok(())
+    }
+
+    #[test]
+    fn masked_override_rotation_endpoints_and_invalid_samples() -> EngineResult<()> {
+        let turn = Quat::from_rotation_y(std::f32::consts::PI - 1.0e-4);
+        let clip = |name: &str, value: Quat| RigClip {
+            name: name.into(),
+            duration_sec: 1.0,
+            channels: vec![RigChannel {
+                joint: 0,
+                rotations: vec![(0.0, value), (1.0, value)],
+                ..Default::default()
+            }],
+        };
+        let rig = Arc::new(Rig::new(
+            vec![joint("root", None, Vec3::ZERO)],
+            vec![
+                clip("positive", turn),
+                clip("negative", -turn),
+                clip("invalid", Quat::from_xyzw(f32::MAX, f32::MAX, 0.0, 0.0)),
+            ],
+        )?);
+        let mut p = RiggedSkeletonPlayer::new(Arc::clone(&rig));
+        let mask = RigJointMask::new(Arc::clone(&rig), vec![1.0])?;
+        let zero = RigJointMask::new(Arc::clone(&rig), vec![-0.0])?;
+        let base = p.skin_matrices().to_vec();
+        p.override_masked(0, 0.0, &mask, 0.0)?;
+        assert_eq!(p.skin_matrices(), base);
+        p.override_masked(0, 0.0, &mask, 0.5)?;
+        let q = p.effective_pose()[0].rotation;
+        assert!((q.length_squared() - 1.0).abs() < 1.0e-5);
+        let expected = Quat::from_rotation_y((std::f32::consts::PI - 1.0e-4) * 0.5);
+        assert!(q.dot(expected).abs() > 0.99999);
+        p.override_masked(1, 0.0, &mask, 0.5)?;
+        assert!(p.effective_pose()[0].rotation.dot(q).abs() > 0.99999);
+        p.override_masked(0, 0.0, &mask, 1.0)?;
+        assert_eq!(
+            p.effective_pose()[0].rotation,
+            rig.clips()[0].channels[0].rotations[0].1
+        );
+        let previous = p.skin_matrices().to_vec();
+        assert!(p.override_masked(2, 0.5, &mask, 0.5).is_err());
+        assert_eq!(p.skin_matrices(), previous);
+        p.override_masked(0, 0.0, &zero, 1.0)?;
+        assert_eq!(p.skin_matrices(), base);
+        Ok(())
+    }
+
+    #[test]
+    fn masked_override_does_not_feed_temporal_or_matrix_only_history() -> EngineResult<()> {
+        let rig = chain();
+        let mask = RigJointMask::new(Arc::clone(&rig), vec![1.0, 0.0, 0.0])?;
+        let mut base = RiggedSkeletonPlayer::new(Arc::clone(&rig));
+        let mut layered = base.clone();
+        for i in 0..180 {
+            if i % 30 == 0 {
+                let mode = match i % 90 {
+                    0 => RigTransition::Cut,
+                    30 => RigTransition::Crossfade { duration_sec: 0.25 },
+                    _ => RigTransition::Inertialize {
+                        half_life_sec: 0.08,
+                    },
+                };
+                let pb = RigPlayback {
+                    transition: mode,
+                    ..Default::default()
+                };
+                let clip = (i / 30) % 2;
+                base.play(clip, pb)?;
+                layered.play(clip, pb)?;
+            }
+            base.advance(DT);
+            layered.advance(DT);
+            assert_eq!(layered.pose(), base.pose());
+            assert_eq!(layered.skin_matrices(), base.skin_matrices());
+            assert_eq!(layered.current(), base.current());
+            layered.override_masked(1, 0.0, &mask, 0.6)?;
+            assert_eq!(layered.pose(), base.pose());
+            assert_eq!(layered.goal, base.goal);
+            assert_eq!(layered.velocity, base.velocity);
+            for (left, right) in layered.offsets.iter().zip(&base.offsets) {
+                for (left, right) in left.iter().zip(right) {
+                    assert_eq!(left.value, right.value);
+                    assert_eq!(left.velocity, right.velocity);
+                }
+            }
+            let before = layered.joint_matrices()[1];
+            layered.shift_joint(1, Vec3::Y * 0.1)?;
+            assert_ne!(layered.joint_matrices()[1], before);
+            layered.clear_masked_override()?;
+            assert_eq!(layered.skin_matrices(), base.skin_matrices());
+        }
+        Ok(())
     }
 
     #[test]

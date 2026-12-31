@@ -32,8 +32,8 @@ pub use pose::{
     gait_cycles_per_second,
 };
 pub use rig::{
-    JointPose, Rig, RigChannel, RigClip, RigJoint, RigPlayback, RigSample, RigTransition,
-    RiggedSkeletonPlayer,
+    JointPose, Rig, RigChannel, RigClip, RigJoint, RigJointMask, RigPlayback, RigSample,
+    RigTransition, RiggedSkeletonPlayer,
 };
 pub use rig_spring::RigSpring;
 pub use root_motion::{
