@@ -93,15 +93,57 @@ impl HeightfieldEntry {
         let h01 = self.height_at(r0 + 1, c0);
         let h11 = self.height_at(r0 + 1, c0 + 1);
 
-        let h0 = h00 + (h10 - h00) * tx;
-        let h1 = h01 + (h11 - h01) * tx;
-        let y = self.origin.y + (h0 + (h1 - h0) * tz);
-
-        // Compute outward upward normal from the bilinear patch gradients.
-        let dh_dx = ((h10 - h00) * (1.0 - tz) + (h11 - h01) * tz) / (self.cell_size_x as f64);
-        let dh_dz = ((h01 - h00) * (1.0 - tx) + (h11 - h10) * tx) / (self.cell_size_z as f64);
+        // Exact triangle-plane interpolation matching PlayPilot's canonical quad diagonal
+        // `(i00, i01, i11)` when `tx <= tz` and `(i00, i11, i10)` when `tx > tz`.
+        let (rel_y, dh_dx, dh_dz) = if tx <= tz {
+            let y = h00 + (h01 - h00) * tz + (h11 - h01) * tx;
+            let gx = (h11 - h01) / (self.cell_size_x as f64);
+            let gz = (h01 - h00) / (self.cell_size_z as f64);
+            (y, gx, gz)
+        } else {
+            let y = h00 + (h10 - h00) * tx + (h11 - h10) * tz;
+            let gx = (h10 - h00) / (self.cell_size_x as f64);
+            let gz = (h11 - h10) / (self.cell_size_z as f64);
+            (y, gx, gz)
+        };
+        let y = self.origin.y + rel_y;
         let normal = Vec3::new((-dh_dx) as f32, 1.0, (-dh_dz) as f32).normalize_or(Vec3::Y);
         Some((y, normal))
+    }
+
+    /// Samples a 5-point capsule footprint so the lower hemisphere stays tangent to
+    /// sloped planes and convex ridges without clipping into uphill terrain.
+    fn sample_capsule_support(
+        &self,
+        world_x: f64,
+        world_z: f64,
+        radius: f64,
+    ) -> Option<(f64, Vec3)> {
+        let (center_y, center_n) = self.sample_height_and_normal(world_x, world_z)?;
+        let ny = f64::from(center_n.y.clamp(0.35, 1.0));
+        // Exact vertical lift for a sphere of `radius` resting tangent to slope `normal`.
+        let mut support_y = if ny < 0.999 {
+            center_y + radius * (1.0 / ny - 1.0)
+        } else {
+            center_y
+        };
+        let mut support_n = center_n;
+        let probe = (radius * 0.75).max(0.0);
+        if probe > 1.0e-5 {
+            // Vertical drop of the sphere surface at horizontal offset `0.75 * radius`:
+            // `r * (1 - sqrt(1 - 0.75^2)) ~= 0.33856 * r`.
+            let hemisphere_drop = radius * (1.0 - (1.0 - 0.75_f64 * 0.75_f64).sqrt());
+            for (ox, oz) in [(probe, 0.0), (-probe, 0.0), (0.0, probe), (0.0, -probe)] {
+                if let Some((sy, sn)) = self.sample_height_and_normal(world_x + ox, world_z + oz) {
+                    let req_foot_y = sy - hemisphere_drop;
+                    if req_foot_y > support_y {
+                        support_y = req_foot_y;
+                        support_n = sn;
+                    }
+                }
+            }
+        }
+        Some((support_y, support_n))
     }
 
     fn height_at(&self, row: usize, col: usize) -> f64 {
@@ -442,6 +484,22 @@ impl BuiltinPhysicsWorld {
                     Some((by, _)) if gy <= by => {}
                     _ => best = Some((gy, normal)),
                 }
+            }
+        }
+        best
+    }
+
+    /// Unconditional terrain footprint support query (no upper step-up cutoff) used
+    /// to guarantee characters can never remain embedded below terrain after warps or falls.
+    fn highest_terrain_at_footprint(&self, x: f64, z: f64, radius: f64) -> Option<(f64, Vec3)> {
+        let mut best: Option<(f64, Vec3)> = None;
+        for (_, hf) in self.heightfields.iter() {
+            let Some((gy, normal)) = hf.sample_capsule_support(x, z, radius) else {
+                continue;
+            };
+            match best {
+                Some((by, _)) if gy <= by => {}
+                _ => best = Some((gy, normal)),
             }
         }
         best
@@ -930,6 +988,14 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
         Ok(())
     }
 
+    fn set_character_position(
+        &mut self,
+        handle: CharacterHandle,
+        position: DVec3,
+    ) -> EngineResult<()> {
+        BuiltinPhysicsWorld::set_character_position(self, handle, position)
+    }
+
     fn move_character(
         &mut self,
         handle: CharacterHandle,
@@ -972,7 +1038,7 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
             let prev_step_pos = target;
             target += active_step_delta;
 
-            // 1. Check terrain slope clamping along horizontal move.
+            // 1. Check terrain slope clamping with oblique contour sliding.
             let prev_foot_y = prev_step_pos.y - total_foot_offset;
             if let Some((target_gy, target_n)) =
                 self.highest_walkable_ground(target.x, target.z, prev_foot_y, step_height * 4.0)
@@ -980,12 +1046,57 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
                 let target_slope_deg = target_n.y.clamp(-1.0, 1.0).acos().to_degrees();
                 let climbing = target_gy > prev_foot_y + GROUND_SNAP_EPS;
                 if climbing && target_n.y + WALKABLE_NORMAL_EPS < min_walkable_ny {
-                    // Reject climbing onto an unwalkable slope; keep original X/Z.
-                    target.x = prev_step_pos.x;
-                    target.z = prev_step_pos.z;
+                    let n_xz = Vec3::new(target_n.x, 0.0, target_n.z).normalize_or_zero();
+                    let d_xz =
+                        Vec3::new(active_step_delta.x as f32, 0.0, active_step_delta.z as f32);
+                    let t_xz = Vec3::new(-n_xz.z, 0.0, n_xz.x);
+                    let d_len = d_xz.length();
+                    let along = if d_len > 1.0e-6 && t_xz.length_squared() > 0.5 {
+                        d_xz.dot(t_xz)
+                    } else {
+                        0.0
+                    };
+                    // Purely head-on push stops cleanly; oblique push slides along the cliff contour.
+                    if d_len <= 1.0e-6 || (along.abs() / d_len) < 0.05 {
+                        target.x = prev_step_pos.x;
+                        target.z = prev_step_pos.z;
+                        hit_wall = true;
+                        slope_deg = target_slope_deg;
+                        break;
+                    }
+                    let slid = t_xz * along;
+                    let candidate_x = prev_step_pos.x + f64::from(slid.x);
+                    let candidate_z = prev_step_pos.z + f64::from(slid.z);
+                    let prev_gy = self
+                        .highest_terrain_at_footprint(
+                            prev_step_pos.x,
+                            prev_step_pos.z,
+                            f64::from(radius),
+                        )
+                        .map_or(prev_foot_y, |(y, _)| y)
+                        .max(prev_foot_y);
+                    let still_too_steep = self
+                        .highest_walkable_ground(
+                            candidate_x,
+                            candidate_z,
+                            prev_gy,
+                            step_height * 4.0,
+                        )
+                        .is_some_and(|(gy2, n2)| {
+                            gy2 > prev_gy + GROUND_SNAP_EPS
+                                && n2.y + WALKABLE_NORMAL_EPS < min_walkable_ny
+                        });
+                    if still_too_steep {
+                        target.x = prev_step_pos.x;
+                        target.z = prev_step_pos.z;
+                        hit_wall = true;
+                        slope_deg = target_slope_deg;
+                        break;
+                    }
+                    target.x = candidate_x;
+                    target.z = candidate_z;
                     hit_wall = true;
                     slope_deg = target_slope_deg;
-                    break;
                 }
             }
 
@@ -1041,9 +1152,9 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
             }
         }
 
-        // 3. Snap to walkable heightfield or solid obstacle top below or within step_height.
+        // 3. Unconditional terrain footprint anti-sink + walkable ground snap.
         let cur_foot_y = target.y - total_foot_offset;
-        let hf_ground = self.highest_walkable_ground(target.x, target.z, cur_foot_y, step_height);
+        let hf_ground = self.highest_terrain_at_footprint(target.x, target.z, f64::from(radius));
         let body_ground =
             self.highest_body_support((target.x, target.z), radius, cur_foot_y, step_height);
 
@@ -1062,20 +1173,21 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
 
         if let Some((gy, normal)) = best_ground {
             let g_slope_deg = normal.y.clamp(-1.0, 1.0).acos().to_degrees();
-            if cur_foot_y <= gy + step_height + GROUND_SNAP_EPS
-                && normal.y + WALKABLE_NORMAL_EPS >= min_walkable_ny
-            {
-                let delta_y = gy - cur_foot_y;
-                if delta_y >= -step_height - GROUND_SNAP_EPS || cur_foot_y < gy {
-                    target.y = gy + total_foot_offset;
-                    grounded = true;
-                    slope_deg = g_slope_deg;
-                }
-            } else if cur_foot_y < gy {
-                // Keep character above steep terrain surface without marking walkable ground.
+            if cur_foot_y < gy {
+                // Unconditional anti-sink depenetration (even after warps or deep drops).
                 target.y = gy + total_foot_offset;
                 slope_deg = g_slope_deg;
-                hit_wall = true;
+                if normal.y + WALKABLE_NORMAL_EPS >= min_walkable_ny {
+                    grounded = true;
+                } else {
+                    hit_wall = true;
+                }
+            } else if cur_foot_y <= gy + step_height + GROUND_SNAP_EPS
+                && normal.y + WALKABLE_NORMAL_EPS >= min_walkable_ny
+            {
+                target.y = gy + total_foot_offset;
+                grounded = true;
+                slope_deg = g_slope_deg;
             }
         }
 

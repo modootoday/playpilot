@@ -909,7 +909,7 @@ pub fn build_and_upload_world_with_grass(
     let sanctuary_fn = |x: f32, z: f32| terrain.height_at(x, z);
     let mut clipmap_ring_meshes = [terrain_mesh; CLIPMAP_RING_COUNT];
     for (ring_idx, slot) in clipmap_ring_meshes.iter_mut().enumerate() {
-        let ring_data = build_clipmap_ring_mesh(ring_idx, [0.0, 0.0], Some(&sanctuary_fn));
+        let ring_data = build_clipmap_ring_mesh(ring_idx, [0.0, 0.0], [0, 0], Some(&sanctuary_fn));
         *slot = renderer.upload_mesh(&ring_data)?;
     }
     let river_water_mesh = renderer.upload_mesh(&build_ashen_river_mesh())?;

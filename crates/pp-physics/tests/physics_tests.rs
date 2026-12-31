@@ -645,3 +645,112 @@ fn deterministic_fixed_ticks_character_accessors_and_leak_report() -> EngineResu
     world_a.assert_no_leaks()?;
     Ok(())
 }
+
+#[test]
+fn triangle_plane_heightfield_and_unconditional_anti_sink_recovery() -> EngineResult<()> {
+    let mut world = BuiltinPhysicsWorld::new();
+    // 2x2 cell (`[0..4] x [0..4]`) with saddle heights h00=0, h10=2, h01=0, h11=6.
+    // Diagonal `(00, 01, 11)` vs `(00, 11, 10)`:
+    // - At `(x=1, z=3)` (`tx=0.25, tz=0.75`, `tx <= tz`): y = 0 + 0*0.75 + 6*0.25 = 1.50
+    // - At `(x=3, z=1)` (`tx=0.75, tz=0.25`, `tx > tz`):  y = 0 + 2*0.75 + 4*0.25 = 2.50
+    let desc = HeightfieldDesc::new(DVec3::ZERO, 2, 2, 4.0, 4.0);
+    let heights = [0.0_f32, 2.0, 0.0, 6.0];
+    let hf = world.add_heightfield(&desc, &heights)?;
+
+    // Start character buried 3.0 m beneath the surface; move_character MUST recover cleanly.
+    let buried = world.create_character(DVec3::new(1.0, -2.1, 3.0), 0.5, 0.4)?;
+    let res = world.move_character(
+        buried,
+        &CharacterMoveDesc::new(Vec3::ZERO, 0.5, 0.4, FIXED_STEP_DT),
+    )?;
+    let foot_y = res.position[1] - 0.9;
+    assert!(
+        foot_y >= 1.50 - 1.0e-3,
+        "character stayed buried below triangle plane (expected >= 1.50, got {foot_y})"
+    );
+
+    // Move across the quad diagonal into the `(00, 11, 10)` triangle via trait method teleport.
+    PhysicsBackend::set_character_position(&mut world, buried, DVec3::new(3.0, -1.0, 1.0))?;
+    let res_b = world.move_character(
+        buried,
+        &CharacterMoveDesc::new(Vec3::ZERO, 0.5, 0.4, FIXED_STEP_DT),
+    )?;
+    let foot_b = res_b.position[1] - 0.9;
+    assert!(
+        foot_b >= 2.50 - 1.0e-3,
+        "character stayed buried below second triangle (expected >= 2.50, got {foot_b})"
+    );
+
+    world.destroy_character(buried)?;
+    world.remove_heightfield(hf)?;
+    world.assert_no_leaks()?;
+    Ok(())
+}
+
+#[test]
+fn oblique_cliff_slides_along_contour_without_sinking() -> EngineResult<()> {
+    let mut world = BuiltinPhysicsWorld::new();
+    // Steep rise along +X (5 m per 1 m cell = ~78.7 deg slope), flat along Z.
+    let desc = HeightfieldDesc::new(DVec3::ZERO, 3, 3, 1.0, 2.0);
+    let heights = [0.0_f32, 5.0, 10.0, 0.0, 5.0, 10.0, 0.0, 5.0, 10.0];
+    let hf = world.add_heightfield(&desc, &heights)?;
+    let ch = world.create_character(DVec3::new(0.15, 0.9, 1.0), 0.5, 0.4)?;
+
+    let mut mv = CharacterMoveDesc::new(Vec3::new(0.8, 0.0, 0.6), 0.5, 0.4, FIXED_STEP_DT);
+    mv.max_slope_deg = 45.0;
+    let res = world.move_character(ch, &mv)?;
+    assert!(res.is_hit_wall());
+    assert!(
+        res.position[2] > 1.05,
+        "expected oblique push to slide along Z contour, got z={}",
+        res.position[2]
+    );
+    assert!(res.position[1] >= 0.9 - 1.0e-3);
+
+    world.destroy_character(ch)?;
+    world.remove_heightfield(hf)?;
+    Ok(())
+}
+
+#[cfg(feature = "rapier-backend")]
+#[test]
+fn rapier_heightfield_axis_parity_and_anti_sink() -> EngineResult<()> {
+    let mut rapier = pp_physics::RapierPhysicsBackend::new();
+    let mut builtin = BuiltinPhysicsWorld::new();
+    // Linear slope purely along +X (`h(row=z, col=x) = col * 2.0`).
+    let desc = HeightfieldDesc::new(DVec3::ZERO, 5, 5, 2.0, 2.0);
+    let mut heights = Vec::with_capacity(25);
+    for _r in 0..5 {
+        for c in 0..5 {
+            heights.push(c as f32 * 2.0);
+        }
+    }
+    let _rhf = rapier.add_heightfield(&desc, &heights)?;
+    let _bhf = builtin.add_heightfield(&desc, &heights)?;
+
+    // Check raycast at `(x=6.0, z=2.0)` -> expected ground y = 6.0 in BOTH backends!
+    let r_hit = rapier.raycast(DVec3::new(6.0, 20.0, 2.0), Vec3::NEG_Y, 40.0)?;
+    let b_hit = builtin.raycast(DVec3::new(6.0, 20.0, 2.0), Vec3::NEG_Y, 40.0)?;
+    let (Some(rh), Some(bh)) = (r_hit, b_hit) else {
+        panic!("expected heightfield ray hit in both backends: rapier={r_hit:?} builtin={b_hit:?}");
+    };
+    assert!(
+        (rh.point[1] - bh.point[1]).abs() < 0.05,
+        "Rapier/Builtin heightfield axis mismatch at (6,2): rapier_y={} builtin_y={}",
+        rh.point[1],
+        bh.point[1]
+    );
+
+    // Embedded character must recover onto surface in Rapier too.
+    let ch = rapier.create_character(DVec3::new(4.0, 1.0, 4.0), 0.5, 0.4)?;
+    let res = rapier.move_character(
+        ch,
+        &CharacterMoveDesc::new(Vec3::ZERO, 0.5, 0.4, FIXED_STEP_DT),
+    )?;
+    assert!(
+        res.position[1] - 0.9 >= 3.95,
+        "rapier character stayed embedded: foot_y={}",
+        res.position[1] - 0.9
+    );
+    Ok(())
+}

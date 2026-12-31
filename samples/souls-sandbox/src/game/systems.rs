@@ -128,6 +128,34 @@ impl DemoPhysics {
         self.as_backend_mut().move_character(handle, desc)
     }
 
+    /// Teleports a live kinematic character controller to `position`.
+    pub fn set_character_position(
+        &mut self,
+        handle: CharacterHandle,
+        position: DVec3,
+    ) -> EngineResult<()> {
+        self.as_backend_mut()
+            .set_character_position(handle, position)
+    }
+
+    /// Removes a previously registered heightfield collider.
+    pub fn remove_heightfield(&mut self, handle: ColliderHandle) -> EngineResult<()> {
+        self.as_backend_mut().remove_heightfield(handle)
+    }
+
+    /// Registers an arbitrary local streaming heightfield patch centered at `origin`.
+    pub fn add_local_heightfield(
+        &mut self,
+        origin: DVec3,
+        rows: u32,
+        cols: u32,
+        cell_size: f32,
+        heights: &[f32],
+    ) -> EngineResult<ColliderHandle> {
+        let desc = HeightfieldDesc::new(origin, rows, cols, cell_size, cell_size);
+        self.as_backend_mut().add_heightfield(&desc, heights)
+    }
+
     /// Executes an anti-tunneling sub-stepped melee blade sweep.
     pub fn sweep_weapon(
         &self,

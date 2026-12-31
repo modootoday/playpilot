@@ -84,6 +84,16 @@ pub trait PhysicsBackend: Send {
     /// Destroys a previously created kinematic character controller.
     fn destroy_character(&mut self, handle: CharacterHandle) -> EngineResult<()>;
 
+    /// Teleports a live kinematic character controller to a finite world-space `position`.
+    fn set_character_position(
+        &mut self,
+        handle: CharacterHandle,
+        position: DVec3,
+    ) -> EngineResult<()> {
+        let _ = (handle, position);
+        Ok(())
+    }
+
     /// Moves a kinematic character controller according to `desc`.
     fn move_character(
         &mut self,
