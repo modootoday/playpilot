@@ -55,7 +55,12 @@ fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
     let coord = min(vec2<i32>(in.uv * vec2<f32>(dims)), dims - vec2<i32>(1));
     let depth = textureLoad(depth_tex, coord, 0);
     let intensity = frame.render_params.z;
-    let volumetric = sun_radiance() * volumetric_scatter(in.uv, depth, jitter) * 1.1;
+    // The physical view transfer already includes atmospheric in-scattering.
+    // Retain the explicit artistic screen-space shafts, not the legacy fog volume.
+    var volumetric = vec3<f32>(0.0);
+    if (!aerial_enabled()) {
+        volumetric = sun_radiance() * volumetric_scatter(in.uv, depth, jitter) * 1.1;
+    }
     let tint = mix(frame.horizon_fog_start.xyz, frame.sun_color_ambient.xyz, 0.78);
     let shafts = tint * screen_shafts(in.uv, jitter) * 0.42;
     return vec4<f32>(min((volumetric + shafts) * intensity, vec3<f32>(1.8)), 1.0);

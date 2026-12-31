@@ -54,7 +54,15 @@ fn vs_main(in: VsIn) -> VsOut {
     out.uv = corner;
     // Additive particles emit light themselves; alpha-blended smoke and dust receive it.
     let received = particle_light(in.pos_size.xyz, to_cam);
-    out.color = vec4<f32>(in.color.rgb * select(received, vec3<f32>(1.0), in.params.x > 0.5), in.color.a);
+    let additive = in.params.x > 0.5;
+    var color = in.color.rgb * select(received, vec3<f32>(1.0), additive);
+    if (aerial_enabled()) {
+        let transfer = aerial_transfer(in.pos_size.xyz);
+        // Additive contributions are emitted light only. Alpha smoke receives
+        // the surface-like airlight before premultiplied alpha compositing.
+        color = color * transfer.transmittance + select(transfer.inscatter, vec3<f32>(0.0), additive);
+    }
+    out.color = vec4<f32>(color, in.color.a);
     out.fade_distance = clamp(in.pos_size.w * 0.8, 0.05, 1.5);
     out.softness = max(in.params.y, 0.5);
     return out;

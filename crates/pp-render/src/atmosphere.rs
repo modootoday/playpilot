@@ -1,6 +1,6 @@
 //! Atmospheric lighting moods, volumetric fog parameters, and phase math.
 
-use pp_base::{Vec3, Vec4};
+use pp_base::{EngineError, EngineResult, Vec3, Vec4};
 
 /// Canonical PlayPilot sky and atmosphere presets.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -146,6 +146,63 @@ impl AtmosphereParams {
 impl Default for AtmosphereParams {
     fn default() -> Self {
         Self::from_mood(EnvironmentMood::Twilight)
+    }
+}
+
+/// Optional Earth-like lower-atmosphere aerial perspective for camera-space surfaces.
+///
+/// Rayleigh and Mie reference coefficients are shared with the spherical clear-sky
+/// model. Density multipliers are dimensionless, not the artistic fog density.
+/// The view transfer uses a flat exponential atmosphere and path-averaged
+/// single scattering with constant effective key/sky radiance; it does not
+/// integrate spherical ozone, weather volumes or multiple scattering.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AerialPerspective {
+    camera_altitude_m: f64,
+    rayleigh_density: f32,
+    aerosol_density: f32,
+}
+
+impl AerialPerspective {
+    /// Reference altitude is absolute sea-level camera height, before render-origin rebasing.
+    /// Accepts finite heights within ±1,000 km and density multipliers in 0..=64.
+    /// Below sea level the model uses sea-level density. Zero multipliers disable that species.
+    pub fn new(
+        camera_altitude_m: f64,
+        rayleigh_density: f32,
+        aerosol_density: f32,
+    ) -> EngineResult<Self> {
+        if !camera_altitude_m.is_finite()
+            || camera_altitude_m.abs() > 1_000_000.0
+            || !rayleigh_density.is_finite()
+            || !(0.0..=64.0).contains(&rayleigh_density)
+            || !aerosol_density.is_finite()
+            || !(0.0..=64.0).contains(&aerosol_density)
+        {
+            return Err(EngineError::InvalidArgument(
+                "invalid aerial perspective altitude or density".into(),
+            ));
+        }
+        Ok(Self {
+            camera_altitude_m,
+            rayleigh_density,
+            aerosol_density,
+        })
+    }
+
+    /// Earth-like reference concentrations at the specified absolute camera altitude.
+    pub fn earth_like(camera_altitude_m: f64) -> EngineResult<Self> {
+        Self::new(camera_altitude_m, 1.0, 1.0)
+    }
+
+    /// Absolute camera altitude in meters, independent of the renderer's local origin.
+    pub const fn camera_altitude_m(self) -> f64 {
+        self.camera_altitude_m
+    }
+
+    /// Dimensionless Rayleigh and aerosol density multipliers.
+    pub const fn density_scales(self) -> [f32; 2] {
+        [self.rayleigh_density, self.aerosol_density]
     }
 }
 

@@ -37,6 +37,9 @@ fn environment_diffuse(n: vec3<f32>) -> vec3<f32> {
 
 // Exponential height fog integrated analytically along the view ray.
 fn apply_fog(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+    if (aerial_enabled()) {
+        return apply_aerial(color, world_pos);
+    }
     let cam = frame.camera_pos_time.xyz;
     let ray = world_pos - cam;
     let dist = length(ray);

@@ -107,6 +107,7 @@ impl SceneShader {
             Self::GodRaysComposite => wgsl!("fullscreen", "godrays_composite"),
             Self::PbrScene => wgsl!(
                 "frame_common",
+                "aerial_perspective",
                 "environment",
                 "shadow_sampling",
                 "brdf",
@@ -116,6 +117,7 @@ impl SceneShader {
             ),
             Self::Foliage => wgsl!(
                 "frame_common",
+                "aerial_perspective",
                 "environment",
                 "shadow_sampling",
                 "foliage_wind",
@@ -123,12 +125,13 @@ impl SceneShader {
             ),
             Self::Particles => wgsl!(
                 "frame_common",
+                "aerial_perspective",
                 "environment",
                 "shadow_sampling",
                 "soft_depth",
                 "particles"
             ),
-            Self::Ribbon => wgsl!("frame_common", "soft_depth", "ribbon"),
+            Self::Ribbon => wgsl!("frame_common", "aerial_perspective", "soft_depth", "ribbon"),
             Self::DebugLines => wgsl!("frame_common", "debug_lines"),
             Self::Clouds => wgsl!("frame_common", "fullscreen", "clouds"),
             Self::BloomPrefilter => wgsl!("fullscreen", "post_params", "bloom_prefilter"),

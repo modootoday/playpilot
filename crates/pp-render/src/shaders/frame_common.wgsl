@@ -36,6 +36,12 @@ struct FrameUniforms {
     sun_screen: vec4<f32>,
     interactors: array<vec4<f32>, 4>,
     point_lights: array<PointLightData, 16>,
+    // Physical sea-level scattering RGB and scale height (meters).
+    aerial_rayleigh: vec4<f32>,
+    // Mie scattering/extinction, scale height (meters), HG anisotropy.
+    aerial_mie: vec4<f32>,
+    // Rayleigh/aerosol multipliers, absolute camera altitude (meters), enabled.
+    aerial_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -66,6 +72,10 @@ fn sun_direction() -> vec3<f32> {
 
 fn sun_radiance() -> vec3<f32> {
     return frame.sun_color_ambient.xyz * frame.sun_dir_intensity.w;
+}
+
+fn aerial_enabled() -> bool {
+    return frame.aerial_params.w > 0.5;
 }
 
 fn reverse_depth() -> bool {
