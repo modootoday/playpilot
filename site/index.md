@@ -9,7 +9,7 @@ sections:
 ---
 # PlayPilot Engine
 
-A clean-room, open-source (`MIT OR Apache-2.0`) native 3D game engine built in Rust (`0.1.0-rc.3`). Explore the **Ashen Gate** Souls-like vertical slice and the live **3D Studio Editor** directly in your browser using hardware WebGPU and WASM SIMD128.
+A clean-room, open-source (`MIT OR Apache-2.0`) native 3D game engine built in Rust (`0.1.0-rc.3`). Explore **The Ashen Reach** — a Seoul-scale (`604 km²`) dark-fantasy open world powered by a 9-ring concentric Geo-Clipmap and `f64` floating origin — alongside the **Ashen Gate** vertical slice and live **3D Studio Editor** directly in your browser using hardware WebGPU and WASM SIMD128.
 
 [Play WebGPU Demo](demo/index.md) [Open 3D Studio Editor](editor/index.md) [Read Architecture](docs/architecture.md) [GitHub](https://github.com/modootoday/playpilot)
 
