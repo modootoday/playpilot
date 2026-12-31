@@ -341,3 +341,133 @@ fn playpilot_cli_edit_and_windowed_flags_validate_cleanly() -> EngineResult<()> 
     }
     Ok(())
 }
+
+#[test]
+fn failed_disk_reload_preserves_live_script_effects() -> EngineResult<()> {
+    let temp = TempDirGuard::new("reload_effects")?;
+    let project = temp.path.join("reload_effects_project");
+    let _ = StudioProject::scaffold(&project, "reload-effects", "Reload Effects")?;
+    let path = project.join("scripts/main.luau");
+    let old = r#"
+host.set_flag("existing", true)
+function on_tick(dt)
+    if host.get_flag("existing") and not host.get_flag("candidate") then
+        host.play_audio("old_tick")
+    else
+        host.play_audio("unexpected_flag")
+    end
+end
+"#;
+    fs::write(&path, old).map_err(|err| EngineError::Io(err.to_string()))?;
+    let mut session = LiveProjectSession::open_project_dir(&project, &ProjectRunConfig::default())?;
+    let first = session.step_fixed_tick()?;
+    assert_eq!(
+        first
+            .audio_cues
+            .iter()
+            .map(|cue| cue.cue_id.as_str())
+            .collect::<Vec<_>>(),
+        ["old_tick"]
+    );
+    assert!(
+        session
+            .script_status_summary()
+            .contains("reloads=0 flags=1")
+    );
+    let original_fov = session.camera().fov_deg;
+    let prior_queries = session.raycasts_served();
+
+    let broken = r#"
+host.set_flag("existing", false)
+host.set_flag("candidate", true)
+assert(host.get_flag("candidate"))
+host.play_audio("candidate_init")
+host.camera_set_fov(100)
+host.trigger_anim(0, 1, "candidate_animation", 0)
+host.log("warn", "intentional candidate error")
+host.raycast(0, 3, 0, 0, -1, 0, 10)
+error("candidate initialization failed")
+"#;
+    fs::write(&path, broken).map_err(|err| EngineError::Io(err.to_string()))?;
+    let err = session
+        .reload_scripts_from_disk()
+        .expect_err("candidate must fail");
+    assert!(err.to_string().contains("candidate initialization failed"));
+    let after_error = session.script_status_summary();
+    let next = session.step_fixed_tick()?;
+    let cues = next
+        .audio_cues
+        .iter()
+        .map(|cue| cue.cue_id.as_str())
+        .collect::<Vec<_>>();
+    println!(
+        "failed disk reload: error={err}; before_fov={original_fov}; after_fov={}; cues={cues:?}; anim={}; status_before_tick={after_error}; after_tick={}; queries={}->{}",
+        session.camera().fov_deg,
+        next.anim_triggers,
+        session.script_status_summary(),
+        prior_queries,
+        session.raycasts_served()
+    );
+    assert_eq!(next.active_scripts, 1);
+    assert_eq!(next.quarantined_scripts, 0);
+    assert_eq!(session.raycasts_served(), prior_queries + 1);
+    assert_eq!(cues, ["old_tick"]);
+    assert_eq!(next.anim_triggers, 0);
+    assert_eq!(session.camera().fov_deg, original_fov);
+    assert!(
+        session
+            .script_status_summary()
+            .contains("reloads=0 flags=1")
+    );
+    let next = session.step_fixed_tick()?;
+    assert_eq!(
+        next.audio_cues
+            .iter()
+            .map(|cue| cue.cue_id.as_str())
+            .collect::<Vec<_>>(),
+        ["old_tick"]
+    );
+
+    let valid = r#"
+host.set_flag("candidate", true)
+assert(host.get_flag("candidate"))
+host.play_audio("committed_init")
+host.camera_set_fov(80)
+host.trigger_anim(0, 1, "committed_animation", 0)
+function on_tick(dt)
+    if host.get_flag("candidate") then host.play_audio("new_tick") end
+end
+"#;
+    fs::write(&path, valid).map_err(|err| EngineError::Io(err.to_string()))?;
+    assert_eq!(session.reload_scripts_from_disk()?, 1);
+    let next = session.step_fixed_tick()?;
+    let cues = next
+        .audio_cues
+        .iter()
+        .map(|cue| cue.cue_id.as_str())
+        .collect::<Vec<_>>();
+    println!(
+        "valid disk reload: cues={cues:?} fov={} anim={} status={}",
+        session.camera().fov_deg,
+        next.anim_triggers,
+        session.script_status_summary()
+    );
+    assert_eq!(cues, ["committed_init", "new_tick"]);
+    assert_eq!(next.anim_triggers, 1);
+    assert_eq!(session.camera().fov_deg, 80.0);
+    assert!(
+        session
+            .script_status_summary()
+            .contains("reloads=1 flags=2")
+    );
+    let next = session.step_fixed_tick()?;
+    assert_eq!(
+        next.audio_cues
+            .iter()
+            .map(|cue| cue.cue_id.as_str())
+            .collect::<Vec<_>>(),
+        ["new_tick"]
+    );
+    assert_eq!(next.anim_triggers, 0);
+    Ok(())
+}

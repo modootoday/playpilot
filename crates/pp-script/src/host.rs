@@ -258,6 +258,19 @@ pub struct ScriptHost {
     camera_commands: VecDeque<CameraCommand>,
 }
 
+/// Native initializer savepoint. Only gameplay effects can change during this
+/// synchronous invocation; diagnostics and read-only queries are not rolled back.
+#[cfg(feature = "luau")]
+pub(crate) struct InitEffectSavepoint {
+    events_len: usize,
+    commands_len: usize,
+    anim_triggers_len: usize,
+    audio_cues_len: usize,
+    camera_commands_len: usize,
+    world_flags: BTreeMap<String, bool>,
+    flag_mutations: VecDeque<(String, bool)>,
+}
+
 impl Default for ScriptHost {
     fn default() -> Self {
         Self::new()
@@ -289,6 +302,35 @@ impl ScriptHost {
             camera_state: ScriptCameraState::default(),
             camera_commands: VecDeque::new(),
         }
+    }
+
+    /// Captures pending gameplay effects before a single native initializer.
+    /// Append/reject queues need only lengths. The bounded flag map and mutation
+    /// FIFO need their exact previous contents because writes can overwrite keys
+    /// and evict oldest mutations. No world snapshots or diagnostic logs are copied.
+    #[cfg(feature = "luau")]
+    pub(crate) fn init_effect_savepoint(&self) -> InitEffectSavepoint {
+        InitEffectSavepoint {
+            events_len: self.events.len(),
+            commands_len: self.commands.len(),
+            anim_triggers_len: self.anim_triggers.len(),
+            audio_cues_len: self.audio_cues.len(),
+            camera_commands_len: self.camera_commands.len(),
+            world_flags: self.world_flags.clone(),
+            flag_mutations: self.flag_mutations.clone(),
+        }
+    }
+
+    /// Restores exactly the gameplay effects preceding a failed initializer.
+    #[cfg(feature = "luau")]
+    pub(crate) fn rollback_init_effects(&mut self, savepoint: InitEffectSavepoint) {
+        self.events.truncate(savepoint.events_len);
+        self.commands.truncate(savepoint.commands_len);
+        self.anim_triggers.truncate(savepoint.anim_triggers_len);
+        self.audio_cues.truncate(savepoint.audio_cues_len);
+        self.camera_commands.truncate(savepoint.camera_commands_len);
+        self.world_flags = savepoint.world_flags;
+        self.flag_mutations = savepoint.flag_mutations;
     }
 
     /// Enqueues an event emitted by a script, rejecting it if the queue is full.
