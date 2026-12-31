@@ -108,15 +108,16 @@ impl SimulatedCape {
         }
     }
 
-    /// Advances the cloth simulation by `dt` seconds against torso, pelvis, and leg colliders.
+    /// Advances the cloth simulation in character-local space by `dt` seconds against torso,
+    /// pelvis, and leg colliders, incorporating `character_velocity` as relative headwind.
     pub fn step(
         &mut self,
         pose: &HumanoidPose,
         root: Mat4,
         yaw: f32,
         wind: Vec3,
+        character_velocity: Vec3,
         dt: f32,
-        ground_y: f32,
     ) {
         let step_dt = dt.clamp(1.0 / 240.0, 1.0 / 20.0);
         let colliders = body_colliders(pose, root, self.scale);
@@ -130,15 +131,25 @@ impl SimulatedCape {
             let gust = 1.0 + 0.45 * phase.sin() + 0.25 * (phase * 2.3).sin();
             let anchor = collar(pose, root, strand);
             let travel = (anchor - chain.positions()[0]) / step_dt;
-            let headwind = travel.clamp_length_max(max_travel) * -AIR_DRAG;
+            let headwind = (travel + character_velocity).clamp_length_max(max_travel) * -AIR_DRAG;
             let combined_wind = wind + headwind;
             let across = strand as f32 / (CAPE_STRANDS - 1) as f32 - 0.5;
             let leeward = (turn * Vec3::X).dot(combined_wind.normalize_or_zero());
             chain.config_mut().wind = combined_wind * gust * (1.0 + WIND_FAN * across * leeward);
             chain.update(anchor, turn, step_dt, &colliders);
         }
-        // Keep floor clamping available through `bones`; keep unused parameter explicit.
-        let _ = ground_y;
+    }
+
+    /// Maximum distance between simulated strand root nodes and current collar anchors.
+    pub fn collar_max_drift(&self, pose: &HumanoidPose, root: Mat4) -> f32 {
+        self.strands
+            .iter()
+            .enumerate()
+            .map(|(strand, chain)| {
+                let anchor = collar(pose, root, strand);
+                chain.positions()[0].distance(anchor)
+            })
+            .fold(0.0_f32, f32::max)
     }
 
     /// Builds `CAPE_BONE_COUNT` skinning matrices relative to `origin`, clamping hems to `ground_y`.
@@ -316,16 +327,34 @@ mod tests {
             let root = character_root(Vec3::ZERO, 0.0, scale, &pose);
             let mut calm = SimulatedCape::new(&pose, root, 0.0, scale, Vec3::ZERO)?;
             let mut windy = SimulatedCape::new(&pose, root, 0.0, scale, Vec3::new(6.0, 0.0, 0.0))?;
+            let mut running = SimulatedCape::new(&pose, root, 0.0, scale, Vec3::ZERO)?;
             for _ in 0..180 {
-                calm.step(&pose, root, 0.0, Vec3::ZERO, 1.0 / 60.0, 0.06);
-                windy.step(&pose, root, 0.0, Vec3::new(6.0, 0.0, 0.0), 1.0 / 60.0, 0.06);
+                calm.step(&pose, root, 0.0, Vec3::ZERO, Vec3::ZERO, 1.0 / 60.0);
+                windy.step(
+                    &pose,
+                    root,
+                    0.0,
+                    Vec3::new(6.0, 0.0, 0.0),
+                    Vec3::ZERO,
+                    1.0 / 60.0,
+                );
+                running.step(
+                    &pose,
+                    root,
+                    0.0,
+                    Vec3::ZERO,
+                    Vec3::new(0.0, 0.0, -6.0),
+                    1.0 / 60.0,
+                );
             }
-            let bones = calm.bones(root.w_axis.truncate(), 0.06);
+            assert!(calm.collar_max_drift(&pose, root) < 0.02 * scale);
+            let bones = calm.bones(root.w_axis.truncate(), 0.06 * scale);
             assert_eq!(bones.len(), CAPE_BONE_COUNT);
             assert!(bones.iter().all(|m| m.is_finite()));
 
             let calm_hem = calm.strands[CAPE_STRANDS / 2].positions()[CAPE_STRAND_NODES - 1];
             let windy_hem = windy.strands[CAPE_STRANDS / 2].positions()[CAPE_STRAND_NODES - 1];
+            let running_hem = running.strands[CAPE_STRANDS / 2].positions()[CAPE_STRAND_NODES - 1];
             assert!(
                 calm_hem.z > 0.1 * scale,
                 "cape hem must hang behind body at scale {scale}: {calm_hem:?}"
@@ -333,6 +362,10 @@ mod tests {
             assert!(
                 windy_hem.x > calm_hem.x + 0.15 * scale,
                 "cross wind must push hem sideways at scale {scale}: calm={calm_hem:?} windy={windy_hem:?}"
+            );
+            assert!(
+                running_hem.z > calm_hem.z + 0.1 * scale,
+                "forward motion must trail hem behind body at scale {scale}: calm={calm_hem:?} running={running_hem:?}"
             );
         }
         Ok(())

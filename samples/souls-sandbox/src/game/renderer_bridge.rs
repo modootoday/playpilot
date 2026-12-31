@@ -313,11 +313,7 @@ pub fn build_scene_frame(
             &mut bone_matrices,
             &active_player_meshes,
             &player_pose,
-            if near_sanctuary {
-                Some(&state.player_cape)
-            } else {
-                None
-            },
+            Some(&state.player_cape),
             &CharDrawParams {
                 world_pos: (state.player_world_pos - origin).as_vec3(),
                 yaw: state.player_yaw,
@@ -537,10 +533,11 @@ pub fn build_scene_frame(
     // 13. Grass wind interactors (Player, Boss, Sentinel 0, Sentinel 1).
     let mut interactors = [[0.0_f32; 4]; 4];
     let mut icount = 0_usize;
+    let player_render_pos = (state.player_world_pos - origin).as_vec3();
     interactors[icount] = [
-        state.player_pos.x,
-        state.player_pos.y + 0.3,
-        state.player_pos.z,
+        player_render_pos.x,
+        player_render_pos.y + 0.3,
+        player_render_pos.z,
         1.35,
     ];
     icount += 1;
@@ -602,8 +599,8 @@ pub fn build_scene_frame(
                 batch.push_line(a, b, [0.14, 0.80, 0.88, 0.40]);
             }
             batch.push_capsule_wire(
-                state.player_pos,
-                state.player_pos + Vec3::new(0.0, 1.8, 0.0),
+                player_render_pos,
+                player_render_pos + Vec3::new(0.0, 1.8, 0.0),
                 0.38,
                 [0.25, 0.95, 0.45, 1.0],
             );
@@ -995,11 +992,12 @@ fn push_character(
         });
     }
 
-    // Single two-sided pleated cloth cape skinned over simulated Verlet strands.
+    // Single two-sided pleated cloth cape skinned over simulated Verlet strands in local space.
     if let Some(cape) = cape {
         let origin = root.w_axis.truncate();
-        let ground_y = params.world_pos.y + 0.06;
-        let cape_bones = cape.bones(origin, ground_y);
+        let local_origin = pose.root_offset * params.scale;
+        let local_ground_y = 0.06 * params.scale;
+        let cape_bones = cape.bones(local_origin, local_ground_y);
         let cape_bone_offset = bones_out.len() as u32;
         bones_out.extend(cape_bones);
         skinned_out.push(SkinnedDrawItem {
