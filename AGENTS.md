@@ -21,7 +21,7 @@ Build **PlayPilot** (`playpilot.io`) — a clean-room, open-source (`MIT OR Apac
 8. **Branch, `main` protection & PR workflow** — push only `<provider>/<lane>/<slug>` (`agy`, `claude`, or `codex`), never `main`; ruleset `30811006` enforces squash-only PRs, up-to-date rebase (`strict`), and green `ci / run` (native + `wasm32`). Max 3 open PRs. Owning SoT: [[sot:playpilot/agy-automated-development]]; rule `96`.
 9. **Specfold asset sync** — `.agents/` is the sole editable source; `.claude/{rules,skills,agents}` mirrors `.agents/` (`copy_of` in `spec.toml`).
 10. **Specfold loop** — before governed edits run `specfold context <path>`; before finishing run `specfold check` and `specfold guard`.
-11. **Crate-level provider isolation & merge gate** — **Codex** (`codex/*`, consolidated with former `P-claude` lane) and **Antigravity** (`agy/*`) own strictly disjoint whole crates (`P-claude` inactive/transferred); Codex never self-merges into `main` (Antigravity `P-agy` integrates `A0`, owner gates `A1`/`A2`). Owning SoT: [[sot:playpilot/ai-provider-isolation]]; rule `97`.
+11. **Provider ownership & merge gate** — **Codex** (`P-codex`, `codex/*`) is the **sole active full-repository owner and `A0` `main` Integrator**; **Claude** (`P-claude`, 2026-12-30) and **Antigravity** (`P-agy`, 2026-12-31) are inactive/transferred. All `A0` merges require PR + up-to-date `main` + green `ci / run`; `A1` requires owner review and `A2` requires explicit owner sign-off. Owning SoT: [[sot:playpilot/ai-provider-isolation]]; rule `97`.
 
 ## Progressive disclosure
 
@@ -38,7 +38,7 @@ Build **PlayPilot** (`playpilot.io`) — a clean-room, open-source (`MIT OR Apac
 | Public OSS surface, license, `deny.toml` | [[sot:playpilot/public-surface]] + rule `80-public-surface` |
 | SemVer, Pre-Release & GA release policy | [[sot:playpilot/release-and-versioning]] + rule `85-semver-and-release-policy` |
 | Branching, lanes, PR lease, A0/A1/A2, CI | [[sot:playpilot/agy-automated-development]] + rule `96-agy-parallel-governance` |
-| Provider isolation (`P-codex` / `P-agy`) | [[sot:playpilot/ai-provider-isolation]] + rule `97-ai-provider-isolation` |
+| Provider ownership (`P-codex` sole active) | [[sot:playpilot/ai-provider-isolation]] + rule `97-ai-provider-isolation` |
 | Role perspectives | `.agents/agents/` (`architect`, `rhi-render`, `core-sim`, `script-tools`, `verifier`) |
 
 ## Done means
@@ -47,7 +47,7 @@ Build **PlayPilot** (`playpilot.io`) — a clean-room, open-source (`MIT OR Apac
 |-------|------|
 | Spec / docs / governance | `specfold check` exit 0, `specfold guard` exit 0, zero Hangul, valid links |
 | Rust implementation | Owning SoT accepted; bottom-up order (rule `70`); `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` exit 0 |
-| PR delivery | Fresh `agy/<lane>/<slug>` branch, clean Conventional Commits, PR body with `Summary`, `Parallel Lease`, `Verification`, and `Class` |
+| PR delivery | Fresh `codex/<lane>/<slug>` branch, clean Conventional Commits, PR body with `Summary`, `Parallel Lease`, `Verification`, and `Class` |
 
 ## Skills & agents
 
