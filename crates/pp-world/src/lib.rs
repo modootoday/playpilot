@@ -10,6 +10,7 @@ pub mod coverage;
 pub mod foliage;
 pub mod geo_clipmap;
 pub mod net_trace;
+pub mod polyline;
 pub mod state;
 pub mod streaming;
 pub mod terrain;
@@ -31,6 +32,7 @@ pub use net_trace::{
     SnapshotInterpolator, StateDelta, apply_delta, diff_state, format_message, lerp_angle_shortest,
     wrap_angle_pi,
 };
+pub use polyline::{PlanarAabb, PolylineField, PolylineHit};
 pub use state::{
     CURRENT_SAVE_SCHEMA_VERSION, FogGate, GraceSite, MemorySaveStorage, MigrationFn, RestOutcome,
     SaveEnvelope, SaveManager, SaveSlotId, SaveSlotMeta, SaveStorage, WorldStateManager,

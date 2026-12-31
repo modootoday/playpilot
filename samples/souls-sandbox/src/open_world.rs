@@ -5,10 +5,11 @@
 //! Sites of Grace fast-travel catalog, and deterministic World Tour smoke testing.
 
 use core::f64::consts::TAU;
+use std::sync::OnceLock;
 
 use pp_base::{DVec3, EngineError, EngineResult, Vec3};
 use pp_render::{MeshData, PbrVertex};
-use pp_world::{GeoClipmap, GeoClipmapConfig, GeoClipmapRing};
+use pp_world::{GeoClipmap, GeoClipmapConfig, GeoClipmapRing, PlanarAabb, PolylineField};
 
 // ---------------------------------------------------------------------------
 // Canonical World Dimensions (`24,576 m x 24,576 m = 603.98 km^2`, ~Seoul)
@@ -409,6 +410,152 @@ pub struct WorldSurfaceSample {
     pub region: RegionId,
 }
 
+// Authored game corridors are immutable input data, not engine policy.
+type RoadChain = (&'static [[f64; 2]], [f64; 4]);
+const TRIBUTARY_AUTHORED_BOUNDS: [[f64; 4]; 3] = [
+    [-1_100.0, 820.0, -6_200.0, 2_800.0],
+    [4_400.0, 7_000.0, -3_200.0, 2_800.0],
+    [-2_600.0, -1_400.0, 1_200.0, 7_400.0],
+];
+// The eastern tributary's generated endpoint is above the authored 2800 m
+// window. Preserve that existing gameplay activation policy explicitly;
+// this is not a conservative geometry bound and must not be used as one.
+const EASTERN_TRIBUTARY_ACTIVATION: Option<PlanarAabb> =
+    PlanarAabb::new(TRIBUTARY_AUTHORED_BOUNDS[1]);
+
+struct TributaryPoints {
+    western: [[f64; 2]; 5],
+    eastern: [[f64; 2]; 4],
+    southern: [[f64; 2]; 4],
+}
+
+impl TributaryPoints {
+    fn new() -> Self {
+        Self {
+            western: [
+                [-1_100.0, -6_200.0],
+                [-650.0, -4_100.0],
+                [520.0, -1_900.0],
+                [820.0, 250.0],
+                [650.0, SeoulScaleWorldField::river_center_z(650.0)],
+            ],
+            eastern: [
+                [7_000.0, -3_200.0],
+                [5_900.0, -1_200.0],
+                [4_950.0, 900.0],
+                [4_400.0, SeoulScaleWorldField::river_center_z(4_400.0)],
+            ],
+            southern: [
+                [-2_600.0, 7_400.0],
+                [-2_050.0, 5_600.0],
+                [-1_600.0, 3_900.0],
+                [-1_400.0, SeoulScaleWorldField::river_center_z(-1_400.0)],
+            ],
+        }
+    }
+}
+
+fn tributary_points() -> &'static TributaryPoints {
+    static POINTS: OnceLock<TributaryPoints> = OnceLock::new();
+    POINTS.get_or_init(TributaryPoints::new)
+}
+
+fn tributary_fields() -> &'static [Option<PolylineField<'static>>; 3] {
+    static FIELDS: OnceLock<[Option<PolylineField<'static>>; 3]> = OnceLock::new();
+    FIELDS.get_or_init(|| {
+        let p = tributary_points();
+        [
+            PlanarAabb::new(TRIBUTARY_AUTHORED_BOUNDS[0])
+                .and_then(|bounds| PolylineField::with_bounds(&p.western, bounds)),
+            PolylineField::new(&p.eastern),
+            PlanarAabb::new(TRIBUTARY_AUTHORED_BOUNDS[2])
+                .and_then(|bounds| PolylineField::with_bounds(&p.southern, bounds)),
+        ]
+    })
+}
+
+#[inline]
+fn tributary_distances(wx: f64, wz: f64, cap: f64) -> [f64; 3] {
+    let [west, east, south] = *tributary_fields();
+    let distance = |field: Option<PolylineField<'_>>| {
+        field.map_or(f64::INFINITY, |field| {
+            field.distance_squared_capped(wx, wz, cap)
+        })
+    };
+    [
+        distance(west),
+        if EASTERN_TRIBUTARY_ACTIVATION.is_some_and(|window| window.distance_squared(wx, wz) < cap)
+        {
+            distance(east)
+        } else {
+            f64::INFINITY
+        },
+        distance(south),
+    ]
+}
+
+fn road_fields() -> &'static [Option<PolylineField<'static>>; 6] {
+    static FIELDS: OnceLock<[Option<PolylineField<'static>>; 6]> = OnceLock::new();
+    FIELDS.get_or_init(|| {
+        ROAD_CHAINS.map(|(points, extents)| {
+            PlanarAabb::new(extents).and_then(|bounds| PolylineField::with_bounds(points, bounds))
+        })
+    })
+}
+
+const ROAD_CHAINS: [RoadChain; 6] = [
+    // Central Spine: Crownspire -> Ashen Gate -> Great Rift Viaduct -> Duskcrag
+    (
+        &[
+            [-640.0, -7_420.0],
+            [-320.0, -3_800.0],
+            [0.0, 21.8],
+            [140.0, 1_200.0],
+            [220.0, 2_400.0],
+            [-800.0, 5_400.0],
+            [-2_100.0, 8_400.0],
+        ],
+        [-2_100.0, 220.0, -7_420.0, 8_400.0],
+    ),
+    // Northern Crest: Crownspire -> Northern Watchtower
+    (
+        &[[-640.0, -7_420.0], [2_050.0, -7_900.0], [4_800.0, -8_200.0]],
+        [-640.0, 4_800.0, -8_200.0, -7_420.0],
+    ),
+    // Eastern Canopy Road: Northern Watchtower -> Canopy Root -> Cindersteppe
+    (
+        &[
+            [4_800.0, -8_200.0],
+            [6_250.0, -4_800.0],
+            [7_200.0, -1_600.0],
+            [4_600.0, 2_950.0],
+            [6_200.0, 6_600.0],
+        ],
+        [4_600.0, 7_200.0, -8_200.0, 6_600.0],
+    ),
+    // Western Causeway: Ashen Gate -> Sunken Isle -> Weeping Belfry
+    (
+        &[
+            [0.0, 21.8],
+            [-1_650.0, 1_100.0],
+            [-3_200.0, 2_150.0],
+            [-5_650.0, 1_380.0],
+            [-8_100.0, 680.0],
+        ],
+        [-8_100.0, 0.0, 21.8, 2_150.0],
+    ),
+    // Southern Arc: Duskcrag -> Cindersteppe
+    (
+        &[[-2_100.0, 8_400.0], [2_100.0, 7_600.0], [6_200.0, 6_600.0]],
+        [-2_100.0, 6_200.0, 6_600.0, 8_400.0],
+    ),
+    // Cross-Valley Link: Ashen Gate -> Canopy Root
+    (
+        &[[0.0, 21.8], [3_600.0, -780.0], [7_200.0, -1_600.0]],
+        [0.0, 7_200.0, -1_600.0, 21.8],
+    ),
+];
+
 /// Pure deterministic analytical field evaluator for *The Ashen Reach*.
 pub struct SeoulScaleWorldField;
 
@@ -526,69 +673,13 @@ impl SeoulScaleWorldField {
         }
     }
 
-    /// Three meandering tributary gorges connecting highlands smoothly into the main river.
+    /// Three authored tributary gorge fields; the eastern activation window
+    /// limits its connection to the main river.
     fn sample_tributary_carve(wx: f64, wz: f64) -> f64 {
-        const G1: [[f64; 2]; 5] = [
-            [-1_100.0, -6_200.0],
-            [-650.0, -4_100.0],
-            [520.0, -1_900.0],
-            [820.0, 250.0],
-            [650.0, 1_558.29],
-        ];
-        const G2: [[f64; 2]; 4] = [
-            [7_000.0, -3_200.0],
-            [5_900.0, -1_200.0],
-            [4_950.0, 900.0],
-            [4_400.0, 1_750.0],
-        ];
-        const G3: [[f64; 2]; 4] = [
-            [-2_600.0, 7_400.0],
-            [-2_050.0, 5_600.0],
-            [-1_600.0, 3_900.0],
-            [-1_400.0, 2_050.0],
-        ];
         const MAX_R: f64 = 560.0;
         const MAX_R_SQ: f64 = MAX_R * MAX_R;
-        let g1_pts = [
-            G1[0],
-            G1[1],
-            G1[2],
-            G1[3],
-            [650.0, Self::river_center_z(650.0)],
-        ];
-        let g2_pts = [
-            G2[0],
-            G2[1],
-            G2[2],
-            [4_400.0, Self::river_center_z(4_400.0)],
-        ];
-        let g3_pts = [
-            G3[0],
-            G3[1],
-            G3[2],
-            [-1_400.0, Self::river_center_z(-1_400.0)],
-        ];
-        let d2 = dist_sq_to_polyline_aabb(
-            wx,
-            wz,
-            &g1_pts,
-            [-1_100.0, 820.0, -6_200.0, 2_800.0],
-            MAX_R_SQ,
-        )
-        .min(dist_sq_to_polyline_aabb(
-            wx,
-            wz,
-            &g2_pts,
-            [4_400.0, 7_000.0, -3_200.0, 2_800.0],
-            MAX_R_SQ,
-        ))
-        .min(dist_sq_to_polyline_aabb(
-            wx,
-            wz,
-            &g3_pts,
-            [-2_600.0, -1_400.0, 1_200.0, 7_400.0],
-            MAX_R_SQ,
-        ));
+        let [west, east, south] = tributary_distances(wx, wz, MAX_R_SQ);
+        let d2 = west.min(east).min(south);
         if d2 >= MAX_R_SQ {
             return 0.0;
         }
@@ -603,62 +694,9 @@ impl SeoulScaleWorldField {
         }
         const MAX_R: f64 = 56.0;
         const MAX_R_SQ: f64 = MAX_R * MAX_R;
-        type RoadChain = (&'static [[f64; 2]], [f64; 4]);
-        const ROADS: [RoadChain; 6] = [
-            // Central Spine: Crownspire -> Ashen Gate -> Great Rift Viaduct -> Duskcrag
-            (
-                &[
-                    [-640.0, -7_420.0],
-                    [-320.0, -3_800.0],
-                    [0.0, 21.8],
-                    [140.0, 1_200.0],
-                    [220.0, 2_400.0],
-                    [-800.0, 5_400.0],
-                    [-2_100.0, 8_400.0],
-                ],
-                [-2_100.0, 220.0, -7_420.0, 8_400.0],
-            ),
-            // Northern Crest: Crownspire -> Northern Watchtower
-            (
-                &[[-640.0, -7_420.0], [2_050.0, -7_900.0], [4_800.0, -8_200.0]],
-                [-640.0, 4_800.0, -8_200.0, -7_420.0],
-            ),
-            // Eastern Canopy Road: Northern Watchtower -> Canopy Root -> Cindersteppe
-            (
-                &[
-                    [4_800.0, -8_200.0],
-                    [6_250.0, -4_800.0],
-                    [7_200.0, -1_600.0],
-                    [4_600.0, 2_950.0],
-                    [6_200.0, 6_600.0],
-                ],
-                [4_600.0, 7_200.0, -8_200.0, 6_600.0],
-            ),
-            // Western Causeway: Ashen Gate -> Sunken Isle -> Weeping Belfry
-            (
-                &[
-                    [0.0, 21.8],
-                    [-1_650.0, 1_100.0],
-                    [-3_200.0, 2_150.0],
-                    [-5_650.0, 1_380.0],
-                    [-8_100.0, 680.0],
-                ],
-                [-8_100.0, 0.0, 21.8, 2_150.0],
-            ),
-            // Southern Arc: Duskcrag -> Cindersteppe
-            (
-                &[[-2_100.0, 8_400.0], [2_100.0, 7_600.0], [6_200.0, 6_600.0]],
-                [-2_100.0, 6_200.0, 6_600.0, 8_400.0],
-            ),
-            // Cross-Valley Link: Ashen Gate -> Canopy Root
-            (
-                &[[0.0, 21.8], [3_600.0, -780.0], [7_200.0, -1_600.0]],
-                [0.0, 7_200.0, -1_600.0, 21.8],
-            ),
-        ];
         let mut best_d2 = f64::INFINITY;
-        for &(chain, aabb) in &ROADS {
-            let d2 = dist_sq_to_polyline_aabb(wx, wz, chain, aabb, MAX_R_SQ);
+        for field in road_fields().iter().flatten() {
+            let d2 = field.distance_squared_capped(wx, wz, MAX_R_SQ);
             if d2 < best_d2 {
                 best_d2 = d2;
             }
@@ -2533,56 +2571,6 @@ fn smooth_terrace_f64(h: f64, step: f64, sharpness: f64) -> f64 {
 }
 
 #[inline]
-fn dist_sq_to_polyline_aabb(
-    px: f64,
-    pz: f64,
-    pts: &[[f64; 2]],
-    aabb: [f64; 4],
-    max_r_sq: f64,
-) -> f64 {
-    let [min_x, max_x, min_z, max_z] = aabb;
-    let dx_box = if px < min_x {
-        min_x - px
-    } else if px > max_x {
-        px - max_x
-    } else {
-        0.0
-    };
-    let dz_box = if pz < min_z {
-        min_z - pz
-    } else if pz > max_z {
-        pz - max_z
-    } else {
-        0.0
-    };
-    if dx_box * dx_box + dz_box * dz_box >= max_r_sq {
-        return f64::INFINITY;
-    }
-    let mut best = max_r_sq;
-    for seg in pts.windows(2) {
-        let ax = seg[0][0];
-        let az = seg[0][1];
-        let bx = seg[1][0];
-        let bz = seg[1][1];
-        let abx = bx - ax;
-        let abz = bz - az;
-        let len_sq = abx * abx + abz * abz;
-        let t = if len_sq > 1e-9 {
-            (((px - ax) * abx + (pz - az) * abz) / len_sq).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let dx = px - (ax + abx * t);
-        let dz = pz - (az + abz * t);
-        let d2 = dx * dx + dz * dz;
-        if d2 < best {
-            best = d2;
-        }
-    }
-    if best < max_r_sq { best } else { f64::INFINITY }
-}
-
-#[inline]
 fn catmull_rom_3d(p0: DVec3, p1: DVec3, p2: DVec3, p3: DVec3, t: f64) -> DVec3 {
     let t2 = t * t;
     let t3 = t2 * t;
@@ -2600,6 +2588,229 @@ fn catmull_rom_3d(p0: DVec3, p1: DVec3, p2: DVec3, p3: DVec3, t: f64) -> DVec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[inline]
+    fn legacy_distance_reference(
+        px: f64,
+        pz: f64,
+        pts: &[[f64; 2]],
+        aabb: [f64; 4],
+        max_r_sq: f64,
+    ) -> f64 {
+        let [min_x, max_x, min_z, max_z] = aabb;
+        let dx_box = if px < min_x {
+            min_x - px
+        } else if px > max_x {
+            px - max_x
+        } else {
+            0.0
+        };
+        let dz_box = if pz < min_z {
+            min_z - pz
+        } else if pz > max_z {
+            pz - max_z
+        } else {
+            0.0
+        };
+        if dx_box * dx_box + dz_box * dz_box >= max_r_sq {
+            return f64::INFINITY;
+        }
+        let mut best = max_r_sq;
+        for seg in pts.windows(2) {
+            let ax = seg[0][0];
+            let az = seg[0][1];
+            let bx = seg[1][0];
+            let bz = seg[1][1];
+            let abx = bx - ax;
+            let abz = bz - az;
+            let len_sq = abx * abx + abz * abz;
+            let t = if len_sq > 1e-9 {
+                (((px - ax) * abx + (pz - az) * abz) / len_sq).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dx = px - (ax + abx * t);
+            let dz = pz - (az + abz * t);
+            let d2 = dx * dx + dz * dz;
+            if d2 < best {
+                best = d2;
+            }
+        }
+        if best < max_r_sq { best } else { f64::INFINITY }
+    }
+
+    #[test]
+    fn all_authored_corridors_preserve_original_distance_bits() {
+        assert!(road_fields().iter().all(Option::is_some));
+        assert!(tributary_fields().iter().all(Option::is_some));
+        let p = TributaryPoints::new();
+        let cached = tributary_points();
+        assert_eq!(p.western, cached.western);
+        assert_eq!(p.eastern, cached.eastern);
+        assert_eq!(p.southern, cached.southern);
+        let old_trib = [
+            p.western.as_slice(),
+            p.eastern.as_slice(),
+            p.southern.as_slice(),
+        ];
+        let Some(east) = tributary_fields()[1] else {
+            panic!("valid eastern geometry")
+        };
+        let [ex, ez] = p.eastern[3];
+        assert!(ez > TRIBUTARY_AUTHORED_BOUNDS[1][3] + 560.0);
+        assert_eq!(east.distance_squared_capped(ex, ez, 560.0 * 560.0), 0.0);
+        assert_eq!(tributary_distances(ex, ez, 560.0 * 560.0)[1], f64::INFINITY);
+        assert_eq!(SeoulScaleWorldField::sample_tributary_carve(ex, ez), 0.0);
+        let mut probes = Vec::new();
+        for ix in -32..=32 {
+            for iz in -32..=32 {
+                probes.push([f64::from(ix) * 384.0, f64::from(iz) * 384.0]);
+            }
+        }
+        for (points, _) in ROAD_CHAINS
+            .into_iter()
+            .chain(old_trib.into_iter().zip(TRIBUTARY_AUTHORED_BOUNDS))
+        {
+            for seg in points.windows(2) {
+                for t in [0.0, 0.125, 0.5, 0.875, 1.0] {
+                    let x = seg[0][0] + (seg[1][0] - seg[0][0]) * t;
+                    let z = seg[0][1] + (seg[1][1] - seg[0][1]) * t;
+                    for d in [-560.0, -56.0, -18.0, -0.001, 0.0, 0.001, 18.0, 56.0, 560.0] {
+                        probes.push([x + d, z]);
+                        probes.push([x, z + d]);
+                    }
+                }
+            }
+        }
+        for z in [2800.0, 3359.999, 3360.0, 3360.001, ez] {
+            probes.push([ex, z]);
+        }
+        let mut per_chain = 0usize;
+        for [x, z] in probes.iter().copied() {
+            for ((points, aabb), field) in ROAD_CHAINS.into_iter().zip(road_fields()) {
+                let old = legacy_distance_reference(x, z, points, aabb, 56.0 * 56.0);
+                let new = field.map_or(f64::INFINITY, |f| {
+                    f.distance_squared_capped(x, z, 56.0 * 56.0)
+                });
+                assert_eq!(old.to_bits(), new.to_bits(), "road at {x}, {z}");
+                per_chain += 1;
+            }
+            let distances = tributary_distances(x, z, 560.0 * 560.0);
+            for (i, (points, aabb)) in old_trib
+                .into_iter()
+                .zip(TRIBUTARY_AUTHORED_BOUNDS)
+                .enumerate()
+            {
+                let old = legacy_distance_reference(x, z, points, aabb, 560.0 * 560.0);
+                assert_eq!(
+                    old.to_bits(),
+                    distances[i].to_bits(),
+                    "tributary {i} at {x}, {z}"
+                );
+                per_chain += 1;
+            }
+        }
+        println!(
+            "actual corridor parity: probes={} chain queries={per_chain}, eastern endpoint={ez:.12} activation max=2800.0, generic distance=0 masked no-match",
+            probes.len()
+        );
+    }
+
+    #[test]
+    fn corridor_field_bitwise_snapshot() {
+        use std::{hint::black_box, time::Instant};
+        let mut points = Vec::new();
+        for ix in -32..=32 {
+            for iz in -32..=32 {
+                points.push([f64::from(ix) * 384.0, f64::from(iz) * 384.0]);
+            }
+        }
+        for wp in &GRACE_WAYPOINTS {
+            for dx in [-56.0, -18.0, 0.0, 18.0, 56.0] {
+                for dz in [-560.0, -56.0, 0.0, 56.0, 560.0] {
+                    points.push([wp.xz[0] + dx, wp.xz[1] + dz]);
+                }
+            }
+        }
+        for x in [650.0, 4400.0, -1400.0] {
+            let z = SeoulScaleWorldField::river_center_z(x);
+            for dx in [-560.0, -110.0, 0.0, 110.0, 560.0] {
+                for dz in [-560.0, -110.0, 0.0, 110.0, 560.0] {
+                    points.push([x + dx, z + dz]);
+                }
+            }
+        }
+        for z in [2800.0, 3359.999, 3360.0, 3360.001] {
+            points.push([4400.0, z]);
+        }
+        let sanctuary = |x: f32, z: f32| 4.25 + x * 0.01 - z * 0.005;
+        let mut hash = 0xcbf29ce484222325_u64;
+        let mut mix = |v: u64| {
+            for b in v.to_le_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        };
+        let mut roads = 0usize;
+        let mut tributaries = 0usize;
+        for &[x, z] in &points {
+            let r = SeoulScaleWorldField::sample_road_factor(x, z);
+            let t = SeoulScaleWorldField::sample_tributary_carve(x, z);
+            roads += usize::from(r > 0.0);
+            tributaries += usize::from(t > 0.0);
+            mix(r.to_bits());
+            mix(t.to_bits());
+            for local in [None, Some(&sanctuary as &dyn Fn(f32, f32) -> f32)] {
+                let (h, weights, road) = SeoulScaleWorldField::sample_height_and_meta(x, z, local);
+                let s = SeoulScaleWorldField::sample_surface(x, z, 2.5, local);
+                mix(h.to_bits());
+                mix(road.to_bits());
+                for w in weights {
+                    mix(w.to_bits());
+                }
+                mix(s.height.to_bits());
+                for n in s.normal.to_array() {
+                    mix(u64::from(n.to_bits()));
+                }
+                for c in s.albedo {
+                    mix(u64::from(c.to_bits()));
+                }
+                mix(u64::from(s.roughness.to_bits()));
+                mix(u64::from(s.ao.to_bits()));
+                mix(s.region.index() as u64);
+                mix(grass_cover_density(x, z, h, s.normal, weights, road).to_bits());
+            }
+        }
+        let mut durations = Vec::new();
+        let mut value = 0.0;
+        for _ in 0..5 {
+            let start = Instant::now();
+            for &[x, z] in &points {
+                value += black_box(SeoulScaleWorldField::sample_road_factor(
+                    black_box(x),
+                    black_box(z),
+                ));
+                value += black_box(SeoulScaleWorldField::sample_tributary_carve(
+                    black_box(x),
+                    black_box(z),
+                ));
+            }
+            durations.push(start.elapsed().as_micros());
+        }
+        black_box(value);
+        println!(
+            "corridor field exact platform snapshot points={} roads={roads} tributaries={tributaries} hash=0x{hash:016x} query batch five samples us={durations:?}",
+            points.len()
+        );
+        assert!(roads > 0 && tributaries > 0);
+        assert_eq!(
+            SeoulScaleWorldField::sample_tributary_carve(
+                4400.0,
+                SeoulScaleWorldField::river_center_z(4400.0)
+            ),
+            0.0
+        );
+    }
 
     #[test]
     fn world_tour_smoke_is_deterministic_and_within_invariants() -> EngineResult<()> {
