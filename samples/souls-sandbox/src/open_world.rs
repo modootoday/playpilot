@@ -11,8 +11,8 @@ use pp_base::{DVec3, EngineError, EngineResult, Vec3};
 use pp_render::{MeshData, PbrVertex};
 use pp_world::terrain_ops::{lerp, smooth_max, smooth_min, smooth_terrace, smootherstep_edges};
 use pp_world::{
-    GeoClipmap, GeoClipmapConfig, GeoClipmapRing, PlanarAabb, PolylineField,
-    normalize_squared_weights,
+    BoundedCellWriter, CellGridStreamer, FiniteCellGrid, GeoClipmap, GeoClipmapConfig,
+    GeoClipmapRing, PlanarAabb, PolylineField, normalize_squared_weights,
 };
 
 // ---------------------------------------------------------------------------
@@ -1412,13 +1412,36 @@ pub struct StreamedProp {
     pub tint: [f32; 4],
 }
 
-/// Deterministic cell-hashed prop streamer holding at most `49` cells and `220` props.
+/// Deterministic cell-hashed prop streamer holding at most 49 visited cells
+/// and 220 props. The engine owns checked window order and bounded output;
+/// the sample owns generation policy and preallocated storage.
 #[derive(Debug, Clone)]
 pub struct CellPropStreamer {
-    center_cell: Option<[i32; 2]>,
-    active_cells: u32,
+    grid_streamer: CellGridStreamer,
     props: Vec<StreamedProp>,
+    #[cfg(test)]
+    last_probe_stats: CellProbeStats,
+    #[cfg(test)]
+    last_visited: [[i32; 2]; MAX_ACTIVE_CELLS],
+    #[cfg(test)]
+    last_visited_len: usize,
 }
+
+const PROP_CELL_GRID: FiniteCellGrid =
+    match FiniteCellGrid::new(CELL_SIZE_M, [CELL_GRID_DIM; 2], [CELL_GRID_DIM / 2; 2]) {
+        Some(grid) => grid,
+        None => panic!("invalid authored cell grid"),
+    };
+
+const PROP_GRID_STREAMER: CellGridStreamer = match CellGridStreamer::new(
+    PROP_CELL_GRID,
+    STREAM_WINDOW_RADIUS_CELLS as u32,
+    MAX_ACTIVE_CELLS as u32,
+    MAX_STREAMED_PROPS,
+) {
+    Some(streamer) => streamer,
+    None => panic!("invalid authored cell window"),
+};
 
 impl Default for CellPropStreamer {
     fn default() -> Self {
@@ -1430,72 +1453,72 @@ impl CellPropStreamer {
     /// Creates an empty streamer ready to materialize cells around the player.
     pub fn new() -> Self {
         Self {
-            center_cell: None,
-            active_cells: 0,
+            grid_streamer: PROP_GRID_STREAMER,
             props: Vec::with_capacity(MAX_STREAMED_PROPS),
+            #[cfg(test)]
+            last_probe_stats: CellProbeStats::default(),
+            #[cfg(test)]
+            last_visited: [[0; 2]; MAX_ACTIVE_CELLS],
+            #[cfg(test)]
+            last_visited_len: 0,
         }
     }
 
-    /// Converts canonical `(wx, wz)` to logical cell coordinates `(cx, cz)`.
+    /// Converts canonical world X/Z to checked logical cell coordinates.
+    /// A finite representable center may lie outside the finite grid.
     #[inline]
-    pub fn world_to_cell(wx: f64, wz: f64) -> [i32; 2] {
-        let half_dim = CELL_GRID_DIM / 2;
-        [
-            (wx / CELL_SIZE_M).floor() as i32 + half_dim,
-            (wz / CELL_SIZE_M).floor() as i32 + half_dim,
-        ]
+    pub fn world_to_cell(wx: f64, wz: f64) -> Option<[i32; 2]> {
+        PROP_CELL_GRID.world_to_cell([wx, wz])
     }
 
-    /// Number of currently materialized streaming cells (`<= 49`).
+    #[inline]
+    fn center_cell(&self) -> Option<[i32; 2]> {
+        self.grid_streamer.center_cell()
+    }
+
+    /// Number of actually visited cells, not nominal near ownership (<=49).
     #[inline]
     pub fn active_cell_count(&self) -> u32 {
-        self.active_cells
+        self.grid_streamer.visited_cells()
     }
 
-    /// Slice of currently materialized biome props (`<= 220`).
+    /// Slice of currently materialized biome props (<=220).
     #[inline]
     pub fn props(&self) -> &[StreamedProp] {
         &self.props
     }
 
-    /// Rebuilds the active `7 x 7` window ONLY when the player crosses a `128 m` cell boundary.
+    /// Rebuilds the clipped window only on a changed valid center.
+    /// Invalid/unrepresentable coordinates retain the previous state.
     pub fn update(&mut self, wx: f64, wz: f64, sanctuary_fn: Option<&dyn Fn(f32, f32) -> f32>) {
-        let cell = Self::world_to_cell(wx, wz);
-        if self.center_cell == Some(cell) {
-            return;
-        }
-        self.center_cell = Some(cell);
-        self.props.clear();
-        self.active_cells = 0;
-
         let mut stats = CellProbeStats::default();
-        let r = STREAM_WINDOW_RADIUS_CELLS;
-        for dz in -r..=r {
-            for dx in -r..=r {
-                let cx = cell[0] + dx;
-                let cz = cell[1] + dz;
-                if cx < 0 || cz < 0 || cx >= CELL_GRID_DIM || cz >= CELL_GRID_DIM {
-                    continue;
+        #[cfg(test)]
+        let mut visited = [[0; 2]; MAX_ACTIVE_CELLS];
+        #[cfg(test)]
+        let mut visited_len = 0usize;
+        let updated = self
+            .grid_streamer
+            .update([wx, wz], &mut self.props, |[cx, cz], writer| {
+                #[cfg(test)]
+                {
+                    visited[visited_len] = [cx, cz];
+                    visited_len += 1;
                 }
-                self.active_cells += 1;
-
-                if append_cell_props(
-                    cx,
-                    cz,
-                    sanctuary_fn,
-                    &mut self.props,
-                    MAX_STREAMED_PROPS,
-                    &mut stats,
-                ) {
-                    return;
-                }
-            }
+                append_cell_props(cx, cz, sanctuary_fn, writer, &mut stats)
+            });
+        #[cfg(not(test))]
+        let _ = updated;
+        #[cfg(test)]
+        if updated.is_some() {
+            self.last_probe_stats = stats;
+            self.last_visited = visited;
+            self.last_visited_len = visited_len;
         }
     }
 }
 
 /// Counts generation work, not GPU visibility.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct CellProbeStats {
     slots: usize,
     surface_samples: usize,
@@ -1507,8 +1530,7 @@ fn append_cell_props(
     cx: i32,
     cz: i32,
     sanctuary_fn: Option<&dyn Fn(f32, f32) -> f32>,
-    props: &mut Vec<StreamedProp>,
-    cap: usize,
+    props: &mut BoundedCellWriter<'_, StreamedProp>,
     stats: &mut CellProbeStats,
 ) -> bool {
     if !(0..CELL_GRID_DIM).contains(&cx) || !(0..CELL_GRID_DIM).contains(&cz) {
@@ -1529,7 +1551,7 @@ fn append_cell_props(
     );
     let count = 2 + (seed % 4) as usize;
     for _ in 0..count {
-        if props.len() >= cap {
+        if props.is_full() {
             return true;
         }
         stats.slots += 1;
@@ -1660,13 +1682,18 @@ fn append_cell_props(
                 }
             }
         };
-        props.push(StreamedProp {
-            kind,
-            world_pos: DVec3::new(px, py, pz),
-            yaw_rad: fyaw as f32,
-            scale,
-            tint,
-        });
+        if props
+            .push(StreamedProp {
+                kind,
+                world_pos: DVec3::new(px, py, pz),
+                yaw_rad: fyaw as f32,
+                scale,
+                tint,
+            })
+            .is_err()
+        {
+            return true;
+        }
     }
     false
 }
@@ -1948,12 +1975,11 @@ impl ForestTile {
         dx.hypot(dz)
     }
     fn intersects_near(&self, near: [i32; 2]) -> bool {
-        let [x, z] = self.min_cell();
-        let r = STREAM_WINDOW_RADIUS_CELLS;
-        x <= near[0] + r
-            && x + FOREST_TILE_CELLS > near[0] - r
-            && z <= near[1] + r
-            && z + FOREST_TILE_CELLS > near[1] - r
+        let [x, z] = self.min_cell().map(i64::from);
+        let [nx, nz] = near.map(i64::from);
+        let r = i64::from(STREAM_WINDOW_RADIUS_CELLS);
+        let size = i64::from(FOREST_TILE_CELLS);
+        x <= nx + r && x + size > nx - r && z <= nz + r && z + size > nz - r
     }
 }
 fn forest_proxy(p: StreamedProp, detail: ForestDetail) -> ForestProxy {
@@ -1966,9 +1992,9 @@ fn forest_proxy(p: StreamedProp, detail: ForestDetail) -> ForestProxy {
     }
 }
 fn near_owns(pos: DVec3, near: [i32; 2]) -> bool {
-    let cell = CellPropStreamer::world_to_cell(pos.x, pos.z);
-    let r = STREAM_WINDOW_RADIUS_CELLS;
-    (cell[0] - near[0]).abs() <= r && (cell[1] - near[1]).abs() <= r
+    CellPropStreamer::world_to_cell(pos.x, pos.z).is_some_and(|cell| {
+        FiniteCellGrid::nominal_contains(near, STREAM_WINDOW_RADIUS_CELLS as u32, cell)
+    })
 }
 
 // Deterministic stratified representative groves: one sampled canonical 128m
@@ -1995,7 +2021,13 @@ fn coarse_forest_tile(
             let cx = cell_x + (seed & 3) as i32;
             let cz = cell_z + ((seed >> 2) & 3) as i32;
             scratch.clear();
-            append_cell_props(cx, cz, sanctuary, &mut scratch, usize::MAX, stats);
+            append_cell_props(
+                cx,
+                cz,
+                sanctuary,
+                &mut BoundedCellWriter::new(&mut scratch, usize::MAX),
+                stats,
+            );
             let trees: Vec<_> = scratch
                 .iter()
                 .copied()
@@ -2021,7 +2053,9 @@ fn coarse_forest_tile(
                     let r = 22.0 + (seed & 0xffff) as f64 / 65535.0 * 34.0;
                     let px = tree.world_pos.x + a.cos() * r;
                     let pz = tree.world_pos.z + a.sin() * r;
-                    let cell = CellPropStreamer::world_to_cell(px, pz);
+                    let Some(cell) = CellPropStreamer::world_to_cell(px, pz) else {
+                        continue;
+                    };
                     if !(cell_x..cell_x + 4).contains(&cell[0])
                         || !(cell_z..cell_z + 4).contains(&cell[1])
                     {
@@ -2088,7 +2122,10 @@ impl DistantForest {
         if proxy.detail != ForestDetail::Far {
             return false;
         }
-        let [x, z] = CellPropStreamer::world_to_cell(proxy.world_pos.x, proxy.world_pos.z);
+        let Some([x, z]) = CellPropStreamer::world_to_cell(proxy.world_pos.x, proxy.world_pos.z)
+        else {
+            return false;
+        };
         let tile = [
             x.div_euclid(FOREST_TILE_CELLS),
             z.div_euclid(FOREST_TILE_CELLS),
@@ -2128,7 +2165,7 @@ impl DistantForest {
             self.last_revision = None;
             return;
         }
-        let Some(near_cell) = near.center_cell else {
+        let Some(near_cell) = near.center_cell() else {
             self.selected.clear();
             self.projected.clear();
             self.last_near = None;
@@ -2244,7 +2281,13 @@ impl DistantForest {
                 let cx = ox + (t.progress % FOREST_TILE_CELLS as usize) as i32;
                 let cz = oz + (t.progress / FOREST_TILE_CELLS as usize) as i32;
                 scratch.clear();
-                append_cell_props(cx, cz, sanctuary, &mut scratch, usize::MAX, &mut probes);
+                append_cell_props(
+                    cx,
+                    cz,
+                    sanctuary,
+                    &mut BoundedCellWriter::new(&mut scratch, usize::MAX),
+                    &mut probes,
+                );
                 t.medium.extend(
                     scratch
                         .iter()
@@ -3127,6 +3170,196 @@ mod tests {
     }
 
     #[test]
+    fn finite_cell_streamer_preserves_original_visited_prefix_and_raw_props() -> EngineResult<()> {
+        use std::time::Instant;
+        // Independent original valid-domain floor / nested traversal reference.
+        let old_center = |x: f64, z: f64| {
+            [
+                (x / CELL_SIZE_M).floor() as i32 + CELL_GRID_DIM / 2,
+                (z / CELL_SIZE_M).floor() as i32 + CELL_GRID_DIM / 2,
+            ]
+        };
+        let old_visit =
+            |center: [i32; 2], cap: usize, sanctuary: Option<&dyn Fn(f32, f32) -> f32>| {
+                let mut visited = Vec::new();
+                let mut props = Vec::with_capacity(cap);
+                let mut stats = CellProbeStats::default();
+                'rows: for dz in -STREAM_WINDOW_RADIUS_CELLS..=STREAM_WINDOW_RADIUS_CELLS {
+                    for dx in -STREAM_WINDOW_RADIUS_CELLS..=STREAM_WINDOW_RADIUS_CELLS {
+                        let [cx, cz] = [center[0] + dx, center[1] + dz];
+                        if cx < 0 || cz < 0 || cx >= CELL_GRID_DIM || cz >= CELL_GRID_DIM {
+                            continue;
+                        }
+                        visited.push([cx, cz]);
+                        if append_cell_props(
+                            cx,
+                            cz,
+                            sanctuary,
+                            &mut BoundedCellWriter::new(&mut props, cap),
+                            &mut stats,
+                        ) {
+                            break 'rows;
+                        }
+                    }
+                }
+                (visited, props, stats)
+            };
+        let bits = |p: &StreamedProp| {
+            [
+                p.kind as u64,
+                p.world_pos.x.to_bits(),
+                p.world_pos.y.to_bits(),
+                p.world_pos.z.to_bits(),
+                u64::from(p.yaw_rad.to_bits()),
+                u64::from(p.scale.to_bits()),
+                u64::from(p.tint[0].to_bits()),
+                u64::from(p.tint[1].to_bits()),
+                u64::from(p.tint[2].to_bits()),
+                u64::from(p.tint[3].to_bits()),
+            ]
+        };
+        let mut streamer = CellPropStreamer::new();
+        let capacity = streamer.props.capacity();
+        let pointer = streamer.props.as_ptr();
+        let mut total_visited = 0usize;
+        let mut total_slots = 0usize;
+        let mut total_surfaces = 0usize;
+        let mut total_props = 0usize;
+        let mut rebuilds = 0usize;
+        let mut noops = 0usize;
+        let mut old_us = 0u128;
+        let mut new_us = 0u128;
+        let probes = [
+            [0.0, 0.0],
+            [0.5, 0.5],
+            [-0.001, -0.001],
+            [-128.0, 127.999],
+            [-128.001, 128.0],
+            [128.0, 128.0],
+            [127.999, 128.0],
+            [-1250.0, 4100.0],
+            [2600.0, 3600.0],
+            [-8000.0, 5500.0],
+            [7800.0, -2100.0],
+            [12287.999, 12287.999],
+            [12288.0, 12288.0],
+            [12416.0, 12416.0],
+            [13000.0, 13000.0],
+            [-12288.0, -12288.0],
+            [-12288.001, -12288.001],
+            [-12416.0, -12416.0],
+            [-13000.0, -13000.0],
+            [-1250.0, 4100.0],
+            [-1250.01, 4100.01],
+            [0.0, 0.0],
+        ];
+        for [x, z] in probes {
+            let center = old_center(x, z);
+            assert_eq!(CellPropStreamer::world_to_cell(x, z), Some(center));
+            let previous = streamer.center_cell();
+            if previous == Some(center) {
+                let before = streamer.props().iter().map(bits).collect::<Vec<_>>();
+                let forbidden = |_: f32, _: f32| -> f32 { panic!("stationary field callback") };
+                streamer.update(x, z, Some(&forbidden));
+                assert_eq!(streamer.last_visited_len, 0);
+                assert_eq!(streamer.last_probe_stats, CellProbeStats::default());
+                assert_eq!(
+                    streamer.props().iter().map(bits).collect::<Vec<_>>(),
+                    before
+                );
+                noops += 1;
+            } else {
+                let clock = Instant::now();
+                let (visited, props, stats) = old_visit(center, MAX_STREAMED_PROPS, None);
+                old_us += clock.elapsed().as_micros();
+                let clock = Instant::now();
+                streamer.update(x, z, None);
+                new_us += clock.elapsed().as_micros();
+                assert_eq!(streamer.center_cell(), Some(center));
+                assert_eq!(streamer.active_cell_count(), visited.len() as u32);
+                assert_eq!(&streamer.last_visited[..streamer.last_visited_len], visited);
+                assert_eq!(streamer.last_probe_stats, stats);
+                assert_eq!(
+                    streamer.props().iter().map(bits).collect::<Vec<_>>(),
+                    props.iter().map(bits).collect::<Vec<_>>()
+                );
+                total_visited += visited.len();
+                total_slots += stats.slots;
+                total_surfaces += stats.surface_samples;
+                total_props += props.len();
+                rebuilds += 1;
+            }
+            assert_eq!(streamer.props.capacity(), capacity);
+            assert_eq!(streamer.props.as_ptr(), pointer);
+        }
+        let previous = streamer.center_cell();
+        let before = streamer.props().iter().map(bits).collect::<Vec<_>>();
+        let visited = streamer.active_cell_count();
+        for invalid in [f64::NAN, f64::INFINITY, -f64::INFINITY, f64::MAX] {
+            assert_eq!(CellPropStreamer::world_to_cell(invalid, 0.0), None);
+            streamer.update(invalid, 0.0, None);
+            assert_eq!(streamer.center_cell(), previous);
+            assert_eq!(streamer.active_cell_count(), visited);
+            assert_eq!(
+                streamer.props().iter().map(bits).collect::<Vec<_>>(),
+                before
+            );
+        }
+        // Reuse the actual game callback with reduced caps to force genuine
+        // mid-cell interruption without modifying the production 220 cap.
+        for cap in [0usize, 1, 2, 3, 5, 17, 220] {
+            let world = [-1250.0, 4100.0];
+            let center = old_center(world[0], world[1]);
+            let (expected_cells, expected_props, expected_stats) = old_visit(center, cap, None);
+            let mut state = CellGridStreamer::new(
+                PROP_CELL_GRID,
+                STREAM_WINDOW_RADIUS_CELLS as u32,
+                MAX_ACTIVE_CELLS as u32,
+                cap,
+            )
+            .ok_or_else(|| EngineError::Internal("valid test cell grid".into()))?;
+            let mut items = Vec::with_capacity(cap);
+            let mut stats = CellProbeStats::default();
+            let mut cells = Vec::new();
+            assert_eq!(
+                state.update(world, &mut items, |[x, z], writer| {
+                    cells.push([x, z]);
+                    append_cell_props(x, z, None, writer, &mut stats)
+                }),
+                Some(true)
+            );
+            assert_eq!(cells, expected_cells);
+            assert_eq!(state.visited_cells(), expected_cells.len() as u32);
+            assert_eq!(stats, expected_stats);
+            assert_eq!(
+                items.iter().map(bits).collect::<Vec<_>>(),
+                expected_props.iter().map(bits).collect::<Vec<_>>()
+            );
+            assert!(items.len() <= cap);
+            if cap <= 17 {
+                assert_eq!(items.len(), cap);
+                assert!(state.visited_cells() < MAX_ACTIVE_CELLS as u32);
+                assert!(FiniteCellGrid::nominal_contains(
+                    center,
+                    STREAM_WINDOW_RADIUS_CELLS as u32,
+                    [center[0] + 3, center[1] + 3]
+                ));
+            }
+            println!(
+                "real cap fixture cap={cap} visited={} props={} slots={} surfaces={}",
+                state.visited_cells(),
+                items.len(),
+                stats.slots,
+                stats.surface_samples
+            );
+        }
+        println!(
+            "actual cell parity rebuilds={rebuilds} noops={noops} cells={total_visited} slots={total_slots} surface_samples={total_surfaces} raw_props={total_props}, retained capacity={capacity}, old/new callback batches {old_us}/{new_us}us"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn near_prop_ordered_snapshot_is_stable() {
         // A stable ordered receipt of the original near generator. Quantize
         // world transforms below their practical render precision to avoid
@@ -3196,7 +3429,7 @@ mod tests {
             );
             assert!(r.medium_instances <= FOREST_MAX_REFINED_TILES * 64 * 5);
             let near_cell = near
-                .center_cell
+                .center_cell()
                 .ok_or_else(|| EngineError::Internal("near missing".into()))?;
             let mut identities = BTreeSet::new();
             let mut tiles = BTreeMap::new();
@@ -3212,7 +3445,8 @@ mod tests {
                     SeoulScaleWorldField::sample_road_factor(p.world_pos.x, p.world_pos.z) <= 0.25
                 );
                 assert!(identities.insert((p.world_pos.x.to_bits(), p.world_pos.z.to_bits())));
-                let [x, z] = CellPropStreamer::world_to_cell(p.world_pos.x, p.world_pos.z);
+                let [x, z] = CellPropStreamer::world_to_cell(p.world_pos.x, p.world_pos.z)
+                    .ok_or_else(|| EngineError::Internal("invalid proxy cell".into()))?;
                 if let Some(detail) =
                     tiles.insert([x / FOREST_TILE_CELLS, z / FOREST_TILE_CELLS], p.detail)
                 {
@@ -3363,7 +3597,7 @@ mod tests {
         clipmap.refresh(start, 3, true, None)?;
         forest.update(start, &near, &clipmap, None, false);
         let near_cell = near
-            .center_cell
+            .center_cell()
             .ok_or_else(|| EngineError::Internal("near missing".into()))?;
         let formerly_omitted = forest
             .proxies()
@@ -3376,7 +3610,8 @@ mod tests {
         for p in forest.proxies() {
             assert!(!near_owns(p.world_pos, near_cell));
             assert!(roots.insert((p.world_pos.x.to_bits(), p.world_pos.z.to_bits())));
-            let [x, z] = CellPropStreamer::world_to_cell(p.world_pos.x, p.world_pos.z);
+            let [x, z] = CellPropStreamer::world_to_cell(p.world_pos.x, p.world_pos.z)
+                .ok_or_else(|| EngineError::Internal("invalid proxy cell".into()))?;
             if let Some(previous) =
                 tiers.insert([x / FOREST_TILE_CELLS, z / FOREST_TILE_CELLS], p.detail)
             {
