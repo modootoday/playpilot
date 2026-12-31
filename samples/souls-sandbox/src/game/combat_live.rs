@@ -1351,7 +1351,7 @@ impl AshenGameState {
         }
         self.hide_boss_bar_override = true;
         self.boss.engaged = false;
-        self.fog_gate_active = false; // Show unobstructed dramatic vista straight through cathedral to World Tree!
+        self.set_fog_gate_sealed(false); // Keep the unobstructed vista and physics doorway in sync.
         self.prompt_text = Some("[E] Rest at Site of Grace".into());
         self.show_controls_hint = true;
 
@@ -5009,6 +5009,20 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn overview_opens_physical_gate_without_disabling_normal_gate_sealing() -> EngineResult<()> {
+        let mut state = make_headless_state()?;
+        assert!(state.fog_gate_active);
+        assert!(state.fog_gate_collider.is_some());
+        state.setup_overview_shot();
+        assert!(!state.fog_gate_active);
+        assert!(state.fog_gate_collider.is_none());
+        state.set_fog_gate_sealed(true);
+        assert!(state.fog_gate_active);
+        assert!(state.fog_gate_collider.is_some());
         Ok(())
     }
 
