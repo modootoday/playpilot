@@ -358,3 +358,104 @@ fn nonfinite_coarse_halo_preserves_committed_rings() -> EngineResult<()> {
     assert_eq!(clipmap.rings(), previous);
     Ok(())
 }
+
+// Independent ray/triangle oracle from actual submitted index triples, not the
+// regular-grid indexing or hole predicate used by surface_height_at.
+fn indexed_surface(clipmap: &GeoClipmap, grid: u32, x: f64, z: f64) -> Option<f64> {
+    let grid_vertices = ((grid + 1) * (grid + 1)) as usize;
+    for ring in clipmap.rings() {
+        let p = [x - ring.anchor.x, z - ring.anchor.z];
+        for tri in ring.indices.as_chunks::<3>().0 {
+            if tri.iter().any(|&i| i as usize >= grid_vertices) {
+                continue;
+            }
+            let [a, b, c] = tri.map(|i| ring.vertices[i as usize].position.map(f64::from));
+            let cross = |u: [f64; 2], v: [f64; 2]| u[0] * v[1] - u[1] * v[0];
+            let u = [b[0] - a[0], b[2] - a[2]];
+            let v = [c[0] - a[0], c[2] - a[2]];
+            let w = [p[0] - a[0], p[1] - a[2]];
+            let det = cross(u, v);
+            if det == 0.0 {
+                continue;
+            }
+            let wb = cross(w, v) / det;
+            let wc = cross(u, w) / det;
+            let wa = 1.0 - wb - wc;
+            if wa >= -1e-9 && wb >= -1e-9 && wc >= -1e-9 {
+                return Some(ring.anchor.y + wa * a[1] + wb * b[1] + wc * c[1]);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn committed_surface_query_matches_actual_indexed_triangles_across_moving_holes() -> EngineResult<()>
+{
+    let config = GeoClipmapConfig {
+        grid_cells: 12,
+        ring_count: 4,
+        base_step: 0.3,
+        morph_width_cells: 2,
+        ..Default::default()
+    };
+    let mut clipmap = GeoClipmap::new(config)?;
+    assert!(clipmap.surface_height_at(0.0, 0.0).is_none());
+    let field =
+        |x: f64, z: f64| 40.0 + (x * 0.7).sin() * 2.0 + (z * 0.4).cos() * 1.3 + x * z * 0.002;
+    let mut checks = 0;
+    let mut worst = 0.0_f64;
+    for i in 0..100 {
+        let camera = [-5.0 + f64::from(i) * 0.093, 3.0 - f64::from(i) * 0.071];
+        clipmap.update(&field, camera, 3, i == 0)?;
+        for ring in clipmap.rings() {
+            let n = config.grid_cells as usize;
+            let stride = n + 1;
+            // Sample both diagonals/centers and exact outer or moving-hole
+            // boundary coordinates from actual stored f32 positions.
+            for &(cx, cz, tx, tz) in &[
+                (0, 0, 0.0, 0.0),
+                (0, 0, 0.25, 0.75),
+                (n - 1, n - 1, 1.0, 1.0),
+                (n / 2, n / 2, 0.75, 0.25),
+                (n / 4, n / 4, 0.0, 0.0),
+                (n - 1, 0, 0.5, 0.5),
+            ] {
+                let a = ring.vertices[cz * stride + cx].position;
+                let b = ring.vertices[cz * stride + cx + 1].position;
+                let d = ring.vertices[(cz + 1) * stride + cx].position;
+                let x = ring.anchor.x + f64::from(a[0]) + (f64::from(b[0]) - f64::from(a[0])) * tx;
+                let z = ring.anchor.z + f64::from(a[2]) + (f64::from(d[2]) - f64::from(a[2])) * tz;
+                let expected = indexed_surface(&clipmap, config.grid_cells, x, z);
+                let actual = clipmap.surface_height_at(x, z);
+                match (expected, actual) {
+                    (Some(e), Some(a)) => {
+                        let err = (e - a).abs();
+                        worst = worst.max(err);
+                        assert!(err < 1e-6, "x={x} z={z} expected={e} actual={a}");
+                        checks += 1;
+                    }
+                    (None, None) => {}
+                    pair => panic!("surface coverage mismatch {pair:?} x={x} z={z}"),
+                }
+            }
+        }
+    }
+    let outer = clipmap
+        .rings()
+        .last()
+        .ok_or_else(|| pp_base::EngineError::Internal("missing ring".into()))?;
+    let x = outer.anchor.x + f64::from(outer.vertices[config.grid_cells as usize].position[0]);
+    assert!(clipmap.surface_height_at(x, outer.anchor.z).is_some());
+    assert!(clipmap.surface_height_at(x + 1.0, outer.anchor.z).is_none());
+    assert!(clipmap.surface_height_at(f64::NAN, 0.0).is_none());
+    let old_z = outer.anchor.z;
+    clipmap.update(&field, [10000.0, -10000.0], 3, true)?;
+    assert!(clipmap.surface_height_at(x, old_z).is_none());
+    assert!(clipmap.surface_height_at(10000.0, -10000.0).is_some());
+    assert!(checks > 2000);
+    eprintln!(
+        "committed surface indexed oracle {checks} points across 100 shifts, max error {worst:.9}m"
+    );
+    Ok(())
+}

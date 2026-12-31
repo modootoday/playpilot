@@ -157,6 +157,9 @@ mod native_runner {
         super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
         renderer.set_static_batching(state.open_world_vista_mode);
         super::configure_vista_rendering(&mut renderer, &state)?;
+        let forest_started = Instant::now();
+        state.refresh_distant_forest(true);
+        let forest_refresh_ms = forest_started.elapsed().as_secs_f64() * 1000.0;
 
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
         let draw_count = built.draw_items.len() + built.skinned_draws.len();
@@ -219,6 +222,17 @@ mod native_runner {
             "souls-sandbox static receipt: {:?}",
             renderer.static_frame_receipt()
         );
+        if state.open_world_vista_mode {
+            let receipt = state.distant_forest.receipt();
+            println!(
+                "souls-sandbox forest refresh_ms={forest_refresh_ms:.2} submitted: {:?}; medium_proxy_tris={} far_proxy_tris={} submitted_proxy_tris={}",
+                receipt,
+                assets.forest_medium_triangles,
+                assets.forest_far_triangles,
+                receipt.medium_instances * assets.forest_medium_triangles
+                    + receipt.far_instances * assets.forest_far_triangles
+            );
+        }
         Ok(())
     }
 
@@ -256,6 +270,9 @@ mod native_runner {
         super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
         renderer.set_static_batching(state.open_world_vista_mode);
         super::configure_vista_rendering(&mut renderer, &state)?;
+        let forest_started = Instant::now();
+        state.refresh_distant_forest(true);
+        let forest_refresh_ms = forest_started.elapsed().as_secs_f64() * 1000.0;
 
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
         let draw_count = built.draw_items.len() + built.skinned_draws.len();
@@ -337,6 +354,17 @@ mod native_runner {
             "souls-sandbox static receipt: {:?}",
             renderer.static_frame_receipt()
         );
+        if state.open_world_vista_mode {
+            let receipt = state.distant_forest.receipt();
+            println!(
+                "souls-sandbox forest refresh_ms={forest_refresh_ms:.2} submitted: {:?}; medium_proxy_tris={} far_proxy_tris={} submitted_proxy_tris={}",
+                receipt,
+                assets.forest_medium_triangles,
+                assets.forest_far_triangles,
+                receipt.medium_instances * assets.forest_medium_triangles
+                    + receipt.far_instances * assets.forest_far_triangles
+            );
+        }
         Ok(())
     }
 
@@ -433,6 +461,158 @@ mod native_runner {
         eprintln!(
             "world vista streamed cell: entered={entered} left={left} receipt={:?}",
             renderer.static_frame_receipt()
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn world_vista_distant_forest_changes_far_pixels_with_bounded_draws() -> EngineResult<()> {
+        let (width, height) = (1280, 720);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.setup_world_vista_shot();
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        renderer.set_static_batching(state.open_world_vista_mode);
+        super::configure_vista_rendering(&mut renderer, &state)?;
+        state.refresh_distant_forest(true);
+        let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
+        let range = built.forest_draw_range.clone();
+        assert_eq!(range.len(), state.distant_forest.proxies().len());
+        let mut baseline_items = built.draw_items[..range.start].to_vec();
+        baseline_items.extend_from_slice(&built.draw_items[range.end..]);
+        let render = |renderer: &mut GpuSceneRenderer, draw_items: &[pp_render::SceneDrawItem]| {
+            renderer.render_frame_to_rgba8(&SceneFrameInput {
+                camera: built.camera,
+                lighting: built.lighting,
+                draw_items,
+                skinned_draws: &built.skinned_draws,
+                bone_matrices: &built.bone_matrices,
+                ribbon_vertices: &built.ribbon_vertices,
+                point_lights: &built.point_lights,
+                particles: &built.particles,
+                foliage_mesh: None,
+                debug_lines: built.debug_lines.as_ref(),
+            })
+        };
+        let baseline = render(&mut renderer, &baseline_items)?;
+        let before = renderer.static_frame_receipt();
+        let full = render(&mut renderer, &built.draw_items)?;
+        let after = renderer.static_frame_receipt();
+        let changed = |image: &[u8]| {
+            baseline
+                .chunks_exact(4)
+                .zip(image.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count()
+        };
+        assert!(changed(&full) > 0);
+        assert!(after.scene.solid_draws <= before.scene.solid_draws + 2);
+        assert!(after.depth.solid_draws <= before.depth.solid_draws + 2);
+        eprintln!(
+            "forest A/B baseline={before:?}, full={after:?}, changed pixels={}",
+            changed(&full)
+        );
+        for mesh in [assets.forest_medium_mesh, assets.forest_far_mesh] {
+            let mut items = baseline_items.clone();
+            items.extend(
+                built.draw_items[range.clone()]
+                    .iter()
+                    .filter(|item| item.mesh == mesh)
+                    .copied(),
+            );
+            let image = render(&mut renderer, &items)?;
+            let receipt = renderer.static_frame_receipt();
+            let label = if mesh == assets.forest_medium_mesh {
+                "medium"
+            } else {
+                "far"
+            };
+            eprintln!(
+                "forest {label} only: submitted={} visible={} pixels={}",
+                items.len() - baseline_items.len(),
+                receipt
+                    .scene
+                    .solid_instances
+                    .saturating_sub(before.scene.solid_instances),
+                changed(&image)
+            );
+        }
+        for threshold in [2_000.0, 5_000.0, 10_000.0] {
+            let mut items = baseline_items.clone();
+            for (proxy, item) in state
+                .distant_forest
+                .proxies()
+                .iter()
+                .zip(&built.draw_items[range.clone()])
+            {
+                let delta = proxy.world_pos - state.camera_world_pos;
+                if delta.x.hypot(delta.z) >= threshold {
+                    items.push(*item);
+                }
+            }
+            let image = render(&mut renderer, &items)?;
+            let receipt = renderer.static_frame_receipt();
+            eprintln!(
+                "forest beyond {threshold}m: submitted={} visible solid delta={} changed pixels={} draw delta={} upload delta={}",
+                items.len() - baseline_items.len(),
+                receipt
+                    .scene
+                    .solid_instances
+                    .saturating_sub(before.scene.solid_instances),
+                changed(&image),
+                receipt
+                    .scene
+                    .solid_draws
+                    .saturating_sub(before.scene.solid_draws),
+                receipt.uploaded_bytes.saturating_sub(before.uploaded_bytes)
+            );
+            if threshold <= 5_000.0 {
+                assert!(changed(&image) > 0);
+                assert!(receipt.scene.solid_instances > before.scene.solid_instances);
+            }
+        }
+        // Same device, same camera, warmed targets, alternating bounded readbacks.
+        // This is end-to-end diagnostic wall time, not a GPU timestamp or FPS claim.
+        let mut off = Vec::new();
+        let mut on = Vec::new();
+        for i in 0..12 {
+            let order = if i % 2 == 0 {
+                [false, true]
+            } else {
+                [true, false]
+            };
+            for forest in order {
+                let start = std::time::Instant::now();
+                let _ = render(
+                    &mut renderer,
+                    if forest {
+                        &built.draw_items
+                    } else {
+                        &baseline_items
+                    },
+                )?;
+                (if forest { &mut on } else { &mut off })
+                    .push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        off.sort_by(f64::total_cmp);
+        on.sort_by(f64::total_cmp);
+        eprintln!(
+            "forest alternating 12 readbacks each: off median={:.2}ms p95={:.2}ms, on median={:.2}ms p95={:.2}ms",
+            (off[5] + off[6]) * 0.5,
+            off[11],
+            (on[5] + on[6]) * 0.5,
+            on[11]
         );
         Ok(())
     }
@@ -922,6 +1102,7 @@ mod native_runner {
                         return;
                     }
 
+                    rt.state.refresh_distant_forest(false);
                     let (w, h) = rt.renderer.size();
                     let scale = rt.window.scale_factor() as f32;
                     let built =
@@ -1468,6 +1649,7 @@ mod web_runner {
                         return;
                     }
 
+                    rt.state.refresh_distant_forest(false);
                     let (w, h) = rt.renderer.size();
                     let scale = rt.window.scale_factor() as f32;
                     let built =

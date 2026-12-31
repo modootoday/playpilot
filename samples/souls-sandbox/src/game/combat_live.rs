@@ -152,8 +152,8 @@ use crate::game::world_builder::{
     StaticBoxCollider, causeway_center_x, yaw_facing,
 };
 use crate::open_world::{
-    CLIPMAP_BASE_STEP_M, CLIPMAP_MAX_REBUILDS_PER_FRAME, CellPropStreamer, GRACE_WAYPOINTS,
-    LandmarkKind, MACRO_LANDMARKS, RIVER_WATER_LEVEL_M, RegionId, SampleClipmap,
+    CLIPMAP_BASE_STEP_M, CLIPMAP_MAX_REBUILDS_PER_FRAME, CellPropStreamer, DistantForest,
+    GRACE_WAYPOINTS, LandmarkKind, MACRO_LANDMARKS, RIVER_WATER_LEVEL_M, RegionId, SampleClipmap,
     SeoulScaleWorldField, TravelMode, WORLD_HALF_SPAN_M, sample_auto_tour_spline,
     sample_unloaded_ground_y, snap_render_origin,
 };
@@ -534,6 +534,7 @@ pub struct AshenGameState {
     pub dirty_clipmap_rings: Vec<usize>,
     clipmap_force_refresh: bool,
     pub prop_streamer: CellPropStreamer,
+    pub distant_forest: DistantForest,
     pub travel_mode: TravelMode,
     pub auto_tour_active: bool,
     pub auto_tour_t: f64,
@@ -1039,6 +1040,7 @@ impl AshenGameState {
             dirty_clipmap_rings: Vec::new(),
             clipmap_force_refresh: false,
             prop_streamer: CellPropStreamer::new(),
+            distant_forest: DistantForest::default(),
             travel_mode: TravelMode::Foot,
             auto_tour_active: false,
             auto_tour_t: 0.0,
@@ -1087,7 +1089,25 @@ impl AshenGameState {
 
     /// Refresh engine geometry and sample materials, retaining pending GPU
     /// dependencies until the renderer acknowledges the entire batch.
+    /// Rendering-only distant forest cache; no new colliders/gameplay state.
+    pub fn refresh_distant_forest(&mut self, settle: bool) {
+        if self.open_world_vista_mode {
+            let cam = [self.camera_world_pos.x, self.camera_world_pos.z];
+            let local = |x: f32, z: f32| self.terrain.height_at(x, z);
+            self.distant_forest.update(
+                cam,
+                &self.prop_streamer,
+                &self.clipmap,
+                Some(&local),
+                settle,
+            );
+        }
+    }
+
     fn refresh_clipmap(&mut self, camera: [f64; 2], force: bool) -> EngineResult<()> {
+        if self.terrain_dirty {
+            self.distant_forest.invalidate();
+        }
         let local_fn = |x: f32, z: f32| self.terrain.height_at(x, z);
         let force = force || self.clipmap_force_refresh;
         let changed = match self.clipmap.refresh(

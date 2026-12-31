@@ -19,8 +19,8 @@ use crate::game::world_builder::{
     WORLD_TREE_POS,
 };
 use crate::open_world::{
-    GRACE_WAYPOINTS, LandmarkKind, MACRO_LANDMARKS, SeoulScaleWorldField, StreamPropKind,
-    TOTAL_WORLD_CELLS, WORLD_AREA_KM2, WORLD_SPAN_M, world_to_norm_xz,
+    ForestDetail, GRACE_WAYPOINTS, LandmarkKind, MACRO_LANDMARKS, SeoulScaleWorldField,
+    StreamPropKind, TOTAL_WORLD_CELLS, WORLD_AREA_KM2, WORLD_SPAN_M, world_to_norm_xz,
 };
 
 /// Owned GPU-ready frame snapshot built from [`AshenGameState`].
@@ -28,6 +28,7 @@ pub struct BuiltSceneFrame {
     pub camera: RenderCamera,
     pub lighting: SceneLightingParams,
     pub draw_items: Vec<SceneDrawItem>,
+    pub forest_draw_range: std::ops::Range<usize>,
     pub skinned_draws: Vec<SkinnedDrawItem>,
     pub bone_matrices: Vec<Mat4>,
     pub ribbon_vertices: Vec<RibbonVertex>,
@@ -159,6 +160,33 @@ pub fn build_scene_frame(
             material_id: MaterialAtlasId::WeatheredStone as u32,
         });
     }
+
+    // 1f. Bounded low-poly canopy representatives beyond the original near
+    // cell window. Ground heights come from committed clipmap triangles.
+    let forest_start = draw_items.len();
+    if state.open_world_vista_mode {
+        draw_items.reserve(state.distant_forest.proxies().len());
+        for prop in state.distant_forest.proxies() {
+            let mesh = match prop.detail {
+                ForestDetail::Medium => assets.forest_medium_mesh,
+                ForestDetail::Far => assets.forest_far_mesh,
+            };
+            let pp = (prop.world_pos - origin).as_vec3();
+            draw_items.push(SceneDrawItem {
+                mesh,
+                model: Mat4::from_scale_rotation_translation(
+                    Vec3::splat(prop.scale),
+                    Quat::from_rotation_y(prop.yaw_rad),
+                    pp,
+                ),
+                tint: prop.tint,
+                emissive_override: None,
+                casts_shadow: false,
+                material_id: MaterialAtlasId::WeatheredStone as u32,
+            });
+        }
+    }
+    let forest_draw_range = forest_start..draw_items.len();
 
     // 2. Sanctuary static ruins, cathedral, braziers, causeway slabs, and bridge parapets.
     if near_sanctuary {
@@ -779,6 +807,16 @@ pub fn build_scene_frame(
         }
     });
 
+    let mut status_badges = state.pending_status_badges.clone();
+    if state.open_world_vista_mode {
+        let f = state.distant_forest.receipt();
+        if f.catalog_tiles_ready < f.catalog_tiles_total {
+            status_badges.push(format!(
+                "Forest {}/{}",
+                f.catalog_tiles_ready, f.catalog_tiles_total
+            ));
+        }
+    }
     let hud = GameHudFrame {
         hp: state.player_fighter.hp,
         hp_delayed: state.player_hp_delayed,
@@ -814,7 +852,7 @@ pub fn build_scene_frame(
         lock_on_reticle,
         show_controls_hint: state.show_controls_hint,
         controls_lines,
-        status_badges: state.pending_status_badges.clone(),
+        status_badges,
         world_telemetry,
         world_atlas,
     };
@@ -823,6 +861,7 @@ pub fn build_scene_frame(
         camera,
         lighting,
         draw_items,
+        forest_draw_range,
         skinned_draws,
         bone_matrices,
         ribbon_vertices,
