@@ -677,7 +677,7 @@ impl AshenGameState {
                 cape: {
                     let idle =
                         evaluate_humanoid_pose(CombatAnimPoseKind::Idle, 0.0, 0.0, 0.0, [0.0; 2]);
-                    let root = character_root(s0_pos, PI, 1.0, &idle);
+                    let root = character_root(Vec3::ZERO, PI, 1.0, &idle);
                     SimulatedCape::new(&idle, root, PI, 1.0, Vec3::new(1.2, 0.2, 0.6))?
                 },
                 pose_kind: CombatAnimPoseKind::Idle,
@@ -709,7 +709,7 @@ impl AshenGameState {
                 cape: {
                     let idle =
                         evaluate_humanoid_pose(CombatAnimPoseKind::Idle, 0.0, 0.0, 0.0, [0.0; 2]);
-                    let root = character_root(s1_pos, PI * 0.9, 1.02, &idle);
+                    let root = character_root(Vec3::ZERO, PI * 0.9, 1.02, &idle);
                     SimulatedCape::new(&idle, root, PI * 0.9, 1.02, Vec3::new(1.2, 0.2, 0.6))?
                 },
                 pose_kind: CombatAnimPoseKind::Idle,
@@ -741,7 +741,7 @@ impl AshenGameState {
                 cape: {
                     let idle =
                         evaluate_humanoid_pose(CombatAnimPoseKind::Idle, 0.0, 0.0, 0.0, [0.0; 2]);
-                    let root = character_root(cap_pos, 0.0, CAPTAIN_SCALE, &idle);
+                    let root = character_root(Vec3::ZERO, 0.0, CAPTAIN_SCALE, &idle);
                     SimulatedCape::new(&idle, root, 0.0, CAPTAIN_SCALE, Vec3::new(1.4, 0.2, 0.8))?
                 },
                 pose_kind: CombatAnimPoseKind::Idle,
@@ -878,7 +878,7 @@ impl AshenGameState {
             cape: {
                 let idle =
                     evaluate_humanoid_pose(CombatAnimPoseKind::Idle, 0.0, 0.0, 0.0, [0.0; 2]);
-                let root = character_root(boss_spawn, PI, BOSS_SCALE, &idle);
+                let root = character_root(Vec3::ZERO, PI, BOSS_SCALE, &idle);
                 SimulatedCape::new(&idle, root, PI, BOSS_SCALE, Vec3::new(1.8, 0.2, 1.0))?
             },
             pose_kind: CombatAnimPoseKind::Idle,
@@ -957,7 +957,7 @@ impl AshenGameState {
             player_cape: {
                 let idle =
                     evaluate_humanoid_pose(CombatAnimPoseKind::Idle, 0.0, 0.0, 0.0, [0.0; 2]);
-                let root = character_root(player_pos, 0.0, 1.0, &idle);
+                let root = character_root(Vec3::ZERO, 0.0, 1.0, &idle);
                 SimulatedCape::new(&idle, root, 0.0, 1.0, Vec3::new(1.4, 0.2, 0.8))?
             },
             player_pose_kind: CombatAnimPoseKind::Idle,
@@ -1172,8 +1172,11 @@ impl AshenGameState {
         };
         self.player_world_pos = dest;
         self.player_pos = dest.as_vec3();
-        self.player_yaw = wp.yaw_rad;
         self.camera_rig.yaw = wp.yaw_rad;
+        self.player_yaw = yaw_facing(
+            Vec3::ZERO,
+            Vec3::new(wp.yaw_rad.sin(), 0.0, wp.yaw_rad.cos()),
+        );
         self.camera_rig.pitch = if self.travel_mode == TravelMode::AerialTour {
             -0.20
         } else {
@@ -1208,10 +1211,9 @@ impl AshenGameState {
             self.boss.engaged = false;
             self.phase2_sky_blend = 0.0;
         }
-        // Reset cape cleanly on teleport so cloth never streaks across kilometers.
+        // Reset cape cleanly on teleport in character-local space so cloth never streaks.
         let p_pose = self.eval_player_pose();
-        let local_pos = self.to_render_space(dest);
-        let p_root = character_root(local_pos, self.player_yaw, 1.0, &p_pose);
+        let p_root = character_root(Vec3::ZERO, self.player_yaw, 1.0, &p_pose);
         self.player_cape.reset(&p_pose, p_root, self.player_yaw);
 
         // Update region & show discovery banner.
@@ -1291,7 +1293,7 @@ impl AshenGameState {
         );
         self.player_world_pos = eye;
         self.player_pos = eye.as_vec3();
-        self.player_yaw = core::f32::consts::PI - 0.36;
+        self.player_yaw = yaw_facing(Vec3::ZERO, (target - eye).as_vec3());
         self.camera_world_pos = eye;
         self.camera_world_target = target;
         self.render_origin = snap_render_origin(eye);
@@ -1334,9 +1336,8 @@ impl AshenGameState {
         self.player_pose_t = 0.22;
         self.reset_anim_state();
         let p_pose = self.eval_player_pose();
-        let p_root = character_root(self.player_pos, self.player_yaw, 1.0, &p_pose);
+        let p_root = character_root(Vec3::ZERO, self.player_yaw, 1.0, &p_pose);
         let p_wind = Vec3::new(1.0, -0.4, 1.6);
-        let p_ground = self.player_pos.y + 0.06;
         self.player_cape.reset(&p_pose, p_root, self.player_yaw);
         for _ in 0..32 {
             self.player_cape.step(
@@ -1344,8 +1345,8 @@ impl AshenGameState {
                 p_root,
                 self.player_yaw,
                 p_wind,
+                Vec3::ZERO,
                 FIXED_STEP_DT,
-                p_ground,
             );
         }
         self.hide_boss_bar_override = true;
@@ -1484,12 +1485,10 @@ impl AshenGameState {
 
         let p_pose = self.eval_player_pose();
         let b_pose = self.eval_boss_pose();
-        let p_root = character_root(self.player_pos, self.player_yaw, 1.0, &p_pose);
-        let b_root = character_root(self.boss.position, self.boss.yaw, BOSS_SCALE, &b_pose);
+        let p_root = character_root(Vec3::ZERO, self.player_yaw, 1.0, &p_pose);
+        let b_root = character_root(Vec3::ZERO, self.boss.yaw, BOSS_SCALE, &b_pose);
         let p_wind = Vec3::new(0.6, -0.5, 1.4);
         let b_wind = Vec3::new(0.6, -0.5, -1.5);
-        let p_ground = self.player_pos.y + 0.06;
-        let b_ground = self.boss.position.y + 0.06;
         self.player_cape.reset(&p_pose, p_root, self.player_yaw);
         self.boss.cape.reset(&b_pose, b_root, self.boss.yaw);
         for _ in 0..32 {
@@ -1498,16 +1497,16 @@ impl AshenGameState {
                 b_root,
                 self.boss.yaw,
                 b_wind,
+                Vec3::ZERO,
                 FIXED_STEP_DT,
-                b_ground,
             );
             self.player_cape.step(
                 &p_pose,
                 p_root,
                 self.player_yaw,
                 p_wind,
+                Vec3::ZERO,
                 FIXED_STEP_DT,
-                p_ground,
             );
         }
 
@@ -1583,15 +1582,13 @@ impl AshenGameState {
         self.player_pose_kind = CombatAnimPoseKind::ShieldRaise;
         self.player_pose_t = 0.80;
         self.reset_anim_state();
-        // Re-anchor both capes cleanly after repositioning for Phase 2 shot.
+        // Re-anchor both capes cleanly in local space after repositioning for Phase 2 shot.
         let p_pose = self.eval_player_pose();
         let b_pose = self.eval_boss_pose();
-        let p_root = character_root(self.player_pos, self.player_yaw, 1.0, &p_pose);
-        let b_root = character_root(self.boss.position, self.boss.yaw, BOSS_SCALE, &b_pose);
+        let p_root = character_root(Vec3::ZERO, self.player_yaw, 1.0, &p_pose);
+        let b_root = character_root(Vec3::ZERO, self.boss.yaw, BOSS_SCALE, &b_pose);
         let p_wind = Vec3::new(0.8, -0.45, 1.4);
         let b_wind = Vec3::new(0.9, -0.45, -1.7);
-        let p_ground = self.player_pos.y + 0.06;
-        let b_ground = self.boss.position.y + 0.06;
         self.player_cape.reset(&p_pose, p_root, self.player_yaw);
         self.boss.cape.reset(&b_pose, b_root, self.boss.yaw);
         for _ in 0..32 {
@@ -1600,16 +1597,16 @@ impl AshenGameState {
                 b_root,
                 self.boss.yaw,
                 b_wind,
+                Vec3::ZERO,
                 FIXED_STEP_DT,
-                b_ground,
             );
             self.player_cape.step(
                 &p_pose,
                 p_root,
                 self.player_yaw,
                 p_wind,
+                Vec3::ZERO,
                 FIXED_STEP_DT,
-                p_ground,
             );
         }
         self.player_fighter.hp = 392.0;
@@ -2250,6 +2247,7 @@ impl AshenGameState {
         }
 
         // Fixed 60 Hz simulation accumulator.
+        let prev_player_world_pos = self.player_world_pos;
         self.accumulator += dt;
         let mut steps = 0_u32;
         let mut first_step = true;
@@ -2280,7 +2278,7 @@ impl AshenGameState {
                 self.camera_world_pos = eye;
                 self.camera_world_target = target;
                 let dir = target - eye;
-                self.player_yaw = (dir.x as f32).atan2(dir.z as f32);
+                self.player_yaw = yaw_facing(Vec3::ZERO, dir.as_vec3());
                 self.render_origin = snap_render_origin(eye);
                 self.camera_pos = self.to_render_space(eye);
                 self.camera_target = self.to_render_space(target);
@@ -2328,7 +2326,7 @@ impl AshenGameState {
                 }
                 self.player_world_pos.x = self.player_world_pos.x.clamp(-edge, edge);
                 self.player_world_pos.z = self.player_world_pos.z.clamp(-edge, edge);
-                self.player_yaw = (dir.x as f32).atan2(dir.z as f32);
+                self.player_yaw = yaw_facing(Vec3::ZERO, dir.as_vec3());
                 self.player_speed = spd as f32;
                 self.player_pose_kind = CombatAnimPoseKind::Sprint;
                 self.player_pose_t = (self.player_pose_t + dt * 2.2).rem_euclid(1.0);
@@ -2403,9 +2401,7 @@ impl AshenGameState {
                     );
                 }
             }
-            if self.player_world_pos.x.abs() < 120.0 && self.player_world_pos.z.abs() < 120.0 {
-                self.player_pos = self.player_world_pos.as_vec3();
-            }
+            self.player_pos = self.player_world_pos.as_vec3();
             self.render_origin = snap_render_origin(self.player_world_pos);
             self.sync_camera_world_from_rig();
             self.open_world_vista_mode = true;
@@ -2522,6 +2518,22 @@ impl AshenGameState {
         }
         self.current_atm =
             interpolate_mood(&self.current_atm, &desired, (dt * 2.2).clamp(0.0, 1.0));
+
+        // Step the player's cloth cape in character-local space AFTER final position/yaw/pose
+        // updates so open-world roaming and floating-origin shifts never lag or detach the cloth.
+        if !self.player_dead && !self.auto_tour_active && dt > 1e-6 {
+            let wind_base = Vec3::new(
+                (self.sim_time as f32 * 0.85).sin() * 2.8 + 1.6,
+                0.25,
+                (self.sim_time as f32 * 1.1).cos() * 1.4,
+            );
+            let player_vel =
+                ((self.player_world_pos - prev_player_world_pos) / f64::from(dt)).as_vec3();
+            let p_pose = self.eval_player_pose();
+            let p_root = character_root(Vec3::ZERO, self.player_yaw, 1.0, &p_pose);
+            self.player_cape
+                .step(&p_pose, p_root, self.player_yaw, wind_base, player_vel, dt);
+        }
     }
 
     fn fixed_tick(&mut self, input: &LiveFrameInput, consume_edge: bool) {
@@ -2619,47 +2631,28 @@ impl AshenGameState {
             }
         }
 
-        // Update simulated pleated cloth capes with wind + movement inertia.
+        // Update NPC simulated pleated cloth capes in character-local space.
         let wind_base = Vec3::new(
             (self.sim_time as f32 * 0.85).sin() * 2.8 + 1.6,
             0.25,
             (self.sim_time as f32 * 1.1).cos() * 1.4,
         );
-        let p_pose = self.eval_player_pose();
-        let p_root = character_root(self.player_pos, self.player_yaw, 1.0, &p_pose);
-        self.player_cape.step(
-            &p_pose,
-            p_root,
-            self.player_yaw,
-            wind_base,
-            dt,
-            self.player_pos.y + 0.06,
-        );
 
         if !self.boss.defeated {
             let b_pose = self.eval_boss_pose();
-            let b_root = character_root(self.boss.position, self.boss.yaw, BOSS_SCALE, &b_pose);
-            self.boss.cape.step(
-                &b_pose,
-                b_root,
-                self.boss.yaw,
-                wind_base * 1.5,
-                dt,
-                self.boss.position.y + 0.06,
-            );
+            let b_root = character_root(Vec3::ZERO, self.boss.yaw, BOSS_SCALE, &b_pose);
+            let b_vel = Quat::from_rotation_y(self.boss.yaw) * Vec3::NEG_Z * self.boss.speed;
+            self.boss
+                .cape
+                .step(&b_pose, b_root, self.boss.yaw, wind_base * 1.5, b_vel, dt);
         }
         for s in &mut self.sentinels {
             if s.alive {
                 let s_pose = evaluate_humanoid_pose(s.pose_kind, s.pose_t, s.speed, 0.0, [0.0; 2]);
-                let s_root = character_root(s.position, s.yaw, s.scale, &s_pose);
-                s.cape.step(
-                    &s_pose,
-                    s_root,
-                    s.yaw,
-                    wind_base * 0.9,
-                    dt,
-                    s.position.y + 0.06,
-                );
+                let s_root = character_root(Vec3::ZERO, s.yaw, s.scale, &s_pose);
+                let s_vel = Quat::from_rotation_y(s.yaw) * Vec3::NEG_Z * s.speed;
+                s.cape
+                    .step(&s_pose, s_root, s.yaw, wind_base * 0.9, s_vel, dt);
             }
         }
 
@@ -3765,11 +3758,11 @@ impl AshenGameState {
         }
         self.reset_anim_state();
         let p_pose = self.eval_player_pose();
-        let p_root = character_root(self.player_pos, self.player_yaw, 1.0, &p_pose);
+        let p_root = character_root(Vec3::ZERO, self.player_yaw, 1.0, &p_pose);
         self.player_cape.reset(&p_pose, p_root, self.player_yaw);
         if !self.boss.defeated {
             let b_pose = self.eval_boss_pose();
-            let b_root = character_root(self.boss.position, self.boss.yaw, BOSS_SCALE, &b_pose);
+            let b_root = character_root(Vec3::ZERO, self.boss.yaw, BOSS_SCALE, &b_pose);
             self.boss.cape.reset(&b_pose, b_root, self.boss.yaw);
         }
         self.respawn_sentinels();
@@ -3786,7 +3779,7 @@ impl AshenGameState {
             s.pose_kind = CombatAnimPoseKind::Idle;
             s.pose_t = 0.0;
             s.death_timer = 0.0;
-            let s_root = character_root(s.position, s.yaw, s.scale, &idle);
+            let s_root = character_root(Vec3::ZERO, s.yaw, s.scale, &idle);
             s.cape.reset(&idle, s_root, s.yaw);
         }
     }
@@ -5012,6 +5005,96 @@ mod tests {
                         state.player_world_pos.y,
                         min_y - 0.03,
                         min_y + 0.25
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn open_world_roam_faces_movement_direction_and_keeps_cape_attached() -> EngineResult<()> {
+        let mut state = make_headless_state()?;
+        // 1. Walk/ride straight down the bridge past both 120 m roam boundary and 512 m origin-shift grid.
+        state.setup_overview_shot();
+        state.travel_mode = TravelMode::SpectralSteed;
+        state.camera_rig.yaw = PI; // looking north (-Z)
+        let start_y = state.sample_rendered_ground_y(0.0, 24.4);
+        state.player_world_pos = DVec3::new(0.0, start_y + 0.02, 24.4);
+        state.player_pos = state.player_world_pos.as_vec3();
+        state.player_yaw = yaw_facing(Vec3::ZERO, Vec3::NEG_Z);
+        if let Some(ch) = state.player_character {
+            let _ = state
+                .physics
+                .set_character_position(ch, state.player_world_pos + DVec3::new(0.0, 0.9, 0.0));
+        }
+        let pose0 = state.eval_player_pose();
+        let root0 = character_root(Vec3::ZERO, state.player_yaw, 1.0, &pose0);
+        state.player_cape.reset(&pose0, root0, state.player_yaw);
+
+        let expected_north = Vec3::NEG_Z;
+        for tick in 0..780 {
+            let walk_fwd = LiveFrameInput {
+                move_z: 1.0,
+                sprint: true,
+                ..Default::default()
+            };
+            state.update_frame(FIXED_STEP_DT, &walk_fwd, 16.67);
+            let facing = Quat::from_rotation_y(state.player_yaw) * Vec3::NEG_Z;
+            assert!(
+                facing.dot(expected_north) > 0.98,
+                "tick {tick}: facing {facing:?} reversed from wish {expected_north:?} at {:?}",
+                state.player_world_pos
+            );
+            let pose = state.eval_player_pose();
+            let local_root = character_root(Vec3::ZERO, state.player_yaw, 1.0, &pose);
+            let drift = state.player_cape.collar_max_drift(&pose, local_root);
+            assert!(
+                drift < 0.02,
+                "tick {tick}: cape collar detached (drift={drift:.4}) at {:?}",
+                state.player_world_pos
+            );
+            let bones = state.player_cape.bones(pose.root_offset, 0.06);
+            assert!(bones.iter().all(|m| m.is_finite()));
+        }
+        assert!(
+            state.player_world_pos.z < -550.0,
+            "expected test to cross 512 m origin shift, ended at {:?}",
+            state.player_world_pos
+        );
+
+        // 2. Teleport to distant Sites of Grace and test all 4 cardinal directions.
+        for grace_id in ["grace_crownspire", "grace_duskcrag", "grace_canopy_root"] {
+            assert!(state.teleport_to_grace(grace_id));
+            let cam_fwd = Vec3::new(state.camera_rig.yaw.sin(), 0.0, state.camera_rig.yaw.cos());
+            let initial_facing = Quat::from_rotation_y(state.player_yaw) * Vec3::NEG_Z;
+            assert!(
+                initial_facing.dot(cam_fwd) > 0.98,
+                "grace {grace_id}: initial facing {initial_facing:?} != cam_fwd {cam_fwd:?}"
+            );
+            let cam_right = Vec3::new(-state.camera_rig.yaw.cos(), 0.0, state.camera_rig.yaw.sin());
+            for mode in [TravelMode::Foot, TravelMode::SpectralSteed] {
+                state.travel_mode = mode;
+                for (mx, mz) in [(0.0, 1.0), (0.0, -1.0), (1.0, 0.0), (-1.0, 0.0)] {
+                    let wish = (cam_fwd * mz + cam_right * mx).normalize();
+                    let input = LiveFrameInput {
+                        move_x: mx,
+                        move_z: mz,
+                        sprint: true,
+                        ..Default::default()
+                    };
+                    state.update_frame(FIXED_STEP_DT, &input, 16.67);
+                    let facing = Quat::from_rotation_y(state.player_yaw) * Vec3::NEG_Z;
+                    assert!(
+                        facing.dot(wish) > 0.98,
+                        "grace {grace_id} mode {mode:?} input ({mx},{mz}): facing {facing:?} != wish {wish:?}"
+                    );
+                    let pose = state.eval_player_pose();
+                    let local_root = character_root(Vec3::ZERO, state.player_yaw, 1.0, &pose);
+                    let drift = state.player_cape.collar_max_drift(&pose, local_root);
+                    assert!(
+                        drift < 0.02,
+                        "grace {grace_id} mode {mode:?}: cape collar drift {drift:.4}"
                     );
                 }
             }
