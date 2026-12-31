@@ -8,9 +8,9 @@ use pp_render::{
     FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, HUMANOID_BONE_COUNT,
     HumanoidMeshConfig, MaterialAtlasId, MeshData, PbrVertex, SceneDrawItem, TreeProxyDetail,
     build_box_mesh, build_cylinder_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
-    build_heater_shield_mesh, build_ruin_arch_mesh, build_skinned_humanoid_mesh,
-    build_spectral_tree_mesh, build_spectral_tree_proxy_mesh, build_sphere_mesh,
-    build_tapered_blade_mesh, build_terrain_mesh,
+    build_grass_tuft_mesh, build_heater_shield_mesh, build_ruin_arch_mesh,
+    build_skinned_humanoid_mesh, build_spectral_tree_mesh, build_spectral_tree_proxy_mesh,
+    build_sphere_mesh, build_tapered_blade_mesh, build_terrain_mesh,
 };
 use pp_world::{FoliageSystem, HeightmapTerrain, ScatterConfig};
 
@@ -487,16 +487,7 @@ pub fn build_and_upload_world_with_grass(
     let shockwave_ring_mesh = renderer.upload_mesh(&build_shockwave_ring_mesh())?;
     let blade = build_grass_blade_mesh();
     let grass_mesh = renderer.upload_mesh(&blade)?;
-    let mut tuft = MeshData::new();
-    for i in 0..3 {
-        let angle = i as f32 * TAU / 3.0;
-        tuft.append_transformed(
-            &blade,
-            Mat4::from_rotation_y(angle) * Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0)),
-            None,
-            None,
-        );
-    }
+    let tuft = build_grass_tuft_mesh();
     let vista_grass_triangles = tuft.indices.len() / 3;
     let vista_grass_mesh = renderer.upload_mesh(&tuft)?;
     let cliff_rock = renderer.upload_mesh(&build_rock_cluster_mesh())?;

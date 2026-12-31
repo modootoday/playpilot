@@ -721,18 +721,7 @@ mod tests {
 
     #[test]
     fn foliage_frustum_is_conservative_against_deformed_vertex_oracle() {
-        use crate::mesh::{MeshData, build_grass_blade_mesh};
-        let blade = build_grass_blade_mesh();
-        let mut tuft = MeshData::new();
-        for i in 0..3 {
-            tuft.append_transformed(
-                &blade,
-                Mat4::from_rotation_y(i as f32 * core::f32::consts::TAU / 3.0)
-                    * Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0)),
-                None,
-                None,
-            );
-        }
+        let tuft = crate::mesh::build_grass_tuft_mesh();
         let (lo, hi) = tuft.vertices.iter().fold(
             (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
             |(lo, hi), v| {

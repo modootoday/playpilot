@@ -1265,6 +1265,211 @@ mod native_runner {
         Ok(())
     }
 
+    #[cfg(test)]
+    #[test]
+    fn vista_meadow_shape_quality_at_equal_root_population() -> EngineResult<()> {
+        let (w, h) = (960_u32, 540_u32);
+        let mut renderer = GpuSceneRenderer::new_headless(w, h)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.setup_world_vista_shot();
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        renderer.set_static_batching(true);
+        super::configure_vista_rendering(&mut renderer, &state)?;
+        state.refresh_distant_forest(true);
+        state.vista_grass_selection.reference = true;
+        super::refresh_vista_grass(&mut state, &mut renderer, &assets, true);
+        let root = state
+            .vista_grass
+            .rows()
+            .first()
+            .ok_or_else(|| EngineError::Internal("empty meadow".into()))?
+            .position
+            .as_dvec3()
+            + state.render_origin;
+        state.camera_world_pos = root + pp_base::DVec3::new(0.0, 1.6, 2.0);
+        state.camera_world_target = root + pp_base::DVec3::new(0.0, 0.35, -6.0);
+        state.camera_pos = (state.camera_world_pos - state.render_origin).as_vec3();
+        state.camera_target = (state.camera_world_target - state.render_origin).as_vec3();
+        state.refresh_clipmap([state.camera_world_pos.x, state.camera_world_pos.z], true)?;
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        super::refresh_vista_grass(&mut state, &mut renderer, &assets, true);
+        let rows = state.vista_grass.rows().to_vec();
+        let blade = pp_render::build_grass_blade_mesh();
+        let mut old = pp_render::MeshData::new();
+        for i in 0..3 {
+            old.append_transformed(
+                &blade,
+                pp_base::Mat4::from_rotation_y(i as f32 * core::f32::consts::TAU / 3.0)
+                    * pp_base::Mat4::from_scale(pp_base::Vec3::new(2.0, 1.0, 1.0)),
+                None,
+                None,
+            );
+        }
+        let usage = renderer.resource_usage();
+        let old_handle = renderer.upload_mesh(&old)?;
+        let with_old = renderer.resource_usage();
+        let candidate = pp_render::build_grass_tuft_mesh();
+        let candidate_handle = renderer.upload_mesh(&candidate)?;
+        let with_both = renderer.resource_usage();
+        let old_bytes = with_old.mesh_bytes - usage.mesh_bytes;
+        let new_bytes = with_both.mesh_bytes - with_old.mesh_bytes;
+        renderer.release_mesh(candidate_handle)?;
+        assert_eq!(renderer.resource_usage(), with_old);
+        assert!(new_bytes < old_bytes);
+        assert_eq!(old.indices.len() / 3, 36);
+        assert_eq!(assets.vista_grass_triangles, 30);
+        eprintln!(
+            "meadow actual tracked shared mesh buffers old/new {old_bytes}/{new_bytes}B, one production tuft allocation; diagnostic second mesh released"
+        );
+        for azimuth in [0.0_f64, -60.0, 60.0] {
+            let (s, c) = azimuth.to_radians().sin_cos();
+            state.camera_world_pos = root + pp_base::DVec3::new(s * 2.0, 1.6, c * 2.0);
+            state.camera_world_target = root + pp_base::DVec3::new(-s * 6.0, 0.35, -c * 6.0);
+            state.camera_pos = (state.camera_world_pos - state.render_origin).as_vec3();
+            state.camera_target = (state.camera_world_target - state.render_origin).as_vec3();
+            super::configure_vista_rendering(&mut renderer, &state)?;
+            let built = build_scene_frame(&state, &assets, w as f32 / h as f32);
+            let render = |renderer: &mut GpuSceneRenderer, mesh| {
+                renderer.render_frame_to_rgba8(&SceneFrameInput {
+                    camera: built.camera,
+                    lighting: built.lighting,
+                    draw_items: &built.draw_items,
+                    skinned_draws: &built.skinned_draws,
+                    bone_matrices: &built.bone_matrices,
+                    ribbon_vertices: &built.ribbon_vertices,
+                    point_lights: &built.point_lights,
+                    particles: &built.particles,
+                    foliage_mesh: mesh,
+                    debug_lines: built.debug_lines.as_ref(),
+                })
+            };
+            let cover = render(&mut renderer, None)?;
+            let _ = render(&mut renderer, Some(old_handle))?;
+            let started = Instant::now();
+            let before = render(&mut renderer, Some(old_handle))?;
+            let old_read_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let old_receipt = renderer.foliage_frame_receipt();
+            let _ = render(&mut renderer, Some(assets.vista_grass_mesh))?;
+            let started = Instant::now();
+            let after = render(&mut renderer, Some(assets.vista_grass_mesh))?;
+            let new_read_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let new_receipt = renderer.foliage_frame_receipt();
+            assert_eq!(old_receipt, new_receipt);
+            assert_eq!(new_receipt.scene_instances, rows.len());
+            assert_eq!(new_receipt.scene_draws, 1);
+            assert_eq!(new_receipt.shadow_draws, 0);
+            assert_eq!(state.vista_grass.rows(), rows);
+            let mask = |image: &[u8]| {
+                cover
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(image.as_chunks::<4>().0)
+                    .map(|(a, b)| a != b)
+                    .collect::<Vec<_>>()
+            };
+            let a = mask(&before);
+            let b = mask(&after);
+            // Define fixed near/mid world-space distance bands by intersecting
+            // view rays with the horizontal plane through the chosen root.
+            // This is a diagnostic ROI proxy, not recovered per-pixel depth.
+            let inv = (built
+                .camera
+                .proj_matrix_for_depth(w as f32 / h as f32, renderer.depth_mode())
+                * built.camera.view_matrix())
+            .inverse();
+            let eye = built.camera.position;
+            let plane_y = (root - state.render_origin).y as f32;
+            let mut totals = [[0_usize; 7]; 2];
+            let mut tile_a = std::collections::BTreeSet::new();
+            let mut tile_b = std::collections::BTreeSet::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let q = inv
+                        * pp_base::Vec4::new(
+                            2.0 * (x as f32 + 0.5) / w as f32 - 1.0,
+                            1.0 - 2.0 * (y as f32 + 0.5) / h as f32,
+                            1.0,
+                            1.0,
+                        );
+                    let ray = q.truncate() / q.w - eye;
+                    if ray.y >= -1e-6 {
+                        continue;
+                    }
+                    let t = (plane_y - eye.y) / ray.y;
+                    if !t.is_finite() || t <= 0.0 {
+                        continue;
+                    }
+                    let horizontal = (ray.x * t).hypot(ray.z * t);
+                    let band = if horizontal <= 6.0 {
+                        0
+                    } else if horizontal <= 25.0 {
+                        1
+                    } else {
+                        continue;
+                    };
+                    let idx = (y * w + x) as usize;
+                    let stats = &mut totals[band];
+                    stats[0] += 1;
+                    stats[1] += usize::from(a[idx]);
+                    stats[2] += usize::from(b[idx]);
+                    stats[3] += usize::from(a[idx] && b[idx]);
+                    stats[4] += usize::from(a[idx] || b[idx]);
+                    if x + 1 < w {
+                        stats[5] += usize::from(a[idx] != a[idx + 1]);
+                        stats[6] += usize::from(b[idx] != b[idx + 1]);
+                    }
+                    if a[idx] {
+                        tile_a.insert((band, x / 16, y / 16));
+                    }
+                    if b[idx] {
+                        tile_b.insert((band, x / 16, y / 16));
+                    }
+                }
+            }
+            eprintln!(
+                "meadow azimuth {azimuth:+.0}: near/mid [ROI, old-mask, new-mask, intersection, union, old-xedge, new-xedge]={totals:?}; occupied 16px tiles old/new={}/{}; all rows={} draw1 triangles {}->{} logical bytes={} unchanged",
+                tile_a.len(),
+                tile_b.len(),
+                rows.len(),
+                rows.len() * 36,
+                rows.len() * 30,
+                rows.len() * 48
+            );
+            // Chosen shape keeps the approximate ROI coverage near parity;
+            // this fixture gate is not a world-wide density/quality guarantee.
+            assert!(totals.iter().all(|r| r[1] > 0 && r[2] * 10 >= r[1] * 9));
+            assert!(tile_b.len() * 100 >= tile_a.len() * 95);
+            assert_ne!(before, after);
+            eprintln!(
+                "meadow azimuth {azimuth:+.0}: single warmed readback old/new {old_read_ms:.2}/{new_read_ms:.2}ms (not GPU time)"
+            );
+            if let Some(dir) = std::env::var_os("PLAYPILOT_GRASS_EVIDENCE_DIR") {
+                let path = std::path::PathBuf::from(dir);
+                for (name, image) in [("cover", &cover), ("old", &before), ("new", &after)] {
+                    GpuSceneRenderer::save_rgba8_png(
+                        path.join(format!("meadow-{azimuth:+.0}-{name}.png")),
+                        w,
+                        h,
+                        image,
+                    )?;
+                }
+            }
+        }
+        renderer.release_mesh(old_handle)?;
+        assert_eq!(renderer.resource_usage(), usage);
+        Ok(())
+    }
+
     fn compose_egui_overlay(
         renderer: &GpuSceneRenderer,
         overlay: &mut EguiOverlayRenderer,
