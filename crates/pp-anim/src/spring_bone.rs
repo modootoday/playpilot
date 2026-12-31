@@ -63,7 +63,7 @@ impl SpringSphereCollider {
 pub struct SpringBoneConfig {
     /// Restoring stiffness pulling each node back toward its rest direction.
     pub stiffness: f32,
-    /// Velocity damping factor in `[0.0, 1.0]`.
+    /// Velocity damping factor per integration substep in `[0.0, 1.0]`.
     pub damping: f32,
     /// Constant gravitational acceleration in world space.
     pub gravity: Vec3,
@@ -102,6 +102,8 @@ pub struct SpringBoneChain {
     config: SpringBoneConfig,
     /// Root rotation of the previous update, interpolated toward the current one.
     last_rotation: Option<Quat>,
+    /// Duration of the substep encoded by the current/previous position pair.
+    last_sub_dt: Option<f32>,
     /// Simulated time driving wind gusts, wrapped to stay precise.
     gust_time: f32,
 }
@@ -144,6 +146,7 @@ impl SpringBoneChain {
             local_rest_dirs,
             config,
             last_rotation: None,
+            last_sub_dt: None,
             gust_time: 0.0,
         })
     }
@@ -177,6 +180,7 @@ impl SpringBoneChain {
             self.prev_positions[idx] = pos;
         }
         self.last_rotation = Some(rot);
+        self.last_sub_dt = None;
     }
 
     /// Carries the whole chain along when the root jumps further than motion could explain.
@@ -194,6 +198,10 @@ impl SpringBoneChain {
     ///
     /// The root moves continuously across substeps, so fast characters drag the chain smoothly.
     /// Configured wind arrives in gusts that travel from the root to the tip.
+    /// Predictor history is transported across representable substep durations;
+    /// this does not make forces or per-substep damping independent of timestep.
+    /// An unrepresentable duration or ratio leaves the chain unchanged; reset
+    /// clears the previous interval if necessary.
     pub fn update(
         &mut self,
         root_position: Vec3,
@@ -211,6 +219,20 @@ impl SpringBoneChain {
         let needed_for_dt = (dt / 0.008).ceil().clamp(1.0, MAX_AUTO_SUBSTEPS as f32) as u32;
         let substeps = base_substeps.max(needed_for_dt).min(MAX_AUTO_SUBSTEPS);
         let sub_dt = dt / substeps as f32;
+        // The position difference carries the preceding substep predictor
+        // displacement, not velocity in meters per second. Preserve its rate when
+        // the interval changes, including changes to automatic/configured substeps.
+        // Reject an unrepresentable interval or duration ratio before mutating history.
+        if !sub_dt.is_finite() || sub_dt <= 0.0 {
+            return;
+        }
+        let history_scale = match self.last_sub_dt {
+            Some(previous) if previous != sub_dt => sub_dt / previous,
+            _ => 1.0,
+        };
+        if !history_scale.is_finite() || history_scale <= 0.0 {
+            return;
+        }
         let sub_dt_sq = sub_dt * sub_dt;
 
         let defaults = SpringBoneConfig::default();
@@ -264,7 +286,11 @@ impl SpringBoneChain {
                 let (gust, flutter) = gust_at(self.gust_time, i);
                 let ext_acc = gravity + wind * gust + flutter_dir * flutter;
 
-                let vel = (curr - prev) * drag;
+                let vel = if step == 1 && history_scale != 1.0 {
+                    (curr - prev) * history_scale * drag
+                } else {
+                    (curr - prev) * drag
+                };
                 let rest_target = parent + rest_dir * seg_len;
                 let spring_acc = (rest_target - curr) * stiffness;
 
@@ -300,6 +326,7 @@ impl SpringBoneChain {
                 self.prev_positions[i] = corrected_prev;
                 self.positions[i] = next;
             }
+            self.last_sub_dt = Some(sub_dt);
         }
     }
 }
@@ -416,4 +443,182 @@ fn safe_normalize_quat(q: Quat) -> Quat {
 
 fn safe_vec(v: Vec3) -> Vec3 {
     if v.is_finite() { v } else { Vec3::ZERO }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn encoded_velocity(chain: &SpringBoneChain, h: f32) -> Vec3 {
+        (chain.positions[1] - chain.prev_positions[1]) / h
+    }
+
+    fn seeded_chain(h: f32) -> EngineResult<SpringBoneChain> {
+        let config = SpringBoneConfig {
+            stiffness: 0.0,
+            damping: 0.0,
+            gravity: Vec3::X * (3.0 / h),
+            wind: Vec3::ZERO,
+            substeps: 1,
+            ..SpringBoneConfig::default()
+        };
+        let mut chain = SpringBoneChain::new(vec![Vec3::ZERO, Vec3::NEG_Y], config)?;
+        chain.update(Vec3::ZERO, Quat::IDENTITY, h, &[]);
+        chain.config_mut().gravity = Vec3::ZERO;
+        Ok(chain)
+    }
+
+    #[test]
+    fn force_free_history_transports_velocity_between_substep_durations() -> EngineResult<()> {
+        let h = 1.0 / 240.0;
+        let mut worst_error = 0.0_f32;
+        for (label, schedule) in [
+            ("equal", [h, h, h, h]),
+            ("half", [h * 0.5; 4]),
+            ("longer", [h * 1.5; 4]),
+            ("alternating", [h * 0.5, h, h * 1.5, h]),
+        ] {
+            let mut chain = seeded_chain(h)?;
+            let before = encoded_velocity(&chain, h);
+            assert!((before - Vec3::X * 3.0).length() < 0.001);
+            for (i, step) in schedule.into_iter().enumerate() {
+                chain.update(Vec3::ZERO, Quat::IDENTITY, step, &[]);
+                let after = encoded_velocity(&chain, step);
+                // The existing constraint correction intentionally preserves the raw
+                // predictor displacement, not the final geometric arc displacement.
+                let error = (after - before).length();
+                worst_error = worst_error.max(error);
+                println!(
+                    "history {label} step={i} h={step:.9} before={before:?} after={after:?} error={error:.9}"
+                );
+                assert!((chain.positions[1].length() - 1.0).abs() < 1e-5);
+            }
+        }
+        assert!(worst_error < 0.001, "encoded velocity error {worst_error}");
+        Ok(())
+    }
+
+    #[test]
+    fn fixed_step_history_reference_trace() -> EngineResult<()> {
+        let mut chain = SpringBoneChain::new(
+            vec![Vec3::ZERO, Vec3::NEG_Y * 0.2, Vec3::NEG_Y * 0.4],
+            SpringBoneConfig {
+                stiffness: 9.0,
+                damping: 0.012,
+                wind: Vec3::new(0.2, 0.0, 1.0),
+                ..SpringBoneConfig::default()
+            },
+        )?;
+        let mut reference = chain.clone();
+        let mut hash = 0xcbf29ce484222325_u64;
+        for frame in 0..120 {
+            let root = Vec3::new(frame as f32 * 0.025, 0.0, 0.0);
+            let turn = Quat::from_rotation_y(frame as f32 * 0.003);
+            let sphere = SpringSphereCollider::new(root + Vec3::NEG_Y * 0.2, 0.12)?;
+            chain.update(root, turn, 1.0 / 60.0, &[sphere]);
+            // With equal intervals the old displacement expression must remain
+            // bit-identical, including constraints, gusts and collision correction.
+            reference.last_sub_dt = None;
+            reference.update(root, turn, 1.0 / 60.0, &[sphere]);
+            for (actual, expected) in chain
+                .positions
+                .iter()
+                .chain(&chain.prev_positions)
+                .zip(reference.positions.iter().chain(&reference.prev_positions))
+            {
+                assert_eq!(
+                    actual.to_array().map(f32::to_bits),
+                    expected.to_array().map(f32::to_bits)
+                );
+            }
+            for position in chain.positions.iter().chain(&chain.prev_positions) {
+                assert!(position.is_finite());
+                for lane in position.to_array() {
+                    hash = (hash ^ u64::from(lane.to_bits())).wrapping_mul(0x100000001b3);
+                }
+            }
+        }
+        println!("fixed step trace hash={hash:#018x}");
+        Ok(())
+    }
+
+    #[test]
+    fn configured_and_automatic_substeps_transport_once() -> EngineResult<()> {
+        let h = 1.0 / 240.0;
+        let mut chain = seeded_chain(h)?;
+        // Same frame duration but different configured counts; automatic steps
+        // then override the minimum, including the existing dt and count caps.
+        for (frame_dt, count, expected_h) in [
+            (h, 2, h / 2.0),
+            (h, 4, h / 4.0),
+            (1.0 / 30.0, 1, (1.0 / 30.0) / 5.0),
+            (1.0 / 60.0, 4, h),
+            (0.2, 64, 0.1 / 32.0),
+            (1.0 / 120.0, 4, h / 2.0),
+        ] {
+            chain.config_mut().substeps = count;
+            chain.update(Vec3::ZERO, Quat::IDENTITY, frame_dt, &[]);
+            assert_eq!(chain.last_sub_dt, Some(expected_h));
+            let v = encoded_velocity(&chain, expected_h);
+            println!("substep frame={frame_dt} requested={count} h={expected_h} encoded={v:?}");
+            assert!((v - Vec3::X * 3.0).length() < 0.001);
+            assert!((chain.positions[1].length() - 1.0).abs() < 1e-5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn history_clone_invalid_reset_and_translation() -> EngineResult<()> {
+        let h = 1.0 / 240.0;
+        let mut chain = seeded_chain(h)?;
+        let before = chain.clone();
+        for (root, dt) in [
+            (Vec3::X, 0.0),
+            (Vec3::X, -h),
+            (Vec3::X, f32::NAN),
+            (Vec3::X, f32::INFINITY),
+            (Vec3::splat(f32::NAN), h),
+        ] {
+            chain.update(root, Quat::from_rotation_y(0.4), dt, &[]);
+            assert_eq!(chain.positions, before.positions);
+            assert_eq!(chain.prev_positions, before.prev_positions);
+            assert_eq!(chain.last_rotation, before.last_rotation);
+            assert_eq!(chain.last_sub_dt, before.last_sub_dt);
+            assert_eq!(chain.gust_time, before.gust_time);
+        }
+        chain.config_mut().substeps = 32;
+        chain.update(Vec3::X, Quat::IDENTITY, f32::from_bits(1), &[]);
+        assert_eq!(chain.positions, before.positions);
+        assert_eq!(chain.prev_positions, before.prev_positions);
+        assert_eq!(chain.last_sub_dt, before.last_sub_dt);
+        assert_eq!(chain.gust_time, before.gust_time);
+        chain.config_mut().substeps = 1;
+        let mut cloned = chain.clone();
+        chain.update(Vec3::ZERO, Quat::IDENTITY, h / 2.0, &[]);
+        cloned.update(Vec3::ZERO, Quat::IDENTITY, h / 2.0, &[]);
+        assert_eq!(chain.positions, cloned.positions);
+        assert_eq!(chain.prev_positions, cloned.prev_positions);
+        let jump = Vec3::new(4.0, 0.0, -5.0);
+        chain.update(jump, Quat::IDENTITY, h, &[]);
+        assert_eq!(chain.positions[0], jump);
+        assert!((encoded_velocity(&chain, h) - Vec3::X * 3.0).length() < 0.001);
+        chain.reset(jump, Quat::IDENTITY);
+        assert_eq!(chain.last_sub_dt, None);
+        assert_eq!(chain.positions, chain.prev_positions);
+        chain.update(jump, Quat::IDENTITY, h / 4.0, &[]);
+        assert_eq!(chain.positions, chain.prev_positions);
+
+        // A representable tiny duration may make the next ratio overflow.
+        let mut tiny = seeded_chain(h)?;
+        tiny.reset(Vec3::ZERO, Quat::IDENTITY);
+        tiny.update(Vec3::ZERO, Quat::IDENTITY, f32::from_bits(1), &[]);
+        let snapshot = tiny.clone();
+        tiny.update(Vec3::X * 10.0, Quat::IDENTITY, h, &[]);
+        assert_eq!(tiny.positions, snapshot.positions);
+        assert_eq!(tiny.prev_positions, snapshot.prev_positions);
+        assert_eq!(tiny.last_sub_dt, snapshot.last_sub_dt);
+        assert_eq!(tiny.last_rotation, snapshot.last_rotation);
+        assert_eq!(tiny.gust_time, snapshot.gust_time);
+        Ok(())
+    }
 }
