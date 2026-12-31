@@ -370,4 +370,66 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn cape_timestep_switch_at_matched_elapsed_time() -> EngineResult<()> {
+        let pose = idle_pose();
+        let root = character_root(Vec3::ZERO, 0.0, 1.0, &pose);
+        let mut fixed = SimulatedCape::new(&pose, root, 0.0, 1.0, Vec3::ZERO)?;
+        let mut switched = fixed.clone();
+        let mut max_hem_distance = 0.0_f32;
+        let mut max_collar_drift = 0.0_f32;
+        // Same four-second headwind/stop/reversal schedule, with steps split
+        // only during alternate 60 Hz intervals. Values are supplied character
+        // speeds; the existing relative headwind cap still applies.
+        for frame in 0..240 {
+            let velocity = Vec3::Z
+                * match frame / 60 {
+                    0 => -6.6,
+                    1 => -55.0,
+                    2 => 0.0,
+                    _ => 32.0,
+                };
+            fixed.step(&pose, root, 0.0, Vec3::ZERO, velocity, 1.0 / 60.0);
+            if frame % 2 == 0 {
+                for _ in 0..2 {
+                    switched.step(&pose, root, 0.0, Vec3::ZERO, velocity, 1.0 / 120.0);
+                }
+            } else {
+                switched.step(&pose, root, 0.0, Vec3::ZERO, velocity, 1.0 / 60.0);
+            }
+            for cape in [&fixed, &switched] {
+                let drift = cape.collar_max_drift(&pose, root);
+                max_collar_drift = max_collar_drift.max(drift);
+                assert!(drift < 0.02);
+                assert!(
+                    cape.strands
+                        .iter()
+                        .flat_map(|s| s.positions())
+                        .all(|p| p.is_finite())
+                );
+                assert!(cape.bones(Vec3::ZERO, 0.06).iter().all(|m| m.is_finite()));
+            }
+            for (a, b) in fixed.strands.iter().zip(&switched.strands) {
+                let distance = a.positions()[CAPE_STRAND_NODES - 1]
+                    .distance(b.positions()[CAPE_STRAND_NODES - 1]);
+                max_hem_distance = max_hem_distance.max(distance);
+            }
+            if frame % 60 == 59 {
+                println!(
+                    "cape matched frame={} fixed_t={:.6} switched_t={:.6} fixed_hem={:?} switched_hem={:?}",
+                    frame + 1,
+                    fixed.time_sec,
+                    switched.time_sec,
+                    fixed.strands[3].positions()[7],
+                    switched.strands[3].positions()[7]
+                );
+            }
+        }
+        assert!((fixed.time_sec - switched.time_sec).abs() < 1e-4);
+        println!(
+            "cape matched max_hem_distance={max_hem_distance:.6} max_collar_drift={max_collar_drift:.6}"
+        );
+        Ok(())
+    }
 }
