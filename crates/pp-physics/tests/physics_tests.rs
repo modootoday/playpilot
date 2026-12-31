@@ -262,6 +262,155 @@ fn kinematic_character_controller_handles_slope_step_and_wall() -> EngineResult<
 }
 
 #[test]
+fn character_grounded_requires_terminal_support_after_step_exit() -> EngineResult<()> {
+    fn run(dx: f32, with_wall: bool) -> EngineResult<CharacterMoveResult> {
+        let mut world = BuiltinPhysicsWorld::new();
+        let base = world.create_body(&PhysicsBodyDesc::new(
+            BodyKind::Static,
+            DVec3::new(-1.5, -0.25, 0.0),
+            ColliderShapeDesc::cuboid(Vec3::new(1.5, 0.25, 2.0)),
+        ))?;
+        let step = world.create_body(&PhysicsBodyDesc::new(
+            BodyKind::Static,
+            DVec3::new(1.0, 0.15, 0.0),
+            ColliderShapeDesc::cuboid(Vec3::new(0.5, 0.15, 2.0)),
+        ))?;
+        let wall = if with_wall {
+            Some(world.create_body(&PhysicsBodyDesc::new(
+                BodyKind::Static,
+                DVec3::new(3.0, 1.5, 0.0),
+                ColliderShapeDesc::cuboid(Vec3::new(0.25, 1.5, 2.0)),
+            ))?)
+        } else {
+            None
+        };
+        let character = world.create_character(DVec3::new(-1.2, 0.9, 0.0), 0.5, 0.4)?;
+        let mut movement = CharacterMoveDesc::new(Vec3::new(dx, 0.0, 0.0), 0.5, 0.4, FIXED_STEP_DT);
+        movement.step_height = 0.45;
+        let result = world.move_character(character, &movement)?;
+        world.destroy_character(character)?;
+        world.destroy_body(step)?;
+        world.destroy_body(base)?;
+        if let Some(wall) = wall {
+            world.destroy_body(wall)?;
+        }
+        assert!(world.live_handle_counts().is_empty());
+        Ok(result)
+    }
+
+    let prefix = run(2.2, false)?;
+    let exit = run(4.5, false)?;
+    eprintln!("finite step prefix={prefix:?}; terminal exit={exit:?}");
+    assert!(prefix.position[0] > 0.5 && prefix.position[0] < 1.5);
+    assert!((prefix.position[1] - 1.2).abs() < 1.0e-5);
+    assert!(prefix.is_grounded());
+    // No heightfield or other body exists, and the terminal capsule footprint
+    // is strictly beyond both finite support slabs.
+    assert!(exit.position[0] > 1.9);
+    assert!((exit.applied_displacement[0] - 4.5).abs() < 1.0e-5);
+    assert!(
+        !exit.is_grounded(),
+        "departed step must not report terminal support"
+    );
+    let side = run(4.5, true)?;
+    eprintln!("terminal wall after departed step={side:?}");
+    assert!(side.position[0] > 1.9 && side.position[0] < 2.75);
+    assert!(side.is_hit_wall());
+    assert!(!side.is_grounded());
+    assert!((side.position[1] - 1.2).abs() < 1.0e-5);
+    Ok(())
+}
+
+#[test]
+fn character_terminal_support_preserves_solid_body_contacts_and_ignores_sensors() -> EngineResult<()>
+{
+    for kind in [BodyKind::Static, BodyKind::Kinematic, BodyKind::Dynamic] {
+        for sensor in [false, true] {
+            let mut world = BuiltinPhysicsWorld::new();
+            let mut platform = PhysicsBodyDesc::new(
+                kind,
+                DVec3::new(0.0, -0.25, 0.0),
+                ColliderShapeDesc::cuboid(Vec3::new(1.5, 0.25, 2.0)),
+            );
+            platform.is_sensor = u8::from(sensor);
+            let body = world.create_body(&platform)?;
+            let character = world.create_character(DVec3::new(0.0, 1.05, 0.0), 0.5, 0.4)?;
+            let mut down =
+                CharacterMoveDesc::new(Vec3::new(0.0, -0.2, 0.0), 0.5, 0.4, FIXED_STEP_DT);
+            down.step_height = 0.45;
+            let landing = world.move_character(character, &down)?;
+            eprintln!("terminal solid support {kind:?} sensor={sensor}: {landing:?}");
+            assert_eq!(landing.is_grounded(), !sensor);
+            assert!(!landing.is_hit_wall());
+            assert!((landing.position[1] - if sensor { 0.85 } else { 0.9 }).abs() < 1.0e-5);
+            assert_eq!(landing.reserved, [0; 6]);
+            world.destroy_character(character)?;
+            world.destroy_body(body)?;
+            assert!(world.live_handle_counts().is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn terminal_support_does_not_survive_dynamic_platform_departure() -> EngineResult<()> {
+    fn run(dx: f32) -> EngineResult<CharacterMoveResult> {
+        let mut world = BuiltinPhysicsWorld::new();
+        let platform = world.create_body(&PhysicsBodyDesc::new(
+            BodyKind::Dynamic,
+            DVec3::new(0.0, -0.25, 0.0),
+            ColliderShapeDesc::cuboid(Vec3::new(1.5, 0.25, 2.0)),
+        ))?;
+        let character = world.create_character(DVec3::new(-1.0, 0.91, 0.0), 0.5, 0.4)?;
+        let mut movement =
+            CharacterMoveDesc::new(Vec3::new(dx, -0.3, 0.0), 0.5, 0.4, FIXED_STEP_DT);
+        movement.step_height = 0.45;
+        let result = world.move_character(character, &movement)?;
+        world.destroy_character(character)?;
+        world.destroy_body(platform)?;
+        world.assert_no_leaks()?;
+        Ok(result)
+    }
+    let prefix = run(1.0)?;
+    let exit = run(3.5)?;
+    eprintln!("dynamic platform prefix={prefix:?}; exit={exit:?}");
+    assert!(prefix.is_grounded());
+    assert!((prefix.position[1] - 0.9).abs() < 1.0e-5);
+    assert!(exit.position[0] > 1.9);
+    assert!((exit.position[1] - 0.9).abs() < 1.0e-5);
+    assert!(!exit.is_grounded() && !exit.is_hit_wall());
+    Ok(())
+}
+
+#[test]
+fn terminal_support_preserves_walkable_slope_and_rejects_unsupported_pose() -> EngineResult<()> {
+    let mut world = BuiltinPhysicsWorld::new();
+    let hf = world.add_heightfield(
+        &HeightfieldDesc::new(DVec3::ZERO, 2, 2, 4.0, 4.0),
+        &[0.0, 2.0, 0.0, 2.0],
+    )?;
+    let ch = world.create_character(DVec3::new(1.5, 1.65, 2.0), 0.5, 0.4)?;
+    let mut movement = CharacterMoveDesc::new(Vec3::new(0.2, 0.0, 0.0), 0.5, 0.4, FIXED_STEP_DT);
+    movement.max_slope_deg = 45.0;
+    let result = world.move_character(ch, &movement)?;
+    eprintln!("walkable slope support={result:?}");
+    assert!(result.is_grounded() && !result.is_hit_wall());
+    assert!((result.slope_deg - 0.5_f32.atan().to_degrees()).abs() < 1.0e-3);
+    assert!(result.position[1] - 0.9 >= result.position[0] * 0.5 - 1.0e-6);
+    world.set_character_position(ch, DVec3::new(5.0, 3.0, 2.0))?;
+    let none = world.move_character(
+        ch,
+        &CharacterMoveDesc::new(Vec3::ZERO, 0.5, 0.4, FIXED_STEP_DT),
+    )?;
+    assert!(!none.is_grounded() && !none.is_hit_wall());
+    assert_eq!(none.position, [5.0, 3.0, 2.0]);
+    world.destroy_character(ch)?;
+    world.remove_heightfield(hf)?;
+    world.assert_no_leaks()?;
+    Ok(())
+}
+
+#[test]
 fn raycast_and_kinematic_target_update_work() -> EngineResult<()> {
     let mut world = BuiltinPhysicsWorld::new();
 
