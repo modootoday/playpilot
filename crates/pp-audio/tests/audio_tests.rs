@@ -525,3 +525,226 @@ fn doppler_occlusion_dsp_and_spatial_synth_work() {
     ));
     assert_eq!(synth.active_voice_count(), 1);
 }
+
+fn neutral_cue_pcm(trigger: impl FnOnce(&mut ProceduralSynth)) -> Vec<f32> {
+    let mut synth = ProceduralSynth::with_seed(48_000.0, 0x1234_5678);
+    synth.set_master_volume(0.1);
+    trigger(&mut synth);
+    let mut pcm = vec![0.0; 9_601];
+    synth.render_interleaved_stereo(&mut pcm);
+    assert_eq!(pcm[9_600].to_bits(), 0.0_f32.to_bits());
+    assert!(pcm.iter().all(|x| x.is_finite() && x.abs() < 0.75));
+    pcm
+}
+
+fn cue_energy(pcm: &[f32], baseline: &[f32]) -> [f64; 2] {
+    let mut energy = [0.0; 2];
+    for (i, (&x, &b)) in pcm.iter().zip(baseline).enumerate() {
+        let v = f64::from(x) - f64::from(b);
+        energy[i % 2] += v * v;
+    }
+    energy
+}
+
+#[test]
+fn spatial_cue_pcm_uses_single_equal_power_mapping() {
+    let baseline = neutral_cue_pcm(|_| {});
+    let reference = neutral_cue_pcm(|s| s.trigger_sfx(ProceduralSfxKind::Footstep, 0.5, 0.0));
+    let reference_energy: f64 = cue_energy(&reference, &baseline).iter().sum();
+    assert!(reference_energy > 1e-4);
+    let listener = AudioListener::default();
+    let params = SpatialParams::new(1.0, 40.0, 1.0).unwrap();
+    let mut worst_share = 0.0_f64;
+    let mut worst_energy = 0.0_f64;
+    let mut peak = reference
+        .iter()
+        .chain(&baseline)
+        .fold(0.0_f32, |a, x| a.max(x.abs()));
+    for distance in [1.0_f32, 2.0, 8.0] {
+        for pan in [-1.0_f32, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 0.75, 1.0] {
+            let source = Vec3::new(pan * distance, 0.0, -(1.0 - pan * pan).sqrt() * distance);
+            let pcm = neutral_cue_pcm(|s| {
+                assert!(s.trigger_spatial_sfx(
+                    ProceduralSfxKind::Footstep,
+                    &listener,
+                    source,
+                    &params,
+                    0.5
+                ));
+            });
+            peak = pcm.iter().fold(peak, |a, x| a.max(x.abs()));
+            let [left, right] = cue_energy(&pcm, &baseline);
+            let total = left + right;
+            assert!(total > 0.0);
+            let share = right / total;
+            let expected_share = ((f64::from(pan) + 1.0) * std::f64::consts::FRAC_PI_4)
+                .sin()
+                .powi(2);
+            let relative_energy = total / reference_energy;
+            let expected_energy = 1.0 / f64::from(distance).powi(2);
+            worst_share = worst_share.max((share - expected_share).abs());
+            worst_energy = worst_energy.max((relative_energy / expected_energy - 1.0).abs());
+            println!(
+                "distance={distance} pan={pan} right_share={share:.9} expected={expected_share:.9} energy={relative_energy:.9} expected_energy={expected_energy:.9}"
+            );
+        }
+    }
+    // Even very small distance gain can be audible at a larger base gain.
+    let tiny = SpatialParams::new(1.0, 100_000.0, 1.0).unwrap();
+    let pcm = neutral_cue_pcm(|s| {
+        assert!(s.trigger_spatial_sfx(
+            ProceduralSfxKind::Footstep,
+            &listener,
+            Vec3::new(10_000.0, 0.0, -17_320.508),
+            &tiny,
+            10_000.0
+        ));
+    });
+    peak = pcm.iter().fold(peak, |a, x| a.max(x.abs()));
+    let [left, right] = cue_energy(&pcm, &baseline);
+    let share = right / (left + right);
+    let expected = (0.75 * std::f64::consts::FRAC_PI_2).sin().powi(2);
+    worst_share = worst_share.max((share - expected).abs());
+    worst_energy = worst_energy.max(((left + right) / reference_energy - 1.0).abs());
+    println!("tiny distance gain right_share={share:.9} expected={expected:.9}");
+    println!(
+        "worst_share_error={worst_share:.9} worst_relative_energy_error={worst_energy:.9} observed_peak={peak:.9}"
+    );
+    assert!(
+        worst_energy < 2e-4,
+        "distance energy mismatch: {worst_energy}"
+    );
+    assert!(
+        worst_share < 2e-4,
+        "equal-power right share mismatch: {worst_share}"
+    );
+}
+
+#[test]
+fn direct_neutral_cue_pcm_controls() {
+    let pcm = neutral_cue_pcm(|s| {
+        s.trigger_sfx(ProceduralSfxKind::Footstep, 0.5, -0.25);
+        s.trigger_sfx(ProceduralSfxKind::Footstep, 1.0, 0.75);
+    });
+    let digest = pcm.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, x| {
+        (h ^ u64::from(x.to_bits())).wrapping_mul(0x100_0000_01b3)
+    });
+    println!("direct neutral cue PCM bit digest={digest:016x}");
+    assert_eq!(
+        pcm,
+        neutral_cue_pcm(|s| {
+            s.trigger_sfx(ProceduralSfxKind::Footstep, 0.5, -0.25);
+            s.trigger_sfx(ProceduralSfxKind::Footstep, 1.0, 0.75);
+        })
+    );
+    assert_eq!(
+        neutral_cue_pcm(|s| s.trigger_sfx(ProceduralSfxKind::Footstep, 10.0, 5.0)),
+        neutral_cue_pcm(|s| s.trigger_sfx(ProceduralSfxKind::Footstep, 4.0, 1.0))
+    );
+    assert_eq!(
+        neutral_cue_pcm(|s| s.trigger_sfx(ProceduralSfxKind::Footstep, 0.5, f32::NAN)),
+        neutral_cue_pcm(|s| s.trigger_sfx(ProceduralSfxKind::Footstep, 0.5, 0.0))
+    );
+    assert_eq!(
+        neutral_cue_pcm(|s| {
+            for gain in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+                s.trigger_sfx(ProceduralSfxKind::Footstep, gain, 0.0);
+            }
+            assert_eq!(s.active_voice_count(), 0);
+        }),
+        neutral_cue_pcm(|_| {})
+    );
+}
+
+#[test]
+fn spatial_cue_pcm_control_policies() {
+    let listener = AudioListener::new(Vec3::new(10.0, 0.0, 20.0), Vec3::X, Vec3::Y);
+    let params = SpatialParams::new(1.0, 40.0, 1.0).unwrap();
+    let baseline = neutral_cue_pcm(|_| {});
+    let direct_center = neutral_cue_pcm(|s| s.trigger_sfx(ProceduralSfxKind::Footstep, 4.0, 0.0));
+    let cap = neutral_cue_pcm(|s| {
+        assert!(s.trigger_spatial_sfx(
+            ProceduralSfxKind::Footstep,
+            &listener,
+            listener.position,
+            &params,
+            10.0
+        ));
+    });
+    assert_eq!(cap, direct_center);
+    let yawed = neutral_cue_pcm(|s| {
+        assert!(s.trigger_spatial_sfx(
+            ProceduralSfxKind::Footstep,
+            &listener,
+            listener.position + Vec3::new(1.732_050_8, 0.0, 1.0),
+            &params,
+            1.0
+        ));
+    });
+    let [l, r] = cue_energy(&yawed, &baseline);
+    assert!((r / (l + r) - (0.75 * std::f64::consts::FRAC_PI_2).sin().powi(2)).abs() < 2e-4);
+    let flat = SpatialParams::new(1.0, 40.0, 0.0).unwrap();
+    let no_rolloff = neutral_cue_pcm(|s| {
+        assert!(s.trigger_spatial_sfx(
+            ProceduralSfxKind::Footstep,
+            &listener,
+            listener.position + Vec3::X * 10.0,
+            &flat,
+            0.5
+        ));
+    });
+    assert_eq!(
+        no_rolloff,
+        neutral_cue_pcm(|s| s.trigger_sfx(ProceduralSfxKind::Footstep, 0.5, 0.0))
+    );
+
+    let mut expected = ProceduralSynth::with_seed(48_000.0, 12345);
+    let mut actual = ProceduralSynth::with_seed(48_000.0, 12345);
+    for s in [&mut expected, &mut actual] {
+        s.set_master_volume(0.01);
+    }
+    // Intended replacement is slot zero. Construct its exact final ordering
+    // independently and compare actual full-polyphony PCM.
+    expected.trigger_sfx(ProceduralSfxKind::Footstep, 0.5, 0.0);
+    actual.trigger_sfx(ProceduralSfxKind::Footstep, 0.25, -1.0);
+    for _ in 1..MAX_SYNTH_VOICES {
+        expected.trigger_sfx(ProceduralSfxKind::Footstep, 0.1, 0.25);
+        actual.trigger_sfx(ProceduralSfxKind::Footstep, 0.1, 0.25);
+    }
+    for (pos, gain) in [
+        (listener.position + Vec3::X * 40.0, 1.0),
+        (Vec3::splat(f32::NAN), 1.0),
+        (listener.position, f32::INFINITY),
+        (listener.position, -1.0),
+        (listener.position, 0.0),
+        (listener.position, 1e-4),
+    ] {
+        assert!(!actual.trigger_spatial_sfx(
+            ProceduralSfxKind::Footstep,
+            &listener,
+            pos,
+            &params,
+            gain
+        ));
+        assert_eq!(actual.active_voice_count(), MAX_SYNTH_VOICES);
+    }
+    assert!(actual.trigger_spatial_sfx(
+        ProceduralSfxKind::Footstep,
+        &listener,
+        listener.position,
+        &params,
+        0.5
+    ));
+    assert_eq!(actual.active_voice_count(), MAX_SYNTH_VOICES);
+    let mut a = [0.0_f32; 2049];
+    let mut b = [0.0_f32; 2049];
+    actual.render_interleaved_stereo(&mut a);
+    expected.render_interleaved_stereo(&mut b);
+    assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+    actual.set_muted(true);
+    actual.render_interleaved_stereo(&mut a);
+    assert!(a.iter().all(|x| *x == 0.0));
+    println!(
+        "yaw/cap/no rolloff/cutoff/threshold/invalid full slots/oldest exact/mute controls passed"
+    );
+}

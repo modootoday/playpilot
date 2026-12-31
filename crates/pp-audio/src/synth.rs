@@ -221,7 +221,16 @@ impl ProceduralSynth {
         };
         let angle = (clean_pan + 1.0) * 0.5 * core::f32::consts::FRAC_PI_2;
         let (pan_right, pan_left) = angle.sin_cos();
+        self.start_voice(kind, clean_gain, pan_left, pan_right);
+    }
 
+    fn start_voice(
+        &mut self,
+        kind: ProceduralSfxKind,
+        clean_gain: f32,
+        pan_left: f32,
+        pan_right: f32,
+    ) {
         let slot = self.find_voice_slot();
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
@@ -261,18 +270,21 @@ impl ProceduralSynth {
         if !base_gain.is_finite() || base_gain <= 0.0 {
             return false;
         }
-        let gains = crate::spatial::compute_spatial_gains(listener, source_pos, params);
-        let eff_gain = base_gain * gains.distance_gain;
+        let (pan_left, pan_right, distance_gain) =
+            crate::spatial::spatial_pan_and_distance(listener, source_pos, params);
+        let eff_gain = base_gain * distance_gain;
         if !eff_gain.is_finite() || eff_gain <= 1.0e-4 {
             return false;
         }
-        let energy = gains.left * gains.left + gains.right * gains.right;
-        let pan = if energy > 1.0e-8 {
-            ((gains.right * gains.right - gains.left * gains.left) / energy).clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-        self.trigger_sfx(kind, eff_gain, pan);
+        // The spatial law already computed stereo amplitudes. Apply distance
+        // once through the voice gain; clamp tiny endpoint rounding just as
+        // compute_spatial_gains does for its public channel multipliers.
+        self.start_voice(
+            kind,
+            eff_gain.min(4.0),
+            pan_left.clamp(0.0, 1.0),
+            pan_right.clamp(0.0, 1.0),
+        );
         true
     }
 
