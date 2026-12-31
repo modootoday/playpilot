@@ -19,8 +19,8 @@ use crate::game::world_builder::{
     WORLD_TREE_POS,
 };
 use crate::open_world::{
-    CLIPMAP_RING_COUNT, GRACE_WAYPOINTS, LandmarkKind, MACRO_LANDMARKS, SeoulScaleWorldField,
-    StreamPropKind, TOTAL_WORLD_CELLS, WORLD_AREA_KM2, WORLD_SPAN_M, world_to_norm_xz,
+    GRACE_WAYPOINTS, LandmarkKind, MACRO_LANDMARKS, SeoulScaleWorldField, StreamPropKind,
+    TOTAL_WORLD_CELLS, WORLD_AREA_KM2, WORLD_SPAN_M, world_to_norm_xz,
 };
 
 /// Owned GPU-ready frame snapshot built from [`AshenGameState`].
@@ -54,15 +54,12 @@ pub fn build_scene_frame(
     let mut bone_matrices = Vec::with_capacity(5 * HUMANOID_BONE_COUNT);
 
     // 1. 9-ring camera-snapped concentric Geo-Clipmap spanning the full 604 km^2 continent.
-    for ring_idx in 0..CLIPMAP_RING_COUNT {
+    for (ring_idx, &ring_mesh) in assets.clipmap_ring_meshes.iter().enumerate() {
         let anchor = state.clipmap.anchor(ring_idx);
         let ring_offset = (DVec3::new(anchor[0], 0.0, anchor[1]) - origin).as_vec3();
         draw_items.push(
-            SceneDrawItem::new(
-                assets.clipmap_ring_meshes[ring_idx],
-                Mat4::from_translation(ring_offset),
-            )
-            .with_material(MaterialAtlasId::MossEarth as u32),
+            SceneDrawItem::new(ring_mesh, Mat4::from_translation(ring_offset))
+                .with_material(MaterialAtlasId::MossEarth as u32),
         );
     }
 

@@ -744,21 +744,21 @@ impl ConcentricClipmapState {
     pub fn update_anchors(&mut self, cam_xz: [f64; 2], max_rebuilds: usize) -> Vec<usize> {
         if !self.initialized {
             self.initialized = true;
-            for ring_idx in 0..CLIPMAP_RING_COUNT {
-                self.anchors_xz[ring_idx] = Self::snapped_anchor(ring_idx, cam_xz);
+            for (ring_idx, slot) in self.anchors_xz.iter_mut().enumerate() {
+                *slot = Self::snapped_anchor(ring_idx, cam_xz);
             }
             return (0..CLIPMAP_RING_COUNT).collect();
         }
         let budget = max_rebuilds.max(1);
         let mut dirty = Vec::with_capacity(budget);
-        for ring_idx in 0..CLIPMAP_RING_COUNT {
+        for (ring_idx, slot) in self.anchors_xz.iter_mut().enumerate() {
             if dirty.len() >= budget {
                 break;
             }
             let next = Self::snapped_anchor(ring_idx, cam_xz);
-            let curr = self.anchors_xz[ring_idx];
+            let curr = *slot;
             if (next[0] - curr[0]).abs() > 1e-3 || (next[1] - curr[1]).abs() > 1e-3 {
-                self.anchors_xz[ring_idx] = next;
+                *slot = next;
                 dirty.push(ring_idx);
             }
         }
@@ -768,8 +768,8 @@ impl ConcentricClipmapState {
     /// Forces all 9 rings to snap to `cam_xz` immediately (used after fast-travel warps).
     pub fn force_rebuild_all(&mut self, cam_xz: [f64; 2]) -> Vec<usize> {
         self.initialized = true;
-        for ring_idx in 0..CLIPMAP_RING_COUNT {
-            self.anchors_xz[ring_idx] = Self::snapped_anchor(ring_idx, cam_xz);
+        for (ring_idx, slot) in self.anchors_xz.iter_mut().enumerate() {
+            *slot = Self::snapped_anchor(ring_idx, cam_xz);
         }
         (0..CLIPMAP_RING_COUNT).collect()
     }
