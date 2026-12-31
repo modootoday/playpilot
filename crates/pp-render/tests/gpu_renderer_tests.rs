@@ -7,11 +7,11 @@ use pp_base::{Mat4, Quat, Vec3};
 use pp_render::{
     AtmosphereParams, ColorGradingPreset, EnvironmentMood, FoliageInstanceGpu, GpuMeshId,
     GpuSceneRenderer, HUMANOID_BONE_COUNT, HumanoidMeshConfig, MaterialAtlasId, ParticleGpu,
-    PointLightGpu, RenderCamera, RenderSettings, RibbonVertex, SceneDrawItem, SceneFrameInput,
-    SceneLightingParams, SceneShader, SkinnedDrawItem, SurfaceCoverage, SurfaceLobe, Tonemapper,
-    atmosphere_at_time, build_box_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
-    build_skinned_humanoid_mesh, build_spectral_tree_mesh, build_sphere_mesh, build_terrain_mesh,
-    canonical_bind_positions,
+    PointLightGpu, RenderCamera, RenderSettings, RibbonVertex, SceneDepthMode, SceneDrawItem,
+    SceneFrameInput, SceneLightingParams, SceneShader, SkinnedDrawItem, SurfaceCoverage,
+    SurfaceLobe, Tonemapper, atmosphere_at_time, build_box_mesh, build_gothic_pillar_mesh,
+    build_grass_blade_mesh, build_skinned_humanoid_mesh, build_spectral_tree_mesh,
+    build_sphere_mesh, build_terrain_mesh, canonical_bind_positions,
 };
 
 #[test]
@@ -133,6 +133,57 @@ fn headless_gpu_renderer_produces_lit_non_uniform_rgba8_frame() {
     assert!(
         max_luma - min_luma > 40.0,
         "rendered image lacks contrast/variance: min={min_luma:.1} max={max_luma:.1}"
+    );
+    renderer.set_depth_mode(SceneDepthMode::ReverseInfinite);
+    let reverse = renderer
+        .render_frame_to_rgba8(&input)
+        .expect("reverse mixed scene");
+    let changed = count_diff_pixels(&rgba, &reverse, 8);
+    assert!(
+        changed < pixels / 8,
+        "ordinary-distance effects diverged at {changed} pixels"
+    );
+    let no_foliage = renderer
+        .render_frame_to_rgba8(&SceneFrameInput {
+            foliage_mesh: None,
+            ..input.clone()
+        })
+        .expect("reverse scene without foliage");
+    let no_particles = renderer
+        .render_frame_to_rgba8(&SceneFrameInput {
+            particles: &[],
+            ..input.clone()
+        })
+        .expect("reverse scene without particles");
+    let foliage_changed = count_diff_pixels(&reverse, &no_foliage, 5);
+    let particles_changed = count_diff_pixels(&reverse, &no_particles, 5);
+    assert!(
+        foliage_changed > 0 && particles_changed > 0,
+        "foliage={foliage_changed}, particles={particles_changed}"
+    );
+    let mut lines = pp_render::DebugLineBatch::new();
+    lines.push_line(
+        Vec3::new(-1.0, 3.1, 2.0),
+        Vec3::new(1.0, 3.1, 2.0),
+        [1.0, 0.0, 1.0, 1.0],
+    );
+    let debug = renderer
+        .render_frame_to_rgba8(&SceneFrameInput {
+            debug_lines: Some(&lines),
+            ..input.clone()
+        })
+        .expect("reverse debug overlay");
+    let debug_changed = count_diff_pixels(&reverse, &debug, 5);
+    assert!(debug_changed > 0);
+    renderer.set_depth_mode(SceneDepthMode::ForwardFinite);
+    assert_eq!(
+        renderer
+            .render_frame_to_rgba8(&input)
+            .expect("forward switchback"),
+        rgba
+    );
+    eprintln!(
+        "mixed RZ pixels >8: {changed}/{pixels}; foliage effect={foliage_changed}, particles={particles_changed}, debug={debug_changed}; forward switchback exact"
     );
 }
 
@@ -436,89 +487,96 @@ fn headless_gpu_renderer_m12_ssao_godrays_normalmaps_and_ribbon() {
         ..SceneLightingParams::default()
     };
 
-    let full = renderer
-        .render_frame_to_rgba8(&SceneFrameInput {
-            camera,
-            lighting: base_lighting,
-            draw_items: &draws,
-            ribbon_vertices: &ribbon,
-            ..SceneFrameInput::default()
-        })
-        .expect("render full M12 frame");
+    for mode in [
+        SceneDepthMode::ForwardFinite,
+        SceneDepthMode::ReverseInfinite,
+    ] {
+        renderer.set_depth_mode(mode);
+        eprintln!("depth-mode fixture: {mode:?}");
+        let full = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera,
+                lighting: base_lighting,
+                draw_items: &draws,
+                ribbon_vertices: &ribbon,
+                ..SceneFrameInput::default()
+            })
+            .expect("render full M12 frame");
 
-    let no_ssao = renderer
-        .render_frame_to_rgba8(&SceneFrameInput {
-            camera,
-            lighting: SceneLightingParams {
-                enable_ssao: false,
-                ..base_lighting
-            },
-            draw_items: &draws,
-            ribbon_vertices: &ribbon,
-            ..SceneFrameInput::default()
-        })
-        .expect("render without SSAO");
+        let no_ssao = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera,
+                lighting: SceneLightingParams {
+                    enable_ssao: false,
+                    ..base_lighting
+                },
+                draw_items: &draws,
+                ribbon_vertices: &ribbon,
+                ..SceneFrameInput::default()
+            })
+            .expect("render without SSAO");
 
-    let no_godrays = renderer
-        .render_frame_to_rgba8(&SceneFrameInput {
-            camera,
-            lighting: SceneLightingParams {
-                enable_god_rays: false,
-                ..base_lighting
-            },
-            draw_items: &draws,
-            ribbon_vertices: &ribbon,
-            ..SceneFrameInput::default()
-        })
-        .expect("render without god-rays");
+        let no_godrays = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera,
+                lighting: SceneLightingParams {
+                    enable_god_rays: false,
+                    ..base_lighting
+                },
+                draw_items: &draws,
+                ribbon_vertices: &ribbon,
+                ..SceneFrameInput::default()
+            })
+            .expect("render without god-rays");
 
-    let no_normals = renderer
-        .render_frame_to_rgba8(&SceneFrameInput {
-            camera,
-            lighting: SceneLightingParams {
-                enable_normal_maps: false,
-                ..base_lighting
-            },
-            draw_items: &draws,
-            ribbon_vertices: &ribbon,
-            ..SceneFrameInput::default()
-        })
-        .expect("render without normal maps");
+        let no_normals = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera,
+                lighting: SceneLightingParams {
+                    enable_normal_maps: false,
+                    ..base_lighting
+                },
+                draw_items: &draws,
+                ribbon_vertices: &ribbon,
+                ..SceneFrameInput::default()
+            })
+            .expect("render without normal maps");
 
-    let no_ribbon = renderer
-        .render_frame_to_rgba8(&SceneFrameInput {
-            camera,
-            lighting: base_lighting,
-            draw_items: &draws,
-            ribbon_vertices: &[],
-            ..SceneFrameInput::default()
-        })
-        .expect("render without ribbon");
+        let no_ribbon = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera,
+                lighting: base_lighting,
+                draw_items: &draws,
+                ribbon_vertices: &[],
+                ..SceneFrameInput::default()
+            })
+            .expect("render without ribbon");
 
-    let ssao_diff = count_diff_pixels(&full, &no_ssao, 3);
-    let godray_diff = count_diff_pixels(&full, &no_godrays, 3);
-    let normal_diff = count_diff_pixels(&full, &no_normals, 3);
-    let ribbon_diff = count_diff_pixels(&full, &no_ribbon, 8);
-    eprintln!(
-        "M12 diff pixels: ssao={ssao_diff} godrays={godray_diff} normal_maps={normal_diff} ribbon={ribbon_diff}"
-    );
+        let ssao_diff = count_diff_pixels(&full, &no_ssao, 3);
+        let godray_diff = count_diff_pixels(&full, &no_godrays, 3);
+        let normal_diff = count_diff_pixels(&full, &no_normals, 3);
+        let ribbon_diff = count_diff_pixels(&full, &no_ribbon, 8);
+        eprintln!(
+            "M12 diff pixels: ssao={ssao_diff} godrays={godray_diff} normal_maps={normal_diff} ribbon={ribbon_diff}"
+        );
 
-    assert!(
-        ssao_diff > 100,
-        "SSAO toggle produced too little visible difference: {ssao_diff}"
-    );
-    assert!(
-        godray_diff > 200,
-        "god-rays toggle produced too little visible difference: {godray_diff}"
-    );
-    assert!(
-        normal_diff > 50,
-        "normal maps toggle produced too little visible difference: {normal_diff}"
-    );
-    assert!(
-        ribbon_diff > 150,
-        "weapon slash ribbon produced too little visible difference: {ribbon_diff}"
-    );
+        assert!(
+            ssao_diff > 100,
+            "SSAO toggle produced too little visible difference: {ssao_diff}"
+        );
+        assert!(
+            godray_diff > 200,
+            "god-rays toggle produced too little visible difference: {godray_diff}"
+        );
+        assert!(
+            normal_diff > 50,
+            "normal maps toggle produced too little visible difference: {normal_diff}"
+        );
+        assert!(
+            ribbon_diff > 150,
+            "weapon slash ribbon produced too little visible difference: {ribbon_diff}"
+        );
+    }
 }
 
 /// Atmosphere with equal radiance from every direction and no sun or fog.
@@ -813,41 +871,48 @@ fn point_lights_tint_smoke_but_not_self_lit_particles() {
         color: [1.0, 0.05, 0.05],
         intensity: 12.0,
     }];
-    let mut center_rgb = |additive, lights: &[PointLightGpu]| {
-        let puff = [ParticleGpu {
-            position: Vec3::new(0.0, 5.0, 0.0),
-            size: 1.0,
-            color: [0.5, 0.5, 0.5, 0.9],
-            additive,
-            softness: 1.0,
-            rotation: 0.0,
-        }];
-        let rgba = renderer
-            .render_frame_to_rgba8(&SceneFrameInput {
-                camera: RenderCamera {
-                    position: Vec3::new(0.0, 5.0, 4.0),
-                    target: Vec3::new(0.0, 5.0, 0.0),
-                    ..RenderCamera::default()
-                },
-                lighting: SceneLightingParams {
-                    atmosphere: atmosphere_at_time(23.0),
-                    bloom_intensity: 0.0,
-                    ..SceneLightingParams::default()
-                },
-                particles: &puff,
-                point_lights: lights,
-                ..SceneFrameInput::default()
-            })
-            .expect("render particle");
-        let i = ((h / 2 * w + w / 2) * 4) as usize;
-        [rgba[i], rgba[i + 1], rgba[i + 2]].map(i32::from)
-    };
-    let (smoke_dark, smoke_lit) = (center_rgb(false, &[]), center_rgb(false, &red_lamp));
-    let (ember_dark, ember_lit) = (center_rgb(true, &[]), center_rgb(true, &red_lamp));
-    eprintln!("smoke {smoke_dark:?} -> {smoke_lit:?}, ember {ember_dark:?} -> {ember_lit:?}");
-    assert!(smoke_lit[0] > smoke_dark[0] + 40);
-    assert!(smoke_lit[0] > smoke_lit[2] + 40);
-    assert_eq!(ember_dark, ember_lit);
+    for mode in [
+        SceneDepthMode::ForwardFinite,
+        SceneDepthMode::ReverseInfinite,
+    ] {
+        renderer.set_depth_mode(mode);
+        eprintln!("depth-mode fixture: {mode:?}");
+        let mut center_rgb = |additive, lights: &[PointLightGpu]| {
+            let puff = [ParticleGpu {
+                position: Vec3::new(0.0, 5.0, 0.0),
+                size: 1.0,
+                color: [0.5, 0.5, 0.5, 0.9],
+                additive,
+                softness: 1.0,
+                rotation: 0.0,
+            }];
+            let rgba = renderer
+                .render_frame_to_rgba8(&SceneFrameInput {
+                    camera: RenderCamera {
+                        position: Vec3::new(0.0, 5.0, 4.0),
+                        target: Vec3::new(0.0, 5.0, 0.0),
+                        ..RenderCamera::default()
+                    },
+                    lighting: SceneLightingParams {
+                        atmosphere: atmosphere_at_time(23.0),
+                        bloom_intensity: 0.0,
+                        ..SceneLightingParams::default()
+                    },
+                    particles: &puff,
+                    point_lights: lights,
+                    ..SceneFrameInput::default()
+                })
+                .expect("render particle");
+            let i = ((h / 2 * w + w / 2) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2]].map(i32::from)
+        };
+        let (smoke_dark, smoke_lit) = (center_rgb(false, &[]), center_rgb(false, &red_lamp));
+        let (ember_dark, ember_lit) = (center_rgb(true, &[]), center_rgb(true, &red_lamp));
+        eprintln!("smoke {smoke_dark:?} -> {smoke_lit:?}, ember {ember_dark:?} -> {ember_lit:?}");
+        assert!(smoke_lit[0] > smoke_dark[0] + 40);
+        assert!(smoke_lit[0] > smoke_lit[2] + 40);
+        assert_eq!(ember_dark, ember_lit);
+    }
 }
 
 #[test]
@@ -1001,44 +1066,51 @@ fn contact_shadow_starts_at_the_caster_and_ends_in_a_soft_edge() {
     ];
     // Looking straight down from beside the caster keeps its base in view.
     let (eye_x, height, fov) = (0.7_f32, 8.0_f32, 0.3_f32);
-    let rgba = renderer
-        .render_frame_to_rgba8(&SceneFrameInput {
-            camera: RenderCamera {
-                position: Vec3::new(eye_x, height, 0.0),
-                target: Vec3::new(eye_x, 0.0, 0.0),
-                up: Vec3::NEG_Z,
-                fov_y_rad: fov,
-                ..RenderCamera::default()
-            },
-            lighting: sunlit(std::f32::consts::FRAC_PI_4),
-            draw_items: &draws,
-            ..SceneFrameInput::default()
-        })
-        .expect("render contact shadow");
-    let pixel_m = 2.0 * height * (fov * 0.5).tan() / size as f32;
-    let luma = row_luma(&rgba, size, size / 2);
-    let column = |x: f32| ((x - eye_x) / pixel_m + size as f32 * 0.5) as usize;
-    let (dark, bright) = (luma[column(0.5)], luma[column(1.5)]);
-    assert!(
-        bright > dark + 20.0,
-        "shadow {dark} against ground {bright}"
-    );
+    for mode in [
+        SceneDepthMode::ForwardFinite,
+        SceneDepthMode::ReverseInfinite,
+    ] {
+        renderer.set_depth_mode(mode);
+        eprintln!("depth-mode fixture: {mode:?}");
+        let rgba = renderer
+            .render_frame_to_rgba8(&SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(eye_x, height, 0.0),
+                    target: Vec3::new(eye_x, 0.0, 0.0),
+                    up: Vec3::NEG_Z,
+                    fov_y_rad: fov,
+                    ..RenderCamera::default()
+                },
+                lighting: sunlit(std::f32::consts::FRAC_PI_4),
+                draw_items: &draws,
+                ..SceneFrameInput::default()
+            })
+            .expect("render contact shadow");
+        let pixel_m = 2.0 * height * (fov * 0.5).tan() / size as f32;
+        let luma = row_luma(&rgba, size, size / 2);
+        let column = |x: f32| ((x - eye_x) / pixel_m + size as f32 * 0.5) as usize;
+        let (dark, bright) = (luma[column(0.5)], luma[column(1.5)]);
+        assert!(
+            bright > dark + 20.0,
+            "shadow {dark} against ground {bright}"
+        );
 
-    let share = |value: f32| (value - dark) / (bright - dark);
-    let shadow = &luma[column(0.02) + 2..column(0.87)];
-    let gap = shadow.iter().filter(|l| share(**l) > 0.25).count() as f32 * pixel_m;
-    let edge = &luma[column(0.87)..column(1.17)];
-    let soft = edge
-        .iter()
-        .filter(|l| (0.1..0.9).contains(&share(**l)))
-        .count() as f32
-        * pixel_m;
-    eprintln!("contact shadow light leak={gap:.3} m, penumbra={soft:.3} m");
-    assert!(gap < 0.02, "shadow detaches from its caster by {gap} m");
-    assert!(
-        (0.01..0.15).contains(&soft),
-        "penumbra is {soft} m wide instead of filtered"
-    );
+        let share = |value: f32| (value - dark) / (bright - dark);
+        let shadow = &luma[column(0.02) + 2..column(0.87)];
+        let gap = shadow.iter().filter(|l| share(**l) > 0.25).count() as f32 * pixel_m;
+        let edge = &luma[column(0.87)..column(1.17)];
+        let soft = edge
+            .iter()
+            .filter(|l| (0.1..0.9).contains(&share(**l)))
+            .count() as f32
+            * pixel_m;
+        eprintln!("contact shadow light leak={gap:.3} m, penumbra={soft:.3} m");
+        assert!(gap < 0.02, "shadow detaches from its caster by {gap} m");
+        assert!(
+            (0.01..0.15).contains(&soft),
+            "penumbra is {soft} m wide instead of filtered"
+        );
+    }
 }
 
 #[test]
@@ -1176,34 +1248,41 @@ fn triplanar_projections_blend_without_a_seam() {
 #[test]
 fn clouds_drift_while_a_clear_noon_sky_stands_still() {
     let mut renderer = GpuSceneRenderer::new_headless(320, 180).expect("headless renderer");
-    let mut changed = |cloud_coverage| {
-        renderer.set_settings(RenderSettings {
-            cloud_coverage,
-            ..RenderSettings::default()
-        });
-        let [before, after] = [0.0, 40.0].map(|time_sec| {
-            renderer
-                .render_frame_to_rgba8(&SceneFrameInput {
-                    camera: RenderCamera {
-                        position: Vec3::new(0.0, 1.8, 0.0),
-                        target: Vec3::new(0.0, 7.0, -10.0),
-                        ..RenderCamera::default()
-                    },
-                    lighting: SceneLightingParams {
-                        atmosphere: atmosphere_at_time(12.0),
-                        time_sec,
-                        ..SceneLightingParams::default()
-                    },
-                    ..SceneFrameInput::default()
-                })
-                .expect("render sky")
-        });
-        count_diff_pixels(&before, &after, 12)
-    };
-    let (clear, cloudy) = (changed(0.0), changed(0.52));
-    eprintln!("sky pixels changed in 40 s: clear={clear} cloudy={cloudy}");
-    assert_eq!(clear, 0);
-    assert!(cloudy > 10_000, "clouds stand still: {cloudy}");
+    for mode in [
+        SceneDepthMode::ForwardFinite,
+        SceneDepthMode::ReverseInfinite,
+    ] {
+        renderer.set_depth_mode(mode);
+        eprintln!("depth-mode fixture: {mode:?}");
+        let mut changed = |cloud_coverage| {
+            renderer.set_settings(RenderSettings {
+                cloud_coverage,
+                ..RenderSettings::default()
+            });
+            let [before, after] = [0.0, 40.0].map(|time_sec| {
+                renderer
+                    .render_frame_to_rgba8(&SceneFrameInput {
+                        camera: RenderCamera {
+                            position: Vec3::new(0.0, 1.8, 0.0),
+                            target: Vec3::new(0.0, 7.0, -10.0),
+                            ..RenderCamera::default()
+                        },
+                        lighting: SceneLightingParams {
+                            atmosphere: atmosphere_at_time(12.0),
+                            time_sec,
+                            ..SceneLightingParams::default()
+                        },
+                        ..SceneFrameInput::default()
+                    })
+                    .expect("render sky")
+            });
+            count_diff_pixels(&before, &after, 12)
+        };
+        let (clear, cloudy) = (changed(0.0), changed(0.52));
+        eprintln!("sky pixels changed in 40 s: clear={clear} cloudy={cloudy}");
+        assert_eq!(clear, 0);
+        assert!(cloudy > 10_000, "clouds stand still: {cloudy}");
+    }
 }
 
 #[test]
@@ -1217,31 +1296,38 @@ fn god_rays_light_open_air_but_not_shadowed_air() {
         // Covers the left half of the view from above, out of sight of the camera.
         SceneDrawItem::new(roof, Mat4::from_translation(Vec3::new(-20.0, 14.0, -5.0))),
     ];
-    let mut shoot = |enable_god_rays| {
-        let mut lighting = uniform_furnace_lighting(0.05);
-        lighting.atmosphere.sun_direction = Vec3::new(0.0, 1.0, 0.1).normalize();
-        lighting.atmosphere.sun_intensity = 8.0;
-        lighting.atmosphere.fog_density = 0.03;
-        lighting.enable_god_rays = enable_god_rays;
-        renderer
-            .render_frame_to_rgba8(&SceneFrameInput {
-                camera: RenderCamera {
-                    position: Vec3::new(0.0, 2.0, 8.0),
-                    target: Vec3::new(0.0, 2.0, 0.0),
-                    ..RenderCamera::default()
-                },
-                lighting,
-                draw_items: &draws,
-                ..SceneFrameInput::default()
-            })
-            .expect("render shafts")
-    };
-    let (off, on) = (shoot(false), shoot(true));
-    let gain = |x| mean_luma(&on, w, (x, h / 2), 12) - mean_luma(&off, w, (x, h / 2), 12);
-    let (shadowed, open) = (gain(w / 6), gain(w * 5 / 6));
-    eprintln!("god ray gain: shadowed air={shadowed:.2} open air={open:.2}");
-    assert!(open > 5.0, "no visible shaft: {open}");
-    assert!(shadowed < open * 0.25, "shadowed air glows: {shadowed}");
+    for mode in [
+        SceneDepthMode::ForwardFinite,
+        SceneDepthMode::ReverseInfinite,
+    ] {
+        renderer.set_depth_mode(mode);
+        eprintln!("depth-mode fixture: {mode:?}");
+        let mut shoot = |enable_god_rays| {
+            let mut lighting = uniform_furnace_lighting(0.05);
+            lighting.atmosphere.sun_direction = Vec3::new(0.0, 1.0, 0.1).normalize();
+            lighting.atmosphere.sun_intensity = 8.0;
+            lighting.atmosphere.fog_density = 0.03;
+            lighting.enable_god_rays = enable_god_rays;
+            renderer
+                .render_frame_to_rgba8(&SceneFrameInput {
+                    camera: RenderCamera {
+                        position: Vec3::new(0.0, 2.0, 8.0),
+                        target: Vec3::new(0.0, 2.0, 0.0),
+                        ..RenderCamera::default()
+                    },
+                    lighting,
+                    draw_items: &draws,
+                    ..SceneFrameInput::default()
+                })
+                .expect("render shafts")
+        };
+        let (off, on) = (shoot(false), shoot(true));
+        let gain = |x| mean_luma(&on, w, (x, h / 2), 12) - mean_luma(&off, w, (x, h / 2), 12);
+        let (shadowed, open) = (gain(w / 6), gain(w * 5 / 6));
+        eprintln!("god ray gain: shadowed air={shadowed:.2} open air={open:.2}");
+        assert!(open > 5.0, "no visible shaft: {open}");
+        assert!(shadowed < open * 0.25, "shadowed air glows: {shadowed}");
+    }
 }
 
 #[test]
@@ -1360,50 +1446,57 @@ fn cutout_textures_open_holes_in_the_surface_and_its_shadow() {
     let ground = SceneDrawItem::new(floor, Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0)));
     let raised = Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0));
     let bones = [Mat4::IDENTITY; HUMANOID_BONE_COUNT];
-    for is_skinned in [false, true] {
-        let mut shoot = |textures, from: Vec3| {
-            renderer
-                .set_mesh_textures(still, Some(textures))
-                .expect("static mesh");
-            renderer
-                .set_skinned_mesh_textures(skinned, Some(textures))
-                .expect("skinned mesh");
-            let items = [ground, SceneDrawItem::new(still, raised)];
-            let people = [SkinnedDrawItem::new(skinned, raised)];
-            let count = usize::from(is_skinned);
-            let mut lighting = sunlit(1.4);
-            lighting.enable_ssao = false;
-            let rgba = renderer
-                .render_frame_to_rgba8(&SceneFrameInput {
-                    camera: RenderCamera {
-                        position: from,
-                        target: Vec3::ZERO,
-                        up: Vec3::NEG_Z,
-                        ..RenderCamera::default()
-                    },
-                    lighting,
-                    draw_items: &items[..2 - count],
-                    skinned_draws: &people[..count],
-                    bone_matrices: &bones,
-                    ..SceneFrameInput::default()
-                })
-                .expect("frame");
-            mean_luma(&rgba, size, (size / 2, size / 2), 2)
-        };
-        // From above the hole shows the sunlit floor, and from under the square, whose
-        // back is out of the frame, the light passing through it.
-        let above = Vec3::new(0.0, 6.0, 0.0);
-        let below = Vec3::new(0.0, 1.2, 0.0);
-        let (shaded, lit) = (shoot(opaque, below), shoot(cutout, below));
-        assert!(
-            lit > shaded + 20.0,
-            "skinned {is_skinned}: light through the hole {lit}, blocked {shaded}"
-        );
-        let through = shoot(cutout, above);
-        assert!(
-            (through - lit).abs() < 6.0,
-            "skinned {is_skinned}: floor through the hole {through}, directly {lit}"
-        );
+    for mode in [
+        SceneDepthMode::ForwardFinite,
+        SceneDepthMode::ReverseInfinite,
+    ] {
+        renderer.set_depth_mode(mode);
+        eprintln!("depth-mode fixture: {mode:?}");
+        for is_skinned in [false, true] {
+            let mut shoot = |textures, from: Vec3| {
+                renderer
+                    .set_mesh_textures(still, Some(textures))
+                    .expect("static mesh");
+                renderer
+                    .set_skinned_mesh_textures(skinned, Some(textures))
+                    .expect("skinned mesh");
+                let items = [ground, SceneDrawItem::new(still, raised)];
+                let people = [SkinnedDrawItem::new(skinned, raised)];
+                let count = usize::from(is_skinned);
+                let mut lighting = sunlit(1.4);
+                lighting.enable_ssao = false;
+                let rgba = renderer
+                    .render_frame_to_rgba8(&SceneFrameInput {
+                        camera: RenderCamera {
+                            position: from,
+                            target: Vec3::ZERO,
+                            up: Vec3::NEG_Z,
+                            ..RenderCamera::default()
+                        },
+                        lighting,
+                        draw_items: &items[..2 - count],
+                        skinned_draws: &people[..count],
+                        bone_matrices: &bones,
+                        ..SceneFrameInput::default()
+                    })
+                    .expect("frame");
+                mean_luma(&rgba, size, (size / 2, size / 2), 2)
+            };
+            // From above the hole shows the sunlit floor, and from under the square, whose
+            // back is out of the frame, the light passing through it.
+            let above = Vec3::new(0.0, 6.0, 0.0);
+            let below = Vec3::new(0.0, 1.2, 0.0);
+            let (shaded, lit) = (shoot(opaque, below), shoot(cutout, below));
+            assert!(
+                lit > shaded + 20.0,
+                "skinned {is_skinned}: light through the hole {lit}, blocked {shaded}"
+            );
+            let through = shoot(cutout, above);
+            assert!(
+                (through - lit).abs() < 6.0,
+                "skinned {is_skinned}: floor through the hole {through}, directly {lit}"
+            );
+        }
     }
 }
 
@@ -1725,42 +1818,49 @@ fn blended_meshes_sort_by_distance_and_let_the_background_through() {
         let model = Mat4::from_translation(Vec3::new(0.0, 5.0, z)) * Mat4::from_rotation_y(turn);
         SceneDrawItem::new(square, model).with_pbr_material(material)
     };
-    let mut center = |draws: &[SceneDrawItem]| {
-        let input = SceneFrameInput {
-            camera: RenderCamera {
-                position: Vec3::new(0.0, 5.0, 4.0),
-                target: Vec3::new(0.0, 5.0, 0.0),
-                ..RenderCamera::default()
-            },
-            lighting: SceneLightingParams {
-                bloom_intensity: 0.0,
-                ..uniform_furnace_lighting(0.3)
-            },
-            draw_items: draws,
-            ..SceneFrameInput::default()
+    for mode in [
+        SceneDepthMode::ForwardFinite,
+        SceneDepthMode::ReverseInfinite,
+    ] {
+        renderer.set_depth_mode(mode);
+        eprintln!("depth-mode fixture: {mode:?}");
+        let mut center = |draws: &[SceneDrawItem]| {
+            let input = SceneFrameInput {
+                camera: RenderCamera {
+                    position: Vec3::new(0.0, 5.0, 4.0),
+                    target: Vec3::new(0.0, 5.0, 0.0),
+                    ..RenderCamera::default()
+                },
+                lighting: SceneLightingParams {
+                    bloom_intensity: 0.0,
+                    ..uniform_furnace_lighting(0.3)
+                },
+                draw_items: draws,
+                ..SceneFrameInput::default()
+            };
+            let rgba = renderer.render_frame_to_rgba8(&input).expect("frame");
+            let at = ((size / 2 * size + size / 2) * 4) as usize;
+            [rgba[at], rgba[at + 1], rgba[at + 2]].map(i32::from)
         };
-        let rgba = renderer.render_frame_to_rgba8(&input).expect("frame");
-        let at = ((size / 2 * size + size / 2) * 4) as usize;
-        [rgba[at], rgba[at + 1], rgba[at + 2]].map(i32::from)
-    };
 
-    let empty = center(&[]);
-    let (far_red, near_green) = (item(0, -1.0, 0.0), item(1, 1.0, 0.0));
-    let sorted = center(&[far_red, near_green]);
-    assert_eq!(sorted, center(&[near_green, far_red]), "order of the list");
-    assert!(sorted[1] > sorted[0] + 20, "nearer green wins: {sorted:?}");
-    let swapped = center(&[item(0, 1.0, 0.0), item(1, -1.0, 0.0)]);
-    assert!(swapped[0] > swapped[1] + 20, "nearer red wins: {swapped:?}");
+        let empty = center(&[]);
+        let (far_red, near_green) = (item(0, -1.0, 0.0), item(1, 1.0, 0.0));
+        let sorted = center(&[far_red, near_green]);
+        assert_eq!(sorted, center(&[near_green, far_red]), "order of the list");
+        assert!(sorted[1] > sorted[0] + 20, "nearer green wins: {sorted:?}");
+        let swapped = center(&[item(0, 1.0, 0.0), item(1, -1.0, 0.0)]);
+        assert!(swapped[0] > swapped[1] + 20, "nearer red wins: {swapped:?}");
 
-    // Blue comes only from the background.
-    let single = center(&[near_green]);
-    assert!(
-        single[2] > 20 && single[2] < empty[2],
-        "background shines through: {single:?} over {empty:?}"
-    );
-    let half_turn = std::f32::consts::PI;
-    assert_eq!(center(&[item(1, 1.0, half_turn)]), empty, "one-sided");
-    assert_ne!(center(&[item(2, 1.0, half_turn)]), empty, "two-sided");
+        // Blue comes only from the background.
+        let single = center(&[near_green]);
+        assert!(
+            single[2] > 20 && single[2] < empty[2],
+            "background shines through: {single:?} over {empty:?}"
+        );
+        let half_turn = std::f32::consts::PI;
+        assert_eq!(center(&[item(1, 1.0, half_turn)]), empty, "one-sided");
+        assert_ne!(center(&[item(2, 1.0, half_turn)]), empty, "two-sided");
+    }
 }
 
 #[test]

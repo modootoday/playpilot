@@ -11,7 +11,7 @@ const SCREEN_STEPS: i32 = 16;
 fn volumetric_scatter(uv: vec2<f32>, depth: f32, jitter: f32) -> f32 {
     let ray = view_ray(uv);
     let forward = -vec3<f32>(frame.view[0][2], frame.view[1][2], frame.view[2][2]);
-    let surface = select(linear_depth(depth) / max(dot(ray, forward), 1e-3), MARCH_DISTANCE, depth >= 1.0);
+    let surface = select(linear_depth(depth) / max(dot(ray, forward), 1e-3), MARCH_DISTANCE, depth_is_clear(depth));
     let reach = min(surface, MARCH_DISTANCE);
     let falloff = max(frame.fog_color_falloff.w, 1e-4);
     var lit = 0.0;
@@ -40,7 +40,7 @@ fn screen_shafts(uv: vec2<f32>, jitter: f32) -> f32 {
     for (var i = 0; i < SCREEN_STEPS; i = i + 1) {
         if (all(p >= vec2<f32>(0.0)) && all(p <= vec2<f32>(1.0))) {
             let coord = min(vec2<i32>(p * vec2<f32>(dims)), dims - vec2<i32>(1));
-            open = open + step(0.99999, textureLoad(depth_tex, coord, 0)) * weight;
+            open = open + select(0.0, 1.0, depth_is_sky(textureLoad(depth_tex, coord, 0))) * weight;
         }
         p = p + step_uv;
         weight = weight * 0.915;

@@ -26,11 +26,11 @@ struct FrameUniforms {
     cascade_splits: vec4<f32>,
     // xyz: world-space size of one shadow texel per cascade.
     cascade_texels: vec4<f32>,
-    // x: point light count, y: interactor count, z: cloud coverage.
+    // x: point light count, y: interactor count, z: cloud coverage, w: reverse depth.
     counts: vec4<f32>,
     // x: SSAO, y: god-rays, z: normal maps, w: SSAO strength.
     feature_params: vec4<f32>,
-    // xy: render resolution, z: god-ray intensity.
+    // xy: render resolution, z: god-ray intensity, w: logical camera far.
     render_params: vec4<f32>,
     // xy: sun UV, z: sun visibility.
     sun_screen: vec4<f32>,
@@ -68,13 +68,37 @@ fn sun_radiance() -> vec3<f32> {
     return frame.sun_color_ambient.xyz * frame.sun_dir_intensity.w;
 }
 
+fn reverse_depth() -> bool {
+    return frame.counts.w > 0.5;
+}
+
+fn depth_is_clear(depth: f32) -> bool {
+    return select(depth >= 1.0, depth == 0.0, reverse_depth());
+}
+
+// The conventional path historically treats almost-far depth as sky for these effects.
+fn depth_is_sky(depth: f32) -> bool {
+    return select(depth >= 0.99999, depth == 0.0, reverse_depth());
+}
+
 // Normalized world-space ray through a screen UV.
 fn view_ray(uv: vec2<f32>) -> vec3<f32> {
+    if (reverse_depth()) {
+        let ray = frame.inv_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0);
+        // Rotate the finite near-plane direction; avoid infinite w=0 and world-position subtraction.
+        return normalize(transpose(mat3x3<f32>(frame.view[0].xyz, frame.view[1].xyz, frame.view[2].xyz)) * ray.xyz);
+    }
     let far = frame.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0);
     return normalize(far.xyz / far.w - frame.camera_pos_time.xyz);
 }
 
 // View-space distance in front of the camera for a depth buffer value.
 fn linear_depth(depth: f32) -> f32 {
+    if (reverse_depth()) {
+        if (depth_is_clear(depth)) {
+            return frame.render_params.w;
+        }
+        return frame.proj[3][2] / depth;
+    }
     return frame.proj[3][2] / min(depth + frame.proj[2][2], -1e-6);
 }

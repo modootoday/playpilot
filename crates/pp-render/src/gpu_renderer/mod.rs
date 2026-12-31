@@ -49,8 +49,8 @@ pub use pak_cache::GpuPakCache;
 pub use types::{
     FoliageInstanceGpu, GpuMeshId, GpuResourceUsage, GpuSkinnedMeshId, GpuTextureSetId,
     MaterialTextures, ParticleGpu, PbrMaterial, PointLightGpu, RenderCamera, RenderSettings,
-    RibbonVertex, SceneDrawItem, SceneFrameInput, SceneLightingParams, SkinnedDrawItem,
-    StaticFrameReceipt, StaticPassReceipt, SurfaceLobe,
+    RibbonVertex, SceneDepthMode, SceneDrawItem, SceneFrameInput, SceneLightingParams,
+    SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt, SurfaceLobe,
 };
 
 const FRAME_UNIFORM_FLOATS: usize = 324;
@@ -171,8 +171,8 @@ pub struct GpuSceneRenderer {
 
     layouts: BindLayouts,
     pipelines: Pipelines,
-    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     shader_sources: ShaderSources,
+    depth_mode: SceneDepthMode,
     targets: RenderTargets,
     /// Pass order of the last frame, reused until its effects or the viewport size change.
     schedule: Option<(FrameFeatures, Vec<FramePass>)>,
@@ -387,7 +387,8 @@ impl GpuSceneRenderer {
     ) -> EngineResult<Self> {
         let info = adapter.get_info();
         let layouts = BindLayouts::new(&device);
-        let pipelines = Pipelines::new(&device, &layouts, output_format, &ShaderSources::builtin());
+        let shader_sources = ShaderSources::builtin();
+        let pipelines = Pipelines::new(&device, &layouts, output_format, &shader_sources);
 
         let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("pp-csm-shadow-map"),
@@ -552,8 +553,8 @@ impl GpuSceneRenderer {
             backend_name: format!("{:?}", info.backend),
             layouts,
             pipelines,
-            #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
-            shader_sources: ShaderSources::builtin(),
+            shader_sources,
+            depth_mode: SceneDepthMode::default(),
             targets,
             schedule: None,
             #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
@@ -632,6 +633,26 @@ impl GpuSceneRenderer {
     /// should leave the default input-order mode enabled.
     pub fn set_static_batching(&mut self, enabled: bool) {
         self.static_batching = enabled;
+    }
+
+    /// Current camera depth convention; shadow depth is always conventional.
+    pub fn depth_mode(&self) -> SceneDepthMode {
+        self.depth_mode
+    }
+
+    /// Select infinite reversed camera depth or the default finite forward convention.
+    /// Pipeline variants are cached and the current shader source is retained.
+    pub fn set_depth_mode(&mut self, mode: SceneDepthMode) {
+        if self.depth_mode != mode {
+            self.pipelines = self.pipelines.for_depth_mode(
+                &self.device,
+                &self.layouts,
+                self.output_format,
+                &self.shader_sources,
+                mode,
+            );
+            self.depth_mode = mode;
+        }
     }
 
     /// Actual static upload/opaque and cutout draw receipt for the last encoded frame.
@@ -978,6 +999,8 @@ impl GpuSceneRenderer {
     ///
     /// Compilation runs inside a validation scope. If the source or any pipeline using it is
     /// rejected, the error is returned and rendering continues with the previous pipelines.
+    /// Sky programs must provide both the conventional `vs_fullscreen` and
+    /// mode-aware `vs_sky` entries; both variants are validated before activation.
     #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     pub fn reload_shader(&mut self, shader: SceneShader, wgsl: &str) -> EngineResult<()> {
         let sources = self.shader_sources.with(shader, wgsl);
@@ -988,7 +1011,33 @@ impl GpuSceneRenderer {
             self.output_format,
             &sources,
             shader,
+            self.depth_mode,
         );
+        // Sky has distinct vertex entry points. Validate both before a later
+        // infallible mode switch can activate the reloaded program.
+        let pipelines = if shader == SceneShader::Sky {
+            let other = match self.depth_mode {
+                SceneDepthMode::ForwardFinite => SceneDepthMode::ReverseInfinite,
+                SceneDepthMode::ReverseInfinite => SceneDepthMode::ForwardFinite,
+            };
+            pipelines
+                .for_depth_mode(
+                    &self.device,
+                    &self.layouts,
+                    self.output_format,
+                    &sources,
+                    other,
+                )
+                .for_depth_mode(
+                    &self.device,
+                    &self.layouts,
+                    self.output_format,
+                    &sources,
+                    self.depth_mode,
+                )
+        } else {
+            pipelines
+        };
         if let Some(err) = pollster::block_on(scope.pop()) {
             return Err(EngineError::InvalidArgument(format!(
                 "{shader:?} shader reload rejected: {err}"

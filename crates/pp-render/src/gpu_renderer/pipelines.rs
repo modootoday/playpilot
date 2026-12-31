@@ -7,7 +7,7 @@ use wgpu::{BindingResource, ShaderStages, TextureFormat, VertexAttribute, Vertex
 
 use super::{
     DEBUG_LINE_FLOATS, DRAW_INSTANCE_FLOATS, FOLIAGE_INSTANCE_FLOATS, PARTICLE_INSTANCE_FLOATS,
-    RIBBON_VERTEX_FLOATS,
+    RIBBON_VERTEX_FLOATS, SceneDepthMode,
 };
 use crate::mesh::PBR_VERTEX_BYTES;
 use crate::pipeline_cache::{PipelineCache, PipelineCacheStats};
@@ -618,7 +618,14 @@ impl Pipelines {
         output_format: TextureFormat,
         sources: &ShaderSources,
     ) -> Self {
-        Self::build(device, layouts, output_format, sources, SceneCache::new())
+        Self::build(
+            device,
+            layouts,
+            output_format,
+            sources,
+            SceneCache::new(),
+            SceneDepthMode::default(),
+        )
     }
 
     /// Compiles only the pipelines that use the `edited` shader and shares the others.
@@ -630,10 +637,30 @@ impl Pipelines {
         output_format: TextureFormat,
         sources: &ShaderSources,
         edited: SceneShader,
+        mode: SceneDepthMode,
     ) -> Self {
         let mut cache = self.cache.clone();
         cache.remove_where(|spec| spec.shader == edited);
-        Self::build(device, layouts, output_format, sources, cache)
+        Self::build(device, layouts, output_format, sources, cache, mode)
+    }
+
+    /// Shares all cached variants, compiling only absent depth conventions.
+    pub(super) fn for_depth_mode(
+        &self,
+        device: &wgpu::Device,
+        layouts: &BindLayouts,
+        output_format: TextureFormat,
+        sources: &ShaderSources,
+        mode: SceneDepthMode,
+    ) -> Self {
+        Self::build(
+            device,
+            layouts,
+            output_format,
+            sources,
+            self.cache.clone(),
+            mode,
+        )
     }
 
     /// Lookup counters since the renderer was created.
@@ -647,7 +674,19 @@ impl Pipelines {
         output_format: TextureFormat,
         sources: &ShaderSources,
         cache: SceneCache,
+        mode: SceneDepthMode,
     ) -> Self {
+        let depth_write = DepthMode {
+            compare: match mode {
+                SceneDepthMode::ForwardFinite => wgpu::CompareFunction::LessEqual,
+                SceneDepthMode::ReverseInfinite => wgpu::CompareFunction::GreaterEqual,
+            },
+            ..DEPTH_WRITE
+        };
+        let depth_test = DepthMode {
+            write: false,
+            ..depth_write
+        };
         let builder = PipelineBuilder {
             device,
             sources,
@@ -693,7 +732,13 @@ impl Pipelines {
                     PipelineSpec {
                         layout: layout.name,
                         shader,
-                        vertex_entry: "vs_fullscreen",
+                        vertex_entry: if shader == SceneShader::Sky
+                            && mode == SceneDepthMode::ReverseInfinite
+                        {
+                            "vs_sky"
+                        } else {
+                            "vs_fullscreen"
+                        },
                         fragment_entry: Some(fragment_entry),
                         buffers: &[],
                         target: Some(target),
@@ -764,7 +809,7 @@ impl Pipelines {
                     target: hdr_blended,
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     cull: Some(cull),
-                    depth: Some(DEPTH_TEST),
+                    depth: Some(depth_test),
                 },
             )
         };
@@ -781,7 +826,7 @@ impl Pipelines {
                     target: Some((HDR_FORMAT, Some(blend))),
                     topology,
                     cull: None,
-                    depth: Some(DEPTH_TEST),
+                    depth: Some(depth_test),
                 },
             )
         };
@@ -793,7 +838,7 @@ impl Pipelines {
                 &sky_layout,
                 SceneShader::Sky,
                 (HDR_FORMAT, None),
-                Some(DEPTH_TEST),
+                Some(depth_test),
             ),
             shadow_static: SurfacePipelines {
                 solid: mesh(
@@ -856,7 +901,7 @@ impl Pipelines {
                     static_buffers,
                     None,
                     true,
-                    DEPTH_WRITE,
+                    depth_write,
                 ),
                 cutout: cutout(
                     "pp-prepass-static-cutout",
@@ -865,7 +910,7 @@ impl Pipelines {
                     "vs_static_cutout",
                     static_buffers,
                     None,
-                    DEPTH_WRITE,
+                    depth_write,
                 ),
             },
             prepass_skinned: SurfacePipelines {
@@ -877,7 +922,7 @@ impl Pipelines {
                     skinned_buffers,
                     None,
                     true,
-                    DEPTH_WRITE,
+                    depth_write,
                 ),
                 cutout: cutout(
                     "pp-prepass-skinned-cutout",
@@ -886,7 +931,7 @@ impl Pipelines {
                     "vs_skinned_cutout",
                     skinned_buffers,
                     None,
-                    DEPTH_WRITE,
+                    depth_write,
                 ),
             },
             ssao: fullscreen(
@@ -926,7 +971,7 @@ impl Pipelines {
                     static_buffers,
                     hdr,
                     true,
-                    DEPTH_TEST,
+                    depth_test,
                 ),
                 cutout: cutout(
                     "pp-pbr-static-cutout",
@@ -935,7 +980,7 @@ impl Pipelines {
                     "vs_main",
                     static_buffers,
                     hdr_blended,
-                    DEPTH_TEST,
+                    depth_test,
                 ),
             },
             pbr_skinned: SurfacePipelines {
@@ -947,7 +992,7 @@ impl Pipelines {
                     skinned_buffers,
                     hdr,
                     true,
-                    DEPTH_TEST,
+                    depth_test,
                 ),
                 cutout: cutout(
                     "pp-pbr-skinned-cutout",
@@ -956,7 +1001,7 @@ impl Pipelines {
                     "vs_skinned",
                     skinned_buffers,
                     hdr_blended,
-                    DEPTH_TEST,
+                    depth_test,
                 ),
             },
             blended_static: BlendedPipelines {
@@ -995,7 +1040,7 @@ impl Pipelines {
                 foliage_buffers,
                 hdr,
                 false,
-                DEPTH_WRITE,
+                depth_write,
             ),
             particle_additive: effect(
                 "pp-particles-additive",
