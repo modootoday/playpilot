@@ -42,5 +42,7 @@ pub use state::{
     CURRENT_SAVE_SCHEMA_VERSION, FogGate, GraceSite, MemorySaveStorage, MigrationFn, RestOutcome,
     SaveEnvelope, SaveManager, SaveSlotId, SaveSlotMeta, SaveStorage, WorldStateManager,
 };
-pub use streaming::{ChunkCoord, ChunkState, FloatingOrigin, StreamTransitions, WorldStreamer};
+pub use streaming::{
+    ChunkCoord, ChunkState, FloatingOrigin, StreamTransitions, WorldStreamer, snap_xz_origin,
+};
 pub use terrain::{BiomeWeights, HeightmapTerrain, TerrainBrush, TerrainBrushMode, TerrainConfig};

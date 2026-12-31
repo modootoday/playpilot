@@ -1032,7 +1032,10 @@ mod native_runner {
                 let target = pp_base::DVec3::new(x, ground, z);
                 state.camera_world_pos = eye;
                 state.camera_world_target = target;
-                state.render_origin = crate::open_world::snap_render_origin(eye);
+                state.render_origin =
+                    crate::open_world::snap_render_origin(eye).ok_or_else(|| {
+                        pp_base::EngineError::InvalidArgument("invalid road fixture origin".into())
+                    })?;
                 state.camera_pos = state.to_render_space(eye);
                 state.camera_target = state.to_render_space(target);
                 state.refresh_clipmap([eye.x, eye.z], true)?;

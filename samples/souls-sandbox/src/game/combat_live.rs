@@ -1228,7 +1228,9 @@ impl AshenGameState {
             -0.14
         };
         self.camera_rig.clear_lock_on();
-        self.render_origin = snap_render_origin(dest);
+        if let Some(origin) = snap_render_origin(dest) {
+            self.render_origin = origin;
+        }
         if let Err(err) = self.refresh_clipmap([dest.x, dest.z], true) {
             eprintln!("clipmap warp refresh failed: {err}");
         }
@@ -1343,7 +1345,9 @@ impl AshenGameState {
         self.player_yaw = yaw_facing(Vec3::ZERO, (target - eye).as_vec3());
         self.camera_world_pos = eye;
         self.camera_world_target = target;
-        self.render_origin = snap_render_origin(eye);
+        if let Some(origin) = snap_render_origin(eye) {
+            self.render_origin = origin;
+        }
         self.camera_pos = self.to_render_space(eye);
         self.camera_target = self.to_render_space(target);
         self.fov_y_rad = 56.0_f32.to_radians();
@@ -2328,7 +2332,9 @@ impl AshenGameState {
                 self.camera_world_target = target;
                 let dir = target - eye;
                 self.player_yaw = yaw_facing(Vec3::ZERO, dir.as_vec3());
-                self.render_origin = snap_render_origin(eye);
+                if let Some(origin) = snap_render_origin(eye) {
+                    self.render_origin = origin;
+                }
                 self.camera_pos = self.to_render_space(eye);
                 self.camera_target = self.to_render_space(target);
             }
@@ -2451,7 +2457,9 @@ impl AshenGameState {
                 }
             }
             self.player_pos = self.player_world_pos.as_vec3();
-            self.render_origin = snap_render_origin(self.player_world_pos);
+            if let Some(origin) = snap_render_origin(self.player_world_pos) {
+                self.render_origin = origin;
+            }
             self.sync_camera_world_from_rig();
             self.open_world_vista_mode = true;
         } else {
