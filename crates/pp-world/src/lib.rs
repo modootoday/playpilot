@@ -7,6 +7,7 @@
 pub mod baked_world;
 pub mod cdlod;
 pub mod foliage;
+pub mod geo_clipmap;
 pub mod net_trace;
 pub mod state;
 pub mod streaming;
@@ -17,6 +18,10 @@ pub use baked_world::{
     LoadedTerrainView, WorldLoadReport,
 };
 pub use foliage::{FoliageInstance, FoliageSystem, PaintPatchConfig, ScatterConfig};
+pub use geo_clipmap::{
+    AnalyticalHeightField, GeoClipmap, GeoClipmapConfig, GeoClipmapRing, GeoClipmapVertex,
+    build_geo_clipmap_ring,
+};
 pub use net_trace::{
     AsyncTraceHub, BLOODSTAIN_MAX_FRAMES, BLOODSTAIN_SAMPLE_HZ, BLOODSTAIN_WINDOW_SECS,
     BloodstainFrame, BloodstainPlayer, BloodstainRecorder, BloodstainTrace, EntitySnapshot,
