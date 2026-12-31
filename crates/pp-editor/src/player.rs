@@ -5,7 +5,7 @@
 //! and `wasm32-unknown-unknown` builds remain completely free of desktop GPU and
 //! audio hardware requirements.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -29,7 +29,7 @@ use winit::window::{Window, WindowId};
 
 use crate::egui_overlay::{EguiOverlayRenderer, GameHudFrame, StudioPanelState};
 use crate::live_session::{
-    LiveAudioCue, LiveCookedDrawSource, LiveLightingState, LiveProjectSession,
+    LiveAudioCue, LiveCookedDrawSource, LiveLightingState, LiveProjectSession, StaticLodDistance,
 };
 use crate::panels::{HotReloadKind, HotReloadMonitor, ProfilerHistory, RenderGraphInspector};
 use crate::runtime::ProjectRunConfig;
@@ -92,6 +92,17 @@ pub struct GpuRenderReceipt {
     pub gpu_leaks_bytes: u64,
     /// Output PNG file path written on disk.
     pub output_png: String,
+}
+
+/// Additional receipt for the explicit static LOD screenshot API. The old
+/// GpuRenderReceipt is unchanged. Counts are submitted static draw geometry,
+/// not GPU-culled or rasterized triangles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuStaticLodRenderReceipt {
+    pub render: GpuRenderReceipt,
+    pub budget_denied: bool,
+    pub coarse_draw_items: usize,
+    pub coarse_submitted_triangles: usize,
 }
 
 /// GPU-side resources owned for a live [`LiveProjectSession`].
@@ -182,6 +193,28 @@ impl GpuProjectScene {
                 .sync(renderer, resolver, &ResolverReport::default())?;
         }
         Ok(())
+    }
+
+    /// Apply full-eye optional LOD policy before the same frame's cache sync,
+    /// even when no fixed tick runs. Merge the actual resolver reports.
+    fn sync_streamed_with_lod(
+        &mut self,
+        renderer: &mut GpuSceneRenderer,
+        session: &mut LiveProjectSession,
+        report: Option<&ResolverReport>,
+        policy: Option<StaticLodDistance>,
+    ) -> EngineResult<bool> {
+        let update = session.update_static_lod(policy)?;
+        if let Some(lod_report) = update.report {
+            let mut combined = report.cloned().unwrap_or_default();
+            combined.loaded.extend(lod_report.loaded);
+            combined.evicted.extend(lod_report.evicted);
+            combined.failed.extend(lod_report.failed);
+            self.sync_streamed(renderer, session, Some(&combined))?;
+        } else {
+            self.sync_streamed(renderer, session, report)?;
+        }
+        Ok(update.budget_denied)
     }
 
     fn build_draws_and_materials(
@@ -314,10 +347,25 @@ impl GpuProjectScene {
                         let item = model
                             .is_finite()
                             .then(|| {
-                                self.pak_cache.static_draw(
+                                // Hard-owned base must be ready before optional
+                                // coarse publication, so a warm root can always
+                                // return to base without a second readiness gap.
+                                let base = self.pak_cache.static_draw(
                                     *selected,
                                     model,
                                     first_streamed_material,
+                                )?;
+                                Some(
+                                    session
+                                        .selected_static_lod(selected.base)
+                                        .and_then(|coarse| {
+                                            self.pak_cache.static_draw(
+                                                coarse,
+                                                model,
+                                                first_streamed_material,
+                                            )
+                                        })
+                                        .unwrap_or(base),
                                 )
                             })
                             .flatten();
@@ -476,6 +524,36 @@ pub fn render_project_screenshot(
     width: u32,
     height: u32,
 ) -> EngineResult<GpuRenderReceipt> {
+    Ok(
+        render_project_screenshot_internal(target, config, mode, out_png, width, height, None)?
+            .render,
+    )
+}
+
+/// Opt in to caller-defined native static visual root distance LOD when
+/// capturing a cooked world. Existing screenshot entry stays base LOD0.
+/// Pending or denied supplemental uploads use the hard-owned ready base.
+pub fn render_project_screenshot_with_lod(
+    target: impl AsRef<Path>,
+    config: &ProjectRunConfig,
+    mode: WindowMode,
+    out_png: impl AsRef<Path>,
+    width: u32,
+    height: u32,
+    policy: StaticLodDistance,
+) -> EngineResult<GpuStaticLodRenderReceipt> {
+    render_project_screenshot_internal(target, config, mode, out_png, width, height, Some(policy))
+}
+
+fn render_project_screenshot_internal(
+    target: impl AsRef<Path>,
+    config: &ProjectRunConfig,
+    mode: WindowMode,
+    out_png: impl AsRef<Path>,
+    width: u32,
+    height: u32,
+    policy: Option<StaticLodDistance>,
+) -> EngineResult<GpuStaticLodRenderReceipt> {
     config.validate()?;
     if !(MIN_SCREENSHOT_DIM..=MAX_SCREENSHOT_DIM).contains(&width)
         || !(MIN_SCREENSHOT_DIM..=MAX_SCREENSHOT_DIM).contains(&height)
@@ -508,12 +586,50 @@ pub fn render_project_screenshot(
 
     let mut gpu_scene = GpuProjectScene::new(&mut renderer, &session)?;
     let cooked_scenes_uploaded = gpu_scene.cooked_scenes.len();
-    gpu_scene.sync_streamed(&mut renderer, &session, last_report.as_ref())?;
+    let budget_denied = gpu_scene.sync_streamed_with_lod(
+        &mut renderer,
+        &mut session,
+        last_report.as_ref(),
+        policy,
+    )?;
 
     let show_debug = matches!(mode, WindowMode::Edit);
     let (draws, debug_lines) =
         gpu_scene.build_draws_and_materials(&mut renderer, &session, show_debug)?;
     let draw_calls = draws.len();
+    let mut coarse_meshes = HashMap::new();
+    if let Some(loader) = session.world_loader().filter(|_| policy.is_some()) {
+        for root in loader
+            .resident_chunks()
+            .filter_map(|(coord, _)| loader.chunk_visual_roots(coord))
+            .flatten()
+        {
+            if let Some(instances) = session.streamed_static_scene(*root) {
+                for (base, _) in instances {
+                    let Some(selected) = session.selected_static_lod(base.base) else {
+                        continue;
+                    };
+                    let Some(draw) = gpu_scene.pak_cache.static_draw(selected, Mat4::IDENTITY, 0)
+                    else {
+                        continue;
+                    };
+                    if let Some(pp_assets::CookedAsset::Mesh(mesh)) =
+                        loader.resolver().asset(selected.mesh)
+                    {
+                        coarse_meshes.insert(draw.mesh, mesh.indices.len() / 3);
+                    }
+                }
+            }
+        }
+    }
+    let mut coarse_draw_items = 0;
+    let mut coarse_submitted_triangles = 0_usize;
+    for draw in &draws {
+        if let Some(&tris) = coarse_meshes.get(&draw.mesh) {
+            coarse_draw_items += 1;
+            coarse_submitted_triangles = coarse_submitted_triangles.saturating_add(tris);
+        }
+    }
     let frame_input = SceneFrameInput {
         camera: build_render_camera(&session),
         lighting: build_lighting_params(session.lighting(), config.ticks as f32 * FIXED_STEP_DT),
@@ -528,22 +644,27 @@ pub fn render_project_screenshot(
 
     let leaks = gpu_scene.release(&mut renderer)?;
 
-    Ok(GpuRenderReceipt {
-        project_id: session.project_id().to_owned(),
-        source_kind: session.source_kind().to_owned(),
-        mode: mode.as_str().to_owned(),
-        adapter,
-        backend,
-        width,
-        height,
-        ticks_executed: config.ticks,
-        draw_calls,
-        cooked_scenes_uploaded,
-        streamed_chunks_loaded: streamed_chunks,
-        gpu_leaks_meshes: leaks.meshes + leaks.skinned_meshes,
-        gpu_leaks_textures: leaks.texture_sets,
-        gpu_leaks_bytes: leaks.mesh_bytes + leaks.texture_bytes,
-        output_png: out_path.to_string_lossy().into_owned(),
+    Ok(GpuStaticLodRenderReceipt {
+        budget_denied,
+        coarse_draw_items,
+        coarse_submitted_triangles,
+        render: GpuRenderReceipt {
+            project_id: session.project_id().to_owned(),
+            source_kind: session.source_kind().to_owned(),
+            mode: mode.as_str().to_owned(),
+            adapter,
+            backend,
+            width,
+            height,
+            ticks_executed: config.ticks,
+            draw_calls,
+            cooked_scenes_uploaded,
+            streamed_chunks_loaded: streamed_chunks,
+            gpu_leaks_meshes: leaks.meshes + leaks.skinned_meshes,
+            gpu_leaks_textures: leaks.texture_sets,
+            gpu_leaks_bytes: leaks.mesh_bytes + leaks.texture_bytes,
+            output_png: out_path.to_string_lossy().into_owned(),
+        },
     })
 }
 
@@ -553,6 +674,26 @@ pub fn run_windowed_player(
     target: impl AsRef<Path>,
     config: &ProjectRunConfig,
     mode: WindowMode,
+) -> EngineResult<()> {
+    run_windowed_player_internal(target, config, mode, None)
+}
+
+/// Opt in to caller-defined distance LOD for supported static visual roots
+/// in the native player. Existing entrypoint and ProjectRunConfig are unchanged.
+pub fn run_windowed_player_with_lod(
+    target: impl AsRef<Path>,
+    config: &ProjectRunConfig,
+    mode: WindowMode,
+    policy: StaticLodDistance,
+) -> EngineResult<()> {
+    run_windowed_player_internal(target, config, mode, Some(policy))
+}
+
+fn run_windowed_player_internal(
+    target: impl AsRef<Path>,
+    config: &ProjectRunConfig,
+    mode: WindowMode,
+    policy: Option<StaticLodDistance>,
 ) -> EngineResult<()> {
     config.validate()?;
     let session = LiveProjectSession::open_path(target.as_ref(), config)?;
@@ -568,6 +709,7 @@ pub fn run_windowed_player(
     let mut app = NativePlayerApp {
         session,
         mode,
+        lod_policy: policy,
         window: None,
         renderer: None,
         overlay: None,
@@ -606,6 +748,7 @@ pub fn run_windowed_player(
 struct NativePlayerApp {
     session: LiveProjectSession,
     mode: WindowMode,
+    lod_policy: Option<StaticLodDistance>,
     window: Option<Arc<Window>>,
     renderer: Option<GpuSceneRenderer>,
     overlay: Option<EguiOverlayRenderer>,
@@ -770,8 +913,18 @@ impl NativePlayerApp {
             return;
         };
 
-        if let Err(err) = gpu_scene.sync_streamed(renderer, &self.session, last_report.as_ref()) {
-            self.studio.scene_json_status = format!("Stream sync error: {err}");
+        match gpu_scene.sync_streamed_with_lod(
+            renderer,
+            &mut self.session,
+            last_report.as_ref(),
+            self.lod_policy,
+        ) {
+            Ok(true) => {
+                self.studio.scene_json_status =
+                    "Optional LOD budget denied; base retained".to_owned()
+            }
+            Ok(false) => {}
+            Err(err) => self.studio.scene_json_status = format!("Stream sync error: {err}"),
         }
 
         let render_start = Instant::now();
@@ -1127,6 +1280,26 @@ mod streamed_static_tests {
         x_positions: &[f32],
         color: [u8; 4],
     ) -> EngineResult<(AssetId, SelectedMesh)> {
+        root_with_lod(writer, name, x_positions, color, false)
+    }
+
+    fn root_with_lod(
+        writer: &mut PakWriter,
+        name: &str,
+        x_positions: &[f32],
+        color: [u8; 4],
+        lod: bool,
+    ) -> EngineResult<(AssetId, SelectedMesh)> {
+        root_with_lod_count(writer, name, x_positions, color, usize::from(lod))
+    }
+
+    fn root_with_lod_count(
+        writer: &mut PakWriter,
+        name: &str,
+        x_positions: &[f32],
+        color: [u8; 4],
+        lod_count: usize,
+    ) -> EngineResult<(AssetId, SelectedMesh)> {
         let mesh_name = format!("meshes/{name}.ppmesh");
         let mat_name = format!("materials/{name}.ppmat");
         let tex_name = format!("textures/{name}.pptex");
@@ -1135,36 +1308,57 @@ mod streamed_static_tests {
         let material = AssetId::from_path(&mat_name);
         let tex = AssetId::from_path(&tex_name);
         let binding = AssetId::from_path(&bind_name);
-        writer.add_entry(
-            mesh,
-            AssetKind::Mesh,
-            &mesh_name,
-            encode_mesh(&MeshAssetChunk {
-                name: name.to_owned(),
-                vertices: vec![
-                    MeshVertex {
-                        pos: [-0.65, 0.0, 0.0],
-                        normal: [0.0, 0.0, 1.0],
-                        ..MeshVertex::default()
-                    },
-                    MeshVertex {
-                        pos: [0.65, 0.0, 0.0],
-                        normal: [0.0, 0.0, 1.0],
-                        ..MeshVertex::default()
-                    },
-                    MeshVertex {
-                        pos: [0.0, 1.5, 0.0],
-                        normal: [0.0, 0.0, 1.0],
-                        ..MeshVertex::default()
-                    },
-                ],
-                indices: vec![0, 1, 2],
-                material_index: 0,
-                bounds_center: [0.0, 0.6, 0.0],
-                bounds_radius: 1.2,
-                skinned: false,
-            })?,
-        )?;
+        let corner = |pos| MeshVertex {
+            pos,
+            normal: [0.0, 0.0, 1.0],
+            ..MeshVertex::default()
+        };
+        let mut mesh_chunk = MeshAssetChunk {
+            name: name.to_owned(),
+            vertices: vec![
+                corner([-0.65, 0.0, 0.0]),
+                corner([0.65, 0.0, 0.0]),
+                corner([0.0, 1.5, 0.0]),
+            ],
+            indices: vec![0, 1, 2],
+            material_index: 0,
+            bounds_center: [0.0, 0.6, 0.0],
+            bounds_radius: 1.2,
+            skinned: false,
+        };
+        let lods = if lod_count > 0 {
+            assert!(lod_count <= 2);
+            let lod_name = format!("meshes/{name}-lod{lod_count}.ppmesh");
+            let lod_id = AssetId::from_path(&lod_name);
+            writer.add_entry(
+                lod_id,
+                AssetKind::Mesh,
+                &lod_name,
+                encode_mesh(&mesh_chunk)?,
+            )?;
+            let mut lods = vec![lod_id];
+            if lod_count == 2 {
+                let mid_name = format!("meshes/{name}-lod1.ppmesh");
+                let mid_id = AssetId::from_path(&mid_name);
+                let mut middle = mesh_chunk.clone();
+                middle.vertices.push(corner([0.0, 0.0, 0.0]));
+                middle.indices = vec![0, 3, 2, 3, 1, 2];
+                writer.add_entry(mid_id, AssetKind::Mesh, &mid_name, encode_mesh(&middle)?)?;
+                lods.insert(0, mid_id);
+            }
+            // Same authored triangular silhouette, subdivided base geometry
+            // (four triangles versus the one-triangle coarse level).
+            mesh_chunk.vertices.extend([
+                corner([0.0, 0.0, 0.0]),
+                corner([0.325, 0.75, 0.0]),
+                corner([-0.325, 0.75, 0.0]),
+            ]);
+            mesh_chunk.indices = vec![0, 3, 5, 3, 1, 4, 5, 4, 2, 3, 4, 5];
+            lods
+        } else {
+            Vec::new()
+        };
+        writer.add_entry(mesh, AssetKind::Mesh, &mesh_name, encode_mesh(&mesh_chunk)?)?;
         writer.add_entry(
             tex,
             AssetKind::Texture,
@@ -1191,7 +1385,7 @@ mod streamed_static_tests {
             meshes: vec![MeshAssetBinding {
                 mesh,
                 material,
-                lods: Vec::new(),
+                lods,
             }],
             nodes: x_positions
                 .iter()
@@ -1243,6 +1437,29 @@ mod streamed_static_tests {
     }
 
     fn fixture_with_active_b(active_b: bool) -> EngineResult<Fixture> {
+        fixture_with_options(active_b, false)
+    }
+
+    fn fixture_with_options(active_b: bool, lod: bool) -> EngineResult<Fixture> {
+        fixture_variant(FixtureOptions {
+            active_b,
+            lod,
+            ..FixtureOptions::default()
+        })
+    }
+
+    #[derive(Default)]
+    struct FixtureOptions {
+        active_b: bool,
+        lod: bool,
+        lod_a: bool,
+        multi_lod: bool,
+        active_global_second: bool,
+        active_global_b: bool,
+        direct_base_b: bool,
+    }
+
+    fn fixture_variant(options: FixtureOptions) -> EngineResult<Fixture> {
         use std::time::{SystemTime, UNIX_EPOCH};
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1253,12 +1470,30 @@ mod streamed_static_tests {
             std::process::id()
         ));
         let mut writer = PakWriter::new();
-        let a = root(&mut writer, "region_a", &[0.0], [255, 40, 30, 255])?;
+        let a = root_with_lod(
+            &mut writer,
+            "region_a",
+            &[0.0],
+            [255, 40, 30, 255],
+            options.lod_a,
+        )?;
         // A second canonical node intentionally lies near A although its root
         // belongs only to B. This makes ownership loss observable in pixels
         // rather than relying on the far node being outside the frustum.
         let b = root(&mut writer, "region_b", &[2.0, 160.0], [30, 200, 255, 255])?;
-        let shared = root(&mut writer, "shared", &[-1.3], [50, 255, 30, 255])?;
+        let shared = if options.multi_lod {
+            root_with_lod_count(&mut writer, "shared", &[-1.3, 60.0], [50, 255, 30, 255], 2)?
+        } else if options.lod {
+            root_with_lod(
+                &mut writer,
+                "shared",
+                &[-1.3, 60.0],
+                [50, 255, 30, 255],
+                true,
+            )?
+        } else {
+            root(&mut writer, "shared", &[-1.3], [50, 255, 30, 255])?
+        };
         let global = root(&mut writer, "global", &[-2.6], [220, 160, 40, 255])?;
         let world = BakedWorld {
             version: BAKED_WORLD_VERSION,
@@ -1268,7 +1503,7 @@ mod streamed_static_tests {
                     coord: [0, 0],
                     terrain: None,
                     visual_assets: vec![a.0, shared.0],
-                    active_assets: if active_b {
+                    active_assets: if options.active_b {
                         vec![b.0, global.0]
                     } else {
                         Vec::new()
@@ -1278,13 +1513,25 @@ mod streamed_static_tests {
                     coord: [1, 0],
                     terrain: None,
                     visual_assets: vec![shared.0],
-                    active_assets: Vec::new(),
+                    active_assets: if options.active_global_second {
+                        vec![global.0]
+                    } else {
+                        Vec::new()
+                    },
                 },
                 BakedWorldChunk {
                     coord: [10, 0],
                     terrain: None,
-                    visual_assets: vec![b.0, shared.0],
-                    active_assets: Vec::new(),
+                    visual_assets: if options.direct_base_b {
+                        vec![b.0, shared.1.base]
+                    } else {
+                        vec![b.0, shared.0]
+                    },
+                    active_assets: if options.active_global_b {
+                        vec![global.0]
+                    } else {
+                        Vec::new()
+                    },
                 },
             ],
         };
@@ -1738,6 +1985,643 @@ mod streamed_static_tests {
         assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
         println!(
             "mixed explicit root unowned pin0 retains eager scene1, static ground+part draw2 and skinned upload1 (no new animated draw claim), leaks0"
+        );
+        Ok(())
+    }
+    #[test]
+    fn external_static_authored_lod_distance_render_path() -> EngineResult<()> {
+        let fixture = fixture_with_options(false, true)?;
+        let mut session =
+            LiveProjectSession::open_pak_file(&fixture.path, &ProjectRunConfig::default())?;
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        let near_camera = *session.camera();
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        let base = fixture.shared.1;
+        let base_handle = gpu
+            .pak_cache
+            .static_draw(base, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        let (near_draws, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        let near_pixels = readback(&mut renderer, &session, &near_draws)?;
+        assert_eq!(
+            near_draws.iter().filter(|d| d.mesh == base_handle).count(),
+            2
+        );
+        let threshold = 16.0_f64;
+        let mut observed = Vec::new();
+        for eye in [[0.0, 30.0, 6.0], [25.0, 2.0, 6.0]] {
+            *session.camera_mut() = crate::live_session::OrbitCamera::from_eye_and_target(
+                eye,
+                DVec3::new(eye[0], 0.5, 0.0),
+            );
+            let actual_eye = session.camera().eye_position();
+            // Independent conservative sphere oracle for fixture's diagonal
+            // nonuniform scale (max stretch1.1) and canonical centers.
+            let distance = [-1.3_f32, 60.0]
+                .iter()
+                .map(|x| {
+                    (actual_eye
+                        - DVec3::new(
+                            f64::from(*x),
+                            f64::from(0.1_f32) + f64::from(0.6_f32) * f64::from(1.1_f32),
+                            0.0,
+                        ))
+                    .length()
+                        - f64::from(1.2_f32) * f64::from(1.1_f32)
+                })
+                .fold(f64::INFINITY, f64::min)
+                .max(0.0);
+            assert!(distance > threshold);
+            let resolver = session.world_loader().unwrap().resolver();
+            assert_eq!(resolver.ref_count(fixture.shared.0), 2);
+            let selected = resolver
+                .bundle()
+                .select_mesh(base.base, distance, &[threshold])?;
+            assert_eq!(selected.level, 1);
+            let base_tris = match resolver.asset(base.base).unwrap() {
+                pp_assets::CookedAsset::Mesh(m) => m.indices.len() / 3,
+                _ => unreachable!(),
+            };
+            let coarse_tris = match resolver.bundle().decode(selected.mesh)? {
+                pp_assets::CookedAsset::Mesh(m) => m.indices.len() / 3,
+                _ => unreachable!(),
+            };
+            // Explicit caller policy now follows the same production native
+            // frame path, against the identical independent selected level.
+            let policy = StaticLodDistance::new(threshold)?;
+            assert!(!gpu.sync_streamed_with_lod(
+                &mut renderer,
+                &mut session,
+                None,
+                Some(policy)
+            )?);
+            let (far_draws, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+            let far_pixels = readback(&mut renderer, &session, &far_draws)?;
+            let coarse_handle = gpu
+                .pak_cache
+                .static_draw(selected, Mat4::IDENTITY, 0)
+                .map(|d| d.mesh);
+            let base_nodes = far_draws.iter().filter(|d| d.mesh == base_handle).count();
+            let coarse_nodes = far_draws
+                .iter()
+                .filter(|d| Some(d.mesh) == coarse_handle)
+                .count();
+            let refs = session.world_loader().unwrap().resolver();
+            println!(
+                "eye={actual_eye:?} distance={distance:.5} threshold={threshold} selected_level={} base_tris={base_tris} coarse_tris={coarse_tris} base_nodes={base_nodes} coarse_nodes={coarse_nodes} base_ref={} coarse_ref={} logical_used={} draws={} rgba_bytes={} tracked_usage={:?}",
+                selected.level,
+                refs.ref_count(base.base),
+                refs.ref_count(selected.mesh),
+                refs.used_bytes(),
+                far_draws.len(),
+                far_pixels.len(),
+                renderer.resource_usage()
+            );
+            observed.push((base_nodes, coarse_nodes));
+        }
+        *session.camera_mut() = near_camera;
+        assert!(!gpu.sync_streamed_with_lod(
+            &mut renderer,
+            &mut session,
+            None,
+            Some(StaticLodDistance::new(threshold)?)
+        )?);
+        let (returned, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(returned.iter().filter(|d| d.mesh == base_handle).count(), 2);
+        assert_eq!(readback(&mut renderer, &session, &returned)?, near_pixels);
+        // Walk the existing shared root from two visual owners to one, then
+        // approach the second canonical node rather than the first.
+        *session.camera_mut() = crate::live_session::OrbitCamera::from_eye_and_target(
+            [85.0, 2.0, 6.0],
+            DVec3::new(85.0, 0.0, 0.0),
+        );
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(fixture.shared.0),
+            1
+        );
+        assert!(!gpu.sync_streamed_with_lod(
+            &mut renderer,
+            &mut session,
+            Some(&report),
+            Some(StaticLodDistance::new(threshold)?)
+        )?);
+        let selected = session.selected_static_lod(base.base).unwrap();
+        let coarse_handle = gpu
+            .pak_cache
+            .static_draw(selected, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        let (one_owner, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(
+            one_owner.iter().filter(|d| d.mesh == coarse_handle).count(),
+            2
+        );
+        *session.camera_mut() = crate::live_session::OrbitCamera::from_eye_and_target(
+            [60.0, 2.0, 6.0],
+            DVec3::new(60.0, 0.0, 0.0),
+        );
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(fixture.shared.0),
+            1
+        );
+        assert!(!gpu.sync_streamed_with_lod(
+            &mut renderer,
+            &mut session,
+            Some(&report),
+            Some(StaticLodDistance::new(threshold)?)
+        )?);
+        let (second_near, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(
+            second_near.iter().filter(|d| d.mesh == base_handle).count(),
+            2
+        );
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(selected.mesh),
+            0
+        );
+        println!(
+            "shared owner2->1 retains two coarse nodes; approaching second canonical node returns both to base, optional ref0"
+        );
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+        println!(
+            "near/return exact actual pixels; shared two nodes, teardown zero; far observed={observed:?} required=[(0,2),(0,2)]"
+        );
+        assert_eq!(
+            observed,
+            vec![(0, 2), (0, 2)],
+            "explicit caller-selected authored coarse LOD must be drawn once per shared node"
+        );
+        Ok(())
+    }
+    fn lod_loader(fixture: &Fixture, budget: u64) -> EngineResult<pp_world::BakedWorldLoader> {
+        let bundle = pp_assets::PakSceneBundle::open_file(&fixture.path)?;
+        let world = BakedWorld::from_pack(&bundle, AssetId::from_path("world/main.ppworld"))?;
+        pp_world::BakedWorldLoader::new(world, bundle, budget, 24.0, 48.0, 72.0)
+    }
+
+    #[test]
+    fn optional_lod_mandatory_graph_priority_and_invalid_requests() -> EngineResult<()> {
+        let fixture = fixture_variant(FixtureOptions {
+            lod: true,
+            active_global_second: true,
+            active_global_b: true,
+            ..FixtureOptions::default()
+        })?;
+        let mut probe = lod_loader(&fixture, 32 * 1024 * 1024)?;
+        probe.update(0.0, 6.0)?;
+        let cold = probe.resolver().used_bytes();
+        let selected =
+            probe
+                .resolver()
+                .bundle()
+                .select_mesh(fixture.shared.1.base, 32.0, &[16.0])?;
+        assert_eq!(
+            probe
+                .resolver()
+                .bundle()
+                .select_mesh(fixture.shared.1.base, 16.0, &[16.0])?,
+            selected
+        );
+        assert!(
+            probe
+                .resolver()
+                .bundle()
+                .select_mesh(fixture.shared.1.base, 16.0, &[])
+                .is_err()
+        );
+        assert!(
+            probe
+                .resolver()
+                .bundle()
+                .select_mesh(fixture.shared.1.base, 16.0, &[16.0, 32.0])
+                .is_err()
+        );
+        probe.set_visual_lod_supplements(&[(fixture.shared.0, selected)])?;
+        let supplement = probe.resolver().used_bytes() - cold;
+        assert!(supplement > 0);
+        let mut active = lod_loader(&fixture, 32 * 1024 * 1024)?;
+        active.update(2.0, 6.0)?;
+        let active_hard = active.resolver().used_bytes();
+        let budget = active_hard.max(cold + supplement);
+        assert!(budget < active_hard + supplement);
+        let mut loader = lod_loader(&fixture, budget)?;
+        loader.update(0.0, 6.0)?;
+        let global = AssetId::from_path("scenes/global.ppbindings");
+        assert_eq!(loader.resolver().ref_count(global), 0);
+        let acquired = loader.set_visual_lod_supplements(&[
+            (fixture.shared.0, selected),
+            (fixture.shared.0, selected),
+        ])?;
+        assert_eq!(loader.resolver().ref_count(selected.mesh), 1);
+        assert!(acquired.loaded.contains(&selected.mesh));
+        let snapshot = loader.resolver().used_bytes();
+        let wrong_mat = SelectedMesh {
+            material: fixture.a.1.material,
+            ..selected
+        };
+        for bad in [
+            (fixture.b.0, selected),
+            (fixture.shared.0, fixture.shared.1),
+            (fixture.shared.0, wrong_mat),
+        ] {
+            assert!(loader.set_visual_lod_supplements(&[bad]).is_err());
+            assert_eq!(loader.resolver().used_bytes(), snapshot);
+            assert_eq!(loader.resolver().ref_count(selected.mesh), 1);
+        }
+        assert_eq!(
+            loader.state_of(pp_world::ChunkCoord::new(1, 0)),
+            pp_world::ChunkState::Visual
+        );
+        let transition = loader.update(2.0, 6.0)?;
+        assert!(
+            transition
+                .transitions
+                .activated
+                .contains(&pp_world::ChunkCoord::new(1, 0))
+        );
+        assert_eq!(loader.resolver().ref_count(global), 1);
+        assert_eq!(loader.resolver().ref_count(fixture.shared.0), 2);
+        assert!(loader.supplemental_lod_meshes().is_empty());
+        assert_eq!(loader.resolver().ref_count(selected.mesh), 0);
+        assert!(loader.resolver().used_bytes() <= budget);
+
+        // A genuine hard failure must not even release the old optional pin.
+        let mut far_probe = lod_loader(&fixture, 32 * 1024 * 1024)?;
+        far_probe.update(160.0, 6.0)?;
+        let far_hard = far_probe.resolver().used_bytes();
+        assert!(far_hard > cold + supplement);
+        let mut failure = lod_loader(&fixture, cold + supplement)?;
+        failure.update(0.0, 6.0)?;
+        failure.set_visual_lod_supplements(&[(fixture.shared.0, selected)])?;
+        let previous_ids: Vec<_> = failure.resolver().resident_ids().collect();
+        let previous_states: Vec<_> = failure.resident_chunks().collect();
+        let previous_used = failure.resolver().used_bytes();
+        assert!(matches!(
+            failure.update(160.0, 6.0),
+            Err(EngineError::OutOfCapacity(_))
+        ));
+        assert_eq!(
+            failure.resolver().resident_ids().collect::<Vec<_>>(),
+            previous_ids
+        );
+        assert_eq!(
+            failure.resident_chunks().collect::<Vec<_>>(),
+            previous_states
+        );
+        assert_eq!(failure.resolver().used_bytes(), previous_used);
+        assert_eq!(failure.resolver().ref_count(selected.mesh), 1);
+        assert_eq!(failure.resolver().ref_count(fixture.shared.0), 2);
+        println!(
+            "mandatory graph same-root promotion cold={cold} optional={supplement} active_hard={active_hard} budget={budget} global_pin1 shared_pin2 optional0; actual impossible far_hard={far_hard} budget={} preserves previous hard+optional exactly",
+            cold + supplement
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn optional_lod_pending_fallback_and_public_screenshot() -> EngineResult<()> {
+        let fixture = fixture_variant(FixtureOptions {
+            lod: true,
+            lod_a: true,
+            ..FixtureOptions::default()
+        })?;
+        let cfg = ProjectRunConfig::default();
+        let mut session = LiveProjectSession::open_pak_file(&fixture.path, &cfg)?;
+        let initial = session.step_fixed_tick()?.resolver_report.unwrap();
+        let near = *session.camera();
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+        gpu.pak_cache = GpuPakCache::with_upload_limit(1);
+        gpu.sync_streamed(&mut renderer, &session, Some(&initial))?;
+        for _ in 0..16 {
+            if gpu.pak_cache.deferred_count() == 0 {
+                break;
+            }
+            gpu.sync_streamed(&mut renderer, &session, None)?;
+        }
+        assert_eq!(gpu.pak_cache.deferred_count(), 0);
+        let policy = StaticLodDistance::new(16.0)?;
+        assert!(StaticLodDistance::new(0.0).is_err());
+        assert!(StaticLodDistance::new(f64::NAN).is_err());
+        assert!(StaticLodDistance::new(f64::INFINITY).is_err());
+        let base_a = gpu
+            .pak_cache
+            .static_draw(fixture.a.1, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        let base_shared = gpu
+            .pak_cache
+            .static_draw(fixture.shared.1, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        let (near_draws, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        let near_pixels = readback(&mut renderer, &session, &near_draws)?;
+        *session.camera_mut() = crate::live_session::OrbitCamera::from_eye_and_target(
+            [0.0, 30.0, 6.0],
+            DVec3::new(0.0, 0.5, 0.0),
+        );
+        let (reference, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        let base_pixels = readback(&mut renderer, &session, &reference)?;
+        assert_eq!(reference.len(), 5);
+        assert_eq!(reference.iter().filter(|d| d.mesh == base_a).count(), 1);
+        assert_eq!(
+            reference.iter().filter(|d| d.mesh == base_shared).count(),
+            2
+        );
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, Some(policy))?);
+        assert!(gpu.pak_cache.deferred_count() > 0);
+        let (pending, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(pending.len(), 5);
+        let pending_base = pending
+            .iter()
+            .filter(|d| d.mesh == base_a || d.mesh == base_shared)
+            .count();
+        assert!((1..=2).contains(&pending_base)); // exactly one base's complete instances.
+        let pending_pixels = readback(&mut renderer, &session, &pending)?;
+        for _ in 0..16 {
+            if gpu.pak_cache.deferred_count() == 0 {
+                break;
+            }
+            assert!(!gpu.sync_streamed_with_lod(
+                &mut renderer,
+                &mut session,
+                None,
+                Some(policy)
+            )?);
+        }
+        assert_eq!(gpu.pak_cache.deferred_count(), 0);
+        let (done, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(done.len(), 5);
+        assert!(
+            !done
+                .iter()
+                .any(|d| d.mesh == base_a || d.mesh == base_shared)
+        );
+        let done_pixels = readback(&mut renderer, &session, &done)?;
+        let delta = |a: &[u8], b: &[u8]| {
+            a.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count()
+        };
+        println!(
+            "warm pending base_instances={pending_base}/3 no dropped draws, same-camera pending delta={} complete coarse delta={} triangles12->3 draws5 stable",
+            delta(&base_pixels, &pending_pixels),
+            delta(&base_pixels, &done_pixels)
+        );
+        *session.camera_mut() = near;
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, Some(policy))?);
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .supplemental_lod_meshes()
+                .len(),
+            0
+        );
+        let (ret, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(readback(&mut renderer, &session, &ret)?, near_pixels);
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+
+        let cfg = ProjectRunConfig {
+            ticks: 1,
+            camera_position: [0.0, 30.0, 6.0],
+            ..cfg
+        };
+        let off_path = fixture.path.with_extension("off.png");
+        let on_path = fixture.path.with_extension("on.png");
+        let off =
+            render_project_screenshot(&fixture.path, &cfg, WindowMode::Play, &off_path, 320, 180)?;
+        let on = render_project_screenshot_with_lod(
+            &fixture.path,
+            &cfg,
+            WindowMode::Play,
+            &on_path,
+            320,
+            180,
+            policy,
+        )?;
+        assert_eq!(off.draw_calls, on.render.draw_calls);
+        assert_eq!(on.coarse_draw_items, 3);
+        assert_eq!(on.coarse_submitted_triangles, 3);
+        assert!(!on.budget_denied);
+        assert_eq!((off.gpu_leaks_bytes, on.render.gpu_leaks_bytes), (0, 0));
+        for p in [&off_path, &on_path] {
+            assert!(
+                std::fs::read(p)
+                    .map_err(|e| EngineError::Io(e.to_string()))?
+                    .starts_with(b"\x89PNG\r\n\x1a\n")
+            );
+            std::fs::remove_file(p).map_err(|e| EngineError::Io(e.to_string()))?;
+        }
+        println!(
+            "public native screenshot opt-in actual coarse_draw_items={} coarse_submitted_triangles={} default+opt-in draws={} leaks0",
+            on.coarse_draw_items, on.coarse_submitted_triangles, off.draw_calls
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn optional_lod_budget_rejection_and_direct_base_owner() -> EngineResult<()> {
+        let fixture = fixture_variant(FixtureOptions {
+            lod: true,
+            direct_base_b: true,
+            ..FixtureOptions::default()
+        })?;
+        let policy = StaticLodDistance::new(16.0)?;
+        let cfg = ProjectRunConfig::default();
+        let mut probe = lod_loader(&fixture, 32 * 1024 * 1024)?;
+        probe.update(0.0, 6.0)?;
+        let hard = probe.resolver().used_bytes();
+        let selected =
+            probe
+                .resolver()
+                .bundle()
+                .select_mesh(fixture.shared.1.base, 32.0, &[16.0])?;
+        probe.set_visual_lod_supplements(&[(fixture.shared.0, selected)])?;
+        let total = probe.resolver().used_bytes();
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut denied = LiveProjectSession::open_pak_file(
+            &fixture.path,
+            &ProjectRunConfig {
+                stream_budget_bytes: hard,
+                ..cfg
+            },
+        )?;
+        let report = denied.step_fixed_tick()?.resolver_report.unwrap();
+        let mut gpu = GpuProjectScene::new(&mut renderer, &denied)?;
+        gpu.sync_streamed(&mut renderer, &denied, Some(&report))?;
+        *denied.camera_mut() = crate::live_session::OrbitCamera::from_eye_and_target(
+            [0.0, 30.0, 6.0],
+            DVec3::new(0.0, 0.5, 0.0),
+        );
+        let (before, _) = gpu.build_draws_and_materials(&mut renderer, &denied, false)?;
+        let before_pixels = readback(&mut renderer, &denied, &before)?;
+        assert!(gpu.sync_streamed_with_lod(&mut renderer, &mut denied, None, Some(policy))?);
+        assert!(gpu.sync_streamed_with_lod(&mut renderer, &mut denied, None, Some(policy))?);
+        let (after, _) = gpu.build_draws_and_materials(&mut renderer, &denied, false)?;
+        assert_eq!(before, after);
+        assert_eq!(before_pixels, readback(&mut renderer, &denied, &after)?);
+        assert_eq!(denied.world_loader().unwrap().resolver().used_bytes(), hard);
+        assert_eq!(
+            denied
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(selected.mesh),
+            0
+        );
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+
+        let mut session = LiveProjectSession::open_pak_file(
+            &fixture.path,
+            &ProjectRunConfig {
+                stream_budget_bytes: total,
+                ..cfg
+            },
+        )?;
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        *session.camera_mut() = crate::live_session::OrbitCamera::from_eye_and_target(
+            [0.0, 30.0, 6.0],
+            DVec3::new(0.0, 0.5, 0.0),
+        );
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, Some(policy))?);
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(selected.mesh),
+            1
+        );
+        let base_handle = gpu
+            .pak_cache
+            .static_draw(fixture.shared.1, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        let coarse_handle = gpu
+            .pak_cache
+            .static_draw(selected, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        *session.camera_mut() = crate::live_session::OrbitCamera::from_eye_and_target(
+            [160.0, 2.0, 6.0],
+            DVec3::new(160.0, 0.0, 0.0),
+        );
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        let resolver = session.world_loader().unwrap().resolver();
+        assert_eq!(resolver.ref_count(fixture.shared.0), 0);
+        assert_eq!(resolver.ref_count(fixture.shared.1.base), 1); // Direct mesh root is hard-owned.
+        assert_eq!(resolver.ref_count(selected.mesh), 0);
+        assert!(!gpu.sync_streamed_with_lod(
+            &mut renderer,
+            &mut session,
+            Some(&report),
+            Some(policy)
+        )?);
+        let (far, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert!(
+            !far.iter()
+                .any(|d| d.mesh == base_handle || d.mesh == coarse_handle)
+        );
+        assert_eq!(far.len(), 4);
+        let resolver = session.world_loader().unwrap().resolver();
+        assert!(
+            report
+                .evicted
+                .iter()
+                .any(|eviction| eviction.id == selected.mesh)
+        );
+        assert!(resolver.asset(selected.mesh).is_none());
+        assert!(
+            gpu.pak_cache
+                .static_draw(selected, Mat4::IDENTITY, 0)
+                .is_none()
+        );
+        println!(
+            "denied budget={hard} exact base pixels, optional0; admitted budget={total}, last visual owner0 direct base ref1 optional0, actual far draws{} evictions={} coarse_resident={} tracked={:?}",
+            far.len(),
+            report.evicted.len(),
+            resolver.asset(selected.mesh).is_some(),
+            renderer.resource_usage()
+        );
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+        Ok(())
+    }
+    #[test]
+    fn one_threshold_policy_keeps_multi_level_chain_at_base() -> EngineResult<()> {
+        let fixture = fixture_variant(FixtureOptions {
+            multi_lod: true,
+            ..FixtureOptions::default()
+        })?;
+        let mut session =
+            LiveProjectSession::open_pak_file(&fixture.path, &ProjectRunConfig::default())?;
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        *session.camera_mut() = crate::live_session::OrbitCamera::from_eye_and_target(
+            [0.0, 30.0, 6.0],
+            DVec3::new(0.0, 0.5, 0.0),
+        );
+        let base = gpu
+            .pak_cache
+            .static_draw(fixture.shared.1, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        assert!(!gpu.sync_streamed_with_lod(
+            &mut renderer,
+            &mut session,
+            None,
+            Some(StaticLodDistance::new(16.0)?)
+        )?);
+        let (draws, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(draws.iter().filter(|d| d.mesh == base).count(), 2);
+        assert!(
+            session
+                .world_loader()
+                .unwrap()
+                .supplemental_lod_meshes()
+                .is_empty()
+        );
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+        let mut loader = lod_loader(&fixture, 32 * 1024 * 1024)?;
+        loader.update(0.0, 6.0)?;
+        let level1 =
+            loader
+                .resolver()
+                .bundle()
+                .select_mesh(fixture.shared.1.base, 20.0, &[16.0, 32.0])?;
+        assert_eq!(level1.level, 1);
+        assert!(
+            loader
+                .set_visual_lod_supplements(&[(fixture.shared.0, level1)])
+                .is_err()
+        );
+        assert_eq!(loader.resolver().ref_count(level1.mesh), 0);
+        println!(
+            "two authored coarse levels: single-threshold native policy intentionally leaves base2, loader rejects ambiguous level1 supplementation"
         );
         Ok(())
     }

@@ -39,6 +39,7 @@ pub use gizmo::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use live_session::{
     LiveAudioCue, LiveLightingState, LiveProjectSession, LiveTickOutput, OrbitCamera,
+    StaticLodDistance, StaticLodUpdate,
 };
 pub use panels::{
     DEFAULT_HOT_RELOAD_CAPACITY, DEFAULT_PROFILER_CAPACITY, EditorDockLayout, HotReloadKind,
@@ -46,7 +47,10 @@ pub use panels::{
     RenderGraphPassView,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-player"))]
-pub use player::{GpuRenderReceipt, WindowMode, render_project_screenshot, run_windowed_player};
+pub use player::{
+    GpuRenderReceipt, GpuStaticLodRenderReceipt, WindowMode, render_project_screenshot,
+    render_project_screenshot_with_lod, run_windowed_player, run_windowed_player_with_lod,
+};
 pub use pp_base::{DQuat, DVec3, EngineError, EngineResult, FrameStats, Vec3, WorldTransform};
 pub use pp_ecs::{EntityId, LocalTransform, Parent, World};
 #[cfg(not(target_arch = "wasm32"))]

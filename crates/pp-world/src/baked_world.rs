@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pp_assets::{
     AssetId, AssetKind, CookedAsset, PakSceneBundle, PakStreamingResolver, ResolverReport,
+    SelectedMesh,
 };
 use pp_base::{EngineError, EngineResult};
 use serde::{Deserialize, Serialize};
@@ -129,6 +130,7 @@ pub struct BakedWorldLoader {
     dependencies: BTreeMap<ChunkCoord, ChunkDependencies>,
     streamer: WorldStreamer,
     resolver: PakStreamingResolver,
+    supplemental_lod_meshes: BTreeSet<AssetId>,
 }
 
 impl BakedWorldLoader {
@@ -204,6 +206,7 @@ impl BakedWorldLoader {
             dependencies,
             streamer,
             resolver: PakStreamingResolver::new(bundle, budget_bytes),
+            supplemental_lod_meshes: BTreeSet::new(),
         })
     }
 
@@ -248,6 +251,89 @@ impl BakedWorldLoader {
             ChunkState::Active => Some(&deps.active),
         }
     }
+    /// Optional authored coarse mesh pins held in addition to unchanged hard
+    /// chunk dependencies. These IDs alone are not evidence of GPU readiness.
+    pub fn supplemental_lod_meshes(&self) -> &BTreeSet<AssetId> {
+        &self.supplemental_lod_meshes
+    }
+
+    /// Atomically replace optional level-1 mesh pins for direct visual roots.
+    /// Only transform-bearing rigid tables with exactly one authored coarse
+    /// level qualify; the existing base and all non-mesh dependencies must
+    /// already be hard-owned by a current visual chunk. Repeated selections
+    /// share one supplemental pin. Failure leaves previous ownership intact.
+    pub fn set_visual_lod_supplements(
+        &mut self,
+        selections: &[(AssetId, SelectedMesh)],
+    ) -> EngineResult<ResolverReport> {
+        if selections.len() > MAX_WORLD_ASSET_REFS {
+            return Err(EngineError::OutOfCapacity(
+                "too many supplemental LOD selections".into(),
+            ));
+        }
+        let mut desired = BTreeSet::new();
+        for &(root, selected) in selections {
+            let bundle = self.resolver.bundle();
+            let placed = bundle.bindings_with_transforms(root)?;
+            if selected.level != 1
+                || placed.node_world_transforms.is_none()
+                || !placed.bindings.skeletons.is_empty()
+                || !placed.bindings.animations.is_empty()
+                || placed
+                    .bindings
+                    .nodes
+                    .iter()
+                    .any(|node| node.skeleton.is_some())
+                || !placed.node_instances().any(|node| {
+                    node.world_transform.is_some() && node.binding.meshes.contains(&selected.base)
+                })
+                || !placed
+                    .bindings
+                    .meshes
+                    .iter()
+                    .any(|binding| binding.mesh == selected.base && binding.lods.len() == 1)
+                || !matches!(self.resolver.asset(selected.base), Some(CookedAsset::Mesh(mesh)) if !mesh.skinned)
+            {
+                return Err(invalid("invalid supplemental static LOD selection"));
+            }
+            let dependencies = bundle.mesh_dependencies(selected)?;
+            let hard_owned = self.resident_chunks().any(|(coord, _)| {
+                self.chunk_visual_roots(coord)
+                    .is_some_and(|roots| roots.contains(&root))
+                    && self
+                        .chunk_assets(coord, ChunkState::Visual)
+                        .is_some_and(|hard| {
+                            hard.contains(&selected.base)
+                                && dependencies
+                                    .iter()
+                                    .filter(|&&id| id != selected.mesh)
+                                    .all(|id| hard.contains(id) && self.resolver.ref_count(*id) > 0)
+                        })
+            });
+            if !hard_owned || self.resolver.ref_count(selected.base) == 0 {
+                return Err(invalid(
+                    "supplemental LOD requires current hard visual ownership",
+                ));
+            }
+            desired.insert(selected.mesh);
+        }
+        let release: Vec<_> = self
+            .supplemental_lod_meshes
+            .difference(&desired)
+            .copied()
+            .collect();
+        let acquire: Vec<_> = desired
+            .difference(&self.supplemental_lod_meshes)
+            .copied()
+            .collect();
+        if release.is_empty() && acquire.is_empty() {
+            return Ok(ResolverReport::default());
+        }
+        let report = self.resolver.transition_pins(&release, &acquire)?;
+        self.supplemental_lod_meshes = desired;
+        Ok(report)
+    }
+
     fn validate_terrain(&self, chunk: &BakedWorldChunk) -> EngineResult<()> {
         let Some(terrain) = &chunk.terrain else {
             return Ok(());
@@ -300,7 +386,17 @@ impl BakedWorldLoader {
             release.extend(old.difference(new).copied());
             acquire.extend(new.difference(old).copied());
         }
+        // Mandatory chunk changes, including active-only acquisitions, take
+        // priority over all optional detail. Release optional pins inside the
+        // same preflight, so an impossible hard transition changes neither.
+        let hard_changed = !release.is_empty() || !acquire.is_empty();
+        if hard_changed {
+            release.extend(self.supplemental_lod_meshes.iter().copied());
+        }
         let streaming = self.resolver.transition_pins(&release, &acquire)?;
+        if hard_changed {
+            self.supplemental_lod_meshes.clear();
+        }
         self.streamer = next;
         Ok(WorldLoadReport {
             transitions,

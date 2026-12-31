@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pp_assets::{
-    AssetId, AssetKind, NodeWorldTransform, PakReader, PakSceneBundle, ResolverReport,
+    AssetId, AssetKind, CookedAsset, NodeWorldTransform, PakReader, PakSceneBundle, ResolverReport,
     SelectedMesh, decode_scene_bindings_with_transforms, validate_node_world_transform,
 };
 use pp_base::{DQuat, DVec3, EngineError, EngineResult, Vec3, WorldTransform, to_camera_relative};
@@ -326,6 +326,75 @@ enum SessionBacking {
     },
 }
 
+/// Explicit caller-supplied distance policy for managed rigid roots with
+/// exactly one additional authored mesh level. The existing default is base
+/// LOD0. At equality the coarse level is selected (no hysteresis).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StaticLodDistance(f64);
+
+impl StaticLodDistance {
+    pub fn new(meters: f64) -> EngineResult<Self> {
+        if !meters.is_finite() || meters <= 0.0 {
+            return Err(EngineError::InvalidArgument(
+                "LOD distance must be positive and finite".into(),
+            ));
+        }
+        Ok(Self(meters))
+    }
+}
+
+/// Outcome of the optional supplemental residency decision. A denied
+/// acquisition retains mandatory base ownership and previous optional pins.
+#[derive(Debug, Default)]
+pub struct StaticLodUpdate {
+    pub report: Option<ResolverReport>,
+    pub budget_denied: bool,
+}
+
+// Distance to the transformed authored bounding sphere. sqrt(||A||1 ||A||inf)
+// bounds the greatest stretch of the linear matrix, including shear. Invalid
+// or unrepresentable arithmetic is a finest-level fallback, not a cull.
+fn authored_bound_distance(
+    camera: DVec3,
+    matrix: &NodeWorldTransform,
+    center: [f32; 3],
+    radius: f32,
+) -> Option<f64> {
+    let center = center.map(f64::from);
+    let world = DVec3::new(
+        matrix[0] * center[0] + matrix[4] * center[1] + matrix[8] * center[2] + matrix[12],
+        matrix[1] * center[0] + matrix[5] * center[1] + matrix[9] * center[2] + matrix[13],
+        matrix[2] * center[0] + matrix[6] * center[1] + matrix[10] * center[2] + matrix[14],
+    );
+    let one = (0..3)
+        .map(|column| {
+            (0..3)
+                .map(|row| matrix[column * 4 + row].abs())
+                .sum::<f64>()
+        })
+        .fold(0.0, f64::max);
+    let infinity = (0..3)
+        .map(|row| {
+            (0..3)
+                .map(|column| matrix[column * 4 + row].abs())
+                .sum::<f64>()
+        })
+        .fold(0.0, f64::max);
+    // Split the square roots to avoid overflow/underflow solely in the
+    // intermediate product when the resulting stretch is representable.
+    let reach = f64::from(radius) * one.sqrt() * infinity.sqrt();
+    let distance = (world - camera).length();
+    if !world.is_finite()
+        || !camera.is_finite()
+        || !reach.is_finite()
+        || reach < 0.0
+        || !distance.is_finite()
+    {
+        return None;
+    }
+    Some((distance - reach).max(0.0))
+}
+
 /// One cooked table in the original pack scene order. An eager index refers
 /// to [LiveProjectSession::cooked_scenes]; a streamed root to
 /// [LiveProjectSession::streamed_static_scene].
@@ -353,6 +422,9 @@ pub struct LiveProjectSession {
     cooked_scenes: Vec<CookedScene>,
     streamed_static_scenes: BTreeMap<AssetId, Vec<(SelectedMesh, NodeWorldTransform)>>,
     cooked_draw_order: Vec<LiveCookedDrawSource>,
+    static_lod_selection: BTreeMap<AssetId, SelectedMesh>,
+    last_lod_view: Option<(DVec3, Option<StaticLodDistance>)>,
+    last_lod_attempt: Option<(BTreeSet<AssetId>, bool)>,
     world_loader: Option<BakedWorldLoader>,
     last_stream_xz: Option<[f64; 2]>,
     camera: OrbitCamera,
@@ -647,6 +719,9 @@ impl LiveProjectSession {
             cooked_scenes,
             streamed_static_scenes,
             cooked_draw_order,
+            static_lod_selection: BTreeMap::new(),
+            last_lod_view: None,
+            last_lod_attempt: None,
             world_loader,
             last_stream_xz: None,
             camera,
@@ -670,6 +745,10 @@ impl LiveProjectSession {
             if needs_update {
                 let report = loader.update(cam_xz[0], cam_xz[1])?;
                 self.last_stream_xz = Some(cam_xz);
+                if !report.transitions.is_empty() {
+                    self.last_lod_view = None;
+                    self.last_lod_attempt = None;
+                }
                 if self.ticks_executed == 0 || !report.transitions.activated.is_empty() {
                     let active_coords: Vec<_> = loader
                         .resident_chunks()
@@ -901,6 +980,130 @@ impl LiveProjectSession {
     /// roots, so splitting the upload paths does not reorder ready scene draws.
     pub fn cooked_draw_order(&self) -> &[LiveCookedDrawSource] {
         &self.cooked_draw_order
+    }
+
+    /// Reconcile opt-in static mesh LOD ownership from the full current camera
+    /// eye, independently of XZ world streaming ticks. One closest transformed
+    /// authored base sphere controls all instances of the same base mesh.
+    /// This is a conservative distance policy, not screen-error or crossfade.
+    /// Base pins remain hard-owned; this optionally adds only the coarse mesh.
+    /// Call before GPU sync, and pass on the returned resolver report.
+    pub fn update_static_lod(
+        &mut self,
+        policy: Option<StaticLodDistance>,
+    ) -> EngineResult<StaticLodUpdate> {
+        let Some(loader) = self.world_loader.as_mut() else {
+            return Ok(StaticLodUpdate::default());
+        };
+        let eye = self.camera.eye_position();
+        let view = (eye, policy);
+        if self.last_lod_view == Some(view) {
+            return Ok(StaticLodUpdate {
+                report: None,
+                budget_denied: self
+                    .last_lod_attempt
+                    .as_ref()
+                    .is_some_and(|(_, denied)| *denied),
+            });
+        }
+        let mut desired = BTreeMap::new();
+        if let Some(policy) = policy {
+            let roots: BTreeSet<_> = loader
+                .resident_chunks()
+                .filter_map(|(coord, _)| loader.chunk_visual_roots(coord))
+                .flatten()
+                .copied()
+                .collect();
+            let resolver = loader.resolver();
+            let mut nearest = BTreeMap::<AssetId, (AssetId, f64)>::new();
+            for root in roots {
+                let Some(instances) = self.streamed_static_scenes.get(&root) else {
+                    continue;
+                };
+                for (base, matrix) in instances {
+                    if !resolver
+                        .bundle()
+                        .mesh_binding(base.base)
+                        .is_some_and(|b| b.lods.len() == 1)
+                    {
+                        continue;
+                    }
+                    let Some(CookedAsset::Mesh(mesh)) = resolver.asset(base.base) else {
+                        continue;
+                    };
+                    let distance = authored_bound_distance(
+                        eye,
+                        matrix,
+                        mesh.bounds_center,
+                        mesh.bounds_radius,
+                    )
+                    .unwrap_or(0.0);
+                    let record = nearest.entry(base.base).or_insert((root, distance));
+                    record.1 = record.1.min(distance);
+                }
+            }
+            for (base, (root, distance)) in nearest {
+                let selected = resolver.bundle().select_mesh(base, distance, &[policy.0])?;
+                if selected.level == 1 {
+                    desired.insert(base, (root, selected));
+                }
+            }
+        }
+        let desired_ids: BTreeSet<_> = desired
+            .values()
+            .map(|(_, selected)| selected.mesh)
+            .collect();
+        let update = if desired_ids == *loader.supplemental_lod_meshes() {
+            self.last_lod_attempt = Some((desired_ids, false));
+            StaticLodUpdate::default()
+        } else if self
+            .last_lod_attempt
+            .as_ref()
+            .is_some_and(|(last, denied)| *denied && *last == desired_ids)
+        {
+            // Do not retry an unchanged denied request until the desired set or
+            // a mandatory chunk transition changes.
+            StaticLodUpdate {
+                report: None,
+                budget_denied: true,
+            }
+        } else {
+            let selections: Vec<_> = desired.values().copied().collect();
+            match loader.set_visual_lod_supplements(&selections) {
+                Ok(report) => {
+                    self.last_lod_attempt = Some((desired_ids, false));
+                    StaticLodUpdate {
+                        report: Some(report),
+                        budget_denied: false,
+                    }
+                }
+                Err(EngineError::OutOfCapacity(_)) => {
+                    self.last_lod_attempt = Some((desired_ids, true));
+                    StaticLodUpdate {
+                        report: None,
+                        budget_denied: true,
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        self.static_lod_selection = desired
+            .into_iter()
+            .map(|(base, (_, selected))| (base, selected))
+            .collect();
+        self.last_lod_view = Some(view);
+        Ok(update)
+    }
+
+    /// Desired optional selection, but only while the loader actually owns
+    /// its supplemental pin. A GPU consumer must still verify draw readiness.
+    pub fn selected_static_lod(&self, base: AssetId) -> Option<SelectedMesh> {
+        let selected = *self.static_lod_selection.get(&base)?;
+        self.world_loader
+            .as_ref()?
+            .supplemental_lod_meshes()
+            .contains(&selected.mesh)
+            .then_some(selected)
     }
 
     /// Returns the optional `.ppworld` streaming loader.
@@ -1266,4 +1469,35 @@ fn install_raycast_handler(
             })
         },
     )));
+}
+
+#[cfg(test)]
+mod static_lod_bound_tests {
+    use super::*;
+
+    #[test]
+    fn transformed_authored_sphere_is_conservative_and_invalid_is_finest() {
+        // Strong shear, no decomposition. Independent transformed sample
+        // points must be within the conservative authored sphere radius.
+        let m = [
+            1.0, 0.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 10.0, 0.0, 0.0, 1.0,
+        ];
+        let camera = DVec3::ZERO;
+        let lower = authored_bound_distance(camera, &m, [0.0; 3], 1.0).unwrap();
+        assert!((lower - 7.0).abs() < 1e-12);
+        for i in 0..360 {
+            let a = f64::from(i) * std::f64::consts::TAU / 360.0;
+            let point = DVec3::new(10.0 + a.cos() + 2.0 * a.sin(), a.sin(), 0.0);
+            assert!(lower <= point.length());
+        }
+        let mut extreme = m;
+        extreme[0] = f64::MAX;
+        extreme[4] = f64::MAX;
+        assert!(authored_bound_distance(camera, &extreme, [0.0; 3], 1.0).is_none());
+        assert!(authored_bound_distance(DVec3::splat(f64::INFINITY), &m, [0.0; 3], 1.0).is_none());
+        assert_eq!(
+            authored_bound_distance(DVec3::new(10.0, 0.0, 0.0), &m, [0.0; 3], 1.0),
+            Some(0.0)
+        );
+    }
 }
