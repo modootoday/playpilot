@@ -565,7 +565,7 @@ pub fn build_scene_frame(
         up: Vec3::Y,
         fov_y_rad: state.fov_y_rad,
         near: if state.open_world_vista_mode {
-            0.55
+            0.2
         } else {
             0.25
         },

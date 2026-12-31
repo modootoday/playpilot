@@ -71,6 +71,26 @@ impl SkinnedDrawItem {
     }
 }
 
+/// Camera depth convention. Shadow maps always retain conventional depth.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SceneDepthMode {
+    /// Conventional finite perspective, near maps to zero and far to one.
+    #[default]
+    ForwardFinite,
+    /// Infinite reversed perspective, near maps to one and infinity to zero.
+    /// The camera's finite far value remains the logical static-mesh culling and CSM limit.
+    ReverseInfinite,
+}
+
+impl SceneDepthMode {
+    pub(super) const fn clear(self) -> f32 {
+        match self {
+            Self::ForwardFinite => 1.0,
+            Self::ReverseInfinite => 0.0,
+        }
+    }
+}
+
 /// Perspective camera parameters for a rendered frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderCamera {
@@ -114,6 +134,24 @@ impl RenderCamera {
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
         let (near, far) = self.clip_planes();
         perspective_rh_zo(self.clamped_fov_y(), aspect.max(0.1), near, far)
+    }
+
+    /// Projection for the requested depth mode; the default projection remains finite forward.
+    pub fn proj_matrix_for_depth(&self, aspect: f32, mode: SceneDepthMode) -> Mat4 {
+        match mode {
+            SceneDepthMode::ForwardFinite => self.proj_matrix(aspect),
+            SceneDepthMode::ReverseInfinite => {
+                let (near, _) = self.clip_planes();
+                let (sin_f, cos_f) = (0.5 * self.clamped_fov_y()).sin_cos();
+                let h = cos_f / sin_f.max(1e-5);
+                Mat4::from_cols(
+                    Vec4::new(h / aspect.max(0.1), 0.0, 0.0, 0.0),
+                    Vec4::new(0.0, h, 0.0, 0.0),
+                    Vec4::new(0.0, 0.0, 0.0, -1.0),
+                    Vec4::new(0.0, 0.0, near, 0.0),
+                )
+            }
+        }
     }
 }
 

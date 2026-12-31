@@ -66,12 +66,12 @@ fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
     // Skip pixels that stay hidden behind geometry even after bilinear upsampling.
     let dims = vec2<i32>(textureDimensions(depth_tex));
     let center = vec2<i32>(in.uv * vec2<f32>(dims));
-    var farthest = 0.0;
+    var has_sky = false;
     for (var i = 0; i < 9; i = i + 1) {
         let offset = vec2<i32>(i % 3 - 1, i / 3 - 1) * 2;
-        farthest = max(farthest, textureLoad(depth_tex, clamp(center + offset, vec2<i32>(0), dims - vec2<i32>(1)), 0));
+        has_sky = has_sky || depth_is_clear(textureLoad(depth_tex, clamp(center + offset, vec2<i32>(0), dims - vec2<i32>(1)), 0));
     }
-    if (farthest < 1.0) {
+    if (!has_sky) {
         return clear;
     }
 

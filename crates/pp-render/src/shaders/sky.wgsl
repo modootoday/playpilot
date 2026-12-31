@@ -1,5 +1,15 @@
 // Full-resolution sky: scattering gradient, sun, stars, and the upsampled cloud layer.
 
+// The sky is rasterized at the camera's cleared depth, never over opaque geometry.
+@vertex
+fn vs_sky(@builtin(vertex_index) vid: u32) -> FullscreenOut {
+    let p = vec2<f32>(f32((vid << 1u) & 2u), f32(vid & 2u)) * 2.0 - vec2<f32>(1.0);
+    var out: FullscreenOut;
+    out.clip_pos = vec4<f32>(p, select(1.0, 0.0, reverse_depth()), 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
 @group(1) @binding(0)
 var clouds_tex: texture_2d<f32>;
 @group(1) @binding(1)

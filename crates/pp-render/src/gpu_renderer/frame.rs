@@ -10,8 +10,8 @@ use super::{
     CASCADE_COUNT, DEBUG_LINE_FLOATS, DRAW_INSTANCE_FLOATS, FRAME_UNIFORM_FLOATS, GpuMesh,
     GpuMeshId, GpuSceneRenderer, INITIAL_BONE_CAPACITY, MAX_INTERACTORS, MAX_POINT_LIGHTS,
     PARTICLE_INSTANCE_FLOATS, POST_UNIFORM_FLOATS, ParticleGpu, RIBBON_VERTEX_FLOATS, RibbonVertex,
-    SHADOW_MAP_SIZE, SHADOW_UNIFORM_FLOATS, SceneDrawItem, SceneFrameInput, SkinnedDrawItem,
-    StaticFrameReceipt, StaticPassReceipt, create_bone_buffer,
+    SHADOW_MAP_SIZE, SHADOW_UNIFORM_FLOATS, SceneDepthMode, SceneDrawItem, SceneFrameInput,
+    SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt, create_bone_buffer,
 };
 use crate::cooked::SurfaceCoverage;
 use crate::csm::{CsmConfig, CsmSplit, compute_csm_splits, unit_or};
@@ -63,6 +63,7 @@ struct FrameView {
     view: Mat4,
     proj: Mat4,
     view_proj: Mat4,
+    cull_view_proj: Mat4,
     sun_dir: Vec3,
     /// Sun position in UV space and its visibility weight.
     sun_screen: [f32; 3],
@@ -70,10 +71,11 @@ struct FrameView {
 }
 
 impl FrameView {
-    fn new(input: &SceneFrameInput<'_>, aspect: f32) -> EngineResult<Self> {
+    fn new(input: &SceneFrameInput<'_>, aspect: f32, mode: SceneDepthMode) -> EngineResult<Self> {
         let camera = &input.camera;
         let view = camera.view_matrix();
-        let proj = camera.proj_matrix(aspect);
+        let proj = camera.proj_matrix_for_depth(aspect, mode);
+        let cull_view_proj = camera.proj_matrix(aspect) * view;
         let view_proj = proj * view;
         let sun_dir = unit_or(
             input.lighting.atmosphere.sun_direction,
@@ -97,6 +99,7 @@ impl FrameView {
             view,
             proj,
             view_proj,
+            cull_view_proj,
             sun_dir,
             sun_screen: project_sun(&view_proj, camera.position, sun_dir),
             cascades,
@@ -331,7 +334,7 @@ impl GpuSceneRenderer {
         items: &[SceneDrawItem],
         frame: &FrameView,
     ) -> Vec<SceneDrawItem> {
-        let camera = CullVolume::new(&frame.view_proj);
+        let camera = CullVolume::new(&frame.cull_view_proj);
         let cascades: Vec<_> = frame
             .cascades
             .iter()
@@ -387,7 +390,11 @@ impl GpuSceneRenderer {
         input: &SceneFrameInput<'_>,
         output: &wgpu::TextureView,
     ) -> EngineResult<()> {
-        let frame = FrameView::new(input, self.width as f32 / self.height as f32)?;
+        let frame = FrameView::new(
+            input,
+            self.width as f32 / self.height as f32,
+            self.depth_mode,
+        )?;
         let submitted_items = input.draw_items.len();
         let packed = self
             .static_batching
@@ -589,14 +596,14 @@ impl GpuSceneRenderer {
             label: Some("pp-depth-prepass"),
             depth_stencil_attachment: depth_attachment(
                 &self.targets.depth_view,
-                wgpu::LoadOp::Clear(1.0),
+                wgpu::LoadOp::Clear(self.depth_mode.clear()),
             ),
             ..Default::default()
         });
         pass.set_bind_group(0, &self.prepass_bind_group, &[]);
         let meshes = MeshPass {
             input,
-            volume: &CullVolume::new(&frame.view_proj),
+            volume: &CullVolume::new(&frame.cull_view_proj),
             accept: |_| true,
             pipelines: [
                 &self.pipelines.prepass_static,
@@ -633,7 +640,7 @@ impl GpuSceneRenderer {
 
         let meshes = MeshPass {
             input,
-            volume: &CullVolume::new(&frame.view_proj),
+            volume: &CullVolume::new(&frame.cull_view_proj),
             accept: |_| true,
             pipelines: [&self.pipelines.pbr_static, &self.pipelines.pbr_skinned],
             shaded: true,
@@ -910,7 +917,7 @@ impl GpuSceneRenderer {
             light_count as f32,
             interactor_count,
             self.settings.cloud_coverage.clamp(0.0, 1.0),
-            0.0,
+            flag(self.depth_mode == SceneDepthMode::ReverseInfinite),
         ]);
         w.push(&[
             flag(lighting.enable_ssao),
@@ -922,7 +929,7 @@ impl GpuSceneRenderer {
             self.width as f32,
             self.height as f32,
             lighting.god_ray_intensity.clamp(0.0, 2.0),
-            0.0,
+            input.camera.clip_planes().1,
         ]);
         w.vec(Vec3::from_array(frame.sun_screen), 0.0);
         w.push(lighting.interactors.as_flattened());
@@ -1081,6 +1088,312 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reverse_infinite_projects_near_to_one_and_retains_finite_world_culling() -> EngineResult<()>
+    {
+        let camera = super::super::RenderCamera {
+            position: Vec3::ZERO,
+            target: -Vec3::Z,
+            near: 0.2,
+            far: 18_500.0,
+            ..Default::default()
+        };
+        let input = SceneFrameInput {
+            camera,
+            ..Default::default()
+        };
+        let forward = FrameView::new(&input, 1.5, SceneDepthMode::ForwardFinite)?;
+        let reverse = FrameView::new(&input, 1.5, SceneDepthMode::ReverseInfinite)?;
+        let mut previous = 2.0;
+        for distance in [0.2, 1.0, 100.0, 18_000.0, 18_500.0, 1.0e8] {
+            let clip = reverse.proj * Vec4::new(0.0, 0.0, -distance, 1.0);
+            let depth = clip.z / clip.w;
+            assert!((depth - camera.near / distance).abs() <= depth * 1e-6);
+            assert!(depth > 0.0 && depth < previous);
+            previous = depth;
+        }
+        assert_eq!(forward.proj, camera.proj_matrix(1.5));
+        assert_eq!(forward.cull_view_proj, reverse.cull_view_proj);
+        let volume = CullVolume::new(&reverse.cull_view_proj);
+        assert!(volume.contains_sphere(Vec3::new(0.0, 0.0, -18_000.0), 1.0));
+        assert!(!volume.contains_sphere(Vec3::new(0.0, 0.0, -20_000.0), 1.0));
+        for (a, b) in forward.cascades.iter().zip(&reverse.cascades) {
+            assert_eq!(a.light_proj, b.light_proj);
+            assert_eq!(a.light_view, b.light_view);
+            assert_eq!((a.near, a.far), (b.near, b.far));
+        }
+        Ok(())
+    }
+
+    // Sample the actual scene depth attachment with the production WGSL depth
+    // helpers. No extra usage/copy flag is needed on the production texture.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    fn read_depth_diagnostic(renderer: &GpuSceneRenderer) -> EngineResult<[f32; 4]> {
+        use std::sync::mpsc;
+        let device = &renderer.device;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("depth-diagnostic"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("../shaders/frame_common.wgsl"),
+                    r#"
+@group(0) @binding(1) var depth_tex: texture_depth_2d;
+@group(0) @binding(2) var<storage, read_write> result: vec4<f32>;
+@compute @workgroup_size(1) fn main() {
+    let dims = vec2<i32>(textureDimensions(depth_tex));
+    let depth = textureLoad(depth_tex, dims / 2, 0);
+    let sky = textureLoad(depth_tex, vec2<i32>(0), 0);
+    result = vec4<f32>(depth, linear_depth(depth), sky, select(0.0, 1.0, depth_is_clear(sky)));
+}
+"#
+                )
+                .into(),
+            ),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("depth-diagnostic"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let storage = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("depth-diagnostic-storage"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("depth-diagnostic-readback"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("depth-diagnostic-bindings"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: renderer.frame_uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&renderer.targets.depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: storage.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&storage, 0, &readback, 0, 16);
+        renderer.queue.submit(Some(encoder.finish()));
+        let slice = readback.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv()
+            .map_err(|err| pp_base::EngineError::Internal(err.to_string()))?
+            .map_err(|err| pp_base::EngineError::Internal(err.to_string()))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|err| pp_base::EngineError::Internal(err.to_string()))?;
+        let values = *bytemuck::from_bytes::<[f32; 4]>(&mapped);
+        drop(mapped);
+        readback.unmap();
+        Ok(values)
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    #[test]
+    fn reverse_infinite_gpu_resolves_distant_surfaces_and_preserves_forward_switchback()
+    -> EngineResult<()> {
+        use super::super::{RenderCamera, RenderSettings, SceneLightingParams, SceneShader};
+        use crate::{GpuResourceUsage, MeshData, PbrVertex};
+        const W: usize = 97;
+        const H: usize = 65;
+        let mut renderer = GpuSceneRenderer::new_headless(W as u32, H as u32)?;
+        assert_eq!(renderer.depth_mode(), SceneDepthMode::ForwardFinite);
+        renderer.set_settings(RenderSettings {
+            cloud_coverage: 0.0,
+            antialiasing: false,
+            ..Default::default()
+        });
+        let vertex = |x, y| {
+            PbrVertex::new(
+                [x, y, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0; 3],
+                1.0,
+            )
+        };
+        let mut plane = MeshData::new();
+        plane.push_quad(
+            vertex(-1.0, -1.0),
+            vertex(1.0, -1.0),
+            vertex(1.0, 1.0),
+            vertex(-1.0, 1.0),
+        );
+        let mesh = renderer.upload_mesh(&plane)?;
+        let camera = RenderCamera {
+            position: Vec3::ZERO,
+            target: -Vec3::Z,
+            near: 0.2,
+            far: 18_500.0,
+            ..Default::default()
+        };
+        let mut lighting = SceneLightingParams {
+            bloom_intensity: 0.0,
+            enable_ssao: false,
+            enable_god_rays: false,
+            color_grading: crate::ColorGradingPreset::Neutral,
+            ..Default::default()
+        };
+        lighting.atmosphere.fog_density = 0.0;
+        lighting.atmosphere.sun_intensity = 0.0;
+        lighting.atmosphere.ambient_intensity = 0.0;
+        let item = |distance: f32, emission| {
+            let mut draw = SceneDrawItem::new(
+                mesh,
+                Mat4::from_scale_rotation_translation(
+                    Vec3::new(distance * 0.15, distance * 0.15, 1.0),
+                    pp_base::Quat::IDENTITY,
+                    Vec3::new(0.0, 0.0, -distance),
+                ),
+            );
+            draw.emissive_override = Some(emission);
+            draw.casts_shadow = false;
+            draw
+        };
+        let red = item(18_000.0, [0.8, 0.0, 0.0]);
+        let green = item(18_000.5, [0.0, 0.8, 0.0]);
+        let near = item(0.21, [3.0, 0.0, 0.0]);
+        let mut beyond = item(20_000.0, [0.0, 0.0, 3.0]);
+        beyond.model = Mat4::from_translation(Vec3::new(0.0, 0.0, -20_000.0));
+        let ordered = [red, green, beyond];
+        let swapped = [green, red, beyond];
+        let base = SceneFrameInput {
+            camera,
+            lighting,
+            ..Default::default()
+        };
+        let forward = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            draw_items: &ordered,
+            ..base.clone()
+        })?;
+        let fd = read_depth_diagnostic(&renderer)?;
+        let forward_swapped = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            draw_items: &swapped,
+            ..base.clone()
+        })?;
+        let forward_swapped_depth = read_depth_diagnostic(&renderer)?;
+        let center = |pixels: &[u8]| -> [u8; 4] {
+            let i = ((H / 2) * W + W / 2) * 4;
+            [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+        };
+        assert_eq!(fd[2], 1.0);
+        assert_eq!(fd[3], 1.0);
+        renderer.set_depth_mode(SceneDepthMode::ReverseInfinite);
+        let reverse = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            draw_items: &ordered,
+            ..base.clone()
+        })?;
+        let rd = read_depth_diagnostic(&renderer)?;
+        assert_eq!(rd[2], 0.0);
+        assert_eq!(rd[3], 1.0);
+        assert!((rd[0] - 0.2 / 18_000.0).abs() < 2e-11, "{rd:?}");
+        assert!((rd[1] - 18_000.0).abs() < 0.05, "{rd:?}");
+        assert_eq!(renderer.static_frame_receipt().scene.solid_instances, 2);
+        let red_only = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            draw_items: &[red],
+            ..base.clone()
+        })?;
+        assert_eq!(center(&reverse), center(&red_only));
+        let reverse_swapped = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            draw_items: &swapped,
+            ..base.clone()
+        })?;
+        assert_eq!(reverse, reverse_swapped);
+        let farther = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            draw_items: &[green],
+            ..base.clone()
+        })?;
+        let gd = read_depth_diagnostic(&renderer)?;
+        assert!(rd[0] > gd[0], "{rd:?} vs {gd:?}");
+        assert!((gd[1] - 18_000.5).abs() < 0.05, "{gd:?}");
+        assert_ne!(center(&farther), center(&red_only));
+        let _ = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            draw_items: &[near],
+            ..base.clone()
+        })?;
+        let nd = read_depth_diagnostic(&renderer)?;
+        assert!(
+            (nd[0] - 0.2 / 0.21).abs() < 1e-5 && (nd[1] - 0.21).abs() < 1e-5,
+            "{nd:?}"
+        );
+        renderer.set_static_batching(true);
+        let batched = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            draw_items: &swapped,
+            ..base.clone()
+        })?;
+        assert_eq!(reverse, batched);
+        assert_eq!(renderer.static_frame_receipt().uploaded_items, 2);
+        renderer.set_static_batching(false);
+        let cache = renderer.pipeline_cache_stats();
+        renderer.set_depth_mode(SceneDepthMode::ForwardFinite);
+        assert_eq!(renderer.pipeline_cache_stats().misses, cache.misses);
+        let back = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            draw_items: &ordered,
+            ..base.clone()
+        })?;
+        assert_eq!(forward, back);
+        renderer.set_depth_mode(SceneDepthMode::ReverseInfinite);
+        assert_eq!(renderer.pipeline_cache_stats().misses, cache.misses);
+        renderer.set_depth_mode(SceneDepthMode::ForwardFinite);
+        let incomplete_sky = SceneShader::Sky
+            .builtin_source()
+            .replace("fn vs_sky(", "fn missing_reverse_entry(");
+        assert!(
+            renderer
+                .reload_shader(SceneShader::Sky, &incomplete_sky)
+                .is_err()
+        );
+        renderer.set_depth_mode(SceneDepthMode::ReverseInfinite);
+        renderer.reload_shader(SceneShader::Sky, SceneShader::Sky.builtin_source())?;
+        let after_reload = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            draw_items: &ordered,
+            ..base
+        })?;
+        assert_eq!(reverse, after_reload);
+        assert_ne!(center(&reverse), center(&farther));
+        eprintln!(
+            "depth GPU forward={fd:?} swapped={forward_swapped_depth:?} forward colors {:?}/{:?}, reverse={rd:?} farther={gd:?} near={nd:?}, reverse colors {:?}/{:?}; order stable, sky clear, finite culling both modes, forward switchback exact",
+            center(&forward),
+            center(&forward_swapped),
+            center(&reverse),
+            center(&farther)
+        );
+        renderer.release_mesh(mesh)?;
+        assert_eq!(renderer.resource_usage(), GpuResourceUsage::default());
+        Ok(())
+    }
+
+    #[test]
     fn cull_volume_keeps_casters_behind_near_plane_but_rejects_side_and_far() {
         let input = SceneFrameInput::default();
         let view_proj = input.camera.proj_matrix(1.5) * input.camera.view_matrix();
@@ -1153,7 +1466,12 @@ mod tests {
 
     #[test]
     fn frame_view_fits_three_contiguous_cascades() {
-        let frame = FrameView::new(&SceneFrameInput::default(), 16.0 / 9.0).expect("frame view");
+        let frame = FrameView::new(
+            &SceneFrameInput::default(),
+            16.0 / 9.0,
+            SceneDepthMode::ForwardFinite,
+        )
+        .expect("frame view");
         assert_eq!(frame.cascades.len(), CASCADE_COUNT);
         assert!((frame.cascades[2].far - SHADOW_DISTANCE).abs() < 1e-3);
         assert!(frame.cascades[0].far < 16.0);
@@ -1191,8 +1509,8 @@ mod tests {
         renderer.set_mesh_textures(cutout, Some(cut_set))?;
         renderer.set_mesh_textures(blended, Some(blend_set))?;
         let base = SceneFrameInput::default();
-        let frame = FrameView::new(&base, 128.0 / 96.0)?;
-        let camera = CullVolume::new(&frame.view_proj);
+        let frame = FrameView::new(&base, 128.0 / 96.0, SceneDepthMode::ForwardFinite)?;
+        let camera = CullVolume::new(&frame.cull_view_proj);
         let cascades: Vec<_> = frame
             .cascades
             .iter()

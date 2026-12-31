@@ -9,6 +9,15 @@ pub mod systems;
 pub mod web_storage;
 pub mod world_builder;
 
+/// Use the infinite camera depth convention only in the long-distance vista.
+fn configure_vista_depth(renderer: &mut pp_render::GpuSceneRenderer, vista: bool) {
+    renderer.set_depth_mode(if vista {
+        pp_render::SceneDepthMode::ReverseInfinite
+    } else {
+        pp_render::SceneDepthMode::ForwardFinite
+    });
+}
+
 /// Publish every pending clipmap dependency as one GPU transaction. On
 /// failure retain the dirty set; callers must skip rendering and retry.
 fn upload_clipmap_batch(
@@ -134,6 +143,7 @@ mod native_runner {
         }
         super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
         renderer.set_static_batching(state.open_world_vista_mode);
+        super::configure_vista_depth(&mut renderer, state.open_world_vista_mode);
 
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
         let draw_count = built.draw_items.len() + built.skinned_draws.len();
@@ -232,6 +242,7 @@ mod native_runner {
         }
         super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
         renderer.set_static_batching(state.open_world_vista_mode);
+        super::configure_vista_depth(&mut renderer, state.open_world_vista_mode);
 
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
         let draw_count = built.draw_items.len() + built.skinned_draws.len();
@@ -906,6 +917,7 @@ mod native_runner {
 
                     rt.renderer
                         .set_static_batching(rt.state.open_world_vista_mode);
+                    super::configure_vista_depth(&mut rt.renderer, rt.state.open_world_vista_mode);
                     let scene_input = SceneFrameInput {
                         camera: built.camera,
                         lighting: built.lighting,
@@ -1446,6 +1458,7 @@ mod web_runner {
 
                     rt.renderer
                         .set_static_batching(rt.state.open_world_vista_mode);
+                    super::configure_vista_depth(&mut rt.renderer, rt.state.open_world_vista_mode);
                     let scene_input = SceneFrameInput {
                         camera: built.camera,
                         lighting: built.lighting,
