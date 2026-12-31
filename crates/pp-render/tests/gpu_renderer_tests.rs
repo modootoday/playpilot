@@ -2149,3 +2149,269 @@ fn compatible_solid_props_reduce_actual_draws_and_preserve_scene() -> pp_base::E
     );
     Ok(())
 }
+
+#[test]
+fn static_index_width_actual_buffers_and_mixed_draws() -> pp_base::EngineResult<()> {
+    use pp_render::{MeshData, PBR_VERTEX_BYTES};
+    let mut renderer = GpuSceneRenderer::new_headless(160, 120)?;
+    let base = build_box_mesh(Vec3::splat(1.2), [0.8, 0.4, 0.2, 1.], 0.5, 0., [0.; 3]);
+    let mut narrow = base.clone();
+    narrow.vertices.resize(65_537, base.vertices[0]);
+    // Both cases retain exactly the same vertex array, bounds and expanded
+    // corners. Only the maximum referenced ordinal differs by one.
+    narrow.vertices[65_535] = base.vertices[0];
+    narrow.vertices[65_536] = base.vertices[0];
+    let mut wide = narrow.clone();
+    for i in &mut narrow.indices {
+        if *i == 0 {
+            *i = 65_535;
+        }
+    }
+    for i in &mut wide.indices {
+        if *i == 0 {
+            *i = 65_536;
+        }
+    }
+    assert_eq!(narrow.indices.iter().copied().max(), Some(65_535));
+    assert_eq!(wide.indices.iter().copied().max(), Some(65_536));
+    for (a, b) in narrow.indices.iter().zip(&wide.indices) {
+        assert_eq!(
+            narrow.vertices[*a as usize].to_raw().map(f32::to_bits),
+            wide.vertices[*b as usize].to_raw().map(f32::to_bits)
+        );
+    }
+    let initial = renderer.resource_usage();
+    let n = renderer.upload_mesh(&narrow)?;
+    let after_n = renderer.resource_usage();
+    let w = renderer.upload_mesh(&wide)?;
+    let after_w = renderer.resource_usage();
+    let n_bytes = after_n.mesh_bytes - initial.mesh_bytes;
+    let w_bytes = after_w.mesh_bytes - after_n.mesh_bytes;
+    let vertex_bytes = (narrow.vertices.len() * PBR_VERTEX_BYTES) as u64;
+    let index_count = narrow.indices.len() as u64;
+    let empty = renderer.upload_mesh(&MeshData::new())?;
+    assert_eq!(renderer.resource_usage().mesh_bytes - after_w.mesh_bytes, 8);
+    let camera = RenderCamera {
+        position: Vec3::new(0., 4., 7.),
+        target: Vec3::new(0., 0.7, 0.),
+        ..RenderCamera::default()
+    };
+    let at = |x, side| {
+        Mat4::from_translation(Vec3::new(x, 0.7, 0.)) * Mat4::from_scale(Vec3::new(side, 1., 1.))
+    };
+    renderer.set_static_batching(true);
+    let mut shoot = |pair: [GpuMeshId; 2]| -> pp_base::EngineResult<_> {
+        let draws = [
+            SceneDrawItem::new(pair[0], at(-1.2, 1.)),
+            SceneDrawItem::new(pair[1], at(1.2, -1.)),
+        ];
+        let pixels = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            camera,
+            lighting: sunlit(0.6),
+            draw_items: &draws,
+            ..SceneFrameInput::default()
+        })?;
+        Ok((pixels, renderer.static_frame_receipt()))
+    };
+    let (ww, baseline) = shoot([w, w])?;
+    let (nn, narrow_receipt) = shoot([n, n])?;
+    let (nw, mixed_receipt) = shoot([n, w])?;
+    assert_eq!(ww, nn);
+    assert_eq!(ww, nw);
+    assert_eq!(baseline.scene, narrow_receipt.scene);
+    assert_eq!(baseline.scene, mixed_receipt.scene);
+    assert_eq!(baseline.depth, narrow_receipt.depth);
+    assert_eq!(baseline.depth, mixed_receipt.depth);
+    assert_eq!(baseline.shadows, narrow_receipt.shadows);
+    assert_eq!(baseline.shadows, mixed_receipt.shadows);
+    assert!(baseline.depth.solid_instances > 0);
+    assert!(baseline.shadows.iter().any(|p| p.solid_instances > 0));
+    assert_eq!(
+        n_bytes,
+        pp_render::static_mesh_buffer_bytes(narrow.vertices.len(), &narrow.indices)
+    );
+    assert_eq!(
+        w_bytes,
+        pp_render::static_mesh_buffer_bytes(wide.vertices.len(), &wide.indices)
+    );
+    let no_mesh = renderer.render_frame_to_rgba8(&SceneFrameInput {
+        camera,
+        lighting: sunlit(0.6),
+        ..SceneFrameInput::default()
+    })?;
+    let visible = count_diff_pixels(&ww, &no_mesh, 0);
+    assert!(visible > 0);
+    let skin = build_skinned_humanoid_mesh(HumanoidMeshConfig::default());
+    let before_skin = renderer.resource_usage();
+    let skinned = renderer.upload_skinned_mesh(&skin)?;
+    let skin_bytes = renderer.resource_usage().mesh_bytes - before_skin.mesh_bytes;
+    assert_eq!(
+        skin_bytes,
+        (skin.packed_words().len() * 4 + skin.indices.len() * 8) as u64
+    );
+    // Exercise mixed sorted static/skinned blending and two additional
+    // triangle-list paths (cutout and foliage), using identical corners.
+    use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+    use pp_render::{MaterialTextures, PbrMaterial};
+    let mut sets = Vec::new();
+    for (coverage, alpha) in [
+        (SurfaceCoverage::Solid, 255),
+        (SurfaceCoverage::Cutout, 255),
+        (SurfaceCoverage::Blended { two_sided: false }, 128),
+    ] {
+        let color = TextureAssetChunk {
+            width: 1,
+            height: 1,
+            format: TexturePixelFormat::Rgba8UnormSrgb,
+            mips: vec![vec![200, 160, 120, alpha]],
+        };
+        sets.push(renderer.upload_texture_set(&MaterialTextures {
+            base_color: &color,
+            normal: None,
+            occlusion_roughness_metallic: None,
+            emissive: None,
+            coverage,
+        })?);
+    }
+    let materials: Vec<_> = sets
+        .iter()
+        .map(|&set| PbrMaterial {
+            textures: Some(set),
+            ..PbrMaterial::default()
+        })
+        .collect();
+    renderer.set_materials(&materials)?;
+    // Use actual grass blade geometry in front of the background objects so
+    // the foliage comparison observes pixels, not merely submitted commands.
+    let mut grass_n = build_grass_blade_mesh();
+    let root = grass_n.vertices[0];
+    grass_n.vertices.resize(65_537, root);
+    let mut grass_w = grass_n.clone();
+    for i in &mut grass_n.indices {
+        if *i == 0 {
+            *i = 65_535;
+        }
+    }
+    for i in &mut grass_w.indices {
+        if *i == 0 {
+            *i = 65_536;
+        }
+    }
+    let gn = renderer.upload_mesh(&grass_n)?;
+    let gw = renderer.upload_mesh(&grass_w)?;
+    let blades = [-1.4, 1.4].map(|x| FoliageInstanceGpu {
+        position: Vec3::new(x, 0., 2.2),
+        scale: 1.5,
+        height_mul: 1.,
+        yaw: 0.6,
+        phase: 0.,
+        color: [0.4, 1., 0.3],
+        tip_boost: 0.5,
+    });
+    renderer.update_foliage_instances(&blades);
+    let mixed_shoot = |renderer: &mut GpuSceneRenderer,
+                       pair: [GpuMeshId; 2],
+                       foliage: Option<GpuMeshId>,
+                       skin_enabled: bool|
+     -> pp_base::EngineResult<_> {
+        let draws = [
+            SceneDrawItem::new(pair[0], at(-1.7, 1.)).with_pbr_material(0),
+            SceneDrawItem::new(pair[0], at(-0.8, 1.)).with_pbr_material(0),
+            SceneDrawItem::new(pair[1], at(0.6, -1.)).with_pbr_material(1),
+            SceneDrawItem::new(pair[0], at(1.7, -1.)).with_pbr_material(2),
+        ];
+        let skins = [
+            SkinnedDrawItem::new(skinned, Mat4::from_translation(Vec3::new(0., 0., 1.2)))
+                .with_pbr_material(2),
+        ];
+        let pixels = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            camera,
+            lighting: sunlit(0.6),
+            draw_items: &draws,
+            skinned_draws: if skin_enabled { &skins } else { &[] },
+            bone_matrices: &[Mat4::IDENTITY; HUMANOID_BONE_COUNT],
+            foliage_mesh: foliage,
+            ..SceneFrameInput::default()
+        })?;
+        Ok((
+            pixels,
+            renderer.static_frame_receipt(),
+            renderer.foliage_frame_receipt(),
+        ))
+    };
+    let (mixed_wide, wide_commands, wide_foliage) =
+        mixed_shoot(&mut renderer, [w, w], Some(gw), true)?;
+    let (mixed_narrow, narrow_commands, narrow_foliage) =
+        mixed_shoot(&mut renderer, [n, n], Some(gn), true)?;
+    let (mixed_both, both_commands, both_foliage) =
+        mixed_shoot(&mut renderer, [n, w], Some(gn), true)?;
+    assert_eq!(mixed_wide, mixed_narrow);
+    assert_eq!(mixed_wide, mixed_both);
+    assert_eq!(wide_commands, narrow_commands);
+    assert_eq!(wide_commands, both_commands);
+    assert_eq!(wide_foliage, narrow_foliage);
+    assert_eq!(wide_foliage, both_foliage);
+    assert_eq!(wide_commands.scene.solid_instances, 2);
+    assert_eq!(wide_commands.scene.solid_draws, 1);
+    assert_eq!(wide_commands.scene.cutout_instances, 1);
+    assert!(wide_commands.depth.cutout_instances > 0);
+    assert!(wide_commands.shadows.iter().any(|p| p.cutout_instances > 0));
+    assert_eq!(wide_foliage.scene_draws, 1);
+    assert!(wide_foliage.shadow_draws > 0);
+    let (no_skin, _, _) = mixed_shoot(&mut renderer, [w, w], Some(gw), false)?;
+    let (no_foliage, _, _) = mixed_shoot(&mut renderer, [w, w], None, true)?;
+    let skin_visible = count_diff_pixels(&mixed_wide, &no_skin, 0);
+    let foliage_visible = count_diff_pixels(&mixed_wide, &no_foliage, 0);
+    assert!(skin_visible > 0);
+    assert!(foliage_visible > 0);
+    // Width-changing replacement must refresh the actual bind format as
+    // well as buffer allocation; preserve IDs and exact rendered pixels.
+    let before = renderer.resource_usage();
+    renderer.replace_mesh(n, &wide)?;
+    assert_eq!(
+        renderer.resource_usage().mesh_bytes,
+        before.mesh_bytes + index_count * 4
+    );
+    assert_eq!(
+        mixed_shoot(&mut renderer, [n, w], Some(gn), true)?.0,
+        mixed_wide
+    );
+    renderer.replace_mesh_batch(&[(n, &narrow), (w, &narrow)])?;
+    assert_eq!(
+        renderer.resource_usage().mesh_bytes,
+        before.mesh_bytes - index_count * 4
+    );
+    assert_eq!(
+        mixed_shoot(&mut renderer, [n, w], Some(gn), true)?.0,
+        mixed_wide
+    );
+    for set in sets {
+        renderer.release_texture_set(set)?;
+    }
+    println!(
+        "mixed material full native 19200 pixels exact across index formats, actual depth={:?} scene={:?} shadows={:?}, foliage={wide_foliage:?}, skin contribution={skin_visible}px foliage contribution={foliage_visible}px, width-changing single/batch replacement exact",
+        wide_commands.depth, wide_commands.scene, wide_commands.shadows
+    );
+    renderer.release_mesh(gn)?;
+    renderer.release_mesh(gw)?;
+    renderer.release_skinned_mesh(skinned)?;
+    renderer.release_mesh(empty)?;
+    renderer.release_mesh(n)?;
+    renderer.release_mesh(w)?;
+    assert_eq!(renderer.resource_usage(), initial);
+    println!(
+        "actual static ordinal boundary: vertices={} index elements={} vertex bytes={vertex_bytes} eligible65535={n_bytes}B expected={}B fallback65536={w_bytes}B expected={}B; full native 19200 pixels equal narrow/wide/mixed, visible delta={visible}, scene={:?}, skinned {skin_bytes}B fixed U32, empty8B, release exact",
+        narrow.vertices.len(),
+        index_count,
+        vertex_bytes + index_count * 4,
+        vertex_bytes + index_count * 8,
+        baseline.scene
+    );
+    assert_eq!(w_bytes, vertex_bytes + index_count * 8);
+    assert_eq!(
+        n_bytes,
+        vertex_bytes + index_count * 4,
+        "static eligible mesh must use two-byte index elements for both windings"
+    );
+    Ok(())
+}

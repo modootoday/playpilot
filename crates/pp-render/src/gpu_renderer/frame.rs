@@ -865,7 +865,7 @@ impl GpuSceneRenderer {
             pass.set_bind_group(1, draw.bindings, &[]);
             pass.set_vertex_buffer(0, draw.mesh.vertex_buffer.slice(..));
             pass.set_vertex_buffer(1, draw.instances.slice(..));
-            pass.set_index_buffer(draw.mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.set_index_buffer(draw.mesh.index_buffer.slice(..), draw.mesh.index_format);
             let sides = [
                 draw.two_sided.then_some(&draw.pipelines.back),
                 Some(&draw.pipelines.front),
@@ -936,7 +936,7 @@ impl GpuSceneRenderer {
                 pass.set_bind_group(1, bindings, &[]);
             }
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
             pass.draw_indexed(indices, 0, start as u32..end as u32);
             counts.commands += 1;
             counts.instances += end - start;
@@ -963,7 +963,7 @@ impl GpuSceneRenderer {
                     pass.set_bind_group(1, self.draw_bindings(mesh, item.material_id), &[]);
                 }
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
                 pass.draw_indexed(mesh.index_range(&item.model), 0, index..index + 1);
             }
         }
@@ -983,7 +983,7 @@ impl GpuSceneRenderer {
             pass.set_pipeline(pipeline);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_vertex_buffer(1, self.foliage_instances.buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
             pass.draw_indexed(0..mesh.index_count, 0, 0..self.foliage_instance_count);
             let mut receipt = self.foliage_receipt.get();
             if shadow {

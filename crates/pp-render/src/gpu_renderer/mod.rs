@@ -31,7 +31,7 @@ use crate::cooked::SurfaceCoverage;
 use crate::frame_plan::{
     FRAME_CASCADES as CASCADE_COUNT, FRAME_SHADOW_SIZE as SHADOW_MAP_SIZE, FrameFeatures, FramePass,
 };
-use crate::mesh::MeshData;
+use crate::mesh::{MeshData, static_index_element_bytes};
 use crate::pipeline_cache::PipelineCacheStats;
 use crate::post::{
     COLOR_LUT_SIZE, ColorGradingPreset, Tonemapper, build_color_lut, color_grading_params,
@@ -71,6 +71,7 @@ const DEFAULT_ATLAS_SIZE: u32 = 512;
 struct GpuMesh {
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
+    index_format: wgpu::IndexFormat,
     /// Number of indices; as many more follow with the winding reversed, for mirrored draws.
     index_count: u32,
     /// Local-space bounding sphere used for frustum and cascade culling.
@@ -1524,11 +1525,21 @@ fn mesh_bounds(positions: impl Iterator<Item = [f32; 3]> + Clone) -> (Vec3, f32,
     (center, radius_sq.sqrt(), lo, hi)
 }
 
+fn winding_indices(indices: &[u32]) -> impl Iterator<Item = u32> + '_ {
+    let reversed = indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&[a, b, c]| [a, c, b]);
+    indices.iter().copied().chain(reversed.flatten())
+}
+
 fn create_mesh_buffers(
     device: &wgpu::Device,
     label: &str,
     vertex_bytes: &[u8],
     indices: &[u32],
+    index_format: wgpu::IndexFormat,
     (bounds_center, bounds_radius, bounds_min, bounds_max): (Vec3, f32, Vec3, Vec3),
 ) -> GpuMesh {
     // Zero-sized buffers cannot be bound, so empty meshes keep one unused word.
@@ -1539,12 +1550,7 @@ fn create_mesh_buffers(
             bytes.to_vec()
         }
     };
-    let reversed = indices
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|&[a, b, c]| [a, c, b]);
-    let both_windings: Vec<u32> = indices.iter().copied().chain(reversed.flatten()).collect();
+
     let create = |contents: &[u8], usage| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),
@@ -1552,13 +1558,27 @@ fn create_mesh_buffers(
             usage,
         })
     };
+    let index_buffer = match index_format {
+        wgpu::IndexFormat::Uint16 => {
+            // The static uploader selected this format only after validating
+            // every source ordinal fits. Both windings use element offsets.
+            let packed: Vec<u16> = winding_indices(indices).map(|i| i as u16).collect();
+            create(bytemuck::cast_slice(&packed), wgpu::BufferUsages::INDEX)
+        }
+        wgpu::IndexFormat::Uint32 => {
+            let packed: Vec<u32> = winding_indices(indices).collect();
+            create(bytemuck::cast_slice(&packed), wgpu::BufferUsages::INDEX)
+        }
+    };
     GpuMesh {
         vertex_buffer: create(vertex_bytes, wgpu::BufferUsages::VERTEX),
-        index_buffer: create(
-            bytemuck::cast_slice(&both_windings),
-            wgpu::BufferUsages::INDEX,
-        ),
-        index_count: u32::try_from(both_windings.len()).map_or(0, |count| count / 2),
+        index_buffer,
+        index_format,
+        index_count: indices
+            .len()
+            .checked_mul(2)
+            .and_then(|n| u32::try_from(n).ok())
+            .map_or(0, |count| count / 2),
         bounds_center,
         bounds_radius,
         bounds_min,
@@ -1580,6 +1600,11 @@ fn upload_mesh_buffers(device: &wgpu::Device, mesh: &MeshData) -> EngineResult<G
         "pp-mesh",
         bytemuck::cast_slice(&mesh.packed_vertices()),
         &mesh.indices,
+        if static_index_element_bytes(&mesh.indices) == 2 {
+            wgpu::IndexFormat::Uint16
+        } else {
+            wgpu::IndexFormat::Uint32
+        },
         mesh_bounds(mesh.vertices.iter().map(|v| v.pos)),
     );
     buffers.opaque_vertices = mesh.vertices.iter().all(|vertex| vertex.color[3] == 1.0);
@@ -1601,6 +1626,7 @@ fn upload_skinned_mesh_buffers(
         "pp-skinned-mesh",
         bytemuck::cast_slice(&mesh.packed_words()),
         &mesh.indices,
+        wgpu::IndexFormat::Uint32,
         mesh_bounds(mesh.vertices.iter().map(|v| v.pos)),
     ))
 }
@@ -1625,4 +1651,33 @@ fn create_bone_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
         contents: bytemuck::cast_slice(&init),
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     })
+}
+
+#[cfg(test)]
+mod static_index_width_tests {
+    use super::*;
+    use crate::mesh::static_mesh_buffer_bytes;
+
+    #[test]
+    fn static_index_width_winding_and_byte_estimator() {
+        let input = [0, 65534, 65535, 7, 3, 91];
+        let expected = [0, 65534, 65535, 7, 3, 91, 0, 65535, 65534, 7, 91, 3];
+        let narrow: Vec<u16> = winding_indices(&input).map(|i| i as u16).collect();
+        let wide: Vec<u32> = winding_indices(&input).collect();
+        assert_eq!(wide, expected);
+        assert_eq!(
+            narrow.iter().copied().map(u32::from).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&narrow).len(), 24);
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&wide).len(), 48);
+        assert_eq!(static_mesh_buffer_bytes(0, &[]), 8);
+        assert_eq!(static_mesh_buffer_bytes(65537, &input), 65537 * 72 + 24);
+        let high = [0, 65534, 65536, 7, 3, 91];
+        assert_eq!(static_mesh_buffer_bytes(65537, &high), 65537 * 72 + 48);
+        assert_eq!(
+            winding_indices(&high).collect::<Vec<_>>(),
+            [0, 65534, 65536, 7, 3, 91, 0, 65536, 65534, 7, 91, 3]
+        );
+    }
 }
