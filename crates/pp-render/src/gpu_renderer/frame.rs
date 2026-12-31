@@ -1,6 +1,6 @@
 //! Per-frame uniform packing, instance uploads, and render pass encoding.
 
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 use pp_base::{EngineResult, Mat4, Vec3, Vec4};
 
@@ -8,10 +8,10 @@ use super::pipelines::{BlendedPipelines, SurfacePipelines, bind_group};
 use super::types::unpack_material_id;
 use super::{
     CASCADE_COUNT, DEBUG_LINE_FLOATS, DRAW_INSTANCE_FLOATS, FRAME_UNIFORM_FLOATS, GpuMesh,
-    GpuSceneRenderer, INITIAL_BONE_CAPACITY, MAX_INTERACTORS, MAX_POINT_LIGHTS,
+    GpuMeshId, GpuSceneRenderer, INITIAL_BONE_CAPACITY, MAX_INTERACTORS, MAX_POINT_LIGHTS,
     PARTICLE_INSTANCE_FLOATS, POST_UNIFORM_FLOATS, ParticleGpu, RIBBON_VERTEX_FLOATS, RibbonVertex,
     SHADOW_MAP_SIZE, SHADOW_UNIFORM_FLOATS, SceneDrawItem, SceneFrameInput, SkinnedDrawItem,
-    create_bone_buffer,
+    StaticFrameReceipt, StaticPassReceipt, create_bone_buffer,
 };
 use crate::cooked::SurfaceCoverage;
 use crate::csm::{CsmConfig, CsmSplit, compute_csm_splits, unit_or};
@@ -141,6 +141,51 @@ impl CullVolume {
         })
     }
 
+    // Plane support of a transformed local box. Dot products are evaluated in
+    // f64 and padded for f32 shader arithmetic. Unlike max-axis sphere scaling,
+    // this is conservative for nonuniform scale, reflections and affine shear.
+    fn contains_affine_box(&self, lo: Vec3, hi: Vec3, model: &Mat4) -> bool {
+        if !model.is_finite()
+            || !lo.is_finite()
+            || !hi.is_finite()
+            || model.x_axis.w != 0.0
+            || model.y_axis.w != 0.0
+            || model.z_axis.w != 0.0
+            || model.w_axis.w != 1.0
+        {
+            return true;
+        }
+        self.planes.iter().all(|plane| {
+            let n = plane.truncate().as_dvec3();
+            let translation = n.dot(model.w_axis.truncate().as_dvec3());
+            let terms = [
+                n.dot(model.x_axis.truncate().as_dvec3()),
+                n.dot(model.y_axis.truncate().as_dvec3()),
+                n.dot(model.z_axis.truncate().as_dvec3()),
+            ];
+            let mut support = translation + f64::from(plane.w);
+            let n_abs = n.abs();
+            let mut magnitude =
+                n_abs.dot(model.w_axis.truncate().as_dvec3().abs()) + f64::from(plane.w).abs();
+            let axes = [model.x_axis, model.y_axis, model.z_axis];
+            for (((coefficient, axis), low), high) in terms
+                .into_iter()
+                .zip(axes)
+                .zip(lo.to_array())
+                .zip(hi.to_array())
+            {
+                let a = coefficient * f64::from(low);
+                let b = coefficient * f64::from(high);
+                support += a.max(b);
+                // Include uncancelled component magnitudes, not just the
+                // dot product result, for conservative roundoff at large coordinates.
+                magnitude += n_abs.dot(axis.truncate().as_dvec3().abs())
+                    * f64::from(low.abs().max(high.abs()));
+            }
+            !support.is_finite() || support >= -(magnitude + 1.0) * 16.0 * f64::from(f32::EPSILON)
+        })
+    }
+
     fn contains_mesh(&self, mesh: &GpuMesh, model: &Mat4) -> bool {
         let radius = mesh.bounds_radius * max_scale(model);
         self.contains_sphere(model.transform_point3(mesh.bounds_center), radius)
@@ -255,7 +300,86 @@ struct BlendedDraw<'a> {
     distance: f32,
 }
 
+// A shared visibility mask ensures that rejected rows never split an opaque
+// compatibility group in any of the independent camera/shadow passes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SolidBatchKey {
+    mesh: GpuMeshId,
+    material_id: u32,
+    mirrored: bool,
+    visibility: u8,
+}
+
+#[derive(Clone, Copy, Default)]
+struct EncodedDraws {
+    commands: usize,
+    instances: usize,
+}
+
+fn pass_receipt(solid: EncodedDraws, cutout: EncodedDraws) -> StaticPassReceipt {
+    StaticPassReceipt {
+        solid_draws: solid.commands,
+        solid_instances: solid.instances,
+        cutout_draws: cutout.commands,
+        cutout_instances: cutout.instances,
+    }
+}
+
 impl GpuSceneRenderer {
+    fn prepare_solid_batches(
+        &self,
+        items: &[SceneDrawItem],
+        frame: &FrameView,
+    ) -> Vec<SceneDrawItem> {
+        let camera = CullVolume::new(&frame.view_proj);
+        let cascades: Vec<_> = frame
+            .cascades
+            .iter()
+            .map(|cascade| CullVolume::new(&(cascade.light_proj * cascade.light_view)))
+            .collect();
+        let mut groups: Vec<Vec<SceneDrawItem>> = Vec::new();
+        let mut group_indices = HashMap::<SolidBatchKey, usize>::new();
+        let mut other = Vec::new();
+        for &item in items {
+            let Some(mesh) = self.meshes.get(item.mesh.0) else {
+                continue;
+            };
+            if mesh.index_count == 0 {
+                continue;
+            }
+            if self.coverage(mesh, item.material_id) != SurfaceCoverage::Solid {
+                other.push(item);
+                continue;
+            }
+            let mut mask =
+                u8::from(camera.contains_affine_box(mesh.bounds_min, mesh.bounds_max, &item.model));
+            if item.casts_shadow {
+                for (index, volume) in cascades.iter().enumerate() {
+                    if volume.contains_affine_box(mesh.bounds_min, mesh.bounds_max, &item.model) {
+                        mask |= 1 << (index + 1);
+                    }
+                }
+            }
+            if mask == 0 {
+                continue;
+            }
+            let key = SolidBatchKey {
+                mesh: item.mesh,
+                material_id: item.material_id,
+                mirrored: mesh.index_range(&item.model).start != 0,
+                visibility: mask,
+            };
+            let index = *group_indices.entry(key).or_insert_with(|| {
+                let index = groups.len();
+                groups.push(Vec::new());
+                index
+            });
+            groups[index].push(item);
+        }
+        // Deterministic first occurrence group order, stable non-solid order.
+        groups.into_iter().flatten().chain(other).collect()
+    }
+
     /// Uploads frame data and encodes every pass, ending with graded color in `output`.
     pub(super) fn encode_frame(
         &mut self,
@@ -264,11 +388,29 @@ impl GpuSceneRenderer {
         output: &wgpu::TextureView,
     ) -> EngineResult<()> {
         let frame = FrameView::new(input, self.width as f32 / self.height as f32)?;
+        let submitted_items = input.draw_items.len();
+        let packed = self
+            .static_batching
+            .then(|| self.prepare_solid_batches(input.draw_items, &frame));
+        let effective = SceneFrameInput {
+            draw_items: packed.as_deref().unwrap_or(input.draw_items),
+            ..input.clone()
+        };
+        let input = &effective;
         self.update_color_lut(input.lighting.color_grading);
         self.update_material_table();
         self.upload_uniforms(input, &frame);
         self.upload_bone_matrices(input.bone_matrices);
         self.upload_draw_instances(input.draw_items);
+        let mut static_receipt = StaticFrameReceipt {
+            submitted_items,
+            uploaded_items: input.draw_items.len(),
+            uploaded_bytes: input.draw_items.len()
+                * DRAW_INSTANCE_FLOATS
+                * core::mem::size_of::<f32>(),
+            buffer_capacity_bytes: self.draw_instances.capacity_bytes,
+            ..Default::default()
+        };
         self.upload_skinned_instances(input.skinned_draws);
         let alpha_particles = self.upload_particles(input.particles);
         let lighting = &input.lighting;
@@ -290,9 +432,17 @@ impl GpuSceneRenderer {
             _ => self.targets.layout.schedule(features)?,
         };
         for &pass in &schedule {
-            self.encode_pass(encoder, pass, input, &frame, &counts, output);
+            if let Some(stats) = self.encode_pass(encoder, pass, input, &frame, &counts, output) {
+                match pass {
+                    FramePass::Shadow(index) => static_receipt.shadows[index] = stats,
+                    FramePass::DepthPrepass => static_receipt.depth = stats,
+                    FramePass::Scene => static_receipt.scene = stats,
+                    _ => {}
+                }
+            }
         }
         self.schedule = Some((features, schedule));
+        self.static_receipt = static_receipt;
         Ok(())
     }
 
@@ -304,13 +454,17 @@ impl GpuSceneRenderer {
         frame: &FrameView,
         counts: &EffectCounts,
         output: &wgpu::TextureView,
-    ) {
+    ) -> Option<StaticPassReceipt> {
         let targets = &self.targets;
         let pipelines = &self.pipelines;
         let bloom = &targets.bloom_levels;
         match pass {
-            FramePass::Shadow(index) => self.encode_shadow(encoder, input, frame, index),
-            FramePass::DepthPrepass => self.encode_depth_prepass(encoder, input, frame),
+            FramePass::Shadow(index) => {
+                return Some(self.encode_shadow(encoder, input, frame, index));
+            }
+            FramePass::DepthPrepass => {
+                return Some(self.encode_depth_prepass(encoder, input, frame));
+            }
             FramePass::Ssao => fullscreen_pass(
                 encoder,
                 "pp-ssao-pass",
@@ -339,7 +493,7 @@ impl GpuSceneRenderer {
                 &pipelines.clouds,
                 &[&self.frame_bind_group, &targets.clouds_bind_group],
             ),
-            FramePass::Scene => self.encode_scene(encoder, input, frame),
+            FramePass::Scene => return Some(self.encode_scene(encoder, input, frame)),
             FramePass::Effects => self.encode_effects(encoder, counts),
             FramePass::BloomPrefilter => fullscreen_pass(
                 encoder,
@@ -371,6 +525,7 @@ impl GpuSceneRenderer {
                 &[&targets.fxaa_bind_group],
             ),
         }
+        None
     }
 
     /// Adds the next smaller bloom level on top of `level`.
@@ -394,7 +549,7 @@ impl GpuSceneRenderer {
         input: &SceneFrameInput<'_>,
         frame: &FrameView,
         index: usize,
-    ) {
+    ) -> StaticPassReceipt {
         let cascade = &frame.cascades[index];
         let volume = CullVolume::new(&(cascade.light_proj * cascade.light_view));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -416,11 +571,12 @@ impl GpuSceneRenderer {
             ],
             shaded: false,
         };
-        self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Solid);
-        self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Cutout);
+        let solid = self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Solid);
+        let cutout = self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Cutout);
         if index < FOLIAGE_CASCADES {
             self.draw_foliage(&mut pass, input, &self.pipelines.shadow_foliage);
         }
+        pass_receipt(solid, cutout)
     }
 
     fn encode_depth_prepass(
@@ -428,7 +584,7 @@ impl GpuSceneRenderer {
         encoder: &mut wgpu::CommandEncoder,
         input: &SceneFrameInput<'_>,
         frame: &FrameView,
-    ) {
+    ) -> StaticPassReceipt {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pp-depth-prepass"),
             depth_stencil_attachment: depth_attachment(
@@ -448,8 +604,9 @@ impl GpuSceneRenderer {
             ],
             shaded: false,
         };
-        self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Solid);
-        self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Cutout);
+        let solid = self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Solid);
+        let cutout = self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Cutout);
+        pass_receipt(solid, cutout)
     }
 
     fn encode_scene(
@@ -457,7 +614,7 @@ impl GpuSceneRenderer {
         encoder: &mut wgpu::CommandEncoder,
         input: &SceneFrameInput<'_>,
         frame: &FrameView,
-    ) {
+    ) -> StaticPassReceipt {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pp-hdr-scene-pass"),
             color_attachments: &[color_attachment(&self.targets.hdr_view, CLEAR)],
@@ -481,11 +638,12 @@ impl GpuSceneRenderer {
             pipelines: [&self.pipelines.pbr_static, &self.pipelines.pbr_skinned],
             shaded: true,
         };
-        self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Solid);
+        let solid = self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Solid);
         self.draw_foliage(&mut pass, input, &self.pipelines.foliage);
         // Soft edges blend over everything solid behind them.
-        self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Cutout);
+        let cutout = self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Cutout);
         self.draw_blended(&mut pass, &meshes);
+        pass_receipt(solid, cutout)
     }
 
     /// Draws transparent effects over the opaque scene, sampling its depth to fade softly.
@@ -538,7 +696,7 @@ impl GpuSceneRenderer {
         pass: &mut wgpu::RenderPass<'_>,
         meshes: &MeshPass<'_>,
         coverage: SurfaceCoverage,
-    ) {
+    ) -> EncodedDraws {
         let cutout = coverage == SurfaceCoverage::Cutout;
         let [statics, skinned] = meshes.pipelines.map(|pipelines| {
             if cutout {
@@ -549,12 +707,13 @@ impl GpuSceneRenderer {
         });
         let textured = meshes.shaded || cutout;
         pass.set_pipeline(statics);
-        self.draw_static(pass, meshes, coverage, textured);
+        let counts = self.draw_static(pass, meshes, coverage, textured);
         if !meshes.input.skinned_draws.is_empty() {
             pass.set_pipeline(skinned);
             pass.set_bind_group(1, &self.bones_bind_group, &[]);
             self.draw_skinned(pass, meshes.input.skinned_draws, coverage, textured);
         }
+        counts
     }
 
     /// Draws see-through meshes over everything solid, the farthest first.
@@ -620,16 +779,27 @@ impl GpuSceneRenderer {
         meshes: &MeshPass<'_>,
         coverage: SurfaceCoverage,
         textured: bool,
-    ) {
+    ) -> EncodedDraws {
         let items = meshes.input.draw_items;
         let visible = |item: &SceneDrawItem| {
             self.meshes
                 .get(item.mesh.0)
                 .filter(|mesh| mesh.index_count > 0 && (meshes.accept)(item))
                 .filter(|mesh| self.coverage(mesh, item.material_id) == coverage)
-                .filter(|mesh| meshes.volume.contains_mesh(mesh, &item.model))
+                .filter(|mesh| {
+                    if self.static_batching && coverage == SurfaceCoverage::Solid {
+                        meshes.volume.contains_affine_box(
+                            mesh.bounds_min,
+                            mesh.bounds_max,
+                            &item.model,
+                        )
+                    } else {
+                        meshes.volume.contains_mesh(mesh, &item.model)
+                    }
+                })
         };
         pass.set_vertex_buffer(1, self.draw_instances.buffer.slice(..));
+        let mut counts = EncodedDraws::default();
         let mut start = 0;
         while start < items.len() {
             let Some(mesh) = visible(&items[start]) else {
@@ -641,6 +811,9 @@ impl GpuSceneRenderer {
             let mut end = start + 1;
             while end < items.len()
                 && items[end].mesh == items[start].mesh
+                && (!self.static_batching
+                    || coverage != SurfaceCoverage::Solid
+                    || items[end].material_id == items[start].material_id)
                 && std::ptr::eq(self.draw_bindings(mesh, items[end].material_id), bindings)
                 && mesh.index_range(&items[end].model) == indices
                 && visible(&items[end]).is_some()
@@ -653,8 +826,11 @@ impl GpuSceneRenderer {
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(indices, 0, start as u32..end as u32);
+            counts.commands += 1;
+            counts.instances += end - start;
             start = end;
         }
+        counts
     }
 
     /// Draws skinned items; animated bounds are unknown here, so none are culled.
@@ -916,10 +1092,181 @@ mod tests {
     }
 
     #[test]
+    fn affine_box_culling_is_conservative_against_eight_corner_oracle() {
+        let lo = Vec3::new(-0.8, -0.4, -0.6);
+        let hi = Vec3::new(1.1, 1.7, 0.9);
+        let corners = [
+            Vec3::new(lo.x, lo.y, lo.z),
+            Vec3::new(lo.x, lo.y, hi.z),
+            Vec3::new(lo.x, hi.y, lo.z),
+            Vec3::new(lo.x, hi.y, hi.z),
+            Vec3::new(hi.x, lo.y, lo.z),
+            Vec3::new(hi.x, lo.y, hi.z),
+            Vec3::new(hi.x, hi.y, lo.z),
+            Vec3::new(hi.x, hi.y, hi.z),
+        ];
+        let mut seed = 0xA73D_931B_u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / 16_777_215.0
+        };
+        let mut oracle_visible = 0;
+        let mut rejected = 0;
+        for index in 0..1000 {
+            let camera = super::super::RenderCamera {
+                position: Vec3::new(next() * 30.0 - 15.0, 5.0, 20.0),
+                target: Vec3::new(next() * 4.0 - 2.0, 0.0, -10.0),
+                ..Default::default()
+            };
+            let volume = CullVolume::new(&(camera.proj_matrix(16.0 / 9.0) * camera.view_matrix()));
+            let sign = if index % 2 == 0 { -1.0 } else { 1.0 };
+            let model = Mat4::from_cols(
+                Vec4::new(sign * (0.1 + next() * 3.0), next() - 0.5, next() - 0.5, 0.0),
+                Vec4::new(next() - 0.5, 0.1 + next() * 2.0, next() - 0.5, 0.0),
+                Vec4::new(next() - 0.5, next() - 0.5, 0.1 + next() * 4.0, 0.0),
+                Vec4::new(
+                    (next() - 0.5) * 100.0,
+                    (next() - 0.5) * 30.0,
+                    (next() - 0.5) * 100.0,
+                    1.0,
+                ),
+            );
+            let oracle = volume.planes.iter().all(|plane| {
+                corners
+                    .iter()
+                    .any(|corner| plane.dot(model * corner.extend(1.0)) >= 0.0)
+            });
+            let actual = volume.contains_affine_box(lo, hi, &model);
+            if oracle {
+                oracle_visible += 1;
+                assert!(actual, "false negative at case {index}");
+            }
+            if !actual {
+                rejected += 1;
+            }
+        }
+        assert!(oracle_visible > 100 && rejected > 100);
+        eprintln!(
+            "affine frustum oracle: 1000 cases, {oracle_visible} oracle-visible, {rejected} rejected, zero false negatives"
+        );
+    }
+
+    #[test]
     fn frame_view_fits_three_contiguous_cascades() {
         let frame = FrameView::new(&SceneFrameInput::default(), 16.0 / 9.0).expect("frame view");
         assert_eq!(frame.cascades.len(), CASCADE_COUNT);
         assert!((frame.cascades[2].far - SHADOW_DISTANCE).abs() < 1e-3);
         assert!(frame.cascades[0].far < 16.0);
+    }
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    #[test]
+    fn solid_batch_preserves_shadow_only_and_non_solid_order() -> EngineResult<()> {
+        use crate::{GpuResourceUsage, MaterialTextures, build_sphere_mesh};
+        use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+        let mut renderer = GpuSceneRenderer::new_headless(128, 96)?;
+        let geometry = build_sphere_mesh(0.4, 12, 16, [0.8, 0.2, 0.3, 1.0], 0.8, 0.0, [0.0; 3]);
+        let solid = renderer.upload_mesh(&geometry)?;
+        let cutout = renderer.upload_mesh(&geometry)?;
+        let blended = renderer.upload_mesh(&geometry)?;
+        let pixel = |alpha| TextureAssetChunk {
+            width: 1,
+            height: 1,
+            format: TexturePixelFormat::Rgba8UnormSrgb,
+            mips: vec![vec![120, 200, 180, alpha]],
+        };
+        let cut_set = renderer.upload_texture_set(&MaterialTextures {
+            base_color: &pixel(255),
+            normal: None,
+            occlusion_roughness_metallic: None,
+            emissive: None,
+            coverage: SurfaceCoverage::Cutout,
+        })?;
+        let blend_set = renderer.upload_texture_set(&MaterialTextures {
+            base_color: &pixel(128),
+            normal: None,
+            occlusion_roughness_metallic: None,
+            emissive: None,
+            coverage: SurfaceCoverage::Blended { two_sided: false },
+        })?;
+        renderer.set_mesh_textures(cutout, Some(cut_set))?;
+        renderer.set_mesh_textures(blended, Some(blend_set))?;
+        let base = SceneFrameInput::default();
+        let frame = FrameView::new(&base, 128.0 / 96.0)?;
+        let camera = CullVolume::new(&frame.view_proj);
+        let cascades: Vec<_> = frame
+            .cascades
+            .iter()
+            .map(|c| CullVolume::new(&(c.light_proj * c.light_view)))
+            .collect();
+        let mesh = renderer
+            .meshes
+            .get(solid.0)
+            .ok_or_else(|| pp_base::EngineError::Internal("missing uploaded test mesh".into()))?;
+        let mut shadow_only = None;
+        'find: for z in (-90..=20).step_by(4) {
+            for x in (-100..=100).step_by(2) {
+                let model = Mat4::from_translation(Vec3::new(x as f32, 0.0, z as f32));
+                if !camera.contains_affine_box(mesh.bounds_min, mesh.bounds_max, &model)
+                    && !camera.contains_mesh(mesh, &model)
+                    && cascades
+                        .iter()
+                        .any(|v| v.contains_affine_box(mesh.bounds_min, mesh.bounds_max, &model))
+                {
+                    shadow_only = Some(SceneDrawItem::new(solid, model));
+                    break 'find;
+                }
+            }
+        }
+        let mut caster = shadow_only.ok_or_else(|| {
+            pp_base::EngineError::Internal("no independent shadow fixture".into())
+        })?;
+        caster.casts_shadow = true;
+        let item = |id, p: Vec3| {
+            let mut draw = SceneDrawItem::new(id, Mat4::from_translation(p));
+            draw.casts_shadow = false;
+            draw
+        };
+        let one = item(solid, Vec3::new(-1.5, 1.5, 0.0));
+        let two = item(solid, Vec3::new(1.5, 1.5, 0.0));
+        let mut mirror = item(solid, Vec3::new(0.0, 0.6, 0.0));
+        mirror.model.x_axis.x = -1.0;
+        let distinct = item(solid, Vec3::new(0.0, 2.4, 0.0)).with_material(2);
+        let alpha_a = item(blended, Vec3::new(-0.6, 1.6, 0.6));
+        let mask_a = item(cutout, Vec3::new(0.6, 1.0, 0.8));
+        let alpha_b = item(blended, Vec3::new(-0.6, 1.6, 1.1));
+        let mask_b = item(cutout, Vec3::new(1.0, 1.0, 0.8));
+        let items = [
+            one, alpha_a, mirror, mask_a, caster, two, alpha_b, distinct, mask_b,
+        ];
+        let packed = renderer.prepare_solid_batches(&items, &frame);
+        assert_eq!(&packed[..2], &[one, two]);
+        assert!(packed.contains(&caster));
+        assert!(packed.contains(&mirror));
+        assert!(packed.contains(&distinct));
+        assert_eq!(
+            &packed[packed.len() - 4..],
+            &[alpha_a, mask_a, alpha_b, mask_b]
+        );
+        let input = SceneFrameInput {
+            draw_items: &items,
+            ..base
+        };
+        let before = renderer.render_frame_to_rgba8(&input)?;
+        renderer.set_static_batching(true);
+        let after = renderer.render_frame_to_rgba8(&input)?;
+        let receipt = renderer.static_frame_receipt();
+        assert_eq!(receipt.scene.solid_instances, 4);
+        assert_eq!(receipt.scene.solid_draws, 3);
+        assert_eq!(receipt.scene.cutout_instances, 2);
+        assert!(receipt.shadows.iter().any(|pass| pass.solid_instances == 1));
+        assert_eq!(before, after);
+        eprintln!("mixed batch preserves shadow-only caster and non-solid readback: {receipt:?}");
+        renderer.release_mesh(solid)?;
+        renderer.release_mesh(cutout)?;
+        renderer.release_mesh(blended)?;
+        renderer.release_texture_set(cut_set)?;
+        renderer.release_texture_set(blend_set)?;
+        assert_eq!(renderer.resource_usage(), GpuResourceUsage::default());
+        Ok(())
     }
 }

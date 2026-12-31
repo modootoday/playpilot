@@ -1904,3 +1904,104 @@ fn mesh_batch_validation_failure_keeps_every_old_buffer_and_allows_retry()
     );
     Ok(())
 }
+
+#[test]
+fn compatible_solid_props_reduce_actual_draws_and_preserve_scene() -> pp_base::EngineResult<()> {
+    let mut renderer = GpuSceneRenderer::new_headless(1280, 720)?;
+    let mut ids = Vec::new();
+    for kind in 0..5 {
+        let mesh = build_sphere_mesh(
+            0.36,
+            8 + kind * 2,
+            12 + kind * 2,
+            [0.25 + kind as f32 * 0.12, 0.5, 0.3, 1.0],
+            0.8,
+            0.0,
+            [0.0; 3],
+        );
+        ids.push(renderer.upload_mesh(&mesh)?);
+    }
+    let mut items = Vec::new();
+    for i in 0..205 {
+        let x = i % 21;
+        let z = i / 21;
+        let mut item = SceneDrawItem::new(
+            ids[i % 5],
+            Mat4::from_translation(Vec3::new(x as f32 * 0.95 - 9.5, 0.0, z as f32 * 0.95 - 4.5)),
+        );
+        item.casts_shadow = false;
+        items.push(item);
+    }
+    let camera = RenderCamera {
+        position: Vec3::new(0.0, 24.0, 22.0),
+        target: Vec3::ZERO,
+        far: 100.0,
+        ..Default::default()
+    };
+    let input = SceneFrameInput {
+        camera,
+        draw_items: &items,
+        ..SceneFrameInput::default()
+    };
+    let before = renderer.render_frame_to_rgba8(&input)?;
+    let baseline = renderer.static_frame_receipt();
+    assert_eq!(baseline.scene.solid_draws, 205);
+    assert_eq!(baseline.scene.solid_instances, 205);
+    assert_eq!(baseline.depth.solid_draws, 205);
+    renderer.set_static_batching(true);
+    let after = renderer.render_frame_to_rgba8(&input)?;
+    let optimized = renderer.static_frame_receipt();
+    assert_eq!(optimized.scene.solid_draws, 5);
+    assert_eq!(optimized.depth.solid_draws, 5);
+    assert_eq!(optimized.scene.solid_instances, 205);
+    assert_eq!(optimized.depth.solid_instances, 205);
+    assert_eq!(optimized.uploaded_items, 205);
+    assert_eq!(optimized.uploaded_bytes, 205 * 112);
+    assert!(optimized.shadows.iter().all(|pass| pass.solid_draws == 0));
+    let diff = count_diff_pixels(&before, &after, 0);
+    eprintln!(
+        "205-prop same scene: baseline={baseline:?}, optimized={optimized:?}, changed pixels={diff}"
+    );
+    assert_eq!(diff, 0);
+
+    // Interleave culled rows in the exact same group; move one into view
+    // and one out without changing the number of visible instances.
+    let mut mixed = Vec::new();
+    for (i, &item) in items.iter().enumerate() {
+        if i % 20 == 0 {
+            let mut off = item;
+            off.model = Mat4::from_translation(Vec3::new(1000.0, 0.0, 0.0));
+            mixed.push(off);
+        }
+        mixed.push(item);
+    }
+    let input = SceneFrameInput {
+        camera,
+        draw_items: &mixed,
+        ..SceneFrameInput::default()
+    };
+    renderer.render_frame_to_rgba8(&input)?;
+    let culled = renderer.static_frame_receipt();
+    assert_eq!(culled.submitted_items, 216);
+    assert_eq!(culled.uploaded_items, 205);
+    assert_eq!(culled.scene.solid_draws, 5);
+    mixed[0].model = mixed[1].model;
+    mixed[1].model = Mat4::from_translation(Vec3::new(1000.0, 0.0, 0.0));
+    let input = SceneFrameInput {
+        camera,
+        draw_items: &mixed,
+        ..SceneFrameInput::default()
+    };
+    let moved = renderer.render_frame_to_rgba8(&input)?;
+    assert_eq!(renderer.static_frame_receipt().scene.solid_instances, 205);
+    assert_eq!(renderer.static_frame_receipt().scene.solid_draws, 5);
+    assert_eq!(count_diff_pixels(&moved, &after, 0), 0);
+    for id in ids {
+        renderer.release_mesh(id)?;
+    }
+    assert_eq!(
+        renderer.resource_usage(),
+        pp_render::GpuResourceUsage::default()
+    );
+    Ok(())
+}
