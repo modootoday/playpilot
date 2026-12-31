@@ -15,7 +15,7 @@ Play **Ashen Gate**, the PlayPilot engine integration slice, directly in a WebGP
 
 ## Viewport Stage
 
-Click inside the viewport to capture the pointer and begin exploring the Ashen Highlands, combat arena, and twilight boss encounter.
+Click inside the viewport to capture the pointer and explore **The Ashen Reach** (`24.6 km x 24.6 km`, `604 km²`) — a Seoul-scale dark-fantasy open world with 7 regions, 9 Sites of Grace, 10 macro landmarks, a 9-ring camera-snapped Geo-Clipmap, bounded `7x7` cell streaming, and the **Ashen Gate** boss encounter.
 
 ## Controls
 
@@ -24,7 +24,12 @@ Click inside the viewport to capture the pointer and begin exploring the Ashen H
 | `WASD` / Arrow Keys | Move character |
 | Mouse | Orbit viewport (click to lock pointer, `Tab` to release) |
 | `Left Click` / `Right Click` | Light attack / Heavy attack |
-| `Space` | Dodge roll with invulnerability frames |
+| `Space` | Dodge roll (on foot) / Ascend (aerial tour) |
+| `V` / `Ctrl` | Block (on foot) / Descend (aerial tour) |
+| `M` | Toggle **World Atlas** (`604 km²` map & Site of Grace fast-travel) |
+| `X` | Cycle traversal mode (`On Foot`, `Spectral Steed`, `Aerial Tour`) |
+| `T` | Toggle closed-loop **Auto-Tour** sightseeing cruise across all 7 regions |
+| `G` | Warp to next Site of Grace |
 | `C` | Parry |
 | `Q` / `Middle Click` | Lock on to boss target |
 | `1` / `2` / `3` | Switch weapon (Longsword, Greatsword, Twin Daggers) |

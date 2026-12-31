@@ -151,6 +151,11 @@ use crate::game::world_builder::{
     FLOOR_MESSAGE_POS, FOG_GATE_POS, GOLDEN_CHEST_POS, GRACE_POS, PillarObstacle, SPAWN_POS,
     StaticBoxCollider, causeway_center_x, yaw_facing,
 };
+use crate::open_world::{
+    CLIPMAP_MAX_REBUILDS_PER_FRAME, CellPropStreamer, ConcentricClipmapState, GRACE_WAYPOINTS,
+    RIVER_WATER_LEVEL_M, RegionId, SeoulScaleWorldField, TravelMode, WORLD_HALF_SPAN_M,
+    sample_auto_tour_spline, snap_render_origin,
+};
 
 pub const GRACE_ID: &str = "grace_ashen_gate";
 pub const FOG_GATE_ID: &str = "fog_pale_gate";
@@ -215,6 +220,12 @@ pub struct LiveFrameInput {
     pub mouse_dx: f32,
     pub mouse_dy: f32,
     pub lmb_held: bool,
+    pub toggle_atlas_pressed: bool,
+    pub cycle_travel_mode_pressed: bool,
+    pub toggle_auto_tour_pressed: bool,
+    pub cycle_grace_pressed: bool,
+    pub ascend_held: bool,
+    pub descend_held: bool,
 }
 
 /// Maximum rolling samples retained per live weapon slash ribbon trail.
@@ -508,6 +519,24 @@ pub struct AshenGameState {
     pub hide_boss_bar_override: bool,
     pub phase2_sky_blend: f32,
     pub pending_status_badges: Vec<String>,
+
+    // Seoul-scale open-world (`603.98 km^2`) canonical `f64` state & streaming
+    pub player_world_pos: DVec3,
+    pub camera_world_pos: DVec3,
+    pub camera_world_target: DVec3,
+    pub render_origin: DVec3,
+    pub clipmap: ConcentricClipmapState,
+    pub dirty_clipmap_rings: Vec<usize>,
+    pub prop_streamer: CellPropStreamer,
+    pub travel_mode: TravelMode,
+    pub auto_tour_active: bool,
+    pub auto_tour_t: f64,
+    pub world_atlas_open: bool,
+    pub current_region: RegionId,
+    pub discovered_regions: [bool; RegionId::COUNT],
+    pub grace_index: usize,
+    pub open_world_vista_mode: bool,
+    pub hide_player_mesh: bool,
 }
 
 impl AshenGameState {
@@ -980,10 +1009,205 @@ impl AshenGameState {
             hide_boss_bar_override: false,
             phase2_sky_blend: 0.0,
             pending_status_badges: Vec::new(),
+            player_world_pos: player_pos.as_dvec3(),
+            camera_world_pos: (player_pos + Vec3::new(0.0, 2.8, 5.2)).as_dvec3(),
+            camera_world_target: (player_pos + Vec3::new(0.0, 1.5, -6.0)).as_dvec3(),
+            render_origin: DVec3::ZERO,
+            clipmap: ConcentricClipmapState::new(),
+            dirty_clipmap_rings: Vec::new(),
+            prop_streamer: CellPropStreamer::new(),
+            travel_mode: TravelMode::Foot,
+            auto_tour_active: false,
+            auto_tour_t: 0.0,
+            world_atlas_open: false,
+            current_region: RegionId::AshenGateSanctuary,
+            discovered_regions: [true, false, false, false, false, false, false],
+            grace_index: 0,
+            open_world_vista_mode: false,
+            hide_player_mesh: false,
         };
+        let initial_dirty = state
+            .clipmap
+            .force_rebuild_all([f64::from(player_pos.x), f64::from(player_pos.z)]);
+        state.dirty_clipmap_rings = initial_dirty;
+        let sanctuary_fn = |x: f32, z: f32| state.terrain.height_at(x, z);
+        state.prop_streamer.update(
+            f64::from(player_pos.x),
+            f64::from(player_pos.z),
+            Some(&sanctuary_fn),
+        );
         state.seed_ambient_embers();
         state.sync_physics_bodies();
         Ok(state)
+    }
+
+    /// Evaluates canonical open-world height at `(wx, wz)`, seamlessly delegating
+    /// to the handcrafted Ashen Gate sanctuary heightfield inside `r <= 92 m`.
+    #[inline]
+    pub fn sample_world_height_f64(&self, wx: f64, wz: f64) -> f64 {
+        let local_fn = |x: f32, z: f32| self.terrain.height_at(x, z);
+        SeoulScaleWorldField::sample_height(wx, wz, Some(&local_fn))
+    }
+
+    /// Returns and clears the list of clipmap ring indices awaiting GPU mesh upload.
+    pub fn take_dirty_clipmap_rings(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.dirty_clipmap_rings)
+    }
+
+    /// Rebuilds the specified clipmap ring index against the current world + sculpted sanctuary.
+    pub fn rebuild_clipmap_ring_mesh(&mut self, ring_idx: usize) -> pp_render::MeshData {
+        let anchor = self.clipmap.anchor(ring_idx);
+        let local_fn = |x: f32, z: f32| self.terrain.height_at(x, z);
+        let mesh = crate::open_world::build_clipmap_ring_mesh(ring_idx, anchor, Some(&local_fn));
+        self.clipmap
+            .set_ring_triangles(ring_idx, (mesh.indices.len() / 3) as u32);
+        mesh
+    }
+
+    /// Converts a canonical `f64` world point into `f32` render space relative to `render_origin`.
+    #[inline]
+    pub fn to_render_space(&self, p: DVec3) -> Vec3 {
+        (p - self.render_origin).as_vec3()
+    }
+
+    /// Instantly warps the player to a Site of Grace across the `604 km^2` continent.
+    pub fn teleport_to_grace(&mut self, id: &str) -> bool {
+        let Some((idx, wp)) = GRACE_WAYPOINTS.iter().enumerate().find(|(_, w)| w.id == id) else {
+            return false;
+        };
+        self.grace_index = idx;
+        self.auto_tour_active = false;
+        self.world_atlas_open = false;
+        self.open_world_vista_mode = false;
+        self.hide_player_mesh = false;
+        self.hide_boss_bar_override = idx != 0;
+
+        let ground_y = self
+            .sample_world_height_f64(wp.xz[0], wp.xz[1])
+            .max(RIVER_WATER_LEVEL_M + 2.0);
+        let dest = if self.travel_mode == TravelMode::AerialTour {
+            DVec3::new(wp.xz[0], ground_y + 95.0, wp.xz[1])
+        } else {
+            DVec3::new(wp.xz[0], ground_y, wp.xz[1])
+        };
+        self.player_world_pos = dest;
+        self.player_pos = dest.as_vec3();
+        self.player_yaw = wp.yaw_rad;
+        self.camera_rig.yaw = wp.yaw_rad;
+        self.camera_rig.pitch = if self.travel_mode == TravelMode::AerialTour {
+            -0.20
+        } else {
+            -0.14
+        };
+        self.camera_rig.clear_lock_on();
+        self.render_origin = snap_render_origin(dest);
+        self.dirty_clipmap_rings = self.clipmap.force_rebuild_all([dest.x, dest.z]);
+        let local_fn = |x: f32, z: f32| self.terrain.height_at(x, z);
+        self.prop_streamer.update(dest.x, dest.z, Some(&local_fn));
+
+        // Keep boss disengaged when traveling away from sanctuary.
+        if idx != 0 {
+            self.boss.engaged = false;
+            self.phase2_sky_blend = 0.0;
+        }
+        // Reset cape cleanly on teleport so cloth never streaks across kilometers.
+        let p_pose = self.eval_player_pose();
+        let local_pos = self.to_render_space(dest);
+        let p_root = character_root(local_pos, self.player_yaw, 1.0, &p_pose);
+        self.player_cape.reset(&p_pose, p_root, self.player_yaw);
+
+        // Update region & show discovery banner.
+        self.current_region = wp.region;
+        self.discovered_regions[wp.region.index()] = true;
+        self.set_mood(wp.region.default_mood_index());
+        self.audio
+            .trigger_sfx(ProceduralSfxKind::BeaconHum, 0.72, 0.0);
+        self.banner = Some(ActiveBanner {
+            text: wp.name.to_uppercase(),
+            color_rgba: [1.0, 0.86, 0.46, 1.0],
+            age: 0.0,
+            duration: 2.6,
+        });
+        self.sync_camera_world_from_rig();
+        true
+    }
+
+    fn sync_camera_world_from_rig(&mut self) {
+        let dist = match self.travel_mode {
+            TravelMode::Foot => f64::from(self.camera_rig.current_distance),
+            TravelMode::SpectralSteed => 9.5,
+            TravelMode::AerialTour => 16.0,
+        };
+        let (sin_p, cos_p) = self.camera_rig.pitch.sin_cos();
+        let (sin_y, cos_y) = self.camera_rig.yaw.sin_cos();
+        let fwd = DVec3::new(
+            f64::from(sin_y * cos_p),
+            f64::from(sin_p),
+            f64::from(cos_y * cos_p),
+        );
+        let pivot = self.player_world_pos + DVec3::new(0.0, 1.85, 0.0);
+        let mut eye = pivot - fwd * dist;
+        let ground = self.sample_world_height_f64(eye.x, eye.z);
+        if eye.y < ground + 1.2 {
+            eye.y = ground + 1.2;
+        }
+        self.camera_world_pos = eye;
+        self.camera_world_target = pivot + fwd * 8.0;
+        self.camera_pos = self.to_render_space(self.camera_world_pos);
+        self.camera_target = self.to_render_space(self.camera_world_target);
+    }
+
+    /// Configures a sweeping panoramic vista screenshot over the `604 km^2` continent
+    /// showing the Ashen Rift River, Great Rift Viaduct, Sunken Isle, Radiant World Tree,
+    /// and snow-dusted Crownspire Highlands (`+836 m`) across `15+ km`.
+    pub fn setup_world_vista_shot(&mut self) {
+        self.travel_mode = TravelMode::AerialTour;
+        self.open_world_vista_mode = true;
+        self.hide_player_mesh = true;
+        self.hide_boss_bar_override = true;
+        self.show_controls_hint = true;
+        self.world_atlas_open = false;
+        self.boss.engaged = false;
+        self.prompt_text = None;
+
+        // Elevated vantage overlooking the Ashen Rift River, Great Rift Viaduct,
+        // Crownspire Obsidian Citadel (`+836 m` peak), and 720m Colossal Radiant World Tree!
+        let eye = DVec3::new(-1_250.0, 265.0, 4_100.0);
+        let target = DVec3::new(1_150.0, 120.0, -1_800.0);
+        self.player_world_pos = eye;
+        self.player_pos = eye.as_vec3();
+        self.player_yaw = core::f32::consts::PI - 0.36;
+        self.camera_world_pos = eye;
+        self.camera_world_target = target;
+        self.render_origin = snap_render_origin(eye);
+        self.camera_pos = self.to_render_space(eye);
+        self.camera_target = self.to_render_space(target);
+        self.fov_y_rad = 56.0_f32.to_radians();
+        self.current_region = SeoulScaleWorldField::region_at(eye.x, eye.z);
+        self.dirty_clipmap_rings = self.clipmap.force_rebuild_all([eye.x, eye.z]);
+        let local_fn = |x: f32, z: f32| self.terrain.height_at(x, z);
+        self.prop_streamer.update(eye.x, eye.z, Some(&local_fn));
+
+        let mut atm = AtmosphereParams::from_mood(EnvironmentMood::Twilight);
+        atm.sun_direction = Vec3::new(0.68, 0.24, -0.69).normalize();
+        atm.sun_color = Vec3::new(1.0, 0.68, 0.36);
+        atm.sun_intensity = 2.05;
+        atm.fog_color = Vec3::new(0.18, 0.16, 0.26);
+        atm.fog_density = 0.000062;
+        atm.fog_start = 600.0;
+        atm.fog_end = 18_500.0;
+        atm.ambient_intensity = 0.36;
+        self.current_atm = atm;
+        self.active_grading = ColorGradingPreset::ErdtreeGold;
+        self.bloom_intensity = 0.14;
+        self.particles.clear();
+    }
+
+    /// Configures the panoramic vista with the interactive `604 km^2` `[M]` World Atlas modal open.
+    pub fn setup_world_atlas_shot(&mut self) {
+        self.setup_world_vista_shot();
+        self.world_atlas_open = true;
+        self.show_controls_hint = false;
     }
 
     /// Configures the breathtaking spawn-cliff vista screenshot (`overview`).
@@ -1030,6 +1254,12 @@ impl AshenGameState {
         // High cinematic vista framing Knight left, glowing Site of Grace center-right, arches & twisted Golden World Tree!
         self.camera_pos = Vec3::new(-3.0, self.player_pos.y + 3.45, 32.0);
         self.camera_target = Vec3::new(0.4, 5.2, -32.0);
+        self.player_world_pos = self.player_pos.as_dvec3();
+        self.camera_world_pos = self.camera_pos.as_dvec3();
+        self.camera_world_target = self.camera_target.as_dvec3();
+        self.render_origin = DVec3::ZERO;
+        self.open_world_vista_mode = false;
+        self.hide_player_mesh = false;
         self.fov_y_rad = 56.0_f32.to_radians();
         self.sim_time = 3.2;
 
@@ -1101,6 +1331,12 @@ impl AshenGameState {
         // Clean 3/4 framing showing Knight left-foreground, towering Ashen Warden center-right, FULL World Tree above arch!
         self.camera_pos = Vec3::new(-5.2, 2.55, -10.8);
         self.camera_target = Vec3::new(1.2, 3.3, -25.8);
+        self.player_world_pos = self.player_pos.as_dvec3();
+        self.camera_world_pos = self.camera_pos.as_dvec3();
+        self.camera_world_target = self.camera_target.as_dvec3();
+        self.render_origin = DVec3::ZERO;
+        self.open_world_vista_mode = false;
+        self.hide_player_mesh = false;
         self.fov_y_rad = 58.0_f32.to_radians();
 
         let mut atm = AtmosphereParams::from_mood(EnvironmentMood::Twilight);
@@ -1264,6 +1500,10 @@ impl AshenGameState {
 
         self.camera_pos = Vec3::new(4.8, 2.6, -10.2);
         self.camera_target = Vec3::new(0.4, 3.6, -26.0);
+        self.player_world_pos = self.player_pos.as_dvec3();
+        self.camera_world_pos = self.camera_pos.as_dvec3();
+        self.camera_world_target = self.camera_target.as_dvec3();
+        self.render_origin = DVec3::ZERO;
         self.fov_y_rad = 60.0_f32.to_radians();
 
         self.banner = Some(ActiveBanner {
@@ -1469,6 +1709,12 @@ impl AshenGameState {
         // Frame clearly so the highlighted tall pillar sits open in the viewport left of the docked panel!
         self.camera_pos = Vec3::new(-9.6, 5.2, -3.5);
         self.camera_target = Vec3::new(4.5, 3.6, -24.0);
+        self.player_world_pos = self.player_pos.as_dvec3();
+        self.camera_world_pos = self.camera_pos.as_dvec3();
+        self.camera_world_target = self.camera_target.as_dvec3();
+        self.render_origin = DVec3::ZERO;
+        self.open_world_vista_mode = false;
+        self.hide_player_mesh = false;
         self.fov_y_rad = 58.0_f32.to_radians();
 
         // Populate realistic active NavMesh enemy path preview line for amber F5 wireframe!
@@ -1667,6 +1913,29 @@ impl AshenGameState {
             self.editor.import_blueprint_json();
             self.editor.sync_to_studio(&mut self.studio);
         }
+        if let Some(marker_id) = actions.fast_travel_marker_id.as_deref() {
+            let _ = self.teleport_to_grace(marker_id);
+        }
+        if let Some(mode_idx) = actions.set_travel_mode {
+            self.travel_mode = TravelMode::from_index(mode_idx);
+            self.auto_tour_active = false;
+            self.open_world_vista_mode = self.travel_mode != TravelMode::Foot;
+            self.hide_player_mesh = false;
+        }
+        if actions.toggle_auto_tour {
+            self.auto_tour_active = !self.auto_tour_active;
+            if self.auto_tour_active {
+                self.travel_mode = TravelMode::AerialTour;
+                self.open_world_vista_mode = true;
+                self.world_atlas_open = false;
+                self.hide_player_mesh = true;
+            } else {
+                self.hide_player_mesh = false;
+            }
+        }
+        if actions.close_world_atlas {
+            self.world_atlas_open = false;
+        }
         self.show_debug_wireframes = self.studio.show_debug_wireframes;
         self.bloom_intensity = self.studio.bloom_intensity;
         self.exposure = self.studio.exposure;
@@ -1721,6 +1990,54 @@ impl AshenGameState {
         if input.redo_pressed {
             self.editor.redo();
             self.editor.sync_to_studio(&mut self.studio);
+        }
+        if input.toggle_atlas_pressed {
+            self.world_atlas_open = !self.world_atlas_open;
+        }
+        if input.cycle_travel_mode_pressed {
+            self.travel_mode = self.travel_mode.next();
+            self.auto_tour_active = false;
+            self.hide_player_mesh = false;
+            self.open_world_vista_mode = self.travel_mode != TravelMode::Foot;
+            if self.travel_mode == TravelMode::AerialTour {
+                let g =
+                    self.sample_world_height_f64(self.player_world_pos.x, self.player_world_pos.z);
+                if self.player_world_pos.y < g + 24.0 {
+                    self.player_world_pos.y = g + 48.0;
+                }
+            } else {
+                let g =
+                    self.sample_world_height_f64(self.player_world_pos.x, self.player_world_pos.z);
+                self.player_world_pos.y = g.max(RIVER_WATER_LEVEL_M + 1.0);
+                self.player_pos = self.player_world_pos.as_vec3();
+            }
+            self.banner = Some(ActiveBanner {
+                text: self.travel_mode.label().to_uppercase(),
+                color_rgba: [1.0, 0.86, 0.46, 1.0],
+                age: 0.0,
+                duration: 1.25,
+            });
+        }
+        if input.toggle_auto_tour_pressed {
+            self.auto_tour_active = !self.auto_tour_active;
+            if self.auto_tour_active {
+                self.travel_mode = TravelMode::AerialTour;
+                self.open_world_vista_mode = true;
+                self.hide_player_mesh = true;
+                self.banner = Some(ActiveBanner {
+                    text: "AUTO-TOUR: THE ASHEN REACH".into(),
+                    color_rgba: [1.0, 0.86, 0.46, 1.0],
+                    age: 0.0,
+                    duration: 2.0,
+                });
+            } else {
+                self.hide_player_mesh = false;
+            }
+        }
+        if input.cycle_grace_pressed {
+            let next_idx = (self.grace_index + 1) % GRACE_WAYPOINTS.len();
+            let id = GRACE_WAYPOINTS[next_idx].id;
+            let _ = self.teleport_to_grace(id);
         }
         if self.riposte_zoom_timer > 0.0 {
             self.riposte_zoom_timer = (self.riposte_zoom_timer - dt).max(0.0);
@@ -1786,50 +2103,154 @@ impl AshenGameState {
         // Discard excessive backlog after slow frames so simulation catches up smoothly.
         self.accumulator = self.accumulator.min(FIXED_STEP_DT * 2.0);
 
-        // Smooth camera spring-arm update with subtle hit-shake.
-        let lock_candidates = self.build_lock_on_candidates();
-        if let Ok(cam_out) = self.camera_rig.update(
-            self.player_pos.as_dvec3(),
-            &lock_candidates,
-            self.physics.as_backend(),
-            dt,
-        ) {
-            let shake_offset = if self.shake_intensity > 0.001 {
-                let s = (self.sim_time as f32 * 58.0).sin() * self.shake_intensity;
-                let c = (self.sim_time as f32 * 73.0).cos() * self.shake_intensity * 0.65;
-                self.shake_dir * s + Vec3::Y * c
+        // Smooth camera spring-arm update with subtle hit-shake (or open-world `f64` tour camera).
+        let is_open_world_roam = self.auto_tour_active
+            || self.travel_mode != TravelMode::Foot
+            || self.player_world_pos.x.abs() > 140.0
+            || self.player_world_pos.z.abs() > 140.0;
+
+        if self.auto_tour_active {
+            // Cancel Auto-Tour cleanly if player presses directional controls.
+            if input.move_x.abs() > 0.1 || input.move_z.abs() > 0.1 {
+                self.auto_tour_active = false;
+                self.hide_player_mesh = false;
             } else {
-                Vec3::ZERO
-            };
-            let min_cam_y = self
-                .terrain
-                .height_at(cam_out.eye_position.x as f32, cam_out.eye_position.z as f32)
-                + 0.85;
-            let mut eye = cam_out.eye_position.as_vec3() + shake_offset;
-            eye.y = eye.y.max(min_cam_y);
-            // Keep camera spring-arm outside the Site of Grace flame core.
-            let grace_flame = Vec3::new(
-                GRACE_POS.x,
-                self.terrain.height_at(GRACE_POS.x, GRACE_POS.z) + 1.1,
-                GRACE_POS.z,
-            );
-            let from_flame = eye - grace_flame;
-            let flame_clear_radius = 1.45_f32;
-            if from_flame.length() < flame_clear_radius {
-                let horiz = Vec3::new(from_flame.x, 0.0, from_flame.z);
-                let push_dir = if horiz.length_squared() > 1e-4 {
-                    horiz.normalize()
-                } else {
-                    Vec3::Z
-                };
-                eye.x = grace_flame.x + push_dir.x * flame_clear_radius;
-                eye.z = grace_flame.z + push_dir.z * flame_clear_radius;
-                eye.y = eye.y.max(self.terrain.height_at(eye.x, eye.z) + 0.85);
+                self.auto_tour_t = (self.auto_tour_t + f64::from(dt) * 0.0085).rem_euclid(1.0);
+                let (eye, target) = sample_auto_tour_spline(self.auto_tour_t);
+                self.player_world_pos = eye;
+                self.camera_world_pos = eye;
+                self.camera_world_target = target;
+                let dir = target - eye;
+                self.player_yaw = (dir.x as f32).atan2(dir.z as f32);
+                self.render_origin = snap_render_origin(eye);
+                self.camera_pos = self.to_render_space(eye);
+                self.camera_target = self.to_render_space(target);
             }
-            self.camera_pos = eye;
-            self.camera_target = cam_out.look_target.as_vec3() + shake_offset * 0.35;
+        } else if is_open_world_roam {
+            let fwd_input = f64::from(input.move_z);
+            let right_input = f64::from(input.move_x);
+            let (sin_y, cos_y) = f64::from(self.camera_rig.yaw).sin_cos();
+            let fwd_xz = DVec3::new(sin_y, 0.0, cos_y);
+            let right_xz = DVec3::new(-cos_y, 0.0, sin_y);
+            let wish = fwd_xz * fwd_input + right_xz * right_input;
+            let spd = if input.sprint {
+                self.travel_mode.sprint_speed_mps()
+            } else {
+                self.travel_mode.base_speed_mps()
+            };
+            if wish.length_squared() > 1e-6 {
+                let dir = wish.normalize();
+                self.player_world_pos += dir * (spd * f64::from(dt));
+                self.player_yaw = (dir.x as f32).atan2(dir.z as f32);
+                self.player_speed = spd as f32;
+                self.player_pose_kind = CombatAnimPoseKind::Sprint;
+                self.player_pose_t = (self.player_pose_t + dt * 2.2).rem_euclid(1.0);
+            } else {
+                self.player_speed = 0.0;
+                self.player_pose_kind = CombatAnimPoseKind::Idle;
+            }
+            let edge = WORLD_HALF_SPAN_M - 160.0;
+            self.player_world_pos.x = self.player_world_pos.x.clamp(-edge, edge);
+            self.player_world_pos.z = self.player_world_pos.z.clamp(-edge, edge);
+            let ground_y =
+                self.sample_world_height_f64(self.player_world_pos.x, self.player_world_pos.z);
+            if self.travel_mode == TravelMode::AerialTour {
+                let vert = (f64::from(u8::from(input.ascend_held))
+                    - f64::from(u8::from(input.descend_held)))
+                    * spd
+                    * 0.55;
+                self.player_world_pos.y =
+                    (self.player_world_pos.y + vert * f64::from(dt)).clamp(ground_y + 3.0, 1_400.0);
+            } else {
+                self.player_world_pos.y = ground_y.max(RIVER_WATER_LEVEL_M + 0.6);
+            }
+            if self.player_world_pos.x.abs() < 120.0 && self.player_world_pos.z.abs() < 120.0 {
+                self.player_pos = self.player_world_pos.as_vec3();
+            }
+            self.render_origin = snap_render_origin(self.player_world_pos);
+            self.sync_camera_world_from_rig();
+            self.open_world_vista_mode = true;
+        } else {
+            let lock_candidates = self.build_lock_on_candidates();
+            if let Ok(cam_out) = self.camera_rig.update(
+                self.player_pos.as_dvec3(),
+                &lock_candidates,
+                self.physics.as_backend(),
+                dt,
+            ) {
+                let shake_offset = if self.shake_intensity > 0.001 {
+                    let s = (self.sim_time as f32 * 58.0).sin() * self.shake_intensity;
+                    let c = (self.sim_time as f32 * 73.0).cos() * self.shake_intensity * 0.65;
+                    self.shake_dir * s + Vec3::Y * c
+                } else {
+                    Vec3::ZERO
+                };
+                let min_cam_y = self
+                    .terrain
+                    .height_at(cam_out.eye_position.x as f32, cam_out.eye_position.z as f32)
+                    + 0.85;
+                let mut eye = cam_out.eye_position.as_vec3() + shake_offset;
+                eye.y = eye.y.max(min_cam_y);
+                let grace_flame = Vec3::new(
+                    GRACE_POS.x,
+                    self.terrain.height_at(GRACE_POS.x, GRACE_POS.z) + 1.1,
+                    GRACE_POS.z,
+                );
+                let from_flame = eye - grace_flame;
+                let flame_clear_radius = 1.45_f32;
+                if from_flame.length() < flame_clear_radius {
+                    let horiz = Vec3::new(from_flame.x, 0.0, from_flame.z);
+                    let push_dir = if horiz.length_squared() > 1e-4 {
+                        horiz.normalize()
+                    } else {
+                        Vec3::Z
+                    };
+                    eye.x = grace_flame.x + push_dir.x * flame_clear_radius;
+                    eye.z = grace_flame.z + push_dir.z * flame_clear_radius;
+                    eye.y = eye.y.max(self.terrain.height_at(eye.x, eye.z) + 0.85);
+                }
+                self.player_world_pos = self.player_pos.as_dvec3();
+                self.render_origin = DVec3::ZERO;
+                self.camera_world_pos = eye.as_dvec3();
+                self.camera_world_target =
+                    (cam_out.look_target.as_vec3() + shake_offset * 0.35).as_dvec3();
+                self.camera_pos = eye;
+                self.camera_target = cam_out.look_target.as_vec3() + shake_offset * 0.35;
+                self.open_world_vista_mode = false;
+            }
         }
         self.shake_intensity = (self.shake_intensity - dt * 2.2).max(0.0);
+
+        // Amortized open-world Geo-Clipmap updates (<= 2 rings/frame) & bounded 7x7 cell streaming.
+        let cam_xz = [self.camera_world_pos.x, self.camera_world_pos.z];
+        let mut newly_dirty = self
+            .clipmap
+            .update_anchors(cam_xz, CLIPMAP_MAX_REBUILDS_PER_FRAME);
+        if self.terrain_dirty && !newly_dirty.contains(&0) {
+            newly_dirty.push(0);
+        }
+        for idx in newly_dirty {
+            if !self.dirty_clipmap_rings.contains(&idx) {
+                self.dirty_clipmap_rings.push(idx);
+            }
+        }
+        let local_fn = |x: f32, z: f32| self.terrain.height_at(x, z);
+        self.prop_streamer
+            .update(cam_xz[0], cam_xz[1], Some(&local_fn));
+
+        // Region discovery banner when crossing continental realm boundaries.
+        let next_region =
+            SeoulScaleWorldField::region_at(self.player_world_pos.x, self.player_world_pos.z);
+        if next_region != self.current_region {
+            self.current_region = next_region;
+            self.discovered_regions[next_region.index()] = true;
+            self.banner = Some(ActiveBanner {
+                text: next_region.display_name().to_uppercase(),
+                color_rgba: [1.0, 0.86, 0.46, 1.0],
+                age: 0.0,
+                duration: 2.5,
+            });
+        }
 
         // Smoothly interpolate sky/fog mood.
         let (target_mood, _, target_grading) =
@@ -1854,6 +2275,11 @@ impl AshenGameState {
             self.active_grading = ColorGradingPreset::BloodEclipse;
         } else {
             self.active_grading = target_grading;
+        }
+        if self.open_world_vista_mode {
+            desired.fog_start = 420.0;
+            desired.fog_end = 18_500.0;
+            desired.fog_density = 0.00010;
         }
         self.current_atm =
             interpolate_mood(&self.current_atm, &desired, (dt * 2.2).clamp(0.0, 1.0));
@@ -1898,8 +2324,14 @@ impl AshenGameState {
             return;
         }
 
-        // Handle player controls & state machine.
-        self.tick_player(input, consume_edge, dt);
+        // Handle player controls & state machine (sanctuary combat only while on foot near `(0, 0)`).
+        if self.travel_mode == TravelMode::Foot
+            && !self.auto_tour_active
+            && self.player_world_pos.x.abs() < 120.0
+            && self.player_world_pos.z.abs() < 120.0
+        {
+            self.tick_player(input, consume_edge, dt);
+        }
 
         // Check Fog Gate entry into Pale Gate Cathedral boss arena!
         if self.player_pos.z < FOG_GATE_POS.z - 2.6 && !self.boss.defeated && !self.boss.engaged {

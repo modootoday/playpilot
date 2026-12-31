@@ -8,13 +8,16 @@ use std::process::ExitCode;
 #[cfg(feature = "headless-cook")]
 use pp_base::{EngineError, EngineResult};
 #[cfg(feature = "headless-cook")]
-use souls_sandbox_core::{run_headless_sandbox, run_playtest_telemetry_harness};
+use souls_sandbox_core::{
+    run_headless_sandbox, run_playtest_telemetry_harness, run_world_tour_smoke,
+};
 
 #[cfg(feature = "headless-cook")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RunMode {
     HeadlessSmoke,
     PlaytestTelemetry,
+    WorldTourSmoke,
     #[cfg(feature = "native-demo")]
     PlayLive,
     #[cfg(feature = "native-demo")]
@@ -45,6 +48,9 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
             }
             "--playtest-telemetry" => {
                 mode = RunMode::PlaytestTelemetry;
+            }
+            "--world-tour-smoke" => {
+                mode = RunMode::WorldTourSmoke;
             }
             #[cfg(feature = "native-demo")]
             "--play" => {
@@ -91,7 +97,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
                 i += 1;
                 let shot_name = items.get(i).ok_or_else(|| {
                     EngineError::InvalidArgument(
-                        "--shot requires a preset name (overview, boss, phase2, editor)".into(),
+                        "--shot requires a preset name (overview, boss, phase2, editor, world_vista, world_atlas)".into(),
                     )
                 })?;
                 match &mut mode {
@@ -108,7 +114,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<RunMode> {
             }
             other => {
                 return Err(EngineError::InvalidArgument(format!(
-                    "unsupported argument '{other}' (expected --headless-sim-smoke, --playtest-telemetry, --play, --render-screenshot <path> [--shot overview|boss|phase2|editor], or --bench-frames <N> [--shot overview|boss|phase2|editor])"
+                    "unsupported argument '{other}' (expected --headless-sim-smoke, --playtest-telemetry, --world-tour-smoke, --play, --render-screenshot <path> [--shot overview|boss|phase2|editor|world_vista|world_atlas], or --bench-frames <N> [--shot ...])"
                 )));
             }
         }
@@ -150,9 +156,37 @@ fn main() -> ExitCode {
         };
     }
 
+    if mode == RunMode::WorldTourSmoke {
+        let first = run_world_tour_smoke();
+        let second = run_world_tour_smoke();
+        if first.digest != second.digest {
+            eprintln!(
+                "souls-sandbox world-tour-smoke determinism failure: run1={:#018x} run2={:#018x}",
+                first.digest, second.digest
+            );
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "souls-sandbox world-tour-smoke ok: area_km2={:.2} span_m={:.0} regions={}/7 graces={}/9 tour_dist_km={:.2} elev_min={:.1} elev_max={:.1} max_cells={} max_props={} clipmap_tris={} max_origin_err_m={:.2} digest={:#018x}",
+            first.area_km2,
+            first.span_m,
+            first.regions_visited,
+            first.graces_checked,
+            first.tour_distance_km,
+            first.elev_min_m,
+            first.elev_max_m,
+            first.max_active_cells,
+            first.max_streamed_props,
+            first.clipmap_tris,
+            first.max_origin_err_m,
+            first.digest,
+        );
+        return ExitCode::SUCCESS;
+    }
+
     #[cfg(feature = "native-demo")]
     match mode {
-        RunMode::PlaytestTelemetry => return ExitCode::SUCCESS,
+        RunMode::PlaytestTelemetry | RunMode::WorldTourSmoke => return ExitCode::SUCCESS,
         RunMode::PlayLive => {
             return match souls_sandbox_core::game::run_live_demo() {
                 Ok(()) => ExitCode::SUCCESS,
