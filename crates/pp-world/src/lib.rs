@@ -20,7 +20,7 @@ pub mod terrain_ops;
 
 pub use baked_world::{
     BAKED_WORLD_VERSION, BakedTerrain, BakedWorld, BakedWorldChunk, BakedWorldLoader,
-    LoadedTerrainView, WorldLoadReport,
+    LoadedTerrainView, ResidentTerrain, WorldLoadReport,
 };
 pub use biome::normalize_squared_weights;
 pub use cell_grid::{BoundedCellWriter, CellGridStreamer, CellWindow, FiniteCellGrid};

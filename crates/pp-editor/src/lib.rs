@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
+mod active_terrain;
 pub mod bridge;
 #[cfg(feature = "egui-overlay")]
 pub mod egui_overlay;

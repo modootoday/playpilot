@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::active_terrain::ActiveTerrainColliders;
 use pp_assets::{
     AssetId, AssetKind, CookedAsset, NodeWorldTransform, PakReader, PakSceneBundle, ResolverReport,
     SelectedMesh, decode_scene_bindings_with_transforms, validate_node_world_transform,
@@ -27,7 +28,7 @@ use pp_script::{
     BudgetKind, CameraCommand, LuauRuntime, ScriptBudget, ScriptCameraState, ScriptHealth,
     ScriptId, ScriptRaycastHandler, ScriptRaycastHit,
 };
-use pp_world::{BakedWorld, BakedWorldLoader, ChunkState, baked_world::SelectedLodTicket};
+use pp_world::{BakedWorld, BakedWorldLoader, baked_world::SelectedLodTicket};
 
 use crate::project::{StudioProject, validate_project_relative_path};
 use crate::runtime::ProjectRunConfig;
@@ -428,6 +429,7 @@ pub struct LiveProjectSession {
     last_lod_attempt: Option<(BTreeSet<AssetId>, bool)>,
     world_loader: Option<BakedWorldLoader>,
     last_stream_xz: Option<[f64; 2]>,
+    active_terrain: ActiveTerrainColliders,
     camera: OrbitCamera,
     lighting: LiveLightingState,
     materials: BTreeMap<u64, StudioMaterialSpec>,
@@ -440,6 +442,17 @@ impl Drop for LiveProjectSession {
     fn drop(&mut self) {
         // Release raycast closure borrows cleanly before dropping physics/world state.
         self.luau.set_raycast_handler(None);
+        // Drop cannot return an error; report any invariant fault rather than
+        // silently claiming explicit collider teardown. Backend storage is
+        // still owned by this session and is dropped afterwards.
+        match self.physics.lock() {
+            Ok(mut physics) => {
+                if let Err(error) = self.active_terrain.clear(&mut *physics) {
+                    eprintln!("active terrain teardown failed: {error}");
+                }
+            }
+            Err(_) => eprintln!("active terrain teardown: physics mutex poisoned"),
+        }
     }
 }
 
@@ -788,6 +801,7 @@ impl LiveProjectSession {
             last_lod_attempt: None,
             world_loader,
             last_stream_xz: None,
+            active_terrain: ActiveTerrainColliders::default(),
             camera,
             lighting,
             materials,
@@ -808,20 +822,25 @@ impl LiveProjectSession {
             });
             if needs_update {
                 let report = loader.update(cam_xz[0], cam_xz[1])?;
-                self.last_stream_xz = Some(cam_xz);
+                // The loader has already committed. A failed collider
+                // reconciliation must force retry even if the next camera
+                // returns to the last successfully reconciled eye.
+                self.last_stream_xz = None;
                 if !report.transitions.is_empty() {
                     self.last_lod_view = None;
                     self.last_lod_attempt = None;
                 }
-                if self.ticks_executed == 0 || !report.transitions.activated.is_empty() {
-                    let active_coords: Vec<_> = loader
-                        .resident_chunks()
-                        .filter_map(|(coord, state)| (state == ChunkState::Active).then_some(coord))
-                        .collect();
-                    for coord in active_coords {
-                        let _ = loader.terrain_view(coord, cam_xz)?;
-                    }
+                {
+                    let mut physics = self
+                        .physics
+                        .lock()
+                        .map_err(|_| EngineError::Internal("physics mutex poisoned".into()))?;
+                    self.active_terrain.reconcile(&mut *physics, loader)?;
                 }
+                self.last_stream_xz = Some(cam_xz);
+                // A same-camera retry after a failed reconcile returns an
+                // actual report (possibly empty); the native cache reconciles
+                // against the current immutable resident-ID snapshot.
                 resolver_report = Some(report.streaming);
             }
         }
@@ -1213,6 +1232,23 @@ impl LiveProjectSession {
                 EngineError::InvalidArgument("not a selected-only LOD session".into())
             })?;
         Ok(loader.set_budget(bytes))
+    }
+    #[cfg(test)]
+    pub(crate) fn active_terrain_snapshot(
+        &self,
+    ) -> BTreeMap<pp_world::ChunkCoord, (pp_physics::ColliderHandle, usize)> {
+        self.active_terrain.snapshot()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terrain_test_ray(
+        &self,
+        origin: DVec3,
+    ) -> EngineResult<Option<pp_physics::RaycastHit>> {
+        self.physics
+            .lock()
+            .map_err(|_| EngineError::Internal("physics mutex poisoned".into()))?
+            .raycast(origin, Vec3::NEG_Y, 80.0)
     }
     /// Returns the optional `.ppworld` streaming loader.
     pub fn world_loader(&self) -> Option<&BakedWorldLoader> {
@@ -1607,5 +1643,267 @@ mod static_lod_bound_tests {
             authored_bound_distance(DVec3::new(10.0, 0.0, 0.0), &m, [0.0; 3], 1.0),
             Some(0.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod active_terrain_tests {
+    use super::*;
+    use pp_assets::{PakWriter, encode_heightfield};
+    use pp_world::{BAKED_WORLD_VERSION, BakedTerrain, BakedWorldChunk, ChunkCoord, ChunkState};
+
+    struct TerrainPack(PathBuf);
+    impl Drop for TerrainPack {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    fn fixture() -> EngineResult<TerrainPack> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| EngineError::Internal(e.to_string()))?
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "pp-active-terrain-{}-{stamp}.pppak",
+            std::process::id()
+        ));
+        let mut writer = PakWriter::new();
+        let a = AssetId::from_path("a.ppfh");
+        let b = AssetId::from_path("b.ppfh");
+        writer.add_entry(
+            a,
+            AssetKind::Heightfield,
+            "a.ppfh",
+            encode_heightfield(3, 3, &[2., 6., 10., 4., 8., 12., 6., 10., 14.])?,
+        )?;
+        let large: Vec<_> = (0..17)
+            .flat_map(|z| (0..17).map(move |x| 10.0 + z as f32 - x as f32 * 0.5))
+            .collect();
+        writer.add_entry(
+            b,
+            AssetKind::Heightfield,
+            "b.ppfh",
+            encode_heightfield(17, 17, &large)?,
+        )?;
+        let chunks = [
+            ([0, 0], a, 32.),
+            ([1, 0], a, 32.),
+            ([5000, -6000], b, 4.),
+            ([5001, -6000], b, 4.),
+        ]
+        .into_iter()
+        .map(|(coord, heightfield, sample_spacing)| BakedWorldChunk {
+            coord,
+            terrain: Some(BakedTerrain {
+                heightfield,
+                sample_spacing,
+            }),
+            visual_assets: Vec::new(),
+            active_assets: Vec::new(),
+        })
+        .collect();
+        let world = BakedWorld {
+            version: BAKED_WORLD_VERSION,
+            cell_size: 64.,
+            chunks,
+        };
+        writer.add_entry(
+            AssetId::from_path("terrain.ppworld"),
+            AssetKind::Raw,
+            "terrain.ppworld",
+            serde_json::to_vec(&world).unwrap(),
+        )?;
+        writer.add_entry(
+            AssetId::from_path("probe.luau"),
+            AssetKind::Script,
+            "probe.luau",
+            b"function on_tick(_dt) host.raycast(24,40,40,0,-1,0,80) end".to_vec(),
+        )?;
+        fs::write(&path, writer.finish()?).map_err(|e| EngineError::Io(e.to_string()))?;
+        Ok(TerrainPack(path))
+    }
+
+    fn eye(session: &mut LiveProjectSession, position: [f64; 3]) {
+        *session.camera_mut() = OrbitCamera::from_eye_and_target(
+            position,
+            DVec3::new(position[0], 0.0, position[2] + 20.0),
+        );
+    }
+
+    #[test]
+    fn active_terrain_reconcile_rollback_retry_and_owned_handle_counts() -> EngineResult<()> {
+        let pack = fixture()?;
+        let cfg = ProjectRunConfig {
+            camera_position: [32., 2., 32.],
+            ..ProjectRunConfig::default()
+        };
+        let mut session = LiveProjectSession::open_pak_file(&pack.0, &cfg)?;
+        assert!(session.active_terrain_snapshot().is_empty());
+        session.step_fixed_tick()?;
+        let initial = session.active_terrain_snapshot();
+        assert_eq!(initial.len(), 2);
+        assert_ne!(
+            initial[&ChunkCoord::new(0, 0)].0,
+            initial[&ChunkCoord::new(1, 0)].0
+        );
+        assert_eq!(initial.values().map(|entry| entry.1).sum::<usize>(), 72);
+        assert_eq!(
+            session
+                .physics
+                .lock()
+                .unwrap()
+                .live_handle_counts()
+                .heightfields,
+            2
+        );
+        let initial_body_count = session.physics.lock().unwrap().body_count();
+        session.step_fixed_tick()?;
+        assert_eq!(session.active_terrain_snapshot(), initial);
+        eye(&mut session, [32., 40., 32.]); // same XZ, no churn
+        session.step_fixed_tick()?;
+        assert_eq!(session.active_terrain_snapshot(), initial);
+        let a = DVec3::new(24., 40., 40.);
+        assert!((session.terrain_test_ray(a)?.unwrap().point[1] - 7.5).abs() < 0.05);
+        let shared = DVec3::new(88., 40., 40.);
+        assert!((session.terrain_test_ray(shared)?.unwrap().point[1] - 7.5).abs() < 0.05);
+
+        // One actual new collider succeeds inside the transaction, then
+        // injected second-add failure rolls it back before old owners retire.
+        let b_eye = [320032., 2., -383968.];
+        eye(&mut session, b_eye);
+        session.active_terrain.fail_after_additions(1);
+        let before_ticks = session.ticks_executed;
+        let before_queries = session.raycasts_served();
+        assert!(matches!(
+            session.step_fixed_tick(),
+            Err(EngineError::OutOfCapacity(_))
+        ));
+        assert_eq!(session.ticks_executed, before_ticks);
+        assert_eq!(session.raycasts_served(), before_queries);
+        assert_eq!(session.active_terrain_snapshot(), initial);
+        assert_eq!(
+            session
+                .physics
+                .lock()
+                .unwrap()
+                .live_handle_counts()
+                .heightfields,
+            2
+        );
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .state_of(ChunkCoord::new(5000, -6000)),
+            ChunkState::Active
+        );
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .state_of(ChunkCoord::new(0, 0)),
+            ChunkState::Unloaded
+        );
+        assert!(session.last_stream_xz.is_none());
+        // Exact same camera retry sees committed Active coordinates even if
+        // loader reports no new transitions.
+        let retry = session.step_fixed_tick()?;
+        assert!(retry.resolver_report.is_some());
+        let moved = session.active_terrain_snapshot();
+        assert_eq!(moved.len(), 2);
+        assert_eq!(
+            moved.values().map(|entry| entry.1).sum::<usize>(),
+            2 * 17 * 17 * 4
+        );
+        assert_ne!(
+            moved[&ChunkCoord::new(5000, -6000)].0,
+            moved[&ChunkCoord::new(5001, -6000)].0
+        );
+        assert_eq!(
+            session.physics.lock().unwrap().body_count(),
+            initial_body_count
+        );
+        assert!(session.terrain_test_ray(a)?.is_none());
+        let b = DVec3::new(320024., 40., -383960.);
+        let hit = session.terrain_test_ray(b)?.unwrap();
+        assert!((hit.point[1] - 17.).abs() < 0.05); // 10 - 0.125*24 + 0.25*40
+        assert!((hit.point[0] - b.x).abs() < 1e-6 && (hit.point[2] - b.z).abs() < 1e-6);
+
+        // If the caller returns to the previously successful camera following
+        // a failed reconciliation, retry must still restore actual loader state.
+        eye(&mut session, cfg.camera_position);
+        session.active_terrain.fail_after_additions(1);
+        assert!(session.step_fixed_tick().is_err());
+        assert_eq!(session.active_terrain_snapshot(), moved);
+        assert!(session.last_stream_xz.is_none());
+        eye(&mut session, b_eye);
+        session.step_fixed_tick()?;
+        assert_eq!(session.active_terrain_snapshot(), moved);
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .state_of(ChunkCoord::new(5000, -6000)),
+            ChunkState::Active
+        );
+        assert!(session.terrain_test_ray(b)?.is_some());
+        // Actual explicit registry teardown; unrelated body count unchanged.
+        session
+            .active_terrain
+            .clear(&mut *session.physics.lock().unwrap())?;
+        assert!(session.active_terrain_snapshot().is_empty());
+        assert_eq!(
+            session
+                .physics
+                .lock()
+                .unwrap()
+                .live_handle_counts()
+                .heightfields,
+            0
+        );
+        assert_eq!(
+            session.physics.lock().unwrap().body_count(),
+            initial_body_count
+        );
+
+        // Real loader budget rejection precedes collider mutation.
+        let low = ProjectRunConfig {
+            stream_budget_bytes: 1024,
+            ..cfg
+        };
+        let mut bounded = LiveProjectSession::open_pak_file(&pack.0, &low)?;
+        bounded.step_fixed_tick()?;
+        let previous = bounded.active_terrain_snapshot();
+        let resident_ids = bounded
+            .world_loader()
+            .unwrap()
+            .resolver()
+            .resident_ids()
+            .collect::<Vec<_>>();
+        let ticks = bounded.ticks_executed;
+        eye(&mut bounded, b_eye);
+        assert!(matches!(
+            bounded.step_fixed_tick(),
+            Err(EngineError::OutOfCapacity(_))
+        ));
+        assert_eq!(bounded.active_terrain_snapshot(), previous);
+        assert_eq!(bounded.ticks_executed, ticks);
+        assert_eq!(
+            bounded
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .resident_ids()
+                .collect::<Vec<_>>(),
+            resident_ids
+        );
+        assert!(bounded.terrain_test_ray(a)?.is_some());
+        assert!(bounded.terrain_test_ray(b)?.is_none());
+        println!(
+            "active terrain actual distinct handles, stationary/y-only unchanged; copies 72→2312B across shared sources, injected second-add rollback retains old handles/no tick/query; same-eye and return-to-old-eye recovery, f64 distant ray h≈{}, explicit clear heightfields0, 1024B resolver denial retains old terrain/body state",
+            hit.point[1]
+        );
+        Ok(())
     }
 }
