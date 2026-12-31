@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 use pp_base::{DVec3, EngineError, EngineResult, Vec3};
 use pp_render::{MeshData, PbrVertex};
+use pp_world::terrain_ops::{lerp, smooth_max, smooth_min, smooth_terrace, smootherstep_edges};
 use pp_world::{
     GeoClipmap, GeoClipmapConfig, GeoClipmapRing, PlanarAabb, PolylineField,
     normalize_squared_weights,
@@ -572,7 +573,7 @@ impl SeoulScaleWorldField {
     /// Half-width in meters of the Ashen Rift River channel at `wx`.
     #[inline]
     pub fn river_half_width(wx: f64) -> f64 {
-        let estuary = smootherstep_f64(-2_000.0, -9_500.0, wx) * 280.0;
+        let estuary = smootherstep_edges(-2_000.0, -9_500.0, wx) * 280.0;
         540.0 + 95.0 * (wx * 0.00051 + 1.1).sin() + estuary
     }
 
@@ -629,12 +630,12 @@ impl SeoulScaleWorldField {
         let s_sanctuary = gauss(wx, wz, 920.0, 920.0) * 1.45;
         // 1. Crownspire Highlands across the northern alpine belt.
         let s_crown = gauss(qx + 600.0, qz + 7_600.0, 5_600.0, 4_200.0) * 1.35
-            + smootherstep_f64(-1_200.0, -5_600.0, qz) * 0.85;
+            + smootherstep_edges(-1_200.0, -5_600.0, qz) * 0.85;
         // 2. The Sunken Isle along the central river corridor.
         let rz = Self::river_center_z(wx);
         let rw = Self::river_half_width(wx) + 860.0;
         let river_band = (-((wz - rz) / rw).powi(2)).exp();
-        let river_mid = 1.0 - smootherstep_f64(3_800.0, 7_600.0, wx.abs());
+        let river_mid = 1.0 - smootherstep_edges(3_800.0, 7_600.0, wx.abs());
         let s_sunken = river_band * river_mid * 1.25;
         // 3. Verdant Canopy Spire eastern highlands.
         let s_canopy = gauss(qx - 7_600.0, qz + 1_600.0, 4_400.0, 4_600.0) * 1.35;
@@ -691,7 +692,7 @@ impl SeoulScaleWorldField {
         if d2 >= MAX_R_SQ {
             return 0.0;
         }
-        (1.0 - smootherstep_f64(110.0, MAX_R, d2.sqrt())) * 68.0
+        (1.0 - smootherstep_edges(110.0, MAX_R, d2.sqrt())) * 68.0
     }
 
     /// Continuous roadbed weight in `[0.0, 1.0]` along the continental stone-causeway
@@ -723,7 +724,7 @@ impl SeoulScaleWorldField {
         if best_d2 >= MAX_R_SQ {
             0.0
         } else {
-            1.0 - smootherstep_f64(18.0, MAX_R, best_d2.sqrt())
+            1.0 - smootherstep_edges(18.0, MAX_R, best_d2.sqrt())
         }
     }
 
@@ -750,29 +751,28 @@ impl SeoulScaleWorldField {
         let h_sanctuary = 11.5 + medium_detail * 0.28 + fine_crag * 0.35;
 
         let d_crown = ((wx + 800.0) / 5_200.0).hypot((wz + 7_800.0) / 3_600.0);
-        let crown_spire = (1.0 - smootherstep_f64(0.0, 2_400.0, (wx + 800.0).hypot(wz + 7_800.0)))
-            .powf(1.85)
-            * 290.0;
-        let crown_env = (1.0 - smootherstep_f64(0.15, 1.15, d_crown)).powi(2);
+        let crown_spire =
+            (1.0 - smootherstep_edges(0.0, 2_400.0, (wx + 800.0).hypot(wz + 7_800.0))).powf(1.85)
+                * 290.0;
+        let crown_env = (1.0 - smootherstep_edges(0.15, 1.15, d_crown)).powi(2);
         let h_crown =
             95.0 + macro_hills * 0.9 + ridge * 390.0 + crown_env * 160.0 + crown_spire + fine_crag;
 
         let h_sunken = 14.0 + macro_hills * 0.38 + medium_detail * 0.45 + fine_crag * 0.5;
 
         let d_tree = (wx - 7_800.0).hypot(wz + 2_100.0);
-        let tree_knoll = (1.0 - smootherstep_f64(220.0, 2_400.0, d_tree)) * 165.0;
+        let tree_knoll = (1.0 - smootherstep_edges(220.0, 2_400.0, d_tree)) * 165.0;
         let h_canopy = 68.0 + macro_hills * 0.72 + medium_detail * 0.65 + tree_knoll + fine_crag;
 
         let h_mire = 4.5 + (macro_hills * 0.22) + medium_detail * 0.35 + fine_crag * 0.25;
 
         let raw_cinder = 88.0 + macro_hills * 0.75 + ridge * 135.0;
-        let h_cinder =
-            smooth_terrace_f64(raw_cinder, 42.0, 0.45) + medium_detail * 0.42 + fine_crag;
+        let h_cinder = smooth_terrace(raw_cinder, 42.0, 0.45) + medium_detail * 0.42 + fine_crag;
 
         // Duskcrag volcanic caldera ring peaking around ~620 m with gentle central bowl.
         let d_cald = (wx + 2_200.0).hypot(wz - 8_600.0);
         let rim_ring = (-((d_cald - 1_350.0) / 1_150.0).powi(2)).exp() * 240.0;
-        let bowl_dip = (1.0 - smootherstep_f64(200.0, 1_100.0, d_cald)) * 95.0;
+        let bowl_dip = (1.0 - smootherstep_edges(200.0, 1_100.0, d_cald)) * 95.0;
         let h_dusk = 120.0 + macro_hills * 0.85 + ridge * 260.0 + rim_ring - bowl_dip + fine_crag;
 
         let h_base = w[0] * h_sanctuary
@@ -785,16 +785,16 @@ impl SeoulScaleWorldField {
 
         // Connect highlands to central river through smooth-min tributary gorges.
         let trib_carve = Self::sample_tributary_carve(wx, wz);
-        let mut h = smin_f64(h_base, (h_base - trib_carve).max(-12.0), 38.0);
+        let mut h = smooth_min(h_base, (h_base - trib_carve).max(-12.0), 38.0);
 
         // Raise a gentle natural plateau around the starting Ashen Gate sanctuary `(0, 0)`.
         let d_origin = wx.hypot(wz);
-        let origin_plateau = 1.0 - smootherstep_f64(140.0, 780.0, d_origin);
-        h = lerp_f64(h, 10.5 + fine_crag * 0.30, origin_plateau * 0.90);
+        let origin_plateau = 1.0 - smootherstep_edges(140.0, 780.0, d_origin);
+        h = lerp(h, 10.5 + fine_crag * 0.30, origin_plateau * 0.90);
 
         // Smooth continental rim elevation framing the outer world boundary (`11.1..12.3 km`).
         let edge_dist = wx.abs().max(wz.abs());
-        let rim = smootherstep_f64(11_100.0, 12_288.0, edge_dist);
+        let rim = smootherstep_edges(11_100.0, 12_288.0, edge_dist);
         h += rim * (85.0 + ridge * 110.0);
 
         // Carve the meandering Ashen Rift River trench down to -24 m bed with C2 banks.
@@ -802,21 +802,21 @@ impl SeoulScaleWorldField {
         let half_w = Self::river_half_width(wx);
         let d_river = (wz - river_z).abs();
         if d_river < half_w + 680.0 {
-            let bank_t = smootherstep_f64(half_w * 0.52, half_w + 680.0, d_river);
+            let bank_t = smootherstep_edges(half_w * 0.52, half_w + 680.0, d_river);
             let bed_h = -24.0 + (fbm_2d(wx * 0.004, wz * 0.004, 2) - 0.5) * 2.4;
-            h = lerp_f64(bed_h, h, bank_t);
+            h = lerp(bed_h, h, bank_t);
         }
 
         // Raise Sunken Isle of Cinders organically out of the river via smooth-max.
         let d_isle = ((wx + 3_200.0) / 920.0).hypot((wz - 2_150.0) / 460.0);
         if d_isle < 1.45 {
-            let isle_t = 1.0 - smootherstep_f64(0.28, 1.35, d_isle);
+            let isle_t = 1.0 - smootherstep_edges(0.28, 1.35, d_isle);
             let isle_target = 15.0 + medium_detail * 0.28;
-            h = smax_f64(h, lerp_f64(-24.0, isle_target, isle_t), 6.0);
+            h = smooth_max(h, lerp(-24.0, isle_target, isle_t), 6.0);
         }
 
         // Soft upper bound via smooth-min avoids artificial flat plateau clipping on peaks.
-        (smin_f64(h.max(-25.5), 915.0, 48.0), w, road_f)
+        (smooth_min(h.max(-25.5), 915.0, 48.0), w, road_f)
     }
 
     /// Pure `f64` continental elevation with continuous 7-biome geomorphology blending,
@@ -840,12 +840,12 @@ impl SeoulScaleWorldField {
             }
             let (continental, w, road_f) = Self::sample_continental_with_meta(wx, wz);
             if d < SANCTUARY_BLEND_RADIUS_M {
-                let t = smootherstep_f64(SANCTUARY_CORE_RADIUS_M, SANCTUARY_BLEND_RADIUS_M, d);
+                let t = smootherstep_edges(SANCTUARY_CORE_RADIUS_M, SANCTUARY_BLEND_RADIUS_M, d);
                 let local_h = f64::from(local_fn(
                     wx.clamp(-127.0, 127.0) as f32,
                     wz.clamp(-127.0, 127.0) as f32,
                 ));
-                return (lerp_f64(local_h, continental, t), w, road_f);
+                return (lerp(local_h, continental, t), w, road_f);
             }
             return (continental, w, road_f);
         }
@@ -940,10 +940,11 @@ impl SeoulScaleWorldField {
 
         let road_color = [0.20_f32, 0.18, 0.15];
         let silt = [0.055_f32, 0.060, 0.068];
-        let wet_t = 1.0 - smootherstep_f64(RIVER_WATER_LEVEL_M - 1.5, RIVER_WATER_LEVEL_M + 9.0, h);
-        let rock_t = smootherstep_f64(0.13, 0.44, f64::from(slope));
-        let snow_t = smootherstep_f64(280.0, 470.0, h)
-            * (1.0 - smootherstep_f64(0.32, 0.62, f64::from(slope)));
+        let wet_t =
+            1.0 - smootherstep_edges(RIVER_WATER_LEVEL_M - 1.5, RIVER_WATER_LEVEL_M + 9.0, h);
+        let rock_t = smootherstep_edges(0.13, 0.44, f64::from(slope));
+        let snow_t = smootherstep_edges(280.0, 470.0, h)
+            * (1.0 - smootherstep_edges(0.32, 0.62, f64::from(slope)));
         let road_t = if h > RIVER_WATER_LEVEL_M + 2.0 {
             road_f * (1.0 - rock_t * 0.6)
         } else {
@@ -1025,11 +1026,11 @@ fn grass_cover_density(
         return 0.0;
     }
     let slope = f64::from(1.0 - normal.y.clamp(0.0, 1.0));
-    let wet = smootherstep_f64(RIVER_WATER_LEVEL_M + 2.5, RIVER_WATER_LEVEL_M + 9.0, height);
-    let rock = 1.0 - smootherstep_f64(0.13, 0.28, slope);
-    let snow = 1.0 - smootherstep_f64(280.0, 470.0, height);
-    let road = 1.0 - smootherstep_f64(0.05, 0.25, road);
-    let sanctuary = smootherstep_f64(SANCTUARY_BLEND_RADIUS_M, 320.0, x.hypot(z));
+    let wet = smootherstep_edges(RIVER_WATER_LEVEL_M + 2.5, RIVER_WATER_LEVEL_M + 9.0, height);
+    let rock = 1.0 - smootherstep_edges(0.13, 0.28, slope);
+    let snow = 1.0 - smootherstep_edges(280.0, 470.0, height);
+    let road = 1.0 - smootherstep_edges(0.05, 0.25, road);
+    let sanctuary = smootherstep_edges(SANCTUARY_BLEND_RADIUS_M, 320.0, x.hypot(z));
     let biome: f64 = weights
         .iter()
         .zip([0.65, 0.55, 0.70, 0.85, 0.30, 0.25, 0.08])
@@ -1324,7 +1325,7 @@ fn shade_ring(
                 let dz = z % 2;
                 let a = vertices[(z - dz) * stride + x - dx].color;
                 let b = vertices[(z + dz) * stride + x + dx].color;
-                let t = smootherstep_f64(20.0, 24.0, f64::from(edge)) as f32;
+                let t = smootherstep_edges(20.0, 24.0, f64::from(edge)) as f32;
                 for (c, (a, b)) in vertices[z * stride + x]
                     .color
                     .iter_mut()
@@ -2504,7 +2505,7 @@ fn value_noise_2d(x: f64, z: f64) -> f64 {
     let n10 = hash_2d(ix + 1, iz);
     let n01 = hash_2d(ix, iz + 1);
     let n11 = hash_2d(ix + 1, iz + 1);
-    lerp_f64(lerp_f64(n00, n10, ux), lerp_f64(n01, n11, ux), uz)
+    lerp(lerp(n00, n10, ux), lerp(n01, n11, ux), uz)
 }
 
 fn fbm_2d(x: f64, z: f64, octaves: usize) -> f64 {
@@ -2534,48 +2535,6 @@ fn ridged_fbm_2d(x: f64, z: f64, octaves: usize) -> f64 {
         freq *= 2.07;
     }
     if norm > 0.0 { sum / norm } else { 0.0 }
-}
-
-#[inline]
-fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
-    a + (b - a) * t
-}
-
-#[inline]
-fn smootherstep_f64(e0: f64, e1: f64, x: f64) -> f64 {
-    let denom = e1 - e0;
-    let t = if denom.abs() > 1e-9 {
-        ((x - e0) / denom).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
-}
-
-#[inline]
-fn smin_f64(a: f64, b: f64, k: f64) -> f64 {
-    let h = (0.5 + 0.5 * (b - a) / k.max(1e-6)).clamp(0.0, 1.0);
-    lerp_f64(b, a, h) - k * h * (1.0 - h)
-}
-
-#[inline]
-fn smax_f64(a: f64, b: f64, k: f64) -> f64 {
-    -smin_f64(-a, -b, k)
-}
-
-#[inline]
-fn smooth_terrace_f64(h: f64, step: f64, sharpness: f64) -> f64 {
-    let s = step.max(1.0);
-    let q = h / s;
-    let f = q.fract();
-    let base = q - f;
-    let smoothed = if f >= 0.0 {
-        lerp_f64(f, f * f * (3.0 - 2.0 * f), sharpness.clamp(0.0, 1.0))
-    } else {
-        let p = f + 1.0;
-        lerp_f64(p, p * p * (3.0 - 2.0 * p), sharpness.clamp(0.0, 1.0)) - 1.0
-    };
-    (base + smoothed) * s
 }
 
 #[inline]
