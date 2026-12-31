@@ -42,6 +42,8 @@ struct FrameUniforms {
     aerial_mie: vec4<f32>,
     // Rayleigh/aerosol multipliers, absolute camera altitude (meters), enabled.
     aerial_params: vec4<f32>,
+    // Absolute render origin (metres), only for procedural material lookup.
+    material_origin: vec4<f32>,
 };
 
 @group(0) @binding(0)

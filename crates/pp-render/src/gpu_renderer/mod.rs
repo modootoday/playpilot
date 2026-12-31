@@ -21,7 +21,7 @@ use std::path::Path;
 #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
 use std::sync::mpsc;
 
-use pp_base::{EngineError, EngineResult, Mat4, SlotMap, Vec3};
+use pp_base::{DVec3, EngineError, EngineResult, Mat4, SlotMap, Vec3};
 use wgpu::BindingResource;
 use wgpu::util::DeviceExt;
 
@@ -55,7 +55,7 @@ pub use types::{
     StaticPreparationReceipt, StaticSurfaceMode, SurfaceLobe,
 };
 
-const FRAME_UNIFORM_FLOATS: usize = 336;
+const FRAME_UNIFORM_FLOATS: usize = 340;
 const SHADOW_UNIFORM_FLOATS: usize = 36;
 const POST_UNIFORM_FLOATS: usize = 8;
 const DRAW_INSTANCE_FLOATS: usize = 28;
@@ -178,6 +178,7 @@ pub struct GpuSceneRenderer {
     shader_sources: ShaderSources,
     depth_mode: SceneDepthMode,
     aerial_perspective: Option<AerialPerspective>,
+    procedural_material_origin: Vec3,
     targets: RenderTargets,
     /// Pass order of the last frame, reused until its effects or the viewport size change.
     schedule: Option<(FrameFeatures, Vec<FramePass>)>,
@@ -573,6 +574,7 @@ impl GpuSceneRenderer {
             shader_sources,
             depth_mode: SceneDepthMode::default(),
             aerial_perspective: None,
+            procedural_material_origin: Vec3::ZERO,
             targets,
             schedule: None,
             #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
@@ -704,6 +706,28 @@ impl GpuSceneRenderer {
     /// must retain the corresponding aerial uniform fields and transfer functions.
     pub fn set_aerial_perspective(&mut self, settings: Option<AerialPerspective>) {
         self.aerial_perspective = settings;
+    }
+
+    /// Set the absolute world origin of the current render-relative scene.
+    ///
+    /// Only the built-in procedural static triplanar material coordinates and
+    /// macro noise use this offset; camera, light, depth, fog, authored UVs,
+    /// skinned materials and explicit water UVs remain unchanged. Set it in the
+    /// same frame as rebased model/camera transforms. Default is zero.
+    /// The GPU receives f32 metre coordinates; finite representability is
+    /// checked, but arbitrary large-world submillimeter precision is not promised.
+    /// Reconstructed material coordinates outside the practical f32 phase
+    /// domain (absolute components over 10 million metres, or nonfinite)
+    /// use the existing local material lookup instead.
+    pub fn set_procedural_material_origin(&mut self, origin: DVec3) -> EngineResult<()> {
+        let packed = origin.as_vec3();
+        if !origin.is_finite() || !packed.is_finite() {
+            return Err(EngineError::InvalidArgument(
+                "procedural material origin must be finite and f32-representable".into(),
+            ));
+        }
+        self.procedural_material_origin = packed;
+        Ok(())
     }
 
     /// Logical static payload and actual opaque/cutout draw receipt for the last encoded frame.

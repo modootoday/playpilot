@@ -418,17 +418,28 @@ fn shade_surface(in: VsOut, world_normal: vec3<f32>, ssao_weight: f32) -> vec4<f
             ao = ao * mix(1.0, orm.r, 0.55 * mask);
             n = perturb_normal(base_n, ts, dpx, dpy, duvx, duvy);
         } else if (mask > 0.01) {
-            let macro_n = noise3(in.world_pos * 0.31);
+            // Reconstruct absolute material coordinates only here. The offset
+            // is constant across a frame; derivatives stay render-local.
+            var material_pos = in.world_pos + frame.material_origin.xyz;
+            // Rebased material coordinates outside a practical f32 phase
+            // domain are not reliable. Keep the legacy local lookup instead
+            // of sampling nonfinite/overflowed coordinates. Zero-origin
+            // callers retain their existing behavior without this opt-in guard.
+            if (any(frame.material_origin.xyz != vec3<f32>(0.0)) &&
+                !all(abs(material_pos) <= vec3<f32>(1e7))) {
+                material_pos = in.world_pos;
+            }
+            let macro_n = noise3(material_pos * 0.31);
             let strength = nrm_scale * mask * fade;
             let scale = select(0.24, 0.19, layer == LAYER_MOSS || layer == LAYER_CLIFF);
-            var s = sample_triplanar(in.world_pos, dpx, dpy, base_n, scale, layer, strength);
+            var s = sample_triplanar(material_pos, dpx, dpy, base_n, scale, layer, strength);
 
             if (layer == LAYER_MOSS) {
                 // Height-aware splat: ledges poke through the moss before the slope fully turns to rock.
                 let slope = 1.0 - clamp(base_n.y, 0.0, 1.0);
                 let cover = smoothstep(0.10, 0.42, slope + (macro_n - 0.5) * 0.14);
                 if (cover > 0.005) {
-                    let cliff = sample_triplanar(in.world_pos, dpx, dpy, base_n, 0.13, LAYER_CLIFF, strength);
+                    let cliff = sample_triplanar(material_pos, dpx, dpy, base_n, 0.13, LAYER_CLIFF, strength);
                     let rock_h = cliff.height + cover * 2.0 - 1.0;
                     let moss_h = s.height + 1.0 - cover * 2.0;
                     let t = clamp((rock_h - moss_h) / 0.36 + 0.5, 0.0, 1.0);

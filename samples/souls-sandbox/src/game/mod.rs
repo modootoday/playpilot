@@ -15,6 +15,7 @@ fn configure_vista_rendering(
     renderer: &mut pp_render::GpuSceneRenderer,
     state: &combat_live::AshenGameState,
 ) -> pp_base::EngineResult<()> {
+    renderer.set_procedural_material_origin(state.render_origin)?;
     let aerial = if state.open_world_vista_mode {
         Some(pp_render::AerialPerspective::earth_like(
             state.camera_world_pos.y,
@@ -986,6 +987,199 @@ mod native_runner {
             "forest coverage settled original exact {} pixels",
             width * height
         );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn vista_terrain_material_remains_anchored_across_real_render_origin_changes()
+    -> EngineResult<()> {
+        let (width, height) = (640, 360);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.setup_world_vista_shot();
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        renderer.set_static_batching(true);
+        renderer.set_settings(pp_render::RenderSettings {
+            cloud_coverage: 0.0,
+            antialiasing: false,
+            ..renderer.settings()
+        });
+        let shader = pp_render::SceneShader::PbrScene.builtin_source();
+        let end = "return vec4<f32>(max(color, vec3<f32>(0.0)), in.color.a);";
+        let anchored = shader.replace(end, "return vec4<f32>(albedo, 1.0);");
+        let legacy = anchored.replace("in.world_pos + frame.material_origin.xyz", "in.world_pos");
+        assert_ne!(legacy, anchored);
+        assert_eq!(shader.matches(end).count(), 1);
+        let shift = pp_base::DVec3::new(512.0, 0.0, -512.0);
+        let mut outcomes = Vec::new();
+        for label in ["vista", "crownspire-road"] {
+            if label != "vista" {
+                let [x, z] = crate::open_world::GRACE_WAYPOINTS[1].xz;
+                let road = crate::open_world::SeoulScaleWorldField::sample_road_factor(x, z);
+                assert!(road > 0.95);
+                let ground = state.sample_world_height_f64(x, z);
+                let eye = pp_base::DVec3::new(x - 8.0, ground + 14.0, z + 20.0);
+                let target = pp_base::DVec3::new(x, ground, z);
+                state.camera_world_pos = eye;
+                state.camera_world_target = target;
+                state.render_origin = crate::open_world::snap_render_origin(eye);
+                state.camera_pos = state.to_render_space(eye);
+                state.camera_target = state.to_render_space(target);
+                state.refresh_clipmap([eye.x, eye.z], true)?;
+                super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+                eprintln!(
+                    "terrain road fixture xz=({x},{z}), canonical CPU road factor={road}, committed geometry unchanged during rebase"
+                );
+            }
+            let base_origin = state.render_origin;
+            let revision = state.clipmap.surface_revision();
+            let terrain_tris = state.clipmap.total_triangles();
+            let capture = |r: &mut GpuSceneRenderer,
+                           state: &mut AshenGameState,
+                           origin: pp_base::DVec3,
+                           empty: bool|
+             -> EngineResult<Vec<u8>> {
+                state.render_origin = origin;
+                state.camera_pos = state.to_render_space(state.camera_world_pos);
+                state.camera_target = state.to_render_space(state.camera_world_target);
+                super::configure_vista_rendering(r, state)?;
+                let built = build_scene_frame(state, &assets, width as f32 / height as f32);
+                let mut items: Vec<_> = built
+                    .draw_items
+                    .iter()
+                    .copied()
+                    .filter(|item| assets.clipmap_ring_meshes.contains(&item.mesh))
+                    .collect();
+                if empty {
+                    items.clear();
+                }
+                for item in &mut items {
+                    item.casts_shadow = false;
+                }
+                let mut lighting = pp_render::SceneLightingParams {
+                    enable_ssao: false,
+                    enable_god_rays: false,
+                    bloom_intensity: 0.0,
+                    time_sec: 1.25,
+                    ..built.lighting
+                };
+                lighting.atmosphere.sun_intensity = 0.0;
+                r.render_frame_to_rgba8(&SceneFrameInput {
+                    camera: built.camera,
+                    lighting,
+                    draw_items: &items,
+                    ..Default::default()
+                })
+            };
+            renderer.reload_shader(pp_render::SceneShader::PbrScene, &legacy)?;
+            let old_a = capture(&mut renderer, &mut state, base_origin, false)?;
+            let old_b = capture(&mut renderer, &mut state, base_origin + shift, false)?;
+            renderer.reload_shader(pp_render::SceneShader::PbrScene, &anchored)?;
+            let new_a = capture(&mut renderer, &mut state, base_origin, false)?;
+            let new_b = capture(&mut renderer, &mut state, base_origin + shift, false)?;
+            let rendered = renderer.static_frame_receipt();
+            let prep = renderer.static_preparation_receipt();
+            assert_eq!(
+                capture(&mut renderer, &mut state, base_origin + shift, false)?,
+                new_b
+            );
+            assert_eq!(renderer.static_preparation_receipt().written_bytes, 0);
+            let sky_a = capture(&mut renderer, &mut state, base_origin, true)?;
+            let sky_b = capture(&mut renderer, &mut state, base_origin + shift, true)?;
+            let mask: Vec<_> = new_a
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(new_b.as_chunks::<4>().0)
+                .zip(sky_a.as_chunks::<4>().0)
+                .zip(sky_b.as_chunks::<4>().0)
+                .map(|(((a, b), sa), sb)| a != sa && b != sb)
+                .collect();
+            let compare = |a: &[u8], b: &[u8]| {
+                let mut count = 0;
+                let mut changed = 0;
+                let mut sum = 0u64;
+                let mut max = 0;
+                for ((a, b), &mask) in a
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(b.as_chunks::<4>().0)
+                    .zip(&mask)
+                {
+                    if mask {
+                        count += 1;
+                        changed += usize::from(a != b);
+                        for c in 0..3 {
+                            let d = a[c].abs_diff(b[c]);
+                            sum += u64::from(d);
+                            max = max.max(d);
+                        }
+                    }
+                }
+                (count, changed, max, sum as f64 / (count * 3) as f64)
+            };
+            let before = compare(&old_a, &old_b);
+            let after = compare(&new_a, &new_b);
+            eprintln!(
+                "sample terrain origin {label}: common/changed/max/mean RGB8 old={before:?}, anchored={after:?}; static={rendered:?}, actual changed rows={prep:?}, tris={terrain_tris}"
+            );
+            // Record both view outcomes before enforcing the original
+            // assertion for both, so a failure cannot hide the other evidence.
+            outcomes.push((label, before, after));
+            assert_eq!(state.clipmap.surface_revision(), revision);
+            assert_eq!(state.clipmap.total_triangles(), terrain_tris);
+            if let Some(dir) = std::env::var_os("PLAYPILOT_TERRAIN_EVIDENCE_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                for (variant, image) in [
+                    ("local-before", &old_a),
+                    ("local-shifted", &old_b),
+                    ("anchored-before", &new_a),
+                    ("anchored-shifted", &new_b),
+                ] {
+                    GpuSceneRenderer::save_rgba8_png(
+                        dir.join(format!("terrain-{label}-{variant}.png")),
+                        width,
+                        height,
+                        image,
+                    )?;
+                }
+            }
+            state.render_origin = base_origin;
+            state.camera_pos = state.to_render_space(state.camera_world_pos);
+            state.camera_target = state.to_render_space(state.camera_world_target);
+        }
+        renderer.reload_shader(pp_render::SceneShader::PbrScene, shader)?;
+        for (label, before, after) in outcomes {
+            match label {
+                "vista" => {
+                    // Actual minified aerial legacy and anchored reads both
+                    // had mean 1.104e-5 RGB8. This view is a strict absolute
+                    // non-regression check, not a claimed defect reproduction.
+                    assert!(before.0 > 1000 && before.0 == after.0);
+                    assert!(after.3 < 0.001, "minified aerial RGB8 mean: {after:?}");
+                }
+                "crownspire-road" => {
+                    // Retain the original resolved-view failure/recovery
+                    // requirement unchanged.
+                    assert!(
+                        before.0 > 1000 && before.3 > 0.5 && after.3 < before.3 * 0.1,
+                        "resolved sample origin assertion failed: before={before:?}, after={after:?}"
+                    );
+                }
+                _ => panic!("unknown material origin diagnostic view: {label}"),
+            }
+        }
         Ok(())
     }
 
