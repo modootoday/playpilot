@@ -1,6 +1,7 @@
 //! Per-frame uniform packing, instance uploads, and render pass encoding.
 
-use std::{collections::HashMap, ops::Range};
+use std::{cell::Cell, collections::HashMap, ops::Range};
+use web_time::Instant;
 
 use pp_base::{EngineResult, Mat4, Vec3, Vec4};
 
@@ -11,7 +12,8 @@ use super::{
     GpuMeshId, GpuSceneRenderer, INITIAL_BONE_CAPACITY, MAX_INTERACTORS, MAX_POINT_LIGHTS,
     PARTICLE_INSTANCE_FLOATS, POST_UNIFORM_FLOATS, ParticleGpu, RIBBON_VERTEX_FLOATS, RibbonVertex,
     SHADOW_MAP_SIZE, SHADOW_UNIFORM_FLOATS, SceneDepthMode, SceneDrawItem, SceneFrameInput,
-    SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt, create_bone_buffer,
+    SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt, StaticPreparationReceipt,
+    create_bone_buffer,
 };
 use crate::cooked::SurfaceCoverage;
 use crate::csm::{CsmConfig, CsmSplit, compute_csm_splits, unit_or};
@@ -273,7 +275,8 @@ fn fullscreen_pass(
 }
 
 /// What the effects pass draws this frame.
-struct EffectCounts {
+struct EffectCounts<'a> {
+    static_visibility: StaticVisibility<'a>,
     god_rays: bool,
     alpha_particles: u32,
     particles: u32,
@@ -287,6 +290,8 @@ struct MeshPass<'a> {
     /// Static items outside are skipped.
     volume: &'a CullVolume,
     accept: fn(&SceneDrawItem) -> bool,
+    visibility: &'a StaticVisibility<'a>,
+    visibility_bit: u8,
     /// Pipelines of static and skinned meshes.
     pipelines: [&'a SurfacePipelines; 2],
     /// Whether solid meshes need their material too, which cutouts always do.
@@ -317,6 +322,26 @@ struct SolidBatchKey {
     visibility: u8,
 }
 
+#[derive(Default)]
+pub(super) struct StaticPacking {
+    groups: Vec<Vec<SceneDrawItem>>,
+    group_masks: Vec<u8>,
+    group_indices: HashMap<SolidBatchKey, usize>,
+    other: Vec<SceneDrawItem>,
+    items: Vec<SceneDrawItem>,
+    masks: Vec<u8>,
+    affine_tests: usize,
+}
+
+struct StaticVisibility<'a> {
+    masks: &'a [u8],
+    draw_affine_tests: Cell<usize>,
+}
+
+fn elapsed_us(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
 #[derive(Clone, Copy, Default)]
 struct EncodedDraws {
     commands: usize,
@@ -337,16 +362,23 @@ impl GpuSceneRenderer {
         &self,
         items: &[SceneDrawItem],
         frame: &FrameView,
-    ) -> Vec<SceneDrawItem> {
+        packed: &mut StaticPacking,
+    ) {
         let camera = CullVolume::new(&frame.cull_view_proj);
         let cascades: Vec<_> = frame
             .cascades
             .iter()
             .map(|cascade| CullVolume::new(&(cascade.light_proj * cascade.light_view)))
             .collect();
-        let mut groups: Vec<Vec<SceneDrawItem>> = Vec::new();
-        let mut group_indices = HashMap::<SolidBatchKey, usize>::new();
-        let mut other = Vec::new();
+        packed.group_indices.clear();
+        packed.group_masks.clear();
+        packed.other.clear();
+        packed.items.clear();
+        packed.masks.clear();
+        packed.affine_tests = 0;
+        for group in &mut packed.groups {
+            group.clear();
+        }
         for &item in items {
             let Some(mesh) = self.meshes.get(item.mesh.0) else {
                 continue;
@@ -355,13 +387,15 @@ impl GpuSceneRenderer {
                 continue;
             }
             if self.coverage(mesh, item.material_id) != SurfaceCoverage::Solid {
-                other.push(item);
+                packed.other.push(item);
                 continue;
             }
+            packed.affine_tests += 1;
             let mut mask =
                 u8::from(camera.contains_affine_box(mesh.bounds_min, mesh.bounds_max, &item.model));
             if item.casts_shadow {
                 for (index, volume) in cascades.iter().enumerate() {
+                    packed.affine_tests += 1;
                     if volume.contains_affine_box(mesh.bounds_min, mesh.bounds_max, &item.model) {
                         mask |= 1 << (index + 1);
                     }
@@ -376,15 +410,23 @@ impl GpuSceneRenderer {
                 mirrored: mesh.index_range(&item.model).start != 0,
                 visibility: mask,
             };
-            let index = *group_indices.entry(key).or_insert_with(|| {
-                let index = groups.len();
-                groups.push(Vec::new());
+            let index = *packed.group_indices.entry(key).or_insert_with(|| {
+                let index = packed.group_masks.len();
+                packed.group_masks.push(mask);
+                if index == packed.groups.len() {
+                    packed.groups.push(Vec::new());
+                }
                 index
             });
-            groups[index].push(item);
+            packed.groups[index].push(item);
         }
         // Deterministic first occurrence group order, stable non-solid order.
-        groups.into_iter().flatten().chain(other).collect()
+        for (group, &mask) in packed.groups.iter().zip(&packed.group_masks) {
+            packed.items.extend_from_slice(group);
+            packed.masks.extend(std::iter::repeat_n(mask, group.len()));
+        }
+        packed.items.extend_from_slice(&packed.other);
+        packed.masks.resize(packed.items.len(), 0);
     }
 
     /// Uploads frame data and encodes every pass, ending with graded color in `output`.
@@ -400,11 +442,19 @@ impl GpuSceneRenderer {
             self.depth_mode,
         )?;
         let submitted_items = input.draw_items.len();
-        let packed = self
-            .static_batching
-            .then(|| self.prepare_solid_batches(input.draw_items, &frame));
+        let optimized = self.static_batching && self.static_preparation_optimized;
+        let packing_start = Instant::now();
+        let mut packed = std::mem::take(&mut self.static_packing);
+        if self.static_batching {
+            self.prepare_solid_batches(input.draw_items, &frame, &mut packed);
+        }
+        let packing_us = elapsed_us(packing_start);
         let effective = SceneFrameInput {
-            draw_items: packed.as_deref().unwrap_or(input.draw_items),
+            draw_items: if self.static_batching {
+                &packed.items
+            } else {
+                input.draw_items
+            },
             ..input.clone()
         };
         let input = &effective;
@@ -412,7 +462,9 @@ impl GpuSceneRenderer {
         self.update_material_table();
         self.upload_uniforms(input, &frame);
         self.upload_bone_matrices(input.bone_matrices);
-        self.upload_draw_instances(input.draw_items);
+        let upload_start = Instant::now();
+        let (written_bytes, write_calls) = self.upload_draw_instances(input.draw_items, optimized);
+        let upload_us = elapsed_us(upload_start);
         let mut static_receipt = StaticFrameReceipt {
             submitted_items,
             uploaded_items: input.draw_items.len(),
@@ -431,6 +483,10 @@ impl GpuSceneRenderer {
             bloom: lighting.bloom_intensity > 0.0,
         };
         let counts = EffectCounts {
+            static_visibility: StaticVisibility {
+                masks: if optimized { &packed.masks } else { &[] },
+                draw_affine_tests: Cell::new(0),
+            },
             god_rays: features.god_rays,
             alpha_particles,
             particles: u32::try_from(input.particles.len()).unwrap_or(u32::MAX),
@@ -442,6 +498,7 @@ impl GpuSceneRenderer {
             Some((planned, passes)) if planned == features => passes,
             _ => self.targets.layout.schedule(features)?,
         };
+        let encode_start = Instant::now();
         for &pass in &schedule {
             if let Some(stats) = self.encode_pass(encoder, pass, input, &frame, &counts, output) {
                 match pass {
@@ -454,6 +511,20 @@ impl GpuSceneRenderer {
         }
         self.schedule = Some((features, schedule));
         self.static_receipt = static_receipt;
+        self.static_preparation_receipt = StaticPreparationReceipt {
+            packing_affine_tests: if self.static_batching {
+                packed.affine_tests
+            } else {
+                0
+            },
+            draw_affine_tests: counts.static_visibility.draw_affine_tests.get(),
+            written_bytes,
+            write_calls,
+            packing_us,
+            upload_us,
+            encode_us: elapsed_us(encode_start),
+        };
+        self.static_packing = packed;
         Ok(())
     }
 
@@ -463,7 +534,7 @@ impl GpuSceneRenderer {
         pass: FramePass,
         input: &SceneFrameInput<'_>,
         frame: &FrameView,
-        counts: &EffectCounts,
+        counts: &EffectCounts<'_>,
         output: &wgpu::TextureView,
     ) -> Option<StaticPassReceipt> {
         let targets = &self.targets;
@@ -471,10 +542,21 @@ impl GpuSceneRenderer {
         let bloom = &targets.bloom_levels;
         match pass {
             FramePass::Shadow(index) => {
-                return Some(self.encode_shadow(encoder, input, frame, index));
+                return Some(self.encode_shadow(
+                    encoder,
+                    input,
+                    frame,
+                    index,
+                    &counts.static_visibility,
+                ));
             }
             FramePass::DepthPrepass => {
-                return Some(self.encode_depth_prepass(encoder, input, frame));
+                return Some(self.encode_depth_prepass(
+                    encoder,
+                    input,
+                    frame,
+                    &counts.static_visibility,
+                ));
             }
             FramePass::Ssao => fullscreen_pass(
                 encoder,
@@ -504,7 +586,9 @@ impl GpuSceneRenderer {
                 &pipelines.clouds,
                 &[&self.frame_bind_group, &targets.clouds_bind_group],
             ),
-            FramePass::Scene => return Some(self.encode_scene(encoder, input, frame)),
+            FramePass::Scene => {
+                return Some(self.encode_scene(encoder, input, frame, &counts.static_visibility));
+            }
             FramePass::Effects => self.encode_effects(encoder, counts),
             FramePass::BloomPrefilter => fullscreen_pass(
                 encoder,
@@ -560,6 +644,7 @@ impl GpuSceneRenderer {
         input: &SceneFrameInput<'_>,
         frame: &FrameView,
         index: usize,
+        visibility: &StaticVisibility<'_>,
     ) -> StaticPassReceipt {
         let cascade = &frame.cascades[index];
         let volume = CullVolume::new(&(cascade.light_proj * cascade.light_view));
@@ -576,6 +661,8 @@ impl GpuSceneRenderer {
             input,
             volume: &volume,
             accept: |item| item.casts_shadow,
+            visibility,
+            visibility_bit: 1 << (index + 1),
             pipelines: [
                 &self.pipelines.shadow_static,
                 &self.pipelines.shadow_skinned,
@@ -595,6 +682,7 @@ impl GpuSceneRenderer {
         encoder: &mut wgpu::CommandEncoder,
         input: &SceneFrameInput<'_>,
         frame: &FrameView,
+        visibility: &StaticVisibility<'_>,
     ) -> StaticPassReceipt {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pp-depth-prepass"),
@@ -609,6 +697,8 @@ impl GpuSceneRenderer {
             input,
             volume: &CullVolume::new(&frame.cull_view_proj),
             accept: |_| true,
+            visibility,
+            visibility_bit: 1,
             pipelines: [
                 &self.pipelines.prepass_static,
                 &self.pipelines.prepass_skinned,
@@ -625,6 +715,7 @@ impl GpuSceneRenderer {
         encoder: &mut wgpu::CommandEncoder,
         input: &SceneFrameInput<'_>,
         frame: &FrameView,
+        visibility: &StaticVisibility<'_>,
     ) -> StaticPassReceipt {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pp-hdr-scene-pass"),
@@ -646,6 +737,8 @@ impl GpuSceneRenderer {
             input,
             volume: &CullVolume::new(&frame.cull_view_proj),
             accept: |_| true,
+            visibility,
+            visibility_bit: 1,
             pipelines: [&self.pipelines.pbr_static, &self.pipelines.pbr_skinned],
             shaded: true,
         };
@@ -658,7 +751,7 @@ impl GpuSceneRenderer {
     }
 
     /// Draws transparent effects over the opaque scene, sampling its depth to fade softly.
-    fn encode_effects(&self, encoder: &mut wgpu::CommandEncoder, counts: &EffectCounts) {
+    fn encode_effects(&self, encoder: &mut wgpu::CommandEncoder, counts: &EffectCounts<'_>) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pp-effects-pass"),
             color_attachments: &[color_attachment(&self.targets.hdr_view, wgpu::LoadOp::Load)],
@@ -792,18 +885,25 @@ impl GpuSceneRenderer {
         textured: bool,
     ) -> EncodedDraws {
         let items = meshes.input.draw_items;
-        let visible = |item: &SceneDrawItem| {
+        let visible = |index: usize| {
+            let item = &items[index];
             self.meshes
                 .get(item.mesh.0)
                 .filter(|mesh| mesh.index_count > 0 && (meshes.accept)(item))
                 .filter(|mesh| self.coverage(mesh, item.material_id) == coverage)
                 .filter(|mesh| {
                     if self.static_batching && coverage == SurfaceCoverage::Solid {
-                        meshes.volume.contains_affine_box(
-                            mesh.bounds_min,
-                            mesh.bounds_max,
-                            &item.model,
-                        )
+                        if let Some(mask) = meshes.visibility.masks.get(index) {
+                            mask & meshes.visibility_bit != 0
+                        } else {
+                            let count = &meshes.visibility.draw_affine_tests;
+                            count.set(count.get() + 1);
+                            meshes.volume.contains_affine_box(
+                                mesh.bounds_min,
+                                mesh.bounds_max,
+                                &item.model,
+                            )
+                        }
                     } else {
                         meshes.volume.contains_mesh(mesh, &item.model)
                     }
@@ -813,7 +913,7 @@ impl GpuSceneRenderer {
         let mut counts = EncodedDraws::default();
         let mut start = 0;
         while start < items.len() {
-            let Some(mesh) = visible(&items[start]) else {
+            let Some(mesh) = visible(start) else {
                 start += 1;
                 continue;
             };
@@ -827,7 +927,7 @@ impl GpuSceneRenderer {
                     || items[end].material_id == items[start].material_id)
                 && std::ptr::eq(self.draw_bindings(mesh, items[end].material_id), bindings)
                 && mesh.index_range(&items[end].model) == indices
-                && visible(&items[end]).is_some()
+                && visible(end).is_some()
             {
                 end += 1;
             }
@@ -1001,8 +1101,14 @@ impl GpuSceneRenderer {
         unpack_material_id(material_id, textured, row)
     }
 
-    fn upload_draw_instances(&mut self, items: &[SceneDrawItem]) {
-        let mut raw = Vec::with_capacity(items.len() * DRAW_INSTANCE_FLOATS);
+    fn upload_draw_instances(
+        &mut self,
+        items: &[SceneDrawItem],
+        optimized: bool,
+    ) -> (usize, usize) {
+        let mut raw = std::mem::take(&mut self.static_raw);
+        raw.clear();
+        raw.reserve(items.len() * DRAW_INSTANCE_FLOATS);
         for item in items {
             raw.extend_from_slice(&item.model.to_cols_array());
             raw.extend_from_slice(&item.tint);
@@ -1014,7 +1120,50 @@ impl GpuSceneRenderer {
                 self.surface_params(self.meshes.get(item.mesh.0), item.material_id);
             raw.extend_from_slice(&[layer, 0.0, 0.0, flags]);
         }
-        self.draw_instances.upload(&self.device, &self.queue, &raw);
+        let bytes: &[u8] = bytemuck::cast_slice(&raw);
+        let grow = bytes.len() > self.draw_instances.capacity_bytes;
+        let result = if !optimized || grow {
+            self.draw_instances.upload(&self.device, &self.queue, &raw);
+            (bytes.len(), usize::from(!bytes.is_empty()))
+        } else {
+            let previous: &[u8] = bytemuck::cast_slice(&self.static_previous);
+            let row_bytes = DRAW_INSTANCE_FLOATS * core::mem::size_of::<f32>();
+            let mut written = 0;
+            let mut calls = 0;
+            let mut start = 0;
+            let dirty = |index: usize| {
+                let range = index * row_bytes..(index + 1) * row_bytes;
+                previous.get(range.clone()) != Some(&bytes[range])
+            };
+            while start < items.len() {
+                if !dirty(start) {
+                    start += 1;
+                    continue;
+                }
+                let mut end = start + 1;
+                while end < items.len() && dirty(end) {
+                    end += 1;
+                }
+                let range = start * row_bytes..end * row_bytes;
+                self.queue.write_buffer(
+                    &self.draw_instances.buffer,
+                    range.start as u64,
+                    &bytes[range.clone()],
+                );
+                written += range.len();
+                calls += 1;
+                start = end;
+            }
+            (written, calls)
+        };
+        if optimized {
+            // Valid prefix only: after shrink/empty the next expansion is dirty.
+            std::mem::swap(&mut raw, &mut self.static_previous);
+        } else {
+            self.static_previous.clear();
+        }
+        self.static_raw = raw;
+        result
     }
 
     fn upload_skinned_instances(&mut self, items: &[SkinnedDrawItem]) {
@@ -2143,7 +2292,9 @@ mod tests {
         let items = [
             one, alpha_a, mirror, mask_a, caster, two, alpha_b, distinct, mask_b,
         ];
-        let packed = renderer.prepare_solid_batches(&items, &frame);
+        let mut packing = StaticPacking::default();
+        renderer.prepare_solid_batches(&items, &frame, &mut packing);
+        let packed = packing.items;
         assert_eq!(&packed[..2], &[one, two]);
         assert!(packed.contains(&caster));
         assert!(packed.contains(&mirror));
@@ -2158,20 +2309,208 @@ mod tests {
         };
         let before = renderer.render_frame_to_rgba8(&input)?;
         renderer.set_static_batching(true);
+        renderer.set_static_preparation_optimized(false);
+        let reference = renderer.render_frame_to_rgba8(&input)?;
+        let reference_receipt = renderer.static_frame_receipt();
+        let reference_prep = renderer.static_preparation_receipt();
+        renderer.set_static_preparation_optimized(true);
         let after = renderer.render_frame_to_rgba8(&input)?;
         let receipt = renderer.static_frame_receipt();
+        assert_eq!(reference, after);
+        assert_eq!(reference_receipt, receipt);
+        assert!(reference_prep.draw_affine_tests > 0);
+        assert_eq!(renderer.static_preparation_receipt().draw_affine_tests, 0);
+        assert_eq!(renderer.render_frame_to_rgba8(&input)?, after);
+        assert_eq!(renderer.static_preparation_receipt().written_bytes, 0);
         assert_eq!(receipt.scene.solid_instances, 4);
         assert_eq!(receipt.scene.solid_draws, 3);
         assert_eq!(receipt.scene.cutout_instances, 2);
         assert!(receipt.shadows.iter().any(|pass| pass.solid_instances == 1));
         assert_eq!(before, after);
         eprintln!("mixed batch preserves shadow-only caster and non-solid readback: {receipt:?}");
+        // Exercise different camera and shadow masks, aspect ratio and depth mode.
+        renderer.resize(97, 65);
+        renderer.set_depth_mode(SceneDepthMode::ReverseInfinite);
+        let moved = SceneFrameInput {
+            camera: super::super::RenderCamera {
+                position: input.camera.position + Vec3::new(2.0, 0.0, -1.0),
+                ..input.camera
+            },
+            ..input.clone()
+        };
+        renderer.set_static_preparation_optimized(false);
+        let reference = renderer.render_frame_to_rgba8(&moved)?;
+        let counts = renderer.static_frame_receipt();
+        renderer.set_static_preparation_optimized(true);
+        assert_eq!(renderer.render_frame_to_rgba8(&moved)?, reference);
+        assert_eq!(renderer.static_frame_receipt(), counts);
+        assert_eq!(renderer.static_preparation_receipt().draw_affine_tests, 0);
+        // Texture coverage/packed material flags can change without changing draw items.
+        renderer.set_mesh_textures(solid, Some(cut_set))?;
+        let material_update = renderer.render_frame_to_rgba8(&moved)?;
+        let material_counts = renderer.static_frame_receipt();
+        assert!(renderer.static_preparation_receipt().written_bytes > 0);
+        renderer.set_static_preparation_optimized(false);
+        assert_eq!(renderer.render_frame_to_rgba8(&moved)?, material_update);
+        assert_eq!(renderer.static_frame_receipt(), material_counts);
         renderer.release_mesh(solid)?;
         renderer.release_mesh(cutout)?;
         renderer.release_mesh(blended)?;
         renderer.release_texture_set(cut_set)?;
         renderer.release_texture_set(blend_set)?;
         assert_eq!(renderer.resource_usage(), GpuResourceUsage::default());
+        Ok(())
+    }
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    #[test]
+    fn static_instance_cache_writes_exact_rows_and_survives_reorder_growth() -> EngineResult<()> {
+        let mut renderer = GpuSceneRenderer::new_headless(97, 65)?;
+        let mesh_data = crate::build_sphere_mesh(0.12, 4, 6, [1.0; 4], 0.8, 0.0, [0.0; 3]);
+        let mesh = renderer.upload_mesh(&mesh_data)?;
+        let mut items: Vec<_> = (0..205)
+            .map(|i| {
+                let mut item = SceneDrawItem::new(
+                    mesh,
+                    Mat4::from_translation(Vec3::new(
+                        (i % 16) as f32 * 0.35 - 2.5,
+                        (i / 16) as f32 * 0.2,
+                        0.0,
+                    )),
+                );
+                item.casts_shadow = false;
+                item
+            })
+            .collect();
+        renderer.set_static_batching(true);
+        let row = DRAW_INSTANCE_FLOATS * 4;
+        let base = SceneFrameInput::default();
+        let render = |r: &mut GpuSceneRenderer, items: &[SceneDrawItem]| {
+            r.render_frame_to_rgba8(&SceneFrameInput {
+                draw_items: items,
+                ..base.clone()
+            })
+        };
+        let first = render(&mut renderer, &items)?;
+        let first_counts = renderer.static_frame_receipt();
+        assert_eq!(
+            renderer.static_preparation_receipt().written_bytes,
+            first_counts.uploaded_bytes
+        );
+        assert_eq!(render(&mut renderer, &items)?, first);
+        assert_eq!(renderer.static_preparation_receipt().written_bytes, 0);
+        assert_eq!(renderer.static_preparation_receipt().write_calls, 0);
+        // Direct exact-row upload deliberately bypasses GPU drawing of NaN.
+        let direct = &mut items[..5];
+        assert_eq!(renderer.upload_draw_instances(direct, true).0, 0);
+        direct[1].tint[0] = -0.0;
+        direct[2].tint[0] = f32::from_bits(0x7fc0_1234);
+        assert_eq!(renderer.upload_draw_instances(direct, true), (2 * row, 1));
+        assert_eq!(renderer.upload_draw_instances(direct, true), (0, 0));
+        direct[2].tint[0] = f32::from_bits(0x7fc0_1235);
+        assert_eq!(renderer.upload_draw_instances(direct, true), (row, 1));
+        direct[1].tint[0] = 0.0;
+        direct[2].tint[0] = 1.0;
+        assert_eq!(renderer.upload_draw_instances(direct, true), (2 * row, 1));
+        direct[1].tint[0] = 1.0;
+        assert_eq!(renderer.upload_draw_instances(direct, true), (row, 1));
+        assert_eq!(renderer.upload_draw_instances(&[], true), (0, 0));
+        assert_eq!(renderer.upload_draw_instances(direct, true), (5 * row, 1));
+        // Worst-case alternating changes intentionally remain exact row-only writes.
+        let _ = renderer.upload_draw_instances(&items, true);
+        for item in items.iter_mut().step_by(2) {
+            item.tint[1] = 0.5;
+        }
+        let dirty = items.len().div_ceil(2);
+        assert_eq!(
+            renderer.upload_draw_instances(&items, true),
+            (dirty * row, dirty)
+        );
+        assert_eq!(renderer.upload_draw_instances(&items, true), (0, 0));
+        eprintln!(
+            "alternating dirty rows={} written={}B calls={}",
+            dirty,
+            dirty * row,
+            dirty
+        );
+        for item in items.iter_mut().step_by(2) {
+            item.tint[1] = 1.0;
+        }
+        assert_eq!(
+            renderer.upload_draw_instances(&items, true),
+            (dirty * row, dirty)
+        );
+        // Compare actual rendered result using changed rows vs full upload.
+        items[0].tint = [0.1, 0.2, 0.9, 1.0];
+        let changed = render(&mut renderer, &items)?;
+        let changed_counts = renderer.static_frame_receipt();
+        assert_ne!(changed, first);
+        assert_eq!(renderer.static_preparation_receipt().written_bytes, row);
+        assert_eq!(renderer.static_preparation_receipt().write_calls, 1);
+        renderer.set_static_preparation_optimized(false);
+        assert_eq!(render(&mut renderer, &items)?, changed);
+        assert_eq!(renderer.static_frame_receipt(), changed_counts);
+        renderer.set_static_preparation_optimized(true);
+        assert_eq!(render(&mut renderer, &items)?, changed);
+        assert_eq!(
+            renderer.static_preparation_receipt().written_bytes,
+            changed_counts.uploaded_bytes
+        );
+        items.swap(0, 1);
+        let reordered = render(&mut renderer, &items)?;
+        assert!(renderer.static_preparation_receipt().written_bytes > 0);
+        renderer.set_static_preparation_optimized(false);
+        assert_eq!(render(&mut renderer, &items)?, reordered);
+        renderer.set_static_preparation_optimized(true);
+        let _ = render(&mut renderer, &items)?;
+        let small = render(&mut renderer, &items[..10])?;
+        assert_eq!(renderer.static_preparation_receipt().written_bytes, 0);
+        assert_eq!(render(&mut renderer, &items)?, reordered);
+        assert!(renderer.static_preparation_receipt().written_bytes > 0);
+        assert_ne!(small, reordered);
+        // Grow the actual instance buffer; retained-prefix equality cannot skip the new allocation.
+        let mut large = items.clone();
+        large.extend_from_slice(&items);
+        large.extend_from_slice(&items);
+        let grown = render(&mut renderer, &large)?;
+        let grows = renderer.static_frame_receipt();
+        assert_eq!(
+            renderer.static_preparation_receipt().written_bytes,
+            grows.uploaded_bytes
+        );
+        assert!(grows.buffer_capacity_bytes > first_counts.buffer_capacity_bytes);
+        assert_eq!(renderer.static_preparation_receipt().write_calls, 1);
+        assert_eq!(render(&mut renderer, &large)?, grown);
+        assert_eq!(renderer.static_preparation_receipt().written_bytes, 0);
+        // Replacing geometry and a material changes fresh culling/packed flags.
+        renderer.replace_mesh(
+            mesh,
+            &crate::build_sphere_mesh(0.18, 4, 6, [0.3, 0.7, 0.2, 1.0], 0.8, 0.0, [0.0; 3]),
+        )?;
+        items[0] = items[0].with_material(3);
+        let updated = render(&mut renderer, &items)?;
+        let updated_counts = renderer.static_frame_receipt();
+        renderer.set_static_preparation_optimized(false);
+        assert_eq!(render(&mut renderer, &items)?, updated);
+        assert_eq!(renderer.static_frame_receipt(), updated_counts);
+        renderer.set_static_preparation_optimized(true);
+        renderer.release_mesh(mesh)?;
+        let replacement = renderer.upload_mesh(&mesh_data)?;
+        let stale = render(&mut renderer, &items)?;
+        assert_eq!(renderer.static_frame_receipt().uploaded_items, 0);
+        for item in &mut items {
+            item.mesh = replacement;
+        }
+        assert_ne!(render(&mut renderer, &items)?, stale);
+        renderer.set_static_batching(false);
+        let unbatched = render(&mut renderer, &items)?;
+        assert!(renderer.static_preparation_receipt().written_bytes > 0);
+        renderer.set_static_batching(true);
+        assert_eq!(render(&mut renderer, &items)?, unbatched);
+        assert!(renderer.static_preparation_receipt().written_bytes > 0);
+        renderer.release_mesh(replacement)?;
+        eprintln!(
+            "static instance row cache: 112B rows, exact bitwise +0/-0 and distinct NaN payloads, contiguous spans, grow/reorder/shrink/empty and mesh/material mutation checked"
+        );
         Ok(())
     }
 }

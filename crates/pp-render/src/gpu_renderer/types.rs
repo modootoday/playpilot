@@ -391,15 +391,15 @@ pub struct StaticPassReceipt {
     pub cutout_instances: usize,
 }
 
-/// Actual static instance upload and draw command counts for the last encoded
-/// frame. Byte counts describe this one vertex buffer, not total GPU memory.
+/// Logical packed static instance payload and actual draw command counts for the
+/// last encoded frame. Use `StaticPreparationReceipt` for actual queue writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StaticFrameReceipt {
     /// Caller-provided static items, including blended/invalid items.
     pub submitted_items: usize,
-    /// Actual static instance rows uploaded once for the frame.
+    /// Packed logical static instance rows available for the frame.
     pub uploaded_items: usize,
-    /// Instance payload uploaded, not allocation or VRAM use.
+    /// Logical packed instance payload, not actual transfer, allocation or VRAM use.
     pub uploaded_bytes: usize,
     /// Allocated capacity of the dynamic static instance vertex buffer.
     pub buffer_capacity_bytes: usize,
@@ -409,6 +409,26 @@ pub struct StaticFrameReceipt {
     pub scene: StaticPassReceipt,
     /// Opaque/cutout commands for each directional shadow cascade.
     pub shadows: [StaticPassReceipt; super::CASCADE_COUNT],
+}
+
+/// Actual static preparation work for the last encoded frame, separate from
+/// the logical payload and draw counts in `StaticFrameReceipt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StaticPreparationReceipt {
+    /// Affine box visibility tests during initial solid packing.
+    pub packing_affine_tests: usize,
+    /// Repeated affine box visibility tests during draw scans.
+    pub draw_affine_tests: usize,
+    /// Actual static instance bytes queued for writing this frame.
+    pub written_bytes: usize,
+    /// Number of queue write_buffer calls for static instance rows.
+    pub write_calls: usize,
+    /// CPU elapsed time for static packing, in microseconds (not GPU time).
+    pub packing_us: u64,
+    /// CPU elapsed time to pack and enqueue static instance data, in microseconds.
+    pub upload_us: u64,
+    /// CPU elapsed time to encode the scheduled passes, in microseconds.
+    pub encode_us: u64,
 }
 
 /// Renderer-wide quality and look settings that persist between frames.

@@ -506,8 +506,28 @@ mod native_runner {
         };
         let baseline = render(&mut renderer, &baseline_items)?;
         let before = renderer.static_frame_receipt();
+        renderer.set_static_preparation_optimized(false);
+        let full_reference = render(&mut renderer, &built.draw_items)?;
+        let reference_counts = renderer.static_frame_receipt();
+        let reference_prep = renderer.static_preparation_receipt();
+        renderer.set_static_preparation_optimized(true);
         let full = render(&mut renderer, &built.draw_items)?;
         let after = renderer.static_frame_receipt();
+        assert_eq!(full_reference, full);
+        assert_eq!(reference_counts, after);
+        assert_eq!(
+            renderer.static_preparation_receipt().written_bytes,
+            after.uploaded_bytes
+        );
+        assert_eq!(render(&mut renderer, &built.draw_items)?, full);
+        let optimized_prep = renderer.static_preparation_receipt();
+        assert_eq!(optimized_prep.written_bytes, 0);
+        assert_eq!(optimized_prep.write_calls, 0);
+        assert_eq!(optimized_prep.draw_affine_tests, 0);
+        assert!(reference_prep.draw_affine_tests > 0);
+        eprintln!(
+            "forest static prep reference={reference_prep:?}, unchanged optimized={optimized_prep:?}, exact pixels and draw counts"
+        );
         let changed = |image: &[u8]| {
             baseline
                 .as_chunks::<4>()
@@ -583,39 +603,94 @@ mod native_runner {
                 assert!(receipt.scene.solid_instances > before.scene.solid_instances);
             }
         }
-        // Same device, same camera, warmed targets, alternating bounded readbacks.
-        // This is end-to-end diagnostic wall time, not a GPU timestamp or FPS claim.
-        let mut off = Vec::new();
-        let mut on = Vec::new();
-        for i in 0..12 {
-            let order = if i % 2 == 0 {
-                [false, true]
-            } else {
-                [true, false]
-            };
-            for forest in order {
+        // Three same-scene conditions in counterbalanced blocks. Warm each mode
+        // once then measure its second readback; toggling invalidates cache by design.
+        let mut timings = [Vec::new(), Vec::new(), Vec::new()];
+        let mut prep = [Vec::new(), Vec::new(), Vec::new()];
+        for i in 0..6 {
+            for offset in 0..3 {
+                let kind = (i + offset) % 3;
+                renderer.set_static_preparation_optimized(kind != 1);
+                let items = if kind == 0 {
+                    &baseline_items
+                } else {
+                    &built.draw_items
+                };
+                let _ = render(&mut renderer, items)?;
                 let start = std::time::Instant::now();
-                let _ = render(
-                    &mut renderer,
-                    if forest {
-                        &built.draw_items
-                    } else {
-                        &baseline_items
-                    },
-                )?;
-                (if forest { &mut on } else { &mut off })
-                    .push(start.elapsed().as_secs_f64() * 1000.0);
+                let image = render(&mut renderer, items)?;
+                timings[kind].push(start.elapsed().as_secs_f64() * 1000.0);
+                let receipt = renderer.static_preparation_receipt();
+                prep[kind].push(receipt);
+                assert_eq!(&image, if kind == 0 { &baseline } else { &full });
+                assert_eq!(
+                    receipt.written_bytes,
+                    if kind == 1 { after.uploaded_bytes } else { 0 }
+                );
             }
         }
-        off.sort_by(f64::total_cmp);
-        on.sort_by(f64::total_cmp);
-        eprintln!(
-            "forest alternating 12 readbacks each: off median={:.2}ms p95={:.2}ms, on median={:.2}ms p95={:.2}ms",
-            (off[5] + off[6]) * 0.5,
-            off[11],
-            (on[5] + on[6]) * 0.5,
-            on[11]
-        );
+        for (kind, label) in ["forest off", "forest reference on", "forest optimized on"]
+            .iter()
+            .enumerate()
+        {
+            let values = &mut timings[kind];
+            values.sort_by(f64::total_cmp);
+            let median_us = |map: fn(&pp_render::StaticPreparationReceipt) -> u64| {
+                let mut v: Vec<_> = prep[kind].iter().map(map).collect();
+                v.sort_unstable();
+                (v[2] + v[3]) / 2
+            };
+            eprintln!(
+                "{label}: 6 warmed readbacks median={:.2}ms max={:.2}ms; median CPU packing={}us upload={}us encode={}us, actual writes={}B calls={}, affine packing={} draw={}",
+                (values[2] + values[3]) * 0.5,
+                values[5],
+                median_us(|r| r.packing_us),
+                median_us(|r| r.upload_us),
+                median_us(|r| r.encode_us),
+                prep[kind][0].written_bytes,
+                prep[kind][0].write_calls,
+                prep[kind][0].packing_affine_tests,
+                prep[kind][0].draw_affine_tests
+            );
+        }
+        // Rebase all models and camera together, then translate camera locally.
+        // Compare optimized and reference under the actual changed packed rows.
+        let offset = pp_base::Vec3::new(512.0, 0.0, -256.0);
+        let shifted: Vec<_> = built
+            .draw_items
+            .iter()
+            .map(|item| {
+                let mut item = *item;
+                item.model = pp_base::Mat4::from_translation(-offset) * item.model;
+                item
+            })
+            .collect();
+        let camera = pp_render::RenderCamera {
+            position: built.camera.position - offset + pp_base::Vec3::X * 5.0,
+            target: built.camera.target - offset,
+            ..built.camera
+        };
+        let moved = SceneFrameInput {
+            camera,
+            lighting: built.lighting,
+            draw_items: &shifted,
+            skinned_draws: &built.skinned_draws,
+            bone_matrices: &built.bone_matrices,
+            ribbon_vertices: &built.ribbon_vertices,
+            point_lights: &built.point_lights,
+            particles: &built.particles,
+            foliage_mesh: None,
+            debug_lines: built.debug_lines.as_ref(),
+        };
+        renderer.set_static_preparation_optimized(true);
+        let optimized_moved = renderer.render_frame_to_rgba8(&moved)?;
+        let moved_counts = renderer.static_frame_receipt();
+        let moved_prep = renderer.static_preparation_receipt();
+        assert!(moved_prep.written_bytes > 0);
+        renderer.set_static_preparation_optimized(false);
+        assert_eq!(renderer.render_frame_to_rgba8(&moved)?, optimized_moved);
+        assert_eq!(renderer.static_frame_receipt(), moved_counts);
+        eprintln!("forest moved/rebase exact reference: {moved_prep:?}");
         Ok(())
     }
 

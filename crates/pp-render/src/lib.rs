@@ -46,7 +46,7 @@ pub use gpu_renderer::{
     GpuResourceUsage, GpuSceneRenderer, GpuSkinnedMeshId, GpuTextureSetId, MaterialTextures,
     ParticleGpu, PbrMaterial, PointLightGpu, RenderCamera, RenderSettings, RibbonVertex,
     SceneDepthMode, SceneDrawItem, SceneFrameInput, SceneLightingParams, SceneShader,
-    SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt, SurfaceLobe,
+    SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt, StaticPreparationReceipt, SurfaceLobe,
 };
 pub use graph::{
     AliasingAssignment, AliasingStats, BarrierHazard, CompiledBarrier, CompiledGraph, CompiledPass,
