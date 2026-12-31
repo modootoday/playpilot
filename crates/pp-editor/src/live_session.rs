@@ -1029,10 +1029,11 @@ impl LiveProjectSession {
         Ok(label)
     }
 
-    /// Saves the active [`StudioProject`] back to disk.
+    /// Saves the active [`StudioProject`] back to disk, rejecting an observed
+    /// external managed-script conflict before writing project files.
     pub fn save_project(&self) -> EngineResult<()> {
         match &self.backing {
-            SessionBacking::Project(project) => project.save(),
+            SessionBacking::Project(project) => project.save_live_scene(),
             SessionBacking::Pak { .. } => Err(EngineError::InvalidArgument(
                 "cannot save a read-only .pppak bundle".to_owned(),
             )),
