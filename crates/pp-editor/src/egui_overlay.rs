@@ -339,6 +339,55 @@ pub struct EguiOverlayRenderer {
     start_time: Instant,
 }
 
+// Wgpu exposes a view's parent texture extent, but not its selected mip.
+// Overlay callers use full-size, single-mip D2 attachment views. Reject
+// other texture shapes rather than infer an unsafe render-pass scissor.
+fn attachment_extent(view: &wgpu::TextureView, requested: (u32, u32)) -> Option<[u32; 2]> {
+    if requested.0 == 0 || requested.1 == 0 {
+        return None;
+    }
+    let texture = view.texture();
+    let size = texture.size();
+    if texture.mip_level_count() != 1
+        || texture.sample_count() != 1
+        || !texture
+            .usage()
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        || texture.dimension() != wgpu::TextureDimension::D2
+        || size.depth_or_array_layers != 1
+        || size.width == 0
+        || size.height == 0
+    {
+        return None;
+    }
+    Some([size.width, size.height])
+}
+
+fn positive_scale(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        1.0
+    }
+}
+
+fn prepare_attachment_input(
+    raw_input: &mut RawInput,
+    size: [u32; 2],
+    native_scale: f32,
+    zoom: f32,
+) {
+    let native_scale = positive_scale(native_scale);
+    let effective = positive_scale(native_scale * positive_scale(zoom));
+    let logical = Vec2::new(size[0] as f32 / effective, size[1] as f32 / effective);
+    raw_input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, logical));
+    raw_input
+        .viewports
+        .entry(raw_input.viewport_id)
+        .or_default()
+        .native_pixels_per_point = Some(native_scale);
+}
+
 struct RenderFrameArgs<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
@@ -346,7 +395,6 @@ struct RenderFrameArgs<'a> {
     view: &'a wgpu::TextureView,
     raw_input: RawInput,
     size_in_pixels: [u32; 2],
-    pixels_per_point: f32,
     hud: &'a GameHudFrame,
     studio: &'a mut StudioPanelState,
     profiler: &'a ProfilerHistory,
@@ -419,7 +467,9 @@ impl EguiOverlayRenderer {
         self.ctx.egui_wants_keyboard_input()
     }
 
-    /// Renders the HUD and optional Studio panel on top of a windowed swapchain view.
+    /// Renders the HUD and optional Studio panel on a full-size, single-mip 2D swapchain view.
+    /// Nonzero caller dimensions indicate frame availability; the attachment supplies the pixel extent.
+    /// Unsupported texture shapes and minimized frames are skipped.
     #[expect(
         clippy::too_many_arguments,
         reason = "public overlay contract keeps GPU, window, HUD, and studio view models explicit"
@@ -439,35 +489,28 @@ impl EguiOverlayRenderer {
         hot_reload: &HotReloadMonitor,
     ) -> StudioPanelActions {
         let (width_px, height_px, scale) = size_and_scale;
-        let pixels_per_point = if scale.is_finite() && scale > 0.0 {
-            scale
-        } else {
-            1.0
-        };
-        if width_px == 0 || height_px == 0 {
+        let Some(size_in_pixels) = attachment_extent(view, (width_px, height_px)) else {
             return StudioPanelActions::default();
-        }
-
+        };
         let mut raw_input = if let Some(state) = self.winit_state.as_mut() {
             state.take_egui_input(window)
         } else {
             RawInput::default()
         };
-        let logical_size = Vec2::new(
-            width_px as f32 / pixels_per_point,
-            height_px as f32 / pixels_per_point,
+        prepare_attachment_input(
+            &mut raw_input,
+            size_in_pixels,
+            scale,
+            self.ctx.zoom_factor(),
         );
-        raw_input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, logical_size));
         raw_input.time = Some(self.start_time.elapsed().as_secs_f64());
-
         let (actions, platform_output) = self.render_frame(RenderFrameArgs {
             device,
             queue,
             encoder,
             view,
             raw_input,
-            size_in_pixels: [width_px, height_px],
-            pixels_per_point,
+            size_in_pixels,
             hud,
             studio,
             profiler,
@@ -480,7 +523,8 @@ impl EguiOverlayRenderer {
         actions
     }
 
-    /// Renders the HUD and optional Studio panel onto an offscreen texture view.
+    /// Renders onto a full-size, single-mip 2D offscreen attachment.
+    /// Nonzero requested dimensions indicate availability; actual attachment pixels are authoritative.
     #[expect(
         clippy::too_many_arguments,
         reason = "public overlay contract keeps GPU, HUD, and studio view models explicit"
@@ -498,28 +542,21 @@ impl EguiOverlayRenderer {
         graph_inspector: &RenderGraphInspector,
         hot_reload: &HotReloadMonitor,
     ) -> StudioPanelActions {
-        let (width_px, height_px) = size;
-        if width_px == 0 || height_px == 0 {
+        let Some(size_in_pixels) = attachment_extent(view, size) else {
             return StudioPanelActions::default();
-        }
-
-        let raw_input = RawInput {
-            screen_rect: Some(Rect::from_min_size(
-                Pos2::ZERO,
-                Vec2::new(width_px as f32, height_px as f32),
-            )),
+        };
+        let mut raw_input = RawInput {
             time: Some(self.start_time.elapsed().as_secs_f64()),
             ..RawInput::default()
         };
-
+        prepare_attachment_input(&mut raw_input, size_in_pixels, 1.0, self.ctx.zoom_factor());
         let (actions, _platform_output) = self.render_frame(RenderFrameArgs {
             device,
             queue,
             encoder,
             view,
             raw_input,
-            size_in_pixels: [width_px, height_px],
-            pixels_per_point: 1.0,
+            size_in_pixels,
             hud,
             studio,
             profiler,
@@ -540,7 +577,6 @@ impl EguiOverlayRenderer {
             view,
             raw_input,
             size_in_pixels,
-            pixels_per_point,
             hud,
             studio,
             profiler,
@@ -587,13 +623,14 @@ impl EguiOverlayRenderer {
             }
         }
 
+        // Zoom may change during egui's frame. Tessellation, projection and
+        // scissor conversion must all use the same output pixels-per-point.
+        let pixels_per_point = positive_scale(full_output.pixels_per_point);
         let screen_descriptor = ScreenDescriptor {
             size_in_pixels,
             pixels_per_point,
         };
-        let clipped_primitives = self
-            .ctx
-            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        let clipped_primitives = self.ctx.tessellate(full_output.shapes, pixels_per_point);
         let extra_buffers = self.renderer.update_buffers(
             device,
             queue,
@@ -2407,4 +2444,228 @@ fn draw_encounter_actions_section(ui: &mut egui::Ui, actions: &mut StudioPanelAc
             actions.toggle_boss_phase2 = true;
         }
     });
+}
+
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "native-player"))]
+mod attachment_tests {
+    use super::*;
+    use pp_base::{EngineError, EngineResult};
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    fn validation_result(device: &wgpu::Device, scope: wgpu::ErrorScopeGuard) -> EngineResult<()> {
+        let mut future = std::pin::pin!(scope.pop());
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .map_err(|err| EngineError::Internal(err.to_string()))?;
+        match Future::poll(future.as_mut(), &mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(None) => Ok(()),
+            Poll::Ready(Some(err)) => Err(EngineError::Internal(err.to_string())),
+            Poll::Pending => Err(EngineError::Internal(
+                "GPU validation scope did not complete".into(),
+            )),
+        }
+    }
+
+    fn attachment(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("overlay resize test target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    }
+
+    #[test]
+    fn stale_offscreen_size_does_not_exceed_attachment() -> EngineResult<()> {
+        let renderer = pp_render::GpuSceneRenderer::new_headless(97, 65)?;
+        let device = renderer.device();
+        let queue = renderer.queue();
+        let format = renderer.surface_format();
+        let mut overlay = EguiOverlayRenderer::new_offscreen(device, format);
+        let texture = attachment(device, format, 97, 65);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _ = overlay.render_offscreen(
+            device,
+            queue,
+            &mut encoder,
+            &view,
+            (1428, 1100),
+            &GameHudFrame::default(),
+            &mut StudioPanelState::default(),
+            &ProfilerHistory::default(),
+            &RenderGraphInspector::default(),
+            &HotReloadMonitor::default(),
+        );
+        queue.submit(Some(encoder.finish()));
+        validation_result(device, scope)
+    }
+    #[test]
+    fn attachment_resize_and_fractional_scale_keep_hud_visible() -> EngineResult<()> {
+        let renderer = pp_render::GpuSceneRenderer::new_headless(97, 65)?;
+        let device = renderer.device();
+        let queue = renderer.queue();
+        let format = renderer.surface_format();
+        let mut overlay = EguiOverlayRenderer::new_offscreen(device, format);
+        let hud = GameHudFrame {
+            hp: 75.0,
+            max_hp: 100.0,
+            hp_delayed: 90.0,
+            fp: 40.0,
+            max_fp: 50.0,
+            stamina: 90.0,
+            max_stamina: 100.0,
+            currency_label: "Runes".into(),
+            currency_value: 1234,
+            ..GameHudFrame::default()
+        };
+        let mut studio = StudioPanelState::default();
+        let profiler = ProfilerHistory::default();
+        let graph = RenderGraphInspector::default();
+        let hot_reload = HotReloadMonitor::default();
+        for (index, (width, height, scale, requested)) in [
+            (193, 117, 1.25, (1428, 1100)),
+            (97, 65, 1.5, (193, 117)),
+            (211, 139, 1.25, (97, 65)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let texture = attachment(device, format, width, height);
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            assert!(attachment_extent(&view, (0, height)).is_none());
+            let size = attachment_extent(&view, requested)
+                .ok_or_else(|| EngineError::Internal("missing attachment extent".into()))?;
+            assert_eq!(size, [width, height]);
+            if index == 1 {
+                overlay.ctx.set_zoom_factor(1.2);
+            }
+            let zoom = overlay.ctx.zoom_factor();
+            let mut raw = RawInput::default();
+            prepare_attachment_input(&mut raw, size, scale, zoom);
+            let rect = raw
+                .screen_rect
+                .ok_or_else(|| EngineError::Internal("missing logical viewport".into()))?;
+            assert!((rect.width() * scale * zoom - width as f32).abs() < 1e-4);
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let _ = overlay.render_frame(RenderFrameArgs {
+                device,
+                queue,
+                encoder: &mut encoder,
+                view: &view,
+                raw_input: raw,
+                size_in_pixels: size,
+                hud: &hud,
+                studio: &mut studio,
+                profiler: &profiler,
+                graph_inspector: &graph,
+                hot_reload: &hot_reload,
+            });
+            assert!(
+                (overlay.ctx.pixels_per_point() - scale * overlay.ctx.zoom_factor()).abs() < 1e-5
+            );
+            let padded = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+                * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("overlay test readback"),
+                size: u64::from(padded) * u64::from(height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(height),
+                    },
+                },
+                texture.size(),
+            );
+            queue.submit(Some(encoder.finish()));
+            validation_result(device, scope)?;
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .map_err(|err| EngineError::Internal(err.to_string()))?;
+            rx.recv()
+                .map_err(|err| EngineError::Internal(err.to_string()))?
+                .map_err(|err| EngineError::Internal(err.to_string()))?;
+            let bytes = slice
+                .get_mapped_range()
+                .map_err(|err| EngineError::Internal(err.to_string()))?;
+            let painted = bytes
+                .chunks_exact(padded as usize)
+                .flat_map(|row| row[..(width * 4) as usize].as_chunks::<4>().0.iter())
+                .filter(|pixel| pixel[0] != 0 || pixel[1] != 0 || pixel[2] != 0)
+                .count();
+            drop(bytes);
+            readback.unmap();
+            assert!(painted > 20, "empty HUD attachment {width}x{height}");
+            eprintln!(
+                "overlay resize {width}x{height}: scale={} zoom={} painted_pixels={painted}",
+                scale,
+                overlay.ctx.zoom_factor()
+            );
+        }
+        // The parent extent cannot reveal which mip a view selected. Never
+        // use it to scissor multi-mip views.
+        let multi = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("unsupported multi-mip attachment"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 2,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = multi.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: 1,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        assert!(attachment_extent(&view, (64, 64)).is_none());
+        Ok(())
+    }
 }
