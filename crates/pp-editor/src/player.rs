@@ -2625,4 +2625,94 @@ mod streamed_static_tests {
         );
         Ok(())
     }
+    // Cross-crate acceptance: the cooker CLI test writes two real external
+    // packs to an explicitly requested directory, so no cooker dependency is
+    // added to the player. Local acceptance sets the directory for this test.
+    #[test]
+    fn external_compacted_cook_native_readback() -> EngineResult<()> {
+        let Some(dir) = std::env::var_os("PLAYPILOT_COMPACTION_EVIDENCE_DIR") else {
+            println!("external cooker handoff not supplied; set PLAYPILOT_COMPACTION_EVIDENCE_DIR");
+            return Ok(());
+        };
+        let dir = PathBuf::from(dir);
+        let mut outputs = Vec::new();
+        let mut usage = Vec::new();
+        let mut packs = vec![
+            ("sparse", dir.join("sparse.pppak")),
+            ("reference", dir.join("reference.pppak")),
+        ];
+        if let Some(old) = std::env::var_os("PLAYPILOT_COMPACTION_ORIGINAL_PACK") {
+            packs.push(("original", PathBuf::from(old)));
+        }
+        for (name, path) in packs {
+            let cfg = ProjectRunConfig {
+                camera_position: [1.0, 4.0, 6.0],
+                ..ProjectRunConfig::default()
+            };
+            let mut session = LiveProjectSession::open_pak_file(&path, &cfg)?;
+            let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+            let gpu = GpuProjectScene::new(&mut renderer, &session)?;
+            assert_eq!(gpu.cooked_scenes.len(), 1);
+            usage.push(renderer.resource_usage());
+            let mut frames = Vec::new();
+            for view in [
+                DVec3::new(1.0, 4.0, 6.0),
+                DVec3::new(-3.0, 2.0, 4.0),
+                DVec3::new(4.5, 5.0, -4.0),
+            ] {
+                *session.camera_mut() = crate::OrbitCamera::from_eye_and_target(
+                    view.to_array(),
+                    DVec3::new(1.25, 0.0, 0.0),
+                );
+                let (draws, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+                assert_eq!(draws.len(), 3);
+                let frame = readback(&mut renderer, &session, &draws)?;
+                let ground = readback(&mut renderer, &session, &draws[..1])?;
+                let visible = frame
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(ground.as_chunks::<4>().0)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert!(visible > 0, "fixture must contribute pixels");
+                println!(
+                    "external cook {name} eye={:?} draws={} visible_delta={visible}",
+                    session.camera().eye_position(),
+                    draws.len()
+                );
+                frames.push(frame);
+            }
+            println!(
+                "external cook {name} usage={:?} adapter={} backend={}",
+                renderer.resource_usage(),
+                renderer.adapter_name(),
+                renderer.backend_name()
+            );
+            assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+            outputs.push(frames);
+        }
+        for other in &outputs[1..] {
+            for (i, (a, b)) in outputs[0].iter().zip(other).enumerate() {
+                assert_eq!(a, b, "view {i}");
+            }
+        }
+        if usage.len() == 3 {
+            assert_eq!(usage[0], usage[1]);
+            assert_eq!(usage[2].mesh_bytes - usage[0].mesh_bytes, 1020 * 72);
+            println!(
+                "same sparse source original→recook tracked mesh bytes {}→{}",
+                usage[2].mesh_bytes, usage[0].mesh_bytes
+            );
+        }
+        println!(
+            "external cook exact three 57600-pixel frames; mesh_bytes={}/{} delta={} bytes, texture_bytes={}/{}, leaks0",
+            usage[0].mesh_bytes,
+            usage[1].mesh_bytes,
+            usage[0].mesh_bytes as i128 - usage[1].mesh_bytes as i128,
+            usage[0].texture_bytes,
+            usage[1].texture_bytes
+        );
+        Ok(())
+    }
 }

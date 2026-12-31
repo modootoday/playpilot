@@ -1292,3 +1292,388 @@ fn cli_bakes_world_chunks_resolves_paths_and_extracts_canonical_table() {
     assert!(!r.status.success());
     assert_eq!(fs::read(&extracted).unwrap(), original_extraction);
 }
+
+fn sparse_indexed_fixture(root: &Path, compact: bool) -> Vec<u32> {
+    let used = [0usize, 31, 600, 1023];
+    let count = if compact { used.len() } else { 1024 };
+    let corners = [
+        [-1.0f32, 0.0, -1.0],
+        [1.0, 0.0, -1.0],
+        [1.0, 0.0, 1.0],
+        [-1.0, 0.0, 1.0],
+    ];
+    let mut positions = vec![[0.125f32, -0.0, 0.25]; count];
+    let mut uvs = vec![[0.25f32, 0.75]; count];
+    let mut colors = vec![[0.25f32, 0.75, 0.5, 1.0]; count];
+    let ordinals = if compact { [0, 1, 2, 3] } else { used };
+    for (i, &ordinal) in ordinals.iter().enumerate() {
+        positions[ordinal] = corners[i];
+        uvs[ordinal] = [[-0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]][i];
+        colors[ordinal] = [
+            [0.9, 0.2, 0.1, 1.0],
+            [0.1, 0.7, 0.3, 1.0],
+            [0.3, 0.2, 0.9, 1.0],
+            [0.9, 0.9, 0.1, 1.0],
+        ][i];
+    }
+    let indices: Vec<u32> = [0, 2, 1, 0, 3, 2].map(|i| ordinals[i] as u32).to_vec();
+    let mut bin = Vec::new();
+    let mut views = Vec::new();
+    let mut accessors = Vec::new();
+    let mut append = |bytes: Vec<u8>, component: u32, count: usize, ty: &str| {
+        let offset = bin.len();
+        views.push(serde_json::json!({"buffer":0,"byteOffset":offset,"byteLength":bytes.len()}));
+        bin.extend(bytes);
+        accessors.push(serde_json::json!({"bufferView":views.len()-1,"componentType":component,"count":count,"type":ty}));
+    };
+    append(
+        positions
+            .into_iter()
+            .flatten()
+            .flat_map(f32::to_le_bytes)
+            .collect(),
+        5126,
+        count,
+        "VEC3",
+    );
+    append(
+        uvs.into_iter()
+            .flatten()
+            .flat_map(f32::to_le_bytes)
+            .collect(),
+        5126,
+        count,
+        "VEC2",
+    );
+    append(
+        colors
+            .into_iter()
+            .flatten()
+            .flat_map(f32::to_le_bytes)
+            .collect(),
+        5126,
+        count,
+        "VEC4",
+    );
+    append(
+        indices.iter().flat_map(|i| i.to_le_bytes()).collect(),
+        5125,
+        indices.len(),
+        "SCALAR",
+    );
+    accessors[0]["min"] = serde_json::json!([-1.0, 0.0, -1.0]);
+    accessors[0]["max"] = serde_json::json!([1.0, 0.0, 1.0]);
+    let json = serde_json::json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],
+        "nodes":[{"mesh":0},{"mesh":0,"translation":[2.5,0.0,0.0],"scale":[-1.0,1.0,1.0]}],
+        "meshes":[{"name":"SparseQuad","primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1,"COLOR_0":2},"indices":3,"mode":4}]}],
+        "buffers":[{"uri":"mesh.bin","byteLength":bin.len()}],"bufferViews":views,"accessors":accessors
+    });
+    write_file(root, "mesh.bin", &bin);
+    write_file(root, "mesh.gltf", &serde_json::to_vec(&json).unwrap());
+    indices
+}
+
+#[test]
+fn cli_compacts_unused_static_indexed_vertices_losslessly() {
+    let sparse = TempDir::new("sparse_indexed");
+    let compact = TempDir::new("fully_referenced");
+    let out = TempDir::new("sparse_output");
+    let original = sparse_indexed_fixture(sparse.path(), false);
+    sparse_indexed_fixture(compact.path(), true);
+    let exe = env!("CARGO_BIN_EXE_pp-cook");
+    let cook = |root: &Path, dest: &Path| {
+        let result = Command::new(exe)
+            .args(["cook", "--input"])
+            .arg(root)
+            .arg("--output")
+            .arg(dest)
+            .arg("--validate-refs")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            Command::new(exe)
+                .args(["verify", "--input"])
+                .arg(dest)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let a = out.path().join("sparse.pppak");
+    let b = out.path().join("reference.pppak");
+    cook(sparse.path(), &a);
+    cook(compact.path(), &b);
+    let id = AssetId::from_path("mesh.ppmesh");
+    let pa = PakReader::open_file(&a).unwrap();
+    let pb = PakReader::open_file(&b).unwrap();
+    let ba = pa.read_bytes(id).unwrap();
+    let bb = pb.read_bytes(id).unwrap();
+    let ma = decode_mesh(ba).unwrap();
+    let mb = decode_mesh(bb).unwrap();
+    assert_eq!(ma.indices.len(), original.len());
+    // Compare every expanded corner's complete encoded vertex through independent
+    // fully referenced source. Equality of the full resulting mesh is required
+    // below once the original source's dead ordinals have been removed.
+    for (&ia, &ib) in ma.indices.iter().zip(&mb.indices) {
+        let a_start = pp_assets::mesh_codec::MESH_HEADER_SIZE
+            + ma.name.len()
+            + ia as usize * pp_assets::mesh_codec::MESH_VERTEX_STRIDE;
+        let b_start = pp_assets::mesh_codec::MESH_HEADER_SIZE
+            + mb.name.len()
+            + ib as usize * pp_assets::mesh_codec::MESH_VERTEX_STRIDE;
+        let stride = pp_assets::mesh_codec::MESH_VERTEX_STRIDE;
+        assert_eq!(
+            &ba[a_start..a_start + stride],
+            &bb[b_start..b_start + stride]
+        );
+    }
+    println!(
+        "sparse static CLI vertices={} reference={} index_count={} mesh_payload={} reference_payload={} pack={} reference_pack={}",
+        ma.vertices.len(),
+        mb.vertices.len(),
+        ma.indices.len(),
+        ba.len(),
+        bb.len(),
+        fs::metadata(&a).unwrap().len(),
+        fs::metadata(&b).unwrap().len()
+    );
+    if let Some(dir) = std::env::var_os("PLAYPILOT_COMPACTION_EVIDENCE_DIR") {
+        let dir = PathBuf::from(dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::copy(&a, dir.join("sparse.pppak")).unwrap();
+        fs::copy(&b, dir.join("reference.pppak")).unwrap();
+    }
+    assert_eq!(ma.vertices.len(), 4);
+    assert_eq!(ba, bb);
+    if let Some(old_path) = std::env::var_os("PLAYPILOT_COMPACTION_ORIGINAL_PACK") {
+        let old = PakReader::open_file(Path::new(&old_path)).unwrap();
+        let old_mesh = old.read_bytes(id).unwrap();
+        let decoded = decode_mesh(old_mesh).unwrap();
+        assert_eq!(decoded.vertices.len(), 1024);
+        assert_eq!(decoded.indices, original);
+        assert_eq!(old.entry_count(), pa.entry_count());
+        for entry in old.list_entries() {
+            let new = pa.entry(entry.id).unwrap();
+            assert_eq!((&entry.name, entry.kind), (&new.name, new.kind));
+            if entry.id != id {
+                assert_eq!(
+                    old.read_bytes(entry.id).unwrap(),
+                    pa.read_bytes(entry.id).unwrap()
+                );
+            }
+        }
+        assert_eq!(&old_mesh[..36], &ba[..36]);
+        for (&a, &b) in decoded.indices.iter().zip(&ma.indices) {
+            let stride = pp_assets::mesh_codec::MESH_VERTEX_STRIDE;
+            let header = pp_assets::mesh_codec::MESH_HEADER_SIZE + ma.name.len();
+            let a = header + a as usize * stride;
+            let b = header + b as usize * stride;
+            assert_eq!(&old_mesh[a..a + stride], &ba[b..b + stride]);
+        }
+        let logical = |path: &Path| {
+            let bundle = pp_assets::PakSceneBundle::open_file(path).unwrap();
+            bundle.verify_bindings().unwrap();
+            let mut resolver = pp_assets::PakStreamingResolver::new(bundle, 1024 * 1024);
+            let graph = resolver
+                .bundle()
+                .dependency_closure(&[AssetId::from_path("mesh.gltf.ppbindings")])
+                .unwrap();
+            let report = resolver.transition_pins(&[], &graph).unwrap();
+            assert!(report.failed.is_empty());
+            assert_eq!(resolver.ref_count(id), 1);
+            resolver.used_bytes()
+        };
+        let old_logical = logical(Path::new(&old_path));
+        let new_logical = logical(&a);
+        assert_eq!(old_logical - new_logical, 1020 * 88);
+        println!(
+            "actual typed binding dependency resolver logical bytes {old_logical}→{new_logical}"
+        );
+        let original_size = fs::metadata(old_path).unwrap().len();
+        let recooked_size = fs::metadata(&a).unwrap().len();
+        assert_eq!(original_size - recooked_size, 1020 * 88);
+        println!(
+            "same sparse source original→recook pack {original_size}→{recooked_size}, all nonmesh entries exact, original expanded corner bits exact"
+        );
+    }
+    let repeat = out.path().join("repeat.pppak");
+    let relocated = TempDir::new("sparse_relocated");
+    sparse_indexed_fixture(relocated.path(), false);
+    cook(relocated.path(), &repeat);
+    assert_eq!(fs::read(&a).unwrap(), fs::read(&repeat).unwrap());
+    let (sa, ha) =
+        pp_cook::gltf_cook::cook_gltf_file_with_hash(&sparse.path().join("mesh.gltf")).unwrap();
+    let (sr, hr) =
+        pp_cook::gltf_cook::cook_gltf_file_with_hash(&relocated.path().join("mesh.gltf")).unwrap();
+    assert_eq!((sa, ha), (sr, hr));
+    println!("same sparse source recook/relocation bytes and fingerprint exact: {ha:#018x}");
+}
+
+#[test]
+fn static_compaction_source_eligibility_and_invalid_unused_accessors() {
+    use pp_cook::gltf_cook::cook_gltf_file;
+    let src = TempDir::new("compaction_controls");
+    sparse_indexed_fixture(src.path(), false);
+    let path = src.path().join("mesh.gltf");
+    let doc: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let bytes = fs::read(src.path().join("mesh.bin")).unwrap();
+    let cook = |doc: &serde_json::Value, binary: &[u8]| {
+        write_file(src.path(), "mesh.gltf", &serde_json::to_vec(doc).unwrap());
+        write_file(src.path(), "mesh.bin", binary);
+        cook_gltf_file(&path)
+    };
+    let base = cook(&doc, &bytes).unwrap();
+    assert_eq!(base.meshes[0].vertices.len(), 4);
+    let mut embedded = doc.clone();
+    embedded["buffers"][0]["uri"] = serde_json::json!(format!(
+        "data:application/octet-stream;base64,{}",
+        encode_base64(&bytes)
+    ));
+    let memory = cook_gltf_bytes(embedded.to_string().as_bytes(), "mesh.gltf").unwrap();
+    assert_eq!(
+        pp_assets::encode_mesh(&memory[0]).unwrap(),
+        pp_assets::encode_mesh(&base.meshes[0]).unwrap()
+    );
+    // Unused position outlier and unused translucent vertex each change a
+    // renderer-visible aggregate, so the whole original payload is retained.
+    let mut outlier = bytes.clone();
+    outlier[12..16].copy_from_slice(&8.0f32.to_le_bytes());
+    let out = cook(&doc, &outlier).unwrap();
+    assert_eq!(out.meshes[0].vertices.len(), 1024);
+    assert_eq!(out.meshes[0].indices, [0, 600, 31, 0, 1023, 600]);
+    let mut alpha = bytes.clone();
+    let alpha_offset = 1024 * (12 + 8) + 16 + 12;
+    alpha[alpha_offset..alpha_offset + 4].copy_from_slice(&0.5f32.to_le_bytes());
+    let translucent = cook(&doc, &alpha).unwrap();
+    assert_eq!(translucent.meshes[0].vertices.len(), 1024);
+    assert_eq!(translucent.meshes[0].vertices[1].color[3], 0.5);
+    let mut morph = doc.clone();
+    morph["meshes"][0]["primitives"][0]["targets"] = serde_json::json!([{"POSITION":0}]);
+    assert_eq!(cook(&morph, &bytes).unwrap().meshes[0].vertices.len(), 1024);
+    let mut skin_node = doc.clone();
+    skin_node["nodes"][0]["skin"] = serde_json::json!(0);
+    skin_node["skins"] = serde_json::json!([{"joints":[2]}]);
+    skin_node["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({}));
+    assert_eq!(
+        cook(&skin_node, &bytes).unwrap().meshes[0].vertices.len(),
+        1024
+    );
+    let mut unindexed = doc.clone();
+    unindexed["meshes"][0]["primitives"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("indices");
+    for accessor in unindexed["accessors"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .take(3)
+    {
+        accessor["count"] = serde_json::json!(1023);
+    }
+    assert_eq!(
+        cook(&unindexed, &bytes).unwrap().meshes[0].vertices.len(),
+        1023
+    );
+    // Explicit authored normal/tangent attributes are preserved too, and
+    // validation still sees the unused rows before any optimization.
+    let mut authored = doc.clone();
+    let mut authored_bytes = bytes.clone();
+    let mut add_attr = |name: &str, ty: &str, component: u32, rows: Vec<u8>| {
+        let views = authored["bufferViews"].as_array_mut().unwrap();
+        let offset = authored_bytes.len();
+        views.push(serde_json::json!({"buffer":0,"byteOffset":offset,"byteLength":rows.len()}));
+        let view = views.len() - 1;
+        authored_bytes.extend(rows);
+        let accs = authored["accessors"].as_array_mut().unwrap();
+        accs.push(
+            serde_json::json!({"bufferView":view,"componentType":component,"count":1024,"type":ty}),
+        );
+        let index = accs.len() - 1;
+        authored["meshes"][0]["primitives"][0]["attributes"][name] = serde_json::json!(index);
+        authored["buffers"][0]["byteLength"] = serde_json::json!(authored_bytes.len());
+        offset
+    };
+    let normals = add_attr(
+        "NORMAL",
+        "VEC3",
+        5126,
+        [0.0f32, 1.0, 0.0]
+            .repeat(1024)
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect(),
+    );
+    let tangents = add_attr(
+        "TANGENT",
+        "VEC4",
+        5126,
+        [1.0f32, 0.0, 0.0, -1.0]
+            .repeat(1024)
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect(),
+    );
+    // Skin attributes are an exclusion even without a skin-bearing node.
+    let joints = add_attr("JOINTS_0", "VEC4", 5123, vec![0; 1024 * 8]);
+    add_attr(
+        "WEIGHTS_0",
+        "VEC4",
+        5126,
+        [1.0f32, 0.0, 0.0, 0.0]
+            .repeat(1024)
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect(),
+    );
+    let skin = cook(&authored, &authored_bytes).unwrap();
+    assert!(skin.meshes[0].skinned);
+    assert_eq!(skin.meshes[0].vertices.len(), 1024);
+    let attributes = authored["meshes"][0]["primitives"][0]["attributes"]
+        .as_object_mut()
+        .unwrap();
+    attributes.remove("JOINTS_0");
+    attributes.remove("WEIGHTS_0");
+    let authored_mesh = cook(&authored, &authored_bytes).unwrap();
+    assert_eq!(authored_mesh.meshes[0].vertices.len(), 4);
+    assert!(!authored_mesh.mesh_info[0].generated_tangents);
+    assert!(
+        authored_mesh.meshes[0]
+            .vertices
+            .iter()
+            .all(|v| v.tangent[3] == -1.0)
+    );
+    for offset in [normals + 12, tangents + 16] {
+        let mut invalid = authored_bytes.clone();
+        invalid[offset..offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(cook(&authored, &invalid).is_err());
+    }
+    assert!(joints > tangents);
+    println!(
+        "unindexed 1023 retained; authored normal/tangent eligible, skinned 1024 retained; two unused authored normal/tangent NaNs rejected"
+    );
+    // Every original accessor row remains validated before removal.
+    for offset in [12, 1024 * 12 + 8, alpha_offset] {
+        let mut invalid = bytes.clone();
+        invalid[offset..offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(cook(&doc, &invalid).is_err(), "unused offset {offset}");
+        let mut malformed = embedded.clone();
+        malformed["buffers"][0]["uri"] = serde_json::json!(format!(
+            "data:application/octet-stream;base64,{}",
+            encode_base64(&invalid)
+        ));
+        assert!(cook_gltf_bytes(malformed.to_string().as_bytes(), "mesh.gltf").is_err());
+    }
+    println!(
+        "source eligibility: indexed disk/in-memory exact, outlier/alpha/morph/skin-node skipped, all 3 malformed unused attributes rejected in both paths"
+    );
+}
