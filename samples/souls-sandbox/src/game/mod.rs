@@ -510,8 +510,10 @@ mod native_runner {
         let after = renderer.static_frame_receipt();
         let changed = |image: &[u8]| {
             baseline
-                .chunks_exact(4)
-                .zip(image.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(image.as_chunks::<4>().0)
                 .filter(|(a, b)| a != b)
                 .count()
         };

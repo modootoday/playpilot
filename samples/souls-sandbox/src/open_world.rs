@@ -1602,9 +1602,9 @@ impl ForestTile {
         let [x, z] = self.min_cell();
         let r = STREAM_WINDOW_RADIUS_CELLS;
         x <= near[0] + r
-            && x + FOREST_TILE_CELLS - 1 >= near[0] - r
+            && x + FOREST_TILE_CELLS > near[0] - r
             && z <= near[1] + r
-            && z + FOREST_TILE_CELLS - 1 >= near[1] - r
+            && z + FOREST_TILE_CELLS > near[1] - r
     }
 }
 fn forest_proxy(p: StreamedProp, detail: ForestDetail) -> ForestProxy {

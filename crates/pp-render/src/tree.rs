@@ -380,7 +380,7 @@ mod proxy_tests {
         let edge = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| {
             (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
         };
-        for tri in mesh.indices.chunks_exact(3) {
+        for tri in mesh.indices.as_chunks::<3>().0 {
             let [a, b, c] = [point(tri[0]), point(tri[1]), point(tri[2])];
             if edge(a, b, c).abs() < 1e-6 {
                 continue;
