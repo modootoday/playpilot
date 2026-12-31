@@ -14,7 +14,7 @@ use pp_assets::{
     SkeletonAssetChunk, SkeletonJoint, TextureAssetChunk, TexturePixelFormat, TrackInterpolation,
     generate_rgba8_mipmaps,
 };
-use pp_base::{DMat4, DQuat, DVec3, EngineError, EngineResult};
+use pp_base::{DMat4, DQuat, DVec3, EngineError, EngineResult, Vec3};
 
 const MAX_EMBEDDED_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DOCUMENT_TEXTURE_BYTES: usize = 512 * 1024 * 1024;
@@ -87,7 +87,9 @@ pub(crate) fn cook_primitives(
 
     validate_layout(&gltf.document)?;
     let buffers = resolve_in_memory_buffers(&gltf, logical_name)?;
-    extract_meshes(&gltf, &buffers, logical_name)
+    let (mut meshes, generated) = extract_meshes(&gltf, &buffers, logical_name)?;
+    compact_static_primitives(&gltf.document, &mut meshes, &mut [])?;
+    Ok((meshes, generated))
 }
 
 /// Decodes a `.glb` or `.gltf` file on disk (allowing sandboxed relative sibling `.bin`
@@ -99,6 +101,7 @@ pub fn cook_gltf_file(path: &Path) -> EngineResult<CookedGltfScene> {
 
 /// Cooks a scene and fingerprints the exact source and sibling bytes consumed.
 /// The versioned, length-framed FNV digest is for incremental builds only.
+/// Domain version 6 includes lossless static indexed vertex compaction.
 pub fn cook_gltf_file_with_hash(path: &Path) -> EngineResult<(CookedGltfScene, u64)> {
     let logical_name = path
         .file_name()
@@ -114,7 +117,7 @@ pub(crate) fn cook_gltf_file_for_path(
 ) -> EngineResult<(CookedGltfScene, u64)> {
     let raw_bytes = read_input(path)?;
     let mut digest = append_input(
-        pp_base::fnv1a_64(b"pp-cook/gltf/5"),
+        pp_base::fnv1a_64(b"pp-cook/gltf/6"),
         logical_name.as_bytes(),
     );
     digest = append_input(digest, &raw_bytes);
@@ -136,7 +139,7 @@ pub(crate) fn cook_gltf_file_for_path(
     validate_layout(&gltf.document)?;
     let world_transforms = node_world_transforms(&gltf.document)?;
     let buffers = resolve_sandboxed_buffers(&gltf, &canon_base, logical_name, &mut digest)?;
-    let (meshes, generated) = extract_meshes(&gltf, &buffers, logical_name)?;
+    let (mut meshes, generated) = extract_meshes(&gltf, &buffers, logical_name)?;
     let mut mesh_lods = Vec::new();
     let mut mesh_info = Vec::new();
     for (mesh, tangents) in meshes.iter().zip(generated) {
@@ -144,6 +147,9 @@ pub(crate) fn cook_gltf_file_for_path(
         mesh_info.push(info);
         mesh_lods.push(levels);
     }
+    // Keep the original vertices and ordinal ties for the existing simplifier.
+    // Compact only completed, validated outputs.
+    compact_static_primitives(&gltf.document, &mut meshes, &mut mesh_lods)?;
     let textures = extract_png_textures(&gltf, &buffers, &canon_base, logical_name, &mut digest)?;
     let materials = extract_materials(&gltf, logical_name)?;
     let mut offset = 0;
@@ -194,6 +200,134 @@ pub(crate) fn cook_gltf_file_for_path(
         },
         digest,
     ))
+}
+
+// Source metadata, not inferred PPMH output alone, authorizes compaction.
+// Any skin-bearing instance excludes the entire source mesh, even if its
+// primitive lacks the first skin attribute set recognized by the cooker.
+fn compact_static_primitives(
+    doc: &gltf::Document,
+    meshes: &mut [MeshAssetChunk],
+    levels: &mut [Vec<MeshAssetChunk>],
+) -> EngineResult<()> {
+    let skinned_meshes: HashSet<_> = doc
+        .nodes()
+        .filter_map(|node| {
+            node.skin()?;
+            node.mesh().map(|mesh| mesh.index())
+        })
+        .collect();
+    let mut index = 0;
+    for mesh in doc.meshes() {
+        for primitive in mesh.primitives() {
+            let eligible = primitive.indices().is_some()
+                && primitive.morph_targets().len() == 0
+                && !skinned_meshes.contains(&mesh.index())
+                && !primitive.attributes().any(|(semantic, _)| {
+                    matches!(
+                        semantic,
+                        gltf::Semantic::Joints(_) | gltf::Semantic::Weights(_)
+                    )
+                });
+            if eligible {
+                compact_unused_vertices(&mut meshes[index])?;
+                if let Some(chain) = levels.get_mut(index) {
+                    for level in chain {
+                        compact_unused_vertices(level)?;
+                    }
+                }
+            }
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
+// Mirror the renderer's static mesh bounds and opaque-vertex predicate.
+// This is a conservative eligibility guard, not a new stored bound. Skip
+// compaction rather than changing a renderer-visible metadata bit, including
+// ties between signed zero extents or nonfinite computed bounds.
+fn static_render_signature<'a>(
+    vertices: impl Iterator<Item = &'a MeshVertex> + Clone,
+) -> Option<([u32; 10], bool)> {
+    let mut lo = Vec3::splat(f32::MAX);
+    let mut hi = Vec3::splat(f32::MIN);
+    for v in vertices.clone() {
+        let p = Vec3::from_array(v.pos);
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    if lo.x > hi.x {
+        return None;
+    }
+    let center = (lo + hi) * 0.5;
+    let radius_sq = vertices.clone().fold(0.0_f32, |acc, v| {
+        acc.max((Vec3::from_array(v.pos) - center).length_squared())
+    });
+    let radius = radius_sq.sqrt();
+    let values = [
+        center.x, center.y, center.z, radius, lo.x, lo.y, lo.z, hi.x, hi.y, hi.z,
+    ];
+    if values.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    Some((
+        values.map(f32::to_bits),
+        vertices.clone().all(|v| v.color[3] == 1.0),
+    ))
+}
+
+// Stable source-ordinal removal, not welding or triangle reordering. All
+// source attributes and indices have already been validated by extraction;
+// the existing LOD builder has consumed the original inputs on disk.
+fn compact_unused_vertices(mesh: &mut MeshAssetChunk) -> EngineResult<()> {
+    if mesh.skinned || mesh.indices.is_empty() || mesh.vertices.is_empty() {
+        return Ok(());
+    }
+    const UNUSED: u32 = u32::MAX;
+    let mut remap = Vec::new();
+    // A successful build must have the same output regardless of memory
+    // pressure; do not silently emit a different fingerprint-equivalent pack.
+    remap.try_reserve_exact(mesh.vertices.len()).map_err(|_| {
+        EngineError::OutOfCapacity("static compaction scratch allocation failed".into())
+    })?;
+    remap.resize(mesh.vertices.len(), UNUSED);
+    for &i in &mesh.indices {
+        let Some(entry) = remap.get_mut(i as usize) else {
+            return Ok(());
+        };
+        *entry = 0;
+    }
+    let mut next = 0;
+    for slot in &mut remap {
+        if *slot != UNUSED {
+            *slot = next;
+            next += 1;
+        }
+    }
+    if next as usize == mesh.vertices.len() {
+        return Ok(());
+    }
+    let original = static_render_signature(mesh.vertices.iter());
+    let retained = static_render_signature(
+        mesh.vertices
+            .iter()
+            .zip(&remap)
+            .filter_map(|(v, &slot)| (slot != UNUSED).then_some(v)),
+    );
+    if original.is_none() || original != retained {
+        return Ok(());
+    }
+    let mut old_index = 0;
+    mesh.vertices.retain(|_| {
+        let keep = remap[old_index] != UNUSED;
+        old_index += 1;
+        keep
+    });
+    for index in &mut mesh.indices {
+        *index = remap[*index as usize];
+    }
+    Ok(())
 }
 
 // All document mesh nodes preserve the existing source-order instance policy.
@@ -1904,5 +2038,129 @@ mod tests {
             nodes.push(n);
         }
         assert!(invalid(serde_json::Value::Array(nodes)));
+    }
+
+    #[test]
+    fn compact_static_grid_keeps_original_generated_lod_geometry_bits() {
+        use pp_assets::encode_mesh;
+        let mut bin = Vec::new();
+        let mut positions = Vec::new();
+        for z in 0..9 {
+            for x in 0..9 {
+                positions.push([x as f32, 0.0, z as f32]);
+                positions.push([4.25, 0.0, 3.75]); // unused interior ordinal
+            }
+        }
+        for p in &positions {
+            for f in p {
+                bin.extend(f.to_le_bytes());
+            }
+        }
+        let offset = bin.len();
+        let mut indices = Vec::new();
+        for z in 0..8u32 {
+            for x in 0..8u32 {
+                let a = (z * 9 + x) * 2;
+                indices.extend([a, a + 18, a + 20, a, a + 20, a + 2]);
+            }
+        }
+        for i in &indices {
+            bin.extend(i.to_le_bytes());
+        }
+        let doc = serde_json::json!({
+            "asset":{"version":"2.0"},"buffers":[{"uri":"grid.bin","byteLength":bin.len()}],
+            "bufferViews":[{"buffer":0,"byteLength":offset},{"buffer":0,"byteOffset":offset,"byteLength":bin.len()-offset}],
+            "accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":positions.len(),"min":[0,0,0],"max":[8,0,8]},
+            {"bufferView":1,"componentType":5125,"type":"SCALAR","count":indices.len()}],
+            "meshes":[{"name":"Grid","primitives":[{"attributes":{"POSITION":0},"indices":1}]}]
+        });
+        let json = serde_json::to_vec(&doc).unwrap();
+        let parsed = gltf::Gltf::from_slice(&json).unwrap();
+        // Original source extraction plus original LOD builder, with no
+        // compaction, is the exact independent pre-change output oracle.
+        let (old, generated) =
+            extract_meshes(&parsed, std::slice::from_ref(&bin), "grid.gltf").unwrap();
+        let (info, old_levels) = crate::lod::MeshBuildInfo::build(&old[0], generated[0]).unwrap();
+        assert!(old_levels.len() > 1);
+        let root =
+            std::env::temp_dir().join(format!("pp-cook-compaction-grid-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("grid.gltf"), json).unwrap();
+        fs::write(root.join("grid.bin"), bin).unwrap();
+        let result = cook_gltf_file(&root.join("grid.gltf")).unwrap();
+        assert_eq!(result.mesh_info[0], info);
+        assert_eq!(old[0].vertices.len(), 162);
+        assert_eq!(result.meshes[0].vertices.len(), 81);
+        let old_bytes = encode_mesh(&old[0]).unwrap();
+        let new_bytes = encode_mesh(&result.meshes[0]).unwrap();
+        let stride = pp_assets::mesh_codec::MESH_VERTEX_STRIDE;
+        let header = pp_assets::mesh_codec::MESH_HEADER_SIZE + old[0].name.len();
+        for (&a, &b) in old[0].indices.iter().zip(&result.meshes[0].indices) {
+            let a = header + a as usize * stride;
+            let b = header + b as usize * stride;
+            assert_eq!(&old_bytes[a..a + stride], &new_bytes[b..b + stride]);
+        }
+        assert_eq!(&old_bytes[..36], &new_bytes[..36]);
+        assert_eq!(result.mesh_lods[0].len(), old_levels.len());
+        for (before, after) in old_levels.iter().zip(&result.mesh_lods[0]) {
+            assert_eq!(encode_mesh(before).unwrap(), encode_mesh(after).unwrap());
+        }
+        println!(
+            "generated grid: base162→81 vertices, {} corners bit exact, LOD triangle counts {:?}, all {} lower level full payloads identical",
+            indices.len(),
+            info.triangles_per_level,
+            old_levels.len()
+        );
+        // Remove only the two known test-owned generated files (no recursion).
+        fs::remove_file(root.join("grid.gltf")).unwrap();
+        fs::remove_file(root.join("grid.bin")).unwrap();
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn compact_static_vertices_keep_seams_signed_bits_and_metadata() {
+        let v = |pos, uv| MeshVertex {
+            pos,
+            uv,
+            ..MeshVertex::default()
+        };
+        let original = MeshAssetChunk {
+            name: "seams".into(),
+            vertices: vec![
+                v([-1.0, 0.0, -1.0], [-0.0, 0.0]),
+                v([0.0, 0.0, 0.0], [0.25, 0.25]),
+                v([1.0, 0.0, -1.0], [1.0, 0.0]),
+                v([-1.0, 0.0, -1.0], [0.5, -0.0]), // coincident but different UV
+                v([1.0, 0.0, 1.0], [1.0, 1.0]),
+            ],
+            indices: vec![3, 4, 2, 0, 2, 4],
+            material_index: 7,
+            bounds_center: [0.0, -0.0, 0.0],
+            bounds_radius: 2.0,
+            skinned: false,
+        };
+        let mut compact = original.clone();
+        compact_unused_vertices(&mut compact).unwrap();
+        assert_eq!(compact.indices, [2, 3, 1, 0, 1, 3]);
+        assert_eq!(compact.vertices.len(), 4);
+        assert_eq!(compact.vertices[0].uv[0].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(compact.vertices[2].uv[1].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(compact.bounds_center[1].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(compact.material_index, 7);
+        let encoded = pp_assets::encode_mesh(&compact).unwrap();
+        compact_unused_vertices(&mut compact).unwrap();
+        assert_eq!(pp_assets::encode_mesh(&compact).unwrap(), encoded);
+        for mode in 0..4 {
+            let mut skip = original.clone();
+            match mode {
+                0 => skip.vertices[1].pos[0] = 10.0,
+                1 => skip.vertices[1].color[3] = 0.5,
+                2 => skip.skinned = true,
+                _ => skip.indices.clear(),
+            }
+            let before = pp_assets::encode_mesh(&skip).unwrap();
+            compact_unused_vertices(&mut skip).unwrap();
+            assert_eq!(pp_assets::encode_mesh(&skip).unwrap(), before);
+        }
     }
 }
