@@ -19,6 +19,7 @@ use pp_render::{
     GpuResourceUsage, GpuSceneRenderer, PbrMaterial, RenderCamera, SceneDrawItem, SceneFrameInput,
     SceneLightingParams, build_box_mesh,
 };
+use pp_world::baked_world::SelectedLodTicket;
 use serde::{Deserialize, Serialize};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -217,12 +218,24 @@ impl GpuProjectScene {
         Ok(update.budget_denied)
     }
 
+    #[cfg(test)]
     fn build_draws_and_materials(
         &self,
         renderer: &mut GpuSceneRenderer,
         session: &LiveProjectSession,
         show_debug: bool,
     ) -> EngineResult<(Vec<SceneDrawItem>, DebugLineBatch)> {
+        let (draws, debug, _) =
+            self.build_draws_with_selected_ack(renderer, session, show_debug)?;
+        Ok((draws, debug))
+    }
+
+    fn build_draws_with_selected_ack(
+        &self,
+        renderer: &mut GpuSceneRenderer,
+        session: &LiveProjectSession,
+        show_debug: bool,
+    ) -> EngineResult<(Vec<SceneDrawItem>, DebugLineBatch, Vec<SelectedLodTicket>)> {
         let mut materials: Vec<PbrMaterial> = Vec::with_capacity(16);
         // [0] subtle slate ground plane.
         materials.push(PbrMaterial {
@@ -272,6 +285,7 @@ impl GpuProjectScene {
         let cam = session.camera();
         let mut draws: Vec<SceneDrawItem> = Vec::with_capacity(32);
         let mut debug = DebugLineBatch::new();
+        let mut tickets = Vec::new();
 
         // Ground slab anchored at world (0, -0.1, 0) in camera-relative coordinates.
         let ground_rel = cam.to_relative(DVec3::new(0.0, -0.1, 0.0));
@@ -338,6 +352,7 @@ impl GpuProjectScene {
                         continue;
                     };
                     let start = draws.len();
+                    let ticket_start = tickets.len();
                     for (selected, canonical) in instances {
                         let mut relative = *canonical;
                         relative[12] -= eye.x;
@@ -347,7 +362,28 @@ impl GpuProjectScene {
                         let item = model
                             .is_finite()
                             .then(|| {
-                                // Hard-owned base must be ready before optional
+                                if let Some((current, pending)) =
+                                    session.selected_only_lod(selected.base)
+                                {
+                                    // During a warm handoff the committed mesh
+                                    // must remain available, independent of LOD0.
+                                    let current = self.pak_cache.static_draw(
+                                        current,
+                                        model,
+                                        first_streamed_material,
+                                    )?;
+                                    if let Some(ticket) = pending
+                                        && let Some(item) = self.pak_cache.static_draw(
+                                            ticket.mesh(),
+                                            model,
+                                            first_streamed_material,
+                                        )
+                                    {
+                                        tickets.push(ticket);
+                                        return Some(item);
+                                    }
+                                    return Some(current);
+                                } // Hard-owned base must be ready before optional
                                 // coarse publication, so a warm root can always
                                 // return to base without a second readiness gap.
                                 let base = self.pak_cache.static_draw(
@@ -373,6 +409,7 @@ impl GpuProjectScene {
                             // Publish only a complete ready root. A missing
                             // upload can temporarily leave the region unrepresented.
                             draws.truncate(start);
+                            tickets.truncate(ticket_start);
                             break;
                         };
                         draws.push(item);
@@ -381,7 +418,24 @@ impl GpuProjectScene {
             }
         }
 
-        Ok((draws, debug))
+        Ok((draws, debug, tickets))
+    }
+
+    // A skipped swapchain frame (Ok without the render callback) is not an
+    // accepted frame. Only actual submission or completed readback can retire
+    // old selected pins; sync real eviction reports after the submission.
+    fn accept_selected_submission(
+        &mut self,
+        renderer: &mut GpuSceneRenderer,
+        session: &mut LiveProjectSession,
+        submitted: bool,
+        tickets: &[SelectedLodTicket],
+    ) -> EngineResult<()> {
+        if submitted && !tickets.is_empty() {
+            let report = session.acknowledge_selected_only_lods(tickets)?;
+            self.sync_streamed(renderer, session, Some(&report))?;
+        }
+        Ok(())
     }
 
     fn release(mut self, renderer: &mut GpuSceneRenderer) -> EngineResult<GpuResourceUsage> {
@@ -524,10 +578,10 @@ pub fn render_project_screenshot(
     width: u32,
     height: u32,
 ) -> EngineResult<GpuRenderReceipt> {
-    Ok(
-        render_project_screenshot_internal(target, config, mode, out_png, width, height, None)?
-            .render,
-    )
+    Ok(render_project_screenshot_internal(
+        target, config, mode, out_png, width, height, None, false,
+    )?
+    .render)
 }
 
 /// Opt in to caller-defined native static visual root distance LOD when
@@ -542,9 +596,45 @@ pub fn render_project_screenshot_with_lod(
     height: u32,
     policy: StaticLodDistance,
 ) -> EngineResult<GpuStaticLodRenderReceipt> {
-    render_project_screenshot_internal(target, config, mode, out_png, width, height, Some(policy))
+    render_project_screenshot_internal(
+        target,
+        config,
+        mode,
+        out_png,
+        width,
+        height,
+        Some(policy),
+        false,
+    )
 }
 
+/// Capture a native cooked world with explicit warm selected-only LOD pins.
+/// The original ready level is retained until actual readback succeeds.
+pub fn render_project_screenshot_selected_lods(
+    target: impl AsRef<Path>,
+    config: &ProjectRunConfig,
+    mode: WindowMode,
+    out_png: impl AsRef<Path>,
+    width: u32,
+    height: u32,
+    policy: StaticLodDistance,
+) -> EngineResult<GpuStaticLodRenderReceipt> {
+    render_project_screenshot_internal(
+        target,
+        config,
+        mode,
+        out_png,
+        width,
+        height,
+        Some(policy),
+        true,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private entry preserves existing public call shapes"
+)]
 fn render_project_screenshot_internal(
     target: impl AsRef<Path>,
     config: &ProjectRunConfig,
@@ -553,6 +643,7 @@ fn render_project_screenshot_internal(
     width: u32,
     height: u32,
     policy: Option<StaticLodDistance>,
+    selected_only: bool,
 ) -> EngineResult<GpuStaticLodRenderReceipt> {
     config.validate()?;
     if !(MIN_SCREENSHOT_DIM..=MAX_SCREENSHOT_DIM).contains(&width)
@@ -563,7 +654,11 @@ fn render_project_screenshot_internal(
         )));
     }
 
-    let mut session = LiveProjectSession::open_path(target.as_ref(), config)?;
+    let mut session = if selected_only {
+        LiveProjectSession::open_pak_file_selected_lods(target.as_ref(), config)?
+    } else {
+        LiveProjectSession::open_path(target.as_ref(), config)?
+    };
     if mode == WindowMode::Edit && !session.is_editable() {
         return Err(EngineError::InvalidArgument(
             "edit mode requires a StudioProject directory, not a read-only .pppak".to_owned(),
@@ -594,8 +689,8 @@ fn render_project_screenshot_internal(
     )?;
 
     let show_debug = matches!(mode, WindowMode::Edit);
-    let (draws, debug_lines) =
-        gpu_scene.build_draws_and_materials(&mut renderer, &session, show_debug)?;
+    let (draws, debug_lines, tickets) =
+        gpu_scene.build_draws_with_selected_ack(&mut renderer, &session, show_debug)?;
     let draw_calls = draws.len();
     let mut coarse_meshes = HashMap::new();
     if let Some(loader) = session.world_loader().filter(|_| policy.is_some()) {
@@ -606,17 +701,24 @@ fn render_project_screenshot_internal(
         {
             if let Some(instances) = session.streamed_static_scene(*root) {
                 for (base, _) in instances {
-                    let Some(selected) = session.selected_static_lod(base.base) else {
-                        continue;
-                    };
-                    let Some(draw) = gpu_scene.pak_cache.static_draw(selected, Mat4::IDENTITY, 0)
-                    else {
-                        continue;
-                    };
-                    if let Some(pp_assets::CookedAsset::Mesh(mesh)) =
-                        loader.resolver().asset(selected.mesh)
-                    {
-                        coarse_meshes.insert(draw.mesh, mesh.indices.len() / 3);
+                    let mut levels = Vec::new();
+                    if let Some((current, pending)) = session.selected_only_lod(base.base) {
+                        levels.push(current);
+                        levels.extend(pending.map(SelectedLodTicket::mesh));
+                    } else {
+                        levels.extend(session.selected_static_lod(base.base));
+                    }
+                    for selected in levels.into_iter().filter(|selected| selected.level == 1) {
+                        let Some(draw) =
+                            gpu_scene.pak_cache.static_draw(selected, Mat4::IDENTITY, 0)
+                        else {
+                            continue;
+                        };
+                        if let Some(pp_assets::CookedAsset::Mesh(mesh)) =
+                            loader.resolver().asset(selected.mesh)
+                        {
+                            coarse_meshes.insert(draw.mesh, mesh.indices.len() / 3);
+                        }
                     }
                 }
             }
@@ -639,6 +741,7 @@ fn render_project_screenshot_internal(
     };
 
     let rgba = renderer.render_frame_to_rgba8(&frame_input)?;
+    gpu_scene.accept_selected_submission(&mut renderer, &mut session, true, &tickets)?;
     let out_path = out_png.as_ref();
     GpuSceneRenderer::save_rgba8_png(out_path, width, height, &rgba)?;
 
@@ -675,7 +778,7 @@ pub fn run_windowed_player(
     config: &ProjectRunConfig,
     mode: WindowMode,
 ) -> EngineResult<()> {
-    run_windowed_player_internal(target, config, mode, None)
+    run_windowed_player_internal(target, config, mode, None, false)
 }
 
 /// Opt in to caller-defined distance LOD for supported static visual roots
@@ -686,17 +789,32 @@ pub fn run_windowed_player_with_lod(
     mode: WindowMode,
     policy: StaticLodDistance,
 ) -> EngineResult<()> {
-    run_windowed_player_internal(target, config, mode, Some(policy))
+    run_windowed_player_internal(target, config, mode, Some(policy), false)
 }
 
+/// Native cooked-world explicit warm selected-only LOD player. Existing
+/// supplemental and default entrypoints keep their original ownership.
+pub fn run_windowed_player_selected_lods(
+    target: impl AsRef<Path>,
+    config: &ProjectRunConfig,
+    mode: WindowMode,
+    policy: StaticLodDistance,
+) -> EngineResult<()> {
+    run_windowed_player_internal(target, config, mode, Some(policy), true)
+}
 fn run_windowed_player_internal(
     target: impl AsRef<Path>,
     config: &ProjectRunConfig,
     mode: WindowMode,
     policy: Option<StaticLodDistance>,
+    selected_only: bool,
 ) -> EngineResult<()> {
     config.validate()?;
-    let session = LiveProjectSession::open_path(target.as_ref(), config)?;
+    let session = if selected_only {
+        LiveProjectSession::open_pak_file_selected_lods(target.as_ref(), config)?
+    } else {
+        LiveProjectSession::open_path(target.as_ref(), config)?
+    };
     if mode == WindowMode::Edit && !session.is_editable() {
         return Err(EngineError::InvalidArgument(
             "playpilot edit requires a StudioProject directory".to_owned(),
@@ -920,15 +1038,23 @@ impl NativePlayerApp {
             self.lod_policy,
         ) {
             Ok(true) => {
-                self.studio.scene_json_status =
-                    "Optional LOD budget denied; base retained".to_owned()
+                self.studio.scene_json_status = if self
+                    .session
+                    .world_loader()
+                    .is_some_and(|loader| loader.selected_visual_lods_enabled())
+                {
+                    "Optional LOD budget denied; current level retained"
+                } else {
+                    "Optional LOD budget denied; base retained"
+                }
+                .to_owned()
             }
             Ok(false) => {}
             Err(err) => self.studio.scene_json_status = format!("Stream sync error: {err}"),
         }
 
         let render_start = Instant::now();
-        let (draws, debug_lines) = match gpu_scene.build_draws_and_materials(
+        let (draws, debug_lines, tickets) = match gpu_scene.build_draws_with_selected_ack(
             renderer,
             &self.session,
             self.studio.show_debug_wireframes,
@@ -979,9 +1105,11 @@ impl NativePlayerApp {
         let graph_inspector = &self.graph_inspector;
         let hot_reload = &self.hot_reload;
         let mut actions = Default::default();
+        let mut submitted = false;
 
         if let Err(err) =
             renderer.render_frame_to_surface(&frame_input, |device, queue, enc, view| {
+                submitted = true;
                 actions = overlay.render(
                     device,
                     queue,
@@ -1002,6 +1130,13 @@ impl NativePlayerApp {
             return;
         }
 
+        if let Err(err) =
+            gpu_scene.accept_selected_submission(renderer, &mut self.session, submitted, &tickets)
+        {
+            self.pending_error = Some(err);
+            event_loop.exit();
+            return;
+        }
         // Propagate Studio UI lighting edits back into session state.
         self.session.set_lighting(LiveLightingState {
             sun_elevation_deg: self.studio.sun_elevation_deg,
@@ -1457,6 +1592,8 @@ mod streamed_static_tests {
         active_global_second: bool,
         active_global_b: bool,
         direct_base_b: bool,
+        active_shared_base_second: bool,
+        direct_shared_base_second: bool,
     }
 
     fn fixture_variant(options: FixtureOptions) -> EngineResult<Fixture> {
@@ -1512,12 +1649,18 @@ mod streamed_static_tests {
                 BakedWorldChunk {
                     coord: [1, 0],
                     terrain: None,
-                    visual_assets: vec![shared.0],
-                    active_assets: if options.active_global_second {
-                        vec![global.0]
+                    visual_assets: if options.direct_shared_base_second {
+                        vec![shared.0, shared.1.base]
                     } else {
-                        Vec::new()
+                        vec![shared.0]
                     },
+                    active_assets: [
+                        options.active_global_second.then_some(global.0),
+                        options.active_shared_base_second.then_some(shared.1.base),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
                 },
                 BakedWorldChunk {
                     coord: [10, 0],
@@ -2712,6 +2855,741 @@ mod streamed_static_tests {
             usage[0].mesh_bytes as i128 - usage[1].mesh_bytes as i128,
             usage[0].texture_bytes,
             usage[1].texture_bytes
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn warm_selected_static_lod_releases_previous_base_pin() -> EngineResult<()> {
+        let fixture = fixture_with_options(false, true)?;
+        let mut session = LiveProjectSession::open_pak_file_selected_lods(
+            &fixture.path,
+            &ProjectRunConfig::default(),
+        )?;
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        let base = fixture.shared.1;
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        let base_handle = gpu
+            .pak_cache
+            .static_draw(base, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        let (near, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(near.iter().filter(|d| d.mesh == base_handle).count(), 2);
+        let near_pixels = readback(&mut renderer, &session, &near)?;
+        assert_eq!(near_pixels.len(), 230400);
+        let near_camera = *session.camera();
+        let near_usage = renderer.resource_usage();
+        let near_used = session.world_loader().unwrap().resolver().used_bytes();
+        *session.camera_mut() =
+            crate::OrbitCamera::from_eye_and_target([0.0, 30.0, 6.0], DVec3::new(0.0, 0.5, 0.0));
+        let policy = StaticLodDistance::new(16.0)?;
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, Some(policy))?);
+        let selected = session
+            .selected_only_lod(base.base)
+            .unwrap()
+            .1
+            .unwrap()
+            .mesh();
+        let coarse = gpu
+            .pak_cache
+            .static_draw(selected, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        let (far, _, tickets) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        let pixels = readback(&mut renderer, &session, &far)?;
+        assert_eq!(pixels.len(), 230400);
+        assert_eq!(far.iter().filter(|d| d.mesh == base_handle).count(), 0);
+        assert_eq!(far.iter().filter(|d| d.mesh == coarse).count(), 2);
+        assert_eq!(tickets.len(), 2);
+        gpu.accept_selected_submission(&mut renderer, &mut session, false, &tickets)?;
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(base.base),
+            1
+        );
+        // Revert desire before acceptance; delayed ticket cannot release the
+        // current base. Re-request and submit actual far geometry again.
+        let far_camera = *session.camera();
+        *session.camera_mut() = near_camera;
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, Some(policy))?);
+        gpu.accept_selected_submission(&mut renderer, &mut session, true, &tickets)?;
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(base.base),
+            1
+        );
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(selected.mesh),
+            0
+        );
+        *session.camera_mut() = far_camera;
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, Some(policy))?);
+        let (far_again, _, new_tickets) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        assert_eq!(readback(&mut renderer, &session, &far_again)?, pixels);
+        gpu.accept_selected_submission(&mut renderer, &mut session, true, &new_tickets)?;
+        gpu.accept_selected_submission(&mut renderer, &mut session, true, &new_tickets)?;
+        let loader = session.world_loader().unwrap();
+        let resolver = loader.resolver();
+        let base_ref = resolver.ref_count(base.base);
+        let coarse_ref = resolver.ref_count(selected.mesh);
+        let used = resolver.used_bytes();
+        let usage = renderer.resource_usage();
+        assert!(
+            loader
+                .chunk_assets(
+                    pp_world::ChunkCoord::new(0, 0),
+                    pp_world::ChunkState::Visual
+                )
+                .unwrap()
+                .contains(&base.base)
+        );
+        println!(
+            "warm selected capability: actual base0/coarse2 draws, near logical={near_used} far logical={used}, near tracked={near_usage:?} far tracked={usage:?}, base_ref={base_ref} coarse_ref={coarse_ref}, prior canonical closure intact, actual accepted far readback"
+        );
+        assert_eq!(coarse_ref, 1);
+        assert_eq!(base_ref, 0);
+        assert!(loader.resolver().asset(base.base).is_some()); // unpinned LRU
+        assert!(
+            !loader
+                .effective_chunk_assets(
+                    pp_world::ChunkCoord::new(0, 0),
+                    pp_world::ChunkState::Visual
+                )
+                .unwrap()
+                .contains(&base.base)
+        );
+        let evicted = session.set_selected_lod_budget(near_used)?;
+        assert!(evicted.evicted.iter().any(|e| e.id == base.base));
+        gpu.sync_streamed(&mut renderer, &session, Some(&evicted))?;
+        assert!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .asset(base.base)
+                .is_none()
+        );
+        assert!(gpu.pak_cache.static_draw(base, Mat4::IDENTITY, 0).is_none());
+        let far_used = session.world_loader().unwrap().resolver().used_bytes();
+        let far_usage = renderer.resource_usage();
+        assert_eq!(near_used - far_used, 300);
+        assert_eq!(near_usage.mesh_bytes - far_usage.mesh_bytes, 288);
+        let (after_pressure, _, ack) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        assert!(ack.is_empty());
+        assert_eq!(readback(&mut renderer, &session, &after_pressure)?, pixels);
+        // The original near budget accommodates either representation but not
+        // both; a genuine near request cannot release current ready coarse.
+        *session.camera_mut() = near_camera;
+        let (coarse_near, _, _) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        let coarse_near_pixels = readback(&mut renderer, &session, &coarse_near)?;
+        assert!(gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, Some(policy))?);
+        let (denied, _, denied_ack) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        assert!(denied_ack.is_empty());
+        assert_eq!(denied.iter().filter(|d| d.mesh == coarse).count(), 2);
+        assert_eq!(
+            readback(&mut renderer, &session, &denied)?,
+            coarse_near_pixels
+        );
+        assert!(gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, Some(policy))?);
+        let report = session.set_selected_lod_budget(used)?;
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, Some(policy))?);
+        let (returned, _, return_tickets) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        assert_eq!(readback(&mut renderer, &session, &returned)?, near_pixels);
+        gpu.accept_selected_submission(&mut renderer, &mut session, true, &return_tickets)?;
+        let report = session.set_selected_lod_budget(near_used)?;
+        assert!(report.evicted.iter().any(|e| e.id == selected.mesh));
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        assert_eq!(
+            session.world_loader().unwrap().resolver().used_bytes(),
+            near_used
+        );
+        assert_eq!(renderer.resource_usage(), near_usage);
+        println!(
+            "actual eviction: same owned roots logical {near_used}→{far_used}, tracked mesh {}→{}, base asset and GPU handle absent; same-camera far pixels exact. Near dual-fit denied at {near_used} retains coarse exact, budget {used} admits base and exact near pixels, coarse evicted on pressure; canceled/stale/skipped/duplicate feedback checked",
+            near_usage.mesh_bytes, far_usage.mesh_bytes
+        );
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+        assert_eq!(
+            base_ref, 0,
+            "selected-only policy must release previous base pin after accepted warm handoff"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selected_only_mandatory_graph_priority_and_independent_hard_base() -> EngineResult<()> {
+        let fixture = fixture_variant(FixtureOptions {
+            lod: true,
+            active_global_second: true,
+            active_global_b: true,
+            active_shared_base_second: true,
+            ..FixtureOptions::default()
+        })?;
+        let base = fixture.shared.1;
+        let mut canonical = lod_loader(&fixture, 32 * 1024 * 1024)?;
+        canonical.update(0.0, 6.0)?;
+        let cold = canonical.resolver().used_bytes();
+        let coarse = canonical
+            .resolver()
+            .bundle()
+            .select_mesh(base.base, 16.0, &[16.0])?;
+        canonical.set_visual_lod_supplements(&[(fixture.shared.0, coarse)])?;
+        let dual = canonical.resolver().used_bytes();
+        let mut active = lod_loader(&fixture, 32 * 1024 * 1024)?;
+        active.update(2.0, 6.0)?;
+        let active_budget = active.resolver().used_bytes();
+        let budget = dual.max(active_budget);
+
+        // Pending optional work may not block a feasible same-owner Active
+        // promotion. An independent direct raw base is now a hard owner.
+        let mut pending = lod_loader(&fixture, budget)?;
+        pending.enable_selected_visual_lods(&[(fixture.shared.0, coarse)])?;
+        pending.update(0.0, 6.0)?;
+        let desired = BTreeSet::from([base.base]);
+        assert!(!pending.request_selected_visual_lods(&desired)?.1);
+        let ticket = pending.selected_visual_lod(base.base).unwrap().1.unwrap();
+        // A different loader configured with the exact same pack, epoch and
+        // candidate cannot acknowledge this loader's submission ticket.
+        let mut foreign = lod_loader(&fixture, budget)?;
+        foreign.enable_selected_visual_lods(&[(fixture.shared.0, coarse)])?;
+        foreign.update(0.0, 6.0)?;
+        assert!(!foreign.request_selected_visual_lods(&desired)?.1);
+        let foreign_ticket = foreign.selected_visual_lod(base.base).unwrap().1.unwrap();
+        assert_eq!(foreign_ticket.mesh(), ticket.mesh());
+        assert_ne!(foreign_ticket, ticket);
+        assert_eq!(
+            pending.acknowledge_selected_visual_lods(&[foreign_ticket])?,
+            ResolverReport::default()
+        );
+        assert_eq!(
+            pending.selected_visual_lod(base.base).unwrap().1,
+            Some(ticket)
+        );
+        assert_eq!(pending.resolver().ref_count(base.base), 1);
+        assert_eq!(pending.resolver().ref_count(coarse.mesh), 1);
+        pending.update(2.0, 6.0)?;
+        assert_eq!(pending.resolver().ref_count(base.base), 2);
+        assert_eq!(pending.resolver().ref_count(coarse.mesh), 0);
+        assert_eq!(pending.resolver().ref_count(fixture.shared.0), 2);
+        assert_eq!(pending.selected_visual_lod(base.base), Some((base, None)));
+        pending.acknowledge_selected_visual_lods(&[ticket])?;
+        assert_eq!(pending.resolver().ref_count(base.base), 2);
+        assert!(!pending.request_selected_visual_lods(&desired)?.1);
+        assert_eq!(pending.selected_visual_lod(base.base), Some((base, None)));
+
+        // Genuine hard budget failure cannot release a pending pin, change
+        // ticket generation, mutate bytes or publish new chunk states.
+        let mut failed = lod_loader(&fixture, dual)?;
+        failed.enable_selected_visual_lods(&[(fixture.shared.0, coarse)])?;
+        failed.update(0.0, 6.0)?;
+        assert!(!failed.request_selected_visual_lods(&desired)?.1);
+        let previous_selection = failed.selected_visual_lod(base.base);
+        let previous_ids = failed.resolver().resident_ids().collect::<Vec<_>>();
+        let previous_states = failed.resident_chunks().collect::<Vec<_>>();
+        let previous_used = failed.resolver().used_bytes();
+        assert!(matches!(
+            failed.update(160.0, 6.0),
+            Err(EngineError::OutOfCapacity(_))
+        ));
+        assert_eq!(
+            failed.resolver().resident_ids().collect::<Vec<_>>(),
+            previous_ids
+        );
+        assert_eq!(
+            failed.resident_chunks().collect::<Vec<_>>(),
+            previous_states
+        );
+        assert_eq!(failed.resolver().used_bytes(), previous_used);
+        assert_eq!(failed.selected_visual_lod(base.base), previous_selection);
+        assert_eq!(failed.resolver().ref_count(coarse.mesh), 1);
+        assert_eq!(failed.resolver().ref_count(base.base), 1);
+
+        // Actual warm GPU-selected coarse after explicit memory pressure.
+        let cfg = ProjectRunConfig {
+            stream_budget_bytes: budget,
+            camera_position: [0.0, 2.5, 6.0],
+            ..ProjectRunConfig::default()
+        };
+        let mut session = LiveProjectSession::open_pak_file_selected_lods(&fixture.path, &cfg)?;
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        let policy = Some(StaticLodDistance::new(16.0)?);
+        *session.camera_mut() =
+            crate::OrbitCamera::from_eye_and_target([0.0, 30.0, 6.0], DVec3::new(0.0, 0.5, 0.0));
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, policy)?);
+        let (draws, _, tickets) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        readback(&mut renderer, &session, &draws)?;
+        gpu.accept_selected_submission(&mut renderer, &mut session, true, &tickets)?;
+        let report = session.set_selected_lod_budget(cold)?;
+        assert!(report.evicted.iter().any(|e| e.id == base.base));
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        assert!(gpu.pak_cache.static_draw(base, Mat4::IDENTITY, 0).is_none());
+        let report = session.set_selected_lod_budget(budget)?;
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        // Full XYZ still desires coarse, but the same root now has a distinct
+        // hard raw base owner. Force base and drop coarse atomically to fit.
+        *session.camera_mut() =
+            crate::OrbitCamera::from_eye_and_target([2.0, 30.0, 6.0], DVec3::new(2.0, 0.5, 0.0));
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, Some(&report), policy)?);
+        let resolver = session.world_loader().unwrap().resolver();
+        assert_eq!(resolver.ref_count(base.base), 2);
+        assert_eq!(resolver.ref_count(coarse.mesh), 0);
+        assert_eq!(resolver.ref_count(fixture.shared.0), 2);
+        let ready_base = gpu
+            .pak_cache
+            .static_draw(base, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        let (draws, _, tickets) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        assert!(tickets.is_empty());
+        assert_eq!(draws.iter().filter(|d| d.mesh == ready_base).count(), 2);
+        readback(&mut renderer, &session, &draws)?;
+        *session.camera_mut() =
+            crate::OrbitCamera::from_eye_and_target([0.0, 30.0, 6.0], DVec3::new(0.0, 0.5, 0.0));
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, Some(&report), policy)?);
+        let (draws, _, tickets) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        readback(&mut renderer, &session, &draws)?;
+        gpu.accept_selected_submission(&mut renderer, &mut session, true, &tickets)?;
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(base.base),
+            0
+        );
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+
+        // Independent direct raw visual root, not an active-only dependency,
+        // also prevents substituting that base while the other root is visible.
+        let direct = fixture_variant(FixtureOptions {
+            lod: true,
+            direct_shared_base_second: true,
+            ..FixtureOptions::default()
+        })?;
+        let mut loader = lod_loader(&direct, 32 * 1024 * 1024)?;
+        let coarse = loader
+            .resolver()
+            .bundle()
+            .select_mesh(direct.shared.1.base, 16.0, &[16.0])?;
+        loader.enable_selected_visual_lods(&[(direct.shared.0, coarse)])?;
+        loader.update(0.0, 6.0)?;
+        assert_eq!(loader.resolver().ref_count(direct.shared.1.base), 2);
+        assert!(
+            !loader
+                .request_selected_visual_lods(&BTreeSet::from([direct.shared.1.base]))?
+                .1
+        );
+        assert_eq!(loader.resolver().ref_count(coarse.mesh), 0);
+        println!(
+            "selected mandatory cold={cold} dual={dual} active mandatory={active_budget} budget={budget}: pending cancellation + stale ack, real hard failure preserves states/pins/bytes={previous_used}; warm coarse evicted old base then same-root active raw base acquired and coarse released, both owners2/base draw2; hard departure permits coarse again; independent direct raw visual base preserved"
+        );
+        Ok(())
+    }
+
+    // Real typed pack with two distinct eligible bases inside one explicit
+    // authored root. Existing scene/mesh/material codecs are unchanged.
+    fn combined_selected_fixture() -> EngineResult<Fixture> {
+        let original = fixture_variant(FixtureOptions {
+            lod: true,
+            lod_a: true,
+            ..FixtureOptions::default()
+        })?;
+        let reader = pp_assets::PakReader::open_file(&original.path)?;
+        let mut placed =
+            pp_assets::decode_scene_bindings_with_transforms(reader.read_bytes(original.a.0)?)?;
+        let shared = pp_assets::decode_scene_bindings_with_transforms(
+            reader.read_bytes(original.shared.0)?,
+        )?;
+        let mut transforms = placed.node_world_transforms.take().unwrap();
+        let offset = placed
+            .bindings
+            .nodes
+            .iter()
+            .map(|n| n.node_index)
+            .max()
+            .unwrap()
+            + 1;
+        placed.bindings.meshes.extend(shared.bindings.meshes);
+        placed
+            .bindings
+            .nodes
+            .extend(shared.bindings.nodes.into_iter().map(|mut node| {
+                node.node_index += offset;
+                node
+            }));
+        transforms.extend(
+            shared
+                .node_world_transforms
+                .unwrap()
+                .into_iter()
+                .map(|(index, mat)| (index + offset, mat)),
+        );
+        let world_id = AssetId::from_path("world/main.ppworld");
+        let mut world: BakedWorld = serde_json::from_slice(reader.read_bytes(world_id)?)
+            .map_err(|e| EngineError::Internal(e.to_string()))?;
+        for chunk in &mut world.chunks {
+            chunk.visual_assets.retain(|id| *id != original.a.0);
+        }
+        let mut writer = PakWriter::new();
+        for entry in reader.list_entries() {
+            if [original.a.0, original.shared.0, world_id].contains(&entry.id) {
+                continue;
+            }
+            writer.add_entry(
+                entry.id,
+                entry.kind,
+                &entry.name,
+                reader.read_bytes(entry.id)?.to_vec(),
+            )?;
+        }
+        writer.add_entry(
+            original.shared.0,
+            AssetKind::Scene,
+            "scenes/shared.ppbindings",
+            encode_scene_bindings_with_transforms(&placed.bindings, &transforms)?,
+        )?;
+        writer.add_entry(
+            world_id,
+            AssetKind::Raw,
+            "world/main.ppworld",
+            serde_json::to_vec(&world).map_err(|e| EngineError::Internal(e.to_string()))?,
+        )?;
+        let path = original.path.with_extension("combined.pppak");
+        std::fs::write(&path, writer.finish()?).map_err(|e| EngineError::Io(e.to_string()))?;
+        Ok(Fixture {
+            path,
+            a: (original.shared.0, original.a.1),
+            b: original.b,
+            shared: original.shared,
+        })
+    }
+
+    #[test]
+    fn selected_only_complete_root_pending_and_public_native_screenshot() -> EngineResult<()> {
+        let fixture = combined_selected_fixture()?;
+        let cfg = ProjectRunConfig::default();
+        let distance = StaticLodDistance::new(16.0)?;
+        let policy = Some(distance);
+        let far =
+            crate::OrbitCamera::from_eye_and_target([0.0, 30.0, 6.0], DVec3::new(0.0, 0.5, 0.0));
+
+        // Deliberately hydrate only one actual base + pending pair. The
+        // second base has no GPU mapping; the root's already prepared first
+        // node and ticket must both be discarded, even on successful readback.
+        let mut cold = LiveProjectSession::open_pak_file_selected_lods(&fixture.path, &cfg)?;
+        cold.step_fixed_tick()?;
+        *cold.camera_mut() = far;
+        assert!(!cold.update_static_lod(policy)?.budget_denied);
+        let (current, pending) = cold.selected_only_lod(fixture.a.1.base).unwrap();
+        let target = pending.unwrap().mesh();
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut gpu = GpuProjectScene::new(&mut renderer, &cold)?;
+        let resolver = cold.world_loader().unwrap().resolver();
+        let mut ids = resolver.bundle().mesh_dependencies(current)?;
+        ids.extend(resolver.bundle().mesh_dependencies(target)?);
+        ids.sort_unstable();
+        ids.dedup();
+        gpu.pak_cache.sync(
+            &mut renderer,
+            resolver,
+            &ResolverReport {
+                loaded: ids,
+                ..ResolverReport::default()
+            },
+        )?;
+        assert!(
+            gpu.pak_cache
+                .static_draw(current, Mat4::IDENTITY, 0)
+                .is_some()
+        );
+        assert!(
+            gpu.pak_cache
+                .static_draw(target, Mat4::IDENTITY, 0)
+                .is_some()
+        );
+        assert!(
+            gpu.pak_cache
+                .static_draw(fixture.shared.1, Mat4::IDENTITY, 0)
+                .is_none()
+        );
+        let (incomplete, _, tickets) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &cold, false)?;
+        assert_eq!(incomplete.len(), 2); // ground and global eager only
+        assert!(tickets.is_empty());
+        readback(&mut renderer, &cold, &incomplete)?;
+        gpu.accept_selected_submission(&mut renderer, &mut cold, true, &tickets)?;
+        assert_eq!(
+            cold.world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(current.mesh),
+            1
+        );
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+
+        // Warm full root, actual 1-byte upload scheduling budget: first
+        // optional upload can switch only its own complete base instances.
+        let mut session = LiveProjectSession::open_pak_file_selected_lods(&fixture.path, &cfg)?;
+        let near = *session.camera();
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+        gpu.pak_cache = GpuPakCache::with_upload_limit(1);
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        for _ in 0..32 {
+            if gpu.pak_cache.deferred_count() == 0 {
+                break;
+            }
+            gpu.sync_streamed(&mut renderer, &session, None)?;
+        }
+        assert_eq!(gpu.pak_cache.deferred_count(), 0);
+        let (base_draws, _, _) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        assert_eq!(base_draws.len(), 5);
+        let base_pixels = readback(&mut renderer, &session, &base_draws)?;
+        *session.camera_mut() = far;
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, policy)?);
+        assert!(gpu.pak_cache.deferred_count() > 0);
+        let (pending_draws, _, tickets) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        assert_eq!(pending_draws.len(), 5);
+        assert!((1..=2).contains(&tickets.len()));
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(fixture.a.1.base),
+            1
+        );
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(fixture.shared.1.base),
+            1
+        );
+        readback(&mut renderer, &session, &pending_draws)?;
+        gpu.accept_selected_submission(&mut renderer, &mut session, true, &tickets)?;
+        for _ in 0..16 {
+            if gpu.pak_cache.deferred_count() == 0 {
+                break;
+            }
+            assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, policy)?);
+        }
+        let (settled, _, tickets) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        assert_eq!(settled.len(), 5);
+        readback(&mut renderer, &session, &settled)?;
+        gpu.accept_selected_submission(&mut renderer, &mut session, true, &tickets)?;
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(fixture.a.1.base),
+            0
+        );
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(fixture.shared.1.base),
+            0
+        );
+        *session.camera_mut() = near;
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, policy)?);
+        let (returned, _, tickets) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        assert_eq!(readback(&mut renderer, &session, &returned)?, base_pixels);
+        gpu.accept_selected_submission(&mut renderer, &mut session, true, &tickets)?;
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+
+        let png = fixture.path.with_extension("selected-screenshot.png");
+        let far_cfg = ProjectRunConfig {
+            camera_position: [0.0, 30.0, 6.0],
+            ..cfg
+        };
+        let receipt = render_project_screenshot_selected_lods(
+            &fixture.path,
+            &far_cfg,
+            WindowMode::Play,
+            &png,
+            320,
+            180,
+            distance,
+        )?;
+        assert_eq!(receipt.render.draw_calls, 5);
+        assert_eq!(receipt.coarse_draw_items, 3);
+        assert_eq!(receipt.coarse_submitted_triangles, 3);
+        assert_eq!(receipt.render.gpu_leaks_bytes, 0);
+        assert!(png.is_file());
+        std::fs::remove_file(png).map_err(|e| EngineError::Io(e.to_string()))?;
+        println!(
+            "selected complete-root: incomplete root contributes no draws/tickets despite ready first pending mesh and successful readback, bounded pending actual draws5 and both base refs1 until accepted, settled refs0 and exact near return; public native selected screenshot draws5/coarse3/tri3/leaks0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selected_only_region_shared_owners_and_multilevel_fallback() -> EngineResult<()> {
+        let fixture = fixture_variant(FixtureOptions {
+            lod: true,
+            direct_base_b: true,
+            ..FixtureOptions::default()
+        })?;
+        let cfg = ProjectRunConfig::default();
+        let policy = Some(StaticLodDistance::new(16.0)?);
+        let base = fixture.shared.1;
+        let mut session = LiveProjectSession::open_pak_file_selected_lods(&fixture.path, &cfg)?;
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        let near_used = session.world_loader().unwrap().resolver().used_bytes();
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        *session.camera_mut() =
+            crate::OrbitCamera::from_eye_and_target([0.0, 30.0, 6.0], DVec3::new(0.0, 0.5, 0.0));
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, policy)?);
+        let (draws, _, tickets) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        readback(&mut renderer, &session, &draws)?;
+        gpu.accept_selected_submission(&mut renderer, &mut session, true, &tickets)?;
+        let coarse = session.selected_only_lod(base.base).unwrap().0;
+        assert_eq!(coarse.level, 1);
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(fixture.shared.0),
+            2
+        );
+        let report = session.set_selected_lod_budget(near_used)?;
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        assert!(gpu.pak_cache.static_draw(base, Mat4::IDENTITY, 0).is_none());
+        let report = session.set_selected_lod_budget(cfg.stream_budget_bytes)?;
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        *session.camera_mut() =
+            crate::OrbitCamera::from_eye_and_target([85.0, 2.0, 6.0], DVec3::new(85.0, 0.0, 0.0));
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, Some(&report), policy)?);
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(fixture.shared.0),
+            1
+        );
+        assert_eq!(session.selected_only_lod(base.base), Some((coarse, None)));
+        let coarse_handle = gpu
+            .pak_cache
+            .static_draw(coarse, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        let (one_owner, _, tickets) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        assert!(tickets.is_empty());
+        assert_eq!(
+            one_owner
+                .iter()
+                .filter(|draw| draw.mesh == coarse_handle)
+                .count(),
+            2
+        );
+        readback(&mut renderer, &session, &one_owner)?;
+        // The last shared binding owner unloads. The distant chunk owns a raw
+        // base asset independently, not a draw instance of the departed root.
+        *session.camera_mut() =
+            crate::OrbitCamera::from_eye_and_target([160.0, 2.0, 6.0], DVec3::new(160.0, 0.0, 0.0));
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, Some(&report), policy)?);
+        let loader = session.world_loader().unwrap();
+        assert_eq!(loader.resolver().ref_count(fixture.shared.0), 0);
+        assert_eq!(loader.resolver().ref_count(coarse.mesh), 0);
+        assert_eq!(loader.resolver().ref_count(base.base), 1);
+        assert!(session.selected_only_lod(base.base).is_none());
+        let base_handle = gpu
+            .pak_cache
+            .static_draw(base, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        let (last, _, tickets) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        assert!(tickets.is_empty());
+        assert!(
+            !last
+                .iter()
+                .any(|d| d.mesh == coarse_handle || d.mesh == base_handle)
+        );
+        readback(&mut renderer, &session, &last)?;
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+
+        // A two-lower-level chain is intentionally ineligible for the one-
+        // threshold selected-only policy. Actual native draw remains base.
+        let multi = fixture_variant(FixtureOptions {
+            multi_lod: true,
+            ..FixtureOptions::default()
+        })?;
+        let mut session = LiveProjectSession::open_pak_file_selected_lods(&multi.path, &cfg)?;
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        *session.camera_mut() =
+            crate::OrbitCamera::from_eye_and_target([0.0, 30.0, 6.0], DVec3::new(0.0, 0.5, 0.0));
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+        assert!(!gpu.sync_streamed_with_lod(&mut renderer, &mut session, Some(&report), policy)?);
+        assert!(session.selected_only_lod(multi.shared.1.base).is_none());
+        let base_handle = gpu
+            .pak_cache
+            .static_draw(multi.shared.1, Mat4::IDENTITY, 0)
+            .unwrap()
+            .mesh;
+        let (draws, _, tickets) =
+            gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+        assert!(tickets.is_empty());
+        assert_eq!(draws.iter().filter(|d| d.mesh == base_handle).count(), 2);
+        assert_eq!(
+            session
+                .world_loader()
+                .unwrap()
+                .resolver()
+                .ref_count(multi.shared.1.base),
+            2
+        );
+        readback(&mut renderer, &session, &draws)?;
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+        println!(
+            "selected actual shared raw owner2→1→0, coarse node count2→2→0 across camera region transitions, previously evicted base not required; last raw base hard ref1 but not drawn. Actual multilevel fallback base2 and no selected ticket, leaks0."
         );
         Ok(())
     }

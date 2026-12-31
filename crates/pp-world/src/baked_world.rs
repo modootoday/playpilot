@@ -3,6 +3,7 @@
 //! not authoring paths or a particular sample game.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pp_assets::{
     AssetId, AssetKind, CookedAsset, PakSceneBundle, PakStreamingResolver, ResolverReport,
@@ -124,6 +125,83 @@ struct ChunkDependencies {
     active: BTreeSet<AssetId>,
 }
 
+/// CPU ownership generation for a pending selected-only LOD. A consumer
+/// acknowledges only a complete root actually submitted with this mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectedLodTicket {
+    owner: u64,
+    epoch: u64,
+    target: SelectedMesh,
+}
+impl SelectedLodTicket {
+    pub fn mesh(self) -> SelectedMesh {
+        self.target
+    }
+}
+
+#[derive(Debug)]
+struct SelectedVisualLods {
+    owner: u64,
+    /// Each managed binding root contributes only its own eligible bases.
+    roots: BTreeMap<AssetId, Vec<SelectedMesh>>,
+    alternatives: BTreeMap<AssetId, SelectedMesh>,
+    hard: BTreeMap<ChunkCoord, ChunkDependencies>,
+    current: BTreeMap<AssetId, SelectedMesh>,
+    pending: BTreeMap<AssetId, SelectedMesh>,
+    independently_hard: BTreeSet<AssetId>,
+    epoch: u64,
+    denied: Option<BTreeSet<AssetId>>,
+}
+impl SelectedVisualLods {
+    fn base(coarse: SelectedMesh) -> SelectedMesh {
+        SelectedMesh {
+            mesh: coarse.base,
+            level: 0,
+            ..coarse
+        }
+    }
+
+    fn hard_assets(&self, coord: ChunkCoord, state: ChunkState) -> Option<&BTreeSet<AssetId>> {
+        let deps = self.hard.get(&coord)?;
+        match state {
+            ChunkState::Unloaded => None,
+            ChunkState::Visual => Some(&deps.visual),
+            ChunkState::Active => Some(&deps.active),
+        }
+    }
+
+    fn pins(&self) -> BTreeSet<AssetId> {
+        self.current
+            .values()
+            .chain(self.pending.values())
+            .map(|s| s.mesh)
+            .collect()
+    }
+
+    fn next_epoch(&self) -> EngineResult<u64> {
+        self.epoch
+            .checked_add(1)
+            .ok_or_else(|| EngineError::OutOfCapacity("selected LOD epoch overflow".into()))
+    }
+}
+fn effective_root_closure<'a>(
+    bundle: &PakSceneBundle,
+    cache: &'a mut BTreeMap<AssetId, Vec<AssetId>>,
+    count: &mut usize,
+    root: AssetId,
+) -> EngineResult<&'a [AssetId]> {
+    if let std::collections::btree_map::Entry::Vacant(entry) = cache.entry(root) {
+        let ids = bundle.dependency_closure(&[root])?;
+        *count = count
+            .checked_add(ids.len())
+            .filter(|&n| n <= MAX_WORLD_ASSET_REFS)
+            .ok_or_else(|| {
+                EngineError::OutOfCapacity("effective dependency cache exceeds limit".into())
+            })?;
+        entry.insert(ids);
+    }
+    Ok(&cache[&root])
+}
 #[derive(Debug)]
 pub struct BakedWorldLoader {
     chunks: BTreeMap<ChunkCoord, BakedWorldChunk>,
@@ -131,6 +209,8 @@ pub struct BakedWorldLoader {
     streamer: WorldStreamer,
     resolver: PakStreamingResolver,
     supplemental_lod_meshes: BTreeSet<AssetId>,
+    selected_lods: Option<SelectedVisualLods>,
+    updated: bool,
 }
 
 impl BakedWorldLoader {
@@ -207,6 +287,8 @@ impl BakedWorldLoader {
             streamer,
             resolver: PakStreamingResolver::new(bundle, budget_bytes),
             supplemental_lod_meshes: BTreeSet::new(),
+            selected_lods: None,
+            updated: false,
         })
     }
 
@@ -228,6 +310,9 @@ impl BakedWorldLoader {
     /// Set the budget without breaking live pins. If current ownership exceeds
     /// the new budget it stays resident; subsequent transitions must fit.
     pub fn set_budget(&mut self, bytes: u64) -> ResolverReport {
+        if let Some(lods) = self.selected_lods.as_mut() {
+            lods.denied = None;
+        }
         self.resolver.set_budget(bytes)
     }
 
@@ -251,6 +336,321 @@ impl BakedWorldLoader {
             ChunkState::Active => Some(&deps.active),
         }
     }
+    /// Configure a separate warm selected-only ownership policy before the
+    /// first world update. The public baked closure remains unchanged.
+    /// Each accepted root/base must be a rigid direct authored visual table,
+    /// with exactly one smaller, dependency-compatible coarse mesh.
+    pub fn enable_selected_visual_lods(
+        &mut self,
+        selections: &[(AssetId, SelectedMesh)],
+    ) -> EngineResult<()> {
+        if self.updated || self.selected_lods.is_some() || !self.supplemental_lod_meshes.is_empty()
+        {
+            return Err(invalid(
+                "selected visual LOD configuration must precede the first update",
+            ));
+        }
+        if selections.len() > MAX_WORLD_ASSET_REFS {
+            return Err(EngineError::OutOfCapacity(
+                "selected visual LOD count exceeds limit".into(),
+            ));
+        }
+        let bundle = self.resolver.bundle();
+        let authored: BTreeSet<_> = self
+            .chunks
+            .values()
+            .flat_map(|chunk| chunk.visual_assets.iter().copied())
+            .collect();
+        let mut roots = BTreeMap::<AssetId, Vec<SelectedMesh>>::new();
+        let mut alternatives = BTreeMap::new();
+        let mut mesh_ids = BTreeSet::new();
+        for &(root, coarse) in selections {
+            let placed = bundle.bindings_with_transforms(root)?;
+            if !authored.contains(&root)
+                || coarse.level != 1
+                || placed.node_world_transforms.is_none()
+                || !placed.bindings.skeletons.is_empty()
+                || !placed.bindings.animations.is_empty()
+                || placed
+                    .bindings
+                    .nodes
+                    .iter()
+                    .any(|node| node.skeleton.is_some())
+                || !placed.node_instances().any(|node| {
+                    node.world_transform.is_some() && node.binding.meshes.contains(&coarse.base)
+                })
+                || !placed
+                    .bindings
+                    .meshes
+                    .iter()
+                    .any(|b| b.mesh == coarse.base && b.lods.len() == 1)
+                || !mesh_ids.insert(coarse.base)
+                || !mesh_ids.insert(coarse.mesh)
+            {
+                return Err(invalid("invalid selected visual LOD configuration"));
+            }
+            let base = SelectedVisualLods::base(coarse);
+            let base_dependencies = bundle.mesh_dependencies(base)?;
+            let coarse_dependencies = bundle.mesh_dependencies(coarse)?;
+            let base_other: BTreeSet<_> = base_dependencies
+                .into_iter()
+                .filter(|&id| id != base.mesh)
+                .collect();
+            let coarse_other: BTreeSet<_> = coarse_dependencies
+                .into_iter()
+                .filter(|&id| id != coarse.mesh)
+                .collect();
+            // The encoded PPMH byte length is the resolver's actual logical
+            // mesh floor (header/checksum dominate its decoded field charge).
+            let base_bytes = bundle
+                .entry(base.mesh)
+                .ok_or_else(|| invalid("missing base mesh"))?
+                .len;
+            let coarse_bytes = bundle
+                .entry(coarse.mesh)
+                .ok_or_else(|| invalid("missing coarse mesh"))?
+                .len;
+            if base_other != coarse_other
+                || coarse_bytes >= base_bytes
+                || !matches!(bundle.decode(base.mesh)?, CookedAsset::Mesh(mesh) if !mesh.skinned)
+                || !matches!(bundle.decode(coarse.mesh)?, CookedAsset::Mesh(mesh) if !mesh.skinned)
+            {
+                return Err(invalid(
+                    "selected LOD must be smaller, rigid and dependency compatible",
+                ));
+            }
+            roots.entry(root).or_default().push(coarse);
+            alternatives.insert(coarse.base, coarse);
+        }
+        let mut cached = BTreeMap::<AssetId, Vec<AssetId>>::new();
+        let mut hard = BTreeMap::new();
+        let mut expanded = 0usize;
+        let mut cached_count = 0usize;
+        for (&coord, chunk) in &self.chunks {
+            let mut visual = BTreeSet::new();
+            if let Some(terrain) = &chunk.terrain {
+                visual.extend(
+                    effective_root_closure(
+                        bundle,
+                        &mut cached,
+                        &mut cached_count,
+                        terrain.heightfield,
+                    )?
+                    .iter()
+                    .copied(),
+                );
+            }
+            for &root in &chunk.visual_assets {
+                let removed: BTreeSet<_> = roots
+                    .get(&root)
+                    .into_iter()
+                    .flatten()
+                    .map(|s| s.base)
+                    .collect();
+                // Only remove this direct visual root's contribution.
+                // Other direct roots and terrain may still own the same ID.
+                visual.extend(
+                    effective_root_closure(bundle, &mut cached, &mut cached_count, root)?
+                        .iter()
+                        .copied()
+                        .filter(|id| !removed.contains(id)),
+                );
+            }
+            let mut active = visual.clone();
+            for &root in &chunk.active_assets {
+                active.extend(
+                    effective_root_closure(bundle, &mut cached, &mut cached_count, root)?
+                        .iter()
+                        .copied(),
+                );
+            }
+            if active.len() > MAX_WORLD_ASSET_REFS {
+                return Err(EngineError::OutOfCapacity(
+                    "effective chunk closure exceeds limit".into(),
+                ));
+            }
+            expanded = expanded
+                .checked_add(active.len())
+                .filter(|&n| n <= MAX_WORLD_ASSET_REFS)
+                .ok_or_else(|| {
+                    EngineError::OutOfCapacity("effective world closure exceeds limit".into())
+                })?;
+            hard.insert(coord, ChunkDependencies { visual, active });
+        }
+        // Tokens are process-local feedback identities, never serialized or
+        // used for gameplay decisions. Do not wrap into a foreign owner.
+        static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+        let owner = loop {
+            let id = NEXT_OWNER.load(Ordering::Relaxed);
+            let next = id.checked_add(1).ok_or_else(|| {
+                EngineError::OutOfCapacity("selected LOD owner token overflow".into())
+            })?;
+            if NEXT_OWNER
+                .compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break id;
+            }
+        };
+        self.selected_lods = Some(SelectedVisualLods {
+            owner,
+            roots,
+            alternatives,
+            hard,
+            current: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            independently_hard: BTreeSet::new(),
+            epoch: 0,
+            denied: None,
+        });
+        Ok(())
+    }
+
+    /// Actual effective hard closure in opt-in mode; canonical baked closure
+    /// remains available through chunk_assets. Selected mesh pins are separate.
+    pub fn effective_chunk_assets(
+        &self,
+        coord: ChunkCoord,
+        state: ChunkState,
+    ) -> Option<&BTreeSet<AssetId>> {
+        if let Some(lods) = &self.selected_lods {
+            lods.hard_assets(coord, state)
+        } else {
+            self.chunk_assets(coord, state)
+        }
+    }
+
+    pub fn selected_visual_lods_enabled(&self) -> bool {
+        self.selected_lods.is_some()
+    }
+
+    /// Current selected mesh and any admitted pending ticket (not necessarily
+    /// GPU-ready). The old selection is retained until accepted submission.
+    pub fn selected_visual_lod(
+        &self,
+        base: AssetId,
+    ) -> Option<(SelectedMesh, Option<SelectedLodTicket>)> {
+        let lods = self.selected_lods.as_ref()?;
+        Some((
+            *lods.current.get(&base)?,
+            lods.pending.get(&base).map(|&target| SelectedLodTicket {
+                owner: lods.owner,
+                epoch: lods.epoch,
+                target,
+            }),
+        ))
+    }
+
+    /// Desired coarse bases. All other current owners request their base.
+    /// Cancel obsolete pending pins before trying new dual-fit admissions.
+    /// Capacity denial leaves the current selection intact.
+    pub fn request_selected_visual_lods(
+        &mut self,
+        desired: &BTreeSet<AssetId>,
+    ) -> EngineResult<(ResolverReport, bool)> {
+        let lods = self
+            .selected_lods
+            .as_mut()
+            .ok_or_else(|| invalid("selected visual LOD mode not configured"))?;
+        if desired.iter().any(|id| !lods.current.contains_key(id)) {
+            return Err(invalid("selected visual LOD request not currently owned"));
+        }
+        let targets: BTreeMap<_, _> = lods
+            .current
+            .iter()
+            .filter_map(|(&base, &current)| {
+                let coarse = lods.alternatives[&base];
+                let target = if desired.contains(&base) && !lods.independently_hard.contains(&base)
+                {
+                    coarse
+                } else {
+                    SelectedVisualLods::base(coarse)
+                };
+                (target != current).then_some((base, target))
+            })
+            .collect();
+        let cancel: Vec<_> = lods
+            .pending
+            .iter()
+            .filter(|(base, mesh)| targets.get(base) != Some(mesh))
+            .map(|(_, mesh)| mesh.mesh)
+            .collect();
+        let mut report = ResolverReport::default();
+        if !cancel.is_empty() {
+            let epoch = lods.next_epoch()?;
+            report = self.resolver.transition_pins(&cancel, &[])?;
+            lods.pending
+                .retain(|base, mesh| targets.get(base) == Some(mesh));
+            lods.epoch = epoch;
+            lods.denied = None;
+        }
+        let acquire: Vec<_> = targets
+            .iter()
+            .filter(|(base, _)| !lods.pending.contains_key(base))
+            .map(|(_, mesh)| mesh.mesh)
+            .collect();
+        let request: BTreeSet<_> = targets.values().map(|s| s.mesh).collect();
+        if acquire.is_empty() {
+            lods.denied = None;
+            return Ok((report, false));
+        }
+        if lods.denied.as_ref() == Some(&request) {
+            return Ok((report, true));
+        }
+        let epoch = lods.next_epoch()?;
+        match self.resolver.transition_pins(&[], &acquire) {
+            Ok(added) => {
+                report.loaded.extend(added.loaded);
+                report.evicted.extend(added.evicted);
+                report.failed.extend(added.failed);
+                lods.pending = targets;
+                lods.epoch = epoch;
+                lods.denied = None;
+                Ok((report, false))
+            }
+            Err(EngineError::OutOfCapacity(_)) => {
+                lods.denied = Some(request);
+                Ok((report, true))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Release previous current pins for valid, actually submitted complete
+    /// roots. Stale/cancelled/duplicate tickets cannot mutate ownership.
+    pub fn acknowledge_selected_visual_lods(
+        &mut self,
+        tickets: &[SelectedLodTicket],
+    ) -> EngineResult<ResolverReport> {
+        let Some(lods) = self.selected_lods.as_mut() else {
+            return Ok(ResolverReport::default());
+        };
+        let accepted: BTreeMap<_, _> = tickets
+            .iter()
+            .filter(|ticket| {
+                ticket.owner == lods.owner
+                    && ticket.epoch == lods.epoch
+                    && lods.pending.get(&ticket.target.base) == Some(&ticket.target)
+            })
+            .map(|ticket| (ticket.target.base, ticket.target))
+            .collect();
+        if accepted.is_empty() {
+            return Ok(ResolverReport::default());
+        }
+        let epoch = lods.next_epoch()?;
+        let releases: Vec<_> = accepted
+            .keys()
+            .map(|base| lods.current[base].mesh)
+            .collect();
+        let report = self.resolver.transition_pins(&releases, &[])?;
+        for (base, mesh) in accepted {
+            lods.current.insert(base, mesh);
+            lods.pending.remove(&base);
+        }
+        lods.epoch = epoch;
+        lods.denied = None;
+        Ok(report)
+    }
     /// Optional authored coarse mesh pins held in addition to unchanged hard
     /// chunk dependencies. These IDs alone are not evidence of GPU readiness.
     pub fn supplemental_lod_meshes(&self) -> &BTreeSet<AssetId> {
@@ -266,6 +666,11 @@ impl BakedWorldLoader {
         &mut self,
         selections: &[(AssetId, SelectedMesh)],
     ) -> EngineResult<ResolverReport> {
+        if self.selected_lods.is_some() {
+            return Err(invalid(
+                "selected and supplemental visual LOD modes cannot be mixed",
+            ));
+        }
         if selections.len() > MAX_WORLD_ASSET_REFS {
             return Err(EngineError::OutOfCapacity(
                 "too many supplemental LOD selections".into(),
@@ -381,10 +786,63 @@ impl BakedWorldLoader {
                 self.validate_terrain(chunk)?;
             }
             let empty = BTreeSet::new();
-            let old = self.chunk_assets(coord, old).unwrap_or(&empty);
-            let new = self.chunk_assets(coord, new).unwrap_or(&empty);
+            let old = self.effective_chunk_assets(coord, old).unwrap_or(&empty);
+            let new = self.effective_chunk_assets(coord, new).unwrap_or(&empty);
             release.extend(old.difference(new).copied());
             acquire.extend(new.difference(old).copied());
+        }
+        if let Some(lods) = &self.selected_lods
+            && !transitions.is_empty()
+        {
+            let epoch = lods.next_epoch()?;
+            let mut visible = BTreeMap::new();
+            let mut independently_hard = BTreeSet::new();
+            for (coord, state) in next.loaded_chunks() {
+                let chunk = &self.chunks[&coord];
+                if let Some(hard) = lods.hard_assets(coord, state) {
+                    independently_hard.extend(
+                        hard.iter()
+                            .filter(|id| lods.alternatives.contains_key(id))
+                            .copied(),
+                    );
+                }
+                for root in &chunk.visual_assets {
+                    for &coarse in lods.roots.get(root).into_iter().flatten() {
+                        visible.insert(coarse.base, coarse);
+                    }
+                }
+            }
+            let current: BTreeMap<_, _> = visible
+                .into_iter()
+                .map(|(base, coarse)| {
+                    let chosen = if independently_hard.contains(&base) {
+                        SelectedVisualLods::base(coarse)
+                    } else {
+                        lods.current
+                            .get(&base)
+                            .copied()
+                            .unwrap_or_else(|| SelectedVisualLods::base(coarse))
+                    };
+                    (base, chosen)
+                })
+                .collect();
+            let old = lods.pins();
+            let new: BTreeSet<_> = current.values().map(|s| s.mesh).collect();
+            release.extend(old.difference(&new).copied());
+            acquire.extend(new.difference(&old).copied());
+            let streaming = self.resolver.transition_pins(&release, &acquire)?;
+            let lods = self.selected_lods.as_mut().expect("configured above");
+            lods.current = current;
+            lods.pending.clear();
+            lods.independently_hard = independently_hard;
+            lods.epoch = epoch;
+            lods.denied = None;
+            self.streamer = next;
+            self.updated = true;
+            return Ok(WorldLoadReport {
+                transitions,
+                streaming,
+            });
         }
         // Mandatory chunk changes, including active-only acquisitions, take
         // priority over all optional detail. Release optional pins inside the
@@ -398,6 +856,7 @@ impl BakedWorldLoader {
             self.supplemental_lod_meshes.clear();
         }
         self.streamer = next;
+        self.updated = true;
         Ok(WorldLoadReport {
             transitions,
             streaming,
