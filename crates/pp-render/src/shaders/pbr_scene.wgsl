@@ -45,7 +45,7 @@ struct VsIn {
     @location(8) model_3: vec4<f32>,
     @location(9) tint: vec4<f32>,
     @location(10) emissive_override: vec4<f32>,
-    // x: atlas layer, w: lobe, texture flag, and material row.
+    // x: atlas layer, y: static surface mode, w: lobe/texture/material flags.
     @location(11) mat_params: vec4<f32>,
 };
 
@@ -79,6 +79,7 @@ struct VsOut {
     @location(5) uv: vec2<f32>,
     // x: atlas layer, y: lobe, flags, and material row.
     @location(6) @interpolate(flat) surface: vec2<u32>,
+    @location(7) @interpolate(flat) water: u32,
 };
 
 // Woven cloth always shades with the cloth lobe unless a lobe is requested explicitly.
@@ -118,6 +119,7 @@ fn vs_main(in: VsIn) -> VsOut {
     out.emissive = select(in.emissive_ao.xyz, in.emissive_override.xyz, in.emissive_override.w > 0.5);
     out.uv = in.uv_rm.xy;
     out.surface = resolve_surface(in.mat_params.x, in.mat_params.w, 0u);
+    out.water = select(0u, 1u, in.mat_params.y > 0.5);
     return out;
 }
 
@@ -140,6 +142,7 @@ fn vs_skinned(in: SkinnedVsIn) -> VsOut {
     out.uv = in.uv;
     let layer = select(in.rm_mat_ao.z, in.mat_params.x, in.mat_params.x > 0.5);
     out.surface = resolve_surface(layer, in.mat_params.w, FLAG_SKINNED);
+    out.water = 0u;
     return out;
 }
 
@@ -290,6 +293,57 @@ fn fs_blended(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec
     return vec4<f32>(color.rgb, clamp(alpha * color.a, 0.0, 1.0));
 }
 
+// Analytic summed normal waves, not displaced geometry. UVs are canonical
+// metre XZ; temporal frequencies are integral harmonics of a common 16s
+// interval so phase reduction does not introduce a discontinuity.
+fn water_slope(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, direction: vec2<f32>,
+               wavelength: f32, amplitude: f32, harmonic: f32, clock: f32) -> vec2<f32> {
+    let k = direction / wavelength;
+    let footprint = max(abs(dot(dx, k)), abs(dot(dy, k)));
+    // Attenuate unresolved slopes continuously before the Nyquist limit.
+    if (!(footprint < 0.5)) {
+        return vec2<f32>(0.0);
+    }
+    let visible = 1.0 - smoothstep(0.12, 0.5, footprint);
+    let phase = 2.0 * PI * fract(dot(uv, k) - harmonic * clock);
+    return direction * (amplitude * visible * cos(phase));
+}
+
+fn water_normal(uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, base_n: vec3<f32>) -> vec3<f32> {
+    // Keep the phase numerically useful for ordinary metre-scale scenes.
+    // Much larger UVs or nonfinite time retain the geometric normal.
+    if (!(max(abs(uv.x), abs(uv.y)) < 1e7) || !(abs(frame.camera_pos_time.w) < 1e9)) {
+        return base_n;
+    }
+    let clock = fract(frame.camera_pos_time.w / 16.0);
+    let slope = water_slope(uv, dx, dy, vec2<f32>(0.94, 0.341174), 30.0, 0.058, 3.0, clock)
+              + water_slope(uv, dx, dy, vec2<f32>(-0.42, 0.907524), 19.0, 0.054, 7.0, clock)
+              + water_slope(uv, dx, dy, vec2<f32>(0.64, -0.768375), 4.5, 0.025, 13.0, clock);
+    return safe_normalize(base_n - vec3<f32>(slope.x, 0.0, slope.y), base_n);
+}
+
+fn shade_opaque_water(in: VsOut, base_n: vec3<f32>, v: vec3<f32>,
+                      duvx: vec2<f32>, duvy: vec2<f32>) -> vec4<f32> {
+    let n = water_normal(in.uv, duvx, duvy, base_n);
+    let l = sun_direction();
+    // IOR 1.333 gives normal-incidence dielectric reflectance ~0.0204.
+    let f0 = vec3<f32>(0.0204);
+    let nv = clamp(dot(n, v), 0.0, 1.0);
+    let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - nv, 5.0);
+    let rough = clamp(in.rough_metal_ao.x, 0.065, 0.35);
+    var surface = make_surface(n, base_n, v, vec3<f32>(0.0), rough, 0.0, 0.0, LOBE_STANDARD);
+    surface.f0 = f0;
+    let single_scatter = max(surface.dfg.x + surface.dfg.y, 0.1);
+    surface.energy = vec3<f32>(1.0) + f0 * (1.0 / single_scatter - 1.0);
+    let sun = shade_light(surface, l, sun_radiance() * sun_visibility(in.world_pos, base_n, l));
+    // Reflect the analytic environment background; the direct GGX term
+    // represents the sun separately, avoiding its aureole being counted twice.
+    let reflected = sky_gradient(reflect(-v, n), rough) * environment_scale();
+    let body = max(in.color.rgb, vec3<f32>(0.0)) * environment_diffuse(base_n);
+    let color = body * (vec3<f32>(1.0) - fresnel) + reflected * fresnel + sun;
+    return vec4<f32>(max(apply_fog(color, in.world_pos), vec3<f32>(0.0)), 1.0);
+}
+
 // `ssao_weight` scales how much the screen-space occlusion buffer darkens the surface.
 fn shade_surface(in: VsOut, world_normal: vec3<f32>, ssao_weight: f32) -> vec4<f32> {
     // Derivatives are taken once in uniform control flow, then passed to textureSampleGrad.
@@ -306,6 +360,12 @@ fn shade_surface(in: VsOut, world_normal: vec3<f32>, ssao_weight: f32) -> vec4<f
     let v = to_cam / max(cam_dist, 1e-5);
     let l_sun = sun_direction();
     let normal_maps = frame.feature_params.z > 0.5;
+
+    // Only the solid static built-in lane packs the water marker. A tilted
+    // surface is outside the horizontal metre-XZ contract and uses PBR.
+    if (in.water == 1u && base_n.y > 0.9) {
+        return shade_opaque_water(in, base_n, v, duvx, duvy);
+    }
 
     let layer = in.surface.x;
     let lobe = in.surface.y & 3u;

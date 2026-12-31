@@ -929,6 +929,8 @@ pub fn build_and_upload_world_with_grass(
         *slot = renderer.upload_mesh(mesh)?;
     }
     let river_water_mesh = renderer.upload_mesh(&build_ashen_river_mesh())?;
+    renderer
+        .set_static_surface_mode(river_water_mesh, pp_render::StaticSurfaceMode::OpaqueWater)?;
     let grace_beacon_mesh = renderer.upload_mesh(&build_grace_beacon_mesh())?;
     let macro_world_tree_mesh = renderer.upload_mesh(&build_spectral_tree_mesh(
         720.0,
@@ -1918,33 +1920,31 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 /// Builds the reflective Ashen Rift River ribbon spanning the entire `24.6 km` continent.
-fn build_ashen_river_mesh() -> MeshData {
+pub(super) fn build_ashen_river_mesh() -> MeshData {
     let segs = 128_usize;
     let y = RIVER_WATER_LEVEL_M as f32;
     let mut vertices = Vec::with_capacity((segs + 1) * 2);
     let mut indices = Vec::with_capacity(segs * 6);
     let water_col = [0.022_f32, 0.048, 0.095, 1.0];
-    let emissive = [0.01, 0.025, 0.05];
     for i in 0..=segs {
         let t = i as f64 / segs as f64;
         let wx = -WORLD_HALF_SPAN_M + t * WORLD_SPAN_M;
         let cz = SeoulScaleWorldField::river_center_z(wx);
         let hw = SeoulScaleWorldField::river_half_width(wx) * 1.18;
-        let u = t as f32 * 24.0;
         vertices.push(PbrVertex::new(
             [wx as f32, y, (cz - hw) as f32],
             [0.0, 1.0, 0.0],
             water_col,
-            [u, 0.0, 0.09, 0.62],
-            emissive,
+            [wx as f32, (cz - hw) as f32, 0.09, 0.0],
+            [0.0; 3],
             1.0,
         ));
         vertices.push(PbrVertex::new(
             [wx as f32, y, (cz + hw) as f32],
             [0.0, 1.0, 0.0],
             water_col,
-            [u, 1.0, 0.09, 0.62],
-            emissive,
+            [wx as f32, (cz + hw) as f32, 0.09, 0.0],
+            [0.0; 3],
             1.0,
         ));
     }

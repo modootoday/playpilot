@@ -90,9 +90,9 @@ pub fn build_scene_frame(
         mesh: assets.river_water_mesh,
         model: Mat4::from_translation(origin_shift),
         tint: [0.42, 0.60, 0.88, 1.0],
-        emissive_override: Some([0.015, 0.032, 0.065]),
+        emissive_override: None,
         casts_shadow: false,
-        material_id: MaterialAtlasId::WeatheredStone as u32,
+        material_id: 0,
     });
 
     // 1c. Always-visible 10 macro-sightline megastructures across the 24.6 km span.

@@ -991,6 +991,192 @@ mod native_runner {
 
     #[cfg(test)]
     #[test]
+    fn world_vista_river_uses_animated_opaque_water_without_geometry_changes() -> EngineResult<()> {
+        let (width, height) = (1280, 720);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.setup_world_vista_shot();
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        super::configure_vista_rendering(&mut renderer, &state)?;
+        renderer.set_static_batching(true);
+        renderer.set_settings(pp_render::RenderSettings {
+            cloud_coverage: 0.0,
+            antialiasing: false,
+            ..renderer.settings()
+        });
+        state.refresh_distant_forest(true);
+        let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
+        let new_mesh = super::world_builder::build_ashen_river_mesh();
+        assert_eq!(
+            (new_mesh.vertices.len(), new_mesh.indices.len() / 3),
+            (258, 256)
+        );
+        // Reconstruct only the previous material attributes on the exact
+        // existing ribbon. No production legacy mode or geometry path.
+        let mut old_mesh = new_mesh.clone();
+        for (i, v) in old_mesh.vertices.iter_mut().enumerate() {
+            v.uv_rough_metal = [
+                ((i / 2) as f64 / 128.0) as f32 * 24.0,
+                (i % 2) as f32,
+                0.09,
+                0.62,
+            ];
+            v.emissive = [0.01, 0.025, 0.05];
+        }
+        assert_eq!(new_mesh.indices, old_mesh.indices);
+        assert!(
+            new_mesh
+                .vertices
+                .iter()
+                .zip(&old_mesh.vertices)
+                .all(|(a, b)| a.pos == b.pos && a.normal == b.normal)
+        );
+        assert!(
+            new_mesh
+                .vertices
+                .iter()
+                .all(|v| v.uv_rough_metal[..2] == [v.pos[0], v.pos[2]])
+        );
+        let mut old_items = built.draw_items.clone();
+        let old_river = old_items
+            .iter_mut()
+            .find(|item| item.mesh == assets.river_water_mesh)
+            .ok_or_else(|| pp_base::EngineError::Internal("river draw missing".into()))?;
+        old_river.emissive_override = Some([0.015, 0.032, 0.065]);
+        old_river.material_id = pp_render::MaterialAtlasId::WeatheredStone as u32;
+        assert!(!old_river.casts_shadow);
+        let without: Vec<_> = built
+            .draw_items
+            .iter()
+            .copied()
+            .filter(|item| item.mesh != assets.river_water_mesh)
+            .collect();
+        let lighting = pp_render::SceneLightingParams {
+            time_sec: 1.25,
+            bloom_intensity: 0.0,
+            enable_god_rays: false,
+            ..built.lighting
+        };
+        let later = pp_render::SceneLightingParams {
+            time_sec: 3.75,
+            ..lighting
+        };
+        let render =
+            |r: &mut GpuSceneRenderer, camera, lighting, items: &[pp_render::SceneDrawItem]| {
+                r.render_frame_to_rgba8(&SceneFrameInput {
+                    camera,
+                    lighting,
+                    draw_items: items,
+                    skinned_draws: &built.skinned_draws,
+                    bone_matrices: &built.bone_matrices,
+                    point_lights: &built.point_lights,
+                    ..Default::default()
+                })
+            };
+        let bank_x = -1250.0;
+        let bank_z = crate::open_world::SeoulScaleWorldField::river_center_z(bank_x);
+        let water_y = crate::open_world::RIVER_WATER_LEVEL_M;
+        let bank_camera = pp_render::RenderCamera {
+            position: (pp_base::DVec3::new(bank_x, water_y + 10.0, bank_z + 70.0)
+                - state.render_origin)
+                .as_vec3(),
+            target: (pp_base::DVec3::new(bank_x + 80.0, water_y, bank_z) - state.render_origin)
+                .as_vec3(),
+            ..built.camera
+        };
+        let usage = renderer.resource_usage();
+        for (label, camera) in [("vista", built.camera), ("bank", bank_camera)] {
+            renderer.set_aerial_perspective(Some(pp_render::AerialPerspective::earth_like(
+                state.render_origin.y + f64::from(camera.position.y),
+            )?));
+            let baseline = render(&mut renderer, camera, lighting, &without)?;
+            let baseline_later = render(&mut renderer, camera, later, &without)?;
+            let nonwater_time_delta = baseline
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(baseline_later.as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count();
+            renderer.replace_mesh(assets.river_water_mesh, &old_mesh)?;
+            renderer.set_static_surface_mode(
+                assets.river_water_mesh,
+                pp_render::StaticSurfaceMode::Pbr,
+            )?;
+            let old_start = std::time::Instant::now();
+            let original = render(&mut renderer, camera, lighting, &old_items)?;
+            let old_ms = old_start.elapsed().as_secs_f64() * 1000.0;
+            let before = renderer.static_frame_receipt();
+            renderer.replace_mesh(assets.river_water_mesh, &new_mesh)?;
+            renderer.set_static_surface_mode(
+                assets.river_water_mesh,
+                pp_render::StaticSurfaceMode::OpaqueWater,
+            )?;
+            let new_start = std::time::Instant::now();
+            let new_image = render(&mut renderer, camera, lighting, &built.draw_items)?;
+            let new_ms = new_start.elapsed().as_secs_f64() * 1000.0;
+            let after = renderer.static_frame_receipt();
+            let prep = renderer.static_preparation_receipt();
+            assert_eq!(before, after);
+            assert_eq!(renderer.resource_usage(), usage);
+            assert_eq!(
+                new_image,
+                render(&mut renderer, camera, lighting, &built.draw_items)?
+            );
+            assert_eq!(renderer.static_preparation_receipt().written_bytes, 0);
+            let next = render(&mut renderer, camera, later, &built.draw_items)?;
+            let mut roi = 0;
+            let mut shade_delta = 0;
+            let mut time_delta = 0;
+            for (((base, old), new), later) in baseline
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(original.as_chunks::<4>().0)
+                .zip(new_image.as_chunks::<4>().0)
+                .zip(next.as_chunks::<4>().0)
+            {
+                if base != old || base != new {
+                    roi += 1;
+                    shade_delta += usize::from(old != new);
+                    time_delta += usize::from(new != later);
+                }
+            }
+            assert!(roi > 0 && shade_delta > 0);
+            eprintln!(
+                "river {label}: old/new material delta={shade_delta}px, approximate no-river ROI={roi}px, later phase delta in ROI={time_delta}px, no-river time control delta={nonwater_time_delta}px, actual pass receipt={after:?}, queue writes={prep:?}, single old/new readback {old_ms:.2}/{new_ms:.2}ms"
+            );
+            if let Some(dir) = std::env::var_os("PLAYPILOT_WATER_EVIDENCE_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                for (variant, image) in [
+                    ("no-river", &baseline),
+                    ("legacy", &original),
+                    ("water", &new_image),
+                    ("later", &next),
+                ] {
+                    GpuSceneRenderer::save_rgba8_png(
+                        dir.join(format!("river-{label}-{variant}.png")),
+                        width,
+                        height,
+                        image,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
     fn vista_grass_four_way_readback_and_sanctuary_restore() -> EngineResult<()> {
         let (width, height) = (960, 540);
         let mut renderer = GpuSceneRenderer::new_headless(width, height)?;

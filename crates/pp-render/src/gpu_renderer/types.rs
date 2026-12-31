@@ -91,6 +91,17 @@ impl SceneDepthMode {
     }
 }
 
+/// Explicit static-mesh shading mode; existing meshes default to ordinary PBR.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum StaticSurfaceMode {
+    #[default]
+    Pbr,
+    /// Opaque horizontal water with canonical, world-aligned metre XZ UVs.
+    /// Only the built-in untextured, solid default atlas/standard-lobe path uses this mode.
+    /// No surface displacement, scene reflection, refraction or simulation.
+    OpaqueWater,
+}
+
 /// Perspective camera parameters for a rendered frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderCamera {

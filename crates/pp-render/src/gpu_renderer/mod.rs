@@ -52,7 +52,7 @@ pub use types::{
     GpuSkinnedMeshId, GpuTextureSetId, MaterialTextures, ParticleGpu, PbrMaterial, PointLightGpu,
     RenderCamera, RenderSettings, RibbonVertex, SceneDepthMode, SceneDrawItem, SceneFrameInput,
     SceneLightingParams, SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt,
-    StaticPreparationReceipt, SurfaceLobe,
+    StaticPreparationReceipt, StaticSurfaceMode, SurfaceLobe,
 };
 
 const FRAME_UNIFORM_FLOATS: usize = 336;
@@ -80,6 +80,8 @@ struct GpuMesh {
     bounds_max: Vec3,
     /// Authored texture set replacing the procedural atlas.
     textures: Option<GpuTextureSetId>,
+    surface_mode: StaticSurfaceMode,
+    opaque_vertices: bool,
 }
 
 impl GpuMesh {
@@ -944,6 +946,28 @@ impl GpuSceneRenderer {
             .map_or(&self.material_bind_group, |set| &set.bind_group)
     }
 
+    /// Opt a live static mesh into an explicit surface mode.
+    ///
+    /// Opaque water requires opaque vertex colors and canonical world-aligned
+    /// metre XZ UVs on a horizontal surface. The caller owns the UV contract.
+    /// Actual draws with authored textures/materials, non-opaque tint/vertices,
+    /// another atlas layer/lobe or a custom PBR shader fall back to ordinary PBR; skinned
+    /// draws never use this mode. Replacement retains the requested mode.
+    pub fn set_static_surface_mode(
+        &mut self,
+        id: GpuMeshId,
+        mode: StaticSurfaceMode,
+    ) -> EngineResult<()> {
+        let mesh = self.meshes.get_mut(id.0).ok_or_else(|| unknown(id))?;
+        if mode == StaticSurfaceMode::OpaqueWater && !mesh.opaque_vertices {
+            return Err(EngineError::InvalidArgument(
+                "opaque water requires opaque vertices".into(),
+            ));
+        }
+        mesh.surface_mode = mode;
+        Ok(())
+    }
+
     /// Uploads a validated [`MeshData`] to GPU buffers and returns its handle.
     pub fn upload_mesh(&mut self, mesh: &MeshData) -> EngineResult<GpuMeshId> {
         let gpu = upload_mesh_buffers(&self.device, mesh)?;
@@ -974,6 +998,7 @@ impl GpuSceneRenderer {
         let slot = self.meshes.get_mut(id.0).ok_or_else(|| unknown(id))?;
         let replacement = GpuMesh {
             textures: slot.textures,
+            surface_mode: slot.surface_mode,
             ..upload_mesh_buffers(&self.device, mesh)?
         };
         std::mem::replace(slot, replacement).destroy();
@@ -994,12 +1019,15 @@ impl GpuSceneRenderer {
         }
         let mut staged: Vec<(GpuMeshId, GpuMesh)> = Vec::with_capacity(meshes.len());
         for &(id, mesh) in meshes {
-            let textures = self.meshes.get(id.0).ok_or_else(|| unknown(id))?.textures;
+            let current = self.meshes.get(id.0).ok_or_else(|| unknown(id))?;
+            let textures = current.textures;
+            let surface_mode = current.surface_mode;
             match upload_mesh_buffers(&self.device, mesh) {
                 Ok(buffers) => staged.push((
                     id,
                     GpuMesh {
                         textures,
+                        surface_mode,
                         ..buffers
                     },
                 )),
@@ -1512,6 +1540,8 @@ fn create_mesh_buffers(
         bounds_min,
         bounds_max,
         textures: None,
+        surface_mode: StaticSurfaceMode::Pbr,
+        opaque_vertices: false,
     }
 }
 
@@ -1521,13 +1551,15 @@ fn upload_mesh_buffers(device: &wgpu::Device, mesh: &MeshData) -> EngineResult<G
             "mesh failed validity check before GPU upload".into(),
         ));
     }
-    Ok(create_mesh_buffers(
+    let mut buffers = create_mesh_buffers(
         device,
         "pp-mesh",
         bytemuck::cast_slice(&mesh.packed_vertices()),
         &mesh.indices,
         mesh_bounds(mesh.vertices.iter().map(|v| v.pos)),
-    ))
+    );
+    buffers.opaque_vertices = mesh.vertices.iter().all(|vertex| vertex.color[3] == 1.0);
+    Ok(buffers)
 }
 
 fn upload_skinned_mesh_buffers(
