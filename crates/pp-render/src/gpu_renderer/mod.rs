@@ -51,7 +51,7 @@ pub use types::{
     FoliageInstanceGpu, GpuMeshId, GpuResourceUsage, GpuSkinnedMeshId, GpuTextureSetId,
     MaterialTextures, ParticleGpu, PbrMaterial, PointLightGpu, RenderCamera, RenderSettings,
     RibbonVertex, SceneDepthMode, SceneDrawItem, SceneFrameInput, SceneLightingParams,
-    SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt, SurfaceLobe,
+    SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt, StaticPreparationReceipt, SurfaceLobe,
 };
 
 const FRAME_UNIFORM_FLOATS: usize = 336;
@@ -222,7 +222,12 @@ pub struct GpuSceneRenderer {
     foliage_instances: DynamicVertexBuffer,
     draw_instances: DynamicVertexBuffer,
     static_batching: bool,
+    static_preparation_optimized: bool,
+    static_packing: frame::StaticPacking,
+    static_raw: Vec<f32>,
+    static_previous: Vec<f32>,
     static_receipt: StaticFrameReceipt,
+    static_preparation_receipt: StaticPreparationReceipt,
     skinned_instances: DynamicVertexBuffer,
     particle_instances: DynamicVertexBuffer,
     ribbon_vertices: DynamicVertexBuffer,
@@ -540,7 +545,12 @@ impl GpuSceneRenderer {
             foliage_instances: vertices("pp-foliage-instances", 4096 * FOLIAGE_INSTANCE_FLOATS),
             draw_instances: vertices("pp-draw-instances", 256 * DRAW_INSTANCE_FLOATS),
             static_batching: false,
+            static_preparation_optimized: true,
+            static_packing: frame::StaticPacking::default(),
+            static_raw: Vec::new(),
+            static_previous: Vec::new(),
             static_receipt: StaticFrameReceipt::default(),
+            static_preparation_receipt: StaticPreparationReceipt::default(),
             skinned_instances: vertices("pp-skinned-instances", 64 * DRAW_INSTANCE_FLOATS),
             particle_instances: vertices("pp-particle-instances", 512 * PARTICLE_INSTANCE_FLOATS),
             ribbon_vertices: vertices("pp-ribbon-vertices", 512 * RIBBON_VERTEX_FLOATS),
@@ -635,7 +645,25 @@ impl GpuSceneRenderer {
     /// may be reordered, so callers needing coplanar draw-order semantics
     /// should leave the default input-order mode enabled.
     pub fn set_static_batching(&mut self, enabled: bool) {
-        self.static_batching = enabled;
+        if self.static_batching != enabled {
+            self.static_previous.clear();
+            self.static_batching = enabled;
+        }
+    }
+
+    /// Enable reusable per-frame solid visibility and differential instance
+    /// uploads in batched mode. Enabled by default; disabling provides a
+    /// same-scene reference path for performance diagnosis, not a different LOD.
+    pub fn set_static_preparation_optimized(&mut self, enabled: bool) {
+        if self.static_preparation_optimized != enabled {
+            self.static_previous.clear();
+            self.static_preparation_optimized = enabled;
+        }
+    }
+
+    /// Actual CPU preparation and queue writes for the last encoded frame.
+    pub fn static_preparation_receipt(&self) -> StaticPreparationReceipt {
+        self.static_preparation_receipt
     }
 
     /// Current camera depth convention; shadow depth is always conventional.
@@ -671,7 +699,7 @@ impl GpuSceneRenderer {
         self.aerial_perspective = settings;
     }
 
-    /// Actual static upload/opaque and cutout draw receipt for the last encoded frame.
+    /// Logical static payload and actual opaque/cutout draw receipt for the last encoded frame.
     pub fn static_frame_receipt(&self) -> StaticFrameReceipt {
         self.static_receipt
     }
