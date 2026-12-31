@@ -446,6 +446,12 @@ impl PakStreamingResolver {
     pub fn resident_count(&self) -> usize {
         self.resident.len()
     }
+    /// Current decoded resident IDs in stable order, including unpinned LRU
+    /// entries. Consumers joining after earlier reports may hydrate from this
+    /// snapshot; residency is not a statement of visual ownership.
+    pub fn resident_ids(&self) -> impl Iterator<Item = AssetId> + '_ {
+        self.resident.keys().copied()
+    }
     pub fn pending_count(&self) -> usize {
         self.loader.pending_count()
     }
