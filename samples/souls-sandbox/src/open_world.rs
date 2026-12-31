@@ -41,7 +41,11 @@ pub const CLIPMAP_GRID_N: u32 = 48;
 /// Base cell spacing of inner ring `0` in meters.
 pub const CLIPMAP_BASE_STEP_M: f64 = 2.0;
 /// Maximum dirty rings rebuilt per normal frame (amortized; full rebuild on warp/init).
-pub const CLIPMAP_MAX_REBUILDS_PER_FRAME: usize = 3;
+#[cfg(target_arch = "wasm32")]
+pub const CLIPMAP_MAX_REBUILDS_PER_FRAME: usize = 1;
+/// Maximum dirty rings rebuilt per normal frame (amortized; full rebuild on warp/init).
+#[cfg(not(target_arch = "wasm32"))]
+pub const CLIPMAP_MAX_REBUILDS_PER_FRAME: usize = 2;
 
 // ---------------------------------------------------------------------------
 // Bounded Logical Cell Streaming (`192 x 192 = 36,864` cells, `7 x 7` active)
@@ -527,39 +531,71 @@ impl SeoulScaleWorldField {
 
     /// Three meandering tributary gorges connecting highlands smoothly into the main river.
     fn sample_tributary_carve(wx: f64, wz: f64) -> f64 {
-        let g1 = dist_to_polyline(
+        const G1: [[f64; 2]; 5] = [
+            [-1_100.0, -6_200.0],
+            [-650.0, -4_100.0],
+            [520.0, -1_900.0],
+            [820.0, 250.0],
+            [650.0, 1_558.29],
+        ];
+        const G2: [[f64; 2]; 4] = [
+            [7_000.0, -3_200.0],
+            [5_900.0, -1_200.0],
+            [4_950.0, 900.0],
+            [4_400.0, 1_750.0],
+        ];
+        const G3: [[f64; 2]; 4] = [
+            [-2_600.0, 7_400.0],
+            [-2_050.0, 5_600.0],
+            [-1_600.0, 3_900.0],
+            [-1_400.0, 2_050.0],
+        ];
+        const MAX_R: f64 = 560.0;
+        const MAX_R_SQ: f64 = MAX_R * MAX_R;
+        let g1_pts = [
+            G1[0],
+            G1[1],
+            G1[2],
+            G1[3],
+            [650.0, Self::river_center_z(650.0)],
+        ];
+        let g2_pts = [
+            G2[0],
+            G2[1],
+            G2[2],
+            [4_400.0, Self::river_center_z(4_400.0)],
+        ];
+        let g3_pts = [
+            G3[0],
+            G3[1],
+            G3[2],
+            [-1_400.0, Self::river_center_z(-1_400.0)],
+        ];
+        let d2 = dist_sq_to_polyline_aabb(
             wx,
             wz,
-            &[
-                [-1_100.0, -6_200.0],
-                [-650.0, -4_100.0],
-                [520.0, -1_900.0],
-                [820.0, 250.0],
-                [650.0, Self::river_center_z(650.0)],
-            ],
-        );
-        let g2 = dist_to_polyline(
+            &g1_pts,
+            [-1_100.0, 820.0, -6_200.0, 2_800.0],
+            MAX_R_SQ,
+        )
+        .min(dist_sq_to_polyline_aabb(
             wx,
             wz,
-            &[
-                [7_000.0, -3_200.0],
-                [5_900.0, -1_200.0],
-                [4_950.0, 900.0],
-                [4_400.0, Self::river_center_z(4_400.0)],
-            ],
-        );
-        let g3 = dist_to_polyline(
+            &g2_pts,
+            [4_400.0, 7_000.0, -3_200.0, 2_800.0],
+            MAX_R_SQ,
+        ))
+        .min(dist_sq_to_polyline_aabb(
             wx,
             wz,
-            &[
-                [-2_600.0, 7_400.0],
-                [-2_050.0, 5_600.0],
-                [-1_600.0, 3_900.0],
-                [-1_400.0, Self::river_center_z(-1_400.0)],
-            ],
-        );
-        let d = g1.min(g2).min(g3);
-        (1.0 - smootherstep_f64(110.0, 560.0, d)) * 68.0
+            &g3_pts,
+            [-2_600.0, -1_400.0, 1_200.0, 7_400.0],
+            MAX_R_SQ,
+        ));
+        if d2 >= MAX_R_SQ {
+            return 0.0;
+        }
+        (1.0 - smootherstep_f64(110.0, MAX_R, d2.sqrt())) * 68.0
     }
 
     /// Continuous roadbed weight in `[0.0, 1.0]` along the continental stone-causeway
@@ -568,62 +604,89 @@ impl SeoulScaleWorldField {
         if wx.hypot(wz) < SANCTUARY_CORE_RADIUS_M {
             return 0.0;
         }
-        const ROADS: [&[[f64; 2]]; 6] = [
+        const MAX_R: f64 = 56.0;
+        const MAX_R_SQ: f64 = MAX_R * MAX_R;
+        type RoadChain = (&'static [[f64; 2]], [f64; 4]);
+        const ROADS: [RoadChain; 6] = [
             // Central Spine: Crownspire -> Ashen Gate -> Great Rift Viaduct -> Duskcrag
-            &[
-                [-640.0, -7_420.0],
-                [-320.0, -3_800.0],
-                [0.0, 21.8],
-                [140.0, 1_200.0],
-                [220.0, 2_400.0],
-                [-800.0, 5_400.0],
-                [-2_100.0, 8_400.0],
-            ],
+            (
+                &[
+                    [-640.0, -7_420.0],
+                    [-320.0, -3_800.0],
+                    [0.0, 21.8],
+                    [140.0, 1_200.0],
+                    [220.0, 2_400.0],
+                    [-800.0, 5_400.0],
+                    [-2_100.0, 8_400.0],
+                ],
+                [-2_100.0, 220.0, -7_420.0, 8_400.0],
+            ),
             // Northern Crest: Crownspire -> Northern Watchtower
-            &[[-640.0, -7_420.0], [2_050.0, -7_900.0], [4_800.0, -8_200.0]],
+            (
+                &[[-640.0, -7_420.0], [2_050.0, -7_900.0], [4_800.0, -8_200.0]],
+                [-640.0, 4_800.0, -8_200.0, -7_420.0],
+            ),
             // Eastern Canopy Road: Northern Watchtower -> Canopy Root -> Cindersteppe
-            &[
-                [4_800.0, -8_200.0],
-                [6_250.0, -4_800.0],
-                [7_200.0, -1_600.0],
-                [4_600.0, 2_950.0],
-                [6_200.0, 6_600.0],
-            ],
+            (
+                &[
+                    [4_800.0, -8_200.0],
+                    [6_250.0, -4_800.0],
+                    [7_200.0, -1_600.0],
+                    [4_600.0, 2_950.0],
+                    [6_200.0, 6_600.0],
+                ],
+                [4_600.0, 7_200.0, -8_200.0, 6_600.0],
+            ),
             // Western Causeway: Ashen Gate -> Sunken Isle -> Weeping Belfry
-            &[
-                [0.0, 21.8],
-                [-1_650.0, 1_100.0],
-                [-3_200.0, 2_150.0],
-                [-5_650.0, 1_380.0],
-                [-8_100.0, 680.0],
-            ],
+            (
+                &[
+                    [0.0, 21.8],
+                    [-1_650.0, 1_100.0],
+                    [-3_200.0, 2_150.0],
+                    [-5_650.0, 1_380.0],
+                    [-8_100.0, 680.0],
+                ],
+                [-8_100.0, 0.0, 21.8, 2_150.0],
+            ),
             // Southern Arc: Duskcrag -> Cindersteppe
-            &[[-2_100.0, 8_400.0], [2_100.0, 7_600.0], [6_200.0, 6_600.0]],
+            (
+                &[[-2_100.0, 8_400.0], [2_100.0, 7_600.0], [6_200.0, 6_600.0]],
+                [-2_100.0, 6_200.0, 6_600.0, 8_400.0],
+            ),
             // Cross-Valley Link: Ashen Gate -> Canopy Root
-            &[[0.0, 21.8], [3_600.0, -780.0], [7_200.0, -1_600.0]],
+            (
+                &[[0.0, 21.8], [3_600.0, -780.0], [7_200.0, -1_600.0]],
+                [0.0, 7_200.0, -1_600.0, 21.8],
+            ),
         ];
-        let mut best_d = f64::INFINITY;
-        for chain in &ROADS {
-            let d = dist_to_polyline(wx, wz, chain);
-            if d < best_d {
-                best_d = d;
+        let mut best_d2 = f64::INFINITY;
+        for &(chain, aabb) in &ROADS {
+            let d2 = dist_sq_to_polyline_aabb(wx, wz, chain, aabb, MAX_R_SQ);
+            if d2 < best_d2 {
+                best_d2 = d2;
             }
         }
         // Keep exact 1.0 near every Grace waypoint anchor.
         for wp in &GRACE_WAYPOINTS {
             if wp.id != "grace_ashen_gate" {
-                let d = (wx - wp.xz[0]).hypot(wz - wp.xz[1]);
-                if d < best_d {
-                    best_d = d;
+                let dx = wx - wp.xz[0];
+                let dz = wz - wp.xz[1];
+                let d2 = dx * dx + dz * dz;
+                if d2 < best_d2 {
+                    best_d2 = d2;
                 }
             }
         }
-        1.0 - smootherstep_f64(18.0, 56.0, best_d)
+        if best_d2 >= MAX_R_SQ {
+            0.0
+        } else {
+            1.0 - smootherstep_f64(18.0, MAX_R, best_d2.sqrt())
+        }
     }
 
-    /// Pure `f64` continental elevation with continuous 7-biome geomorphology blending,
-    /// hydrological tributary valleys, meandering river channel, and smooth extrema.
-    pub fn sample_continental_height(wx: f64, wz: f64) -> f64 {
+    /// Evaluates continental elevation together with shared `biome_weights` and `road_factor`
+    /// so clipmap meshing computes each feature once per vertex.
+    fn sample_continental_with_meta(wx: f64, wz: f64) -> (f64, [f64; RegionId::COUNT], f64) {
         let warp_x = (fbm_2d(wx * 0.00018 + 3.1, wz * 0.00018 - 1.7, 3) - 0.5) * 1_650.0;
         let warp_z = (fbm_2d(wx * 0.00018 - 7.4, wz * 0.00018 + 5.2, 3) - 0.5) * 1_650.0;
         let qx = wx + warp_x;
@@ -710,54 +773,59 @@ impl SeoulScaleWorldField {
         }
 
         // Soft upper bound via smooth-min avoids artificial flat plateau clipping on peaks.
-        smin_f64(h.max(-25.5), 915.0, 48.0)
+        (smin_f64(h.max(-25.5), 915.0, 48.0), w, road_f)
+    }
+
+    /// Pure `f64` continental elevation with continuous 7-biome geomorphology blending,
+    /// hydrological tributary valleys, meandering river channel, and smooth extrema.
+    pub fn sample_continental_height(wx: f64, wz: f64) -> f64 {
+        Self::sample_continental_with_meta(wx, wz).0
+    }
+
+    /// Evaluates open-world height together with shared `biome_weights` and `road_factor`.
+    pub fn sample_height_and_meta(
+        wx: f64,
+        wz: f64,
+        sanctuary_fn: Option<&dyn Fn(f32, f32) -> f32>,
+    ) -> (f64, [f64; RegionId::COUNT], f64) {
+        if let Some(local_fn) = sanctuary_fn {
+            let d = wx.hypot(wz);
+            if d <= SANCTUARY_CORE_RADIUS_M {
+                let mut w = [0.0_f64; RegionId::COUNT];
+                w[0] = 1.0;
+                return (f64::from(local_fn(wx as f32, wz as f32)), w, 0.0);
+            }
+            let (continental, w, road_f) = Self::sample_continental_with_meta(wx, wz);
+            if d < SANCTUARY_BLEND_RADIUS_M {
+                let t = smootherstep_f64(SANCTUARY_CORE_RADIUS_M, SANCTUARY_BLEND_RADIUS_M, d);
+                let local_h = f64::from(local_fn(
+                    wx.clamp(-127.0, 127.0) as f32,
+                    wz.clamp(-127.0, 127.0) as f32,
+                ));
+                return (lerp_f64(local_h, continental, t), w, road_f);
+            }
+            return (continental, w, road_f);
+        }
+        Self::sample_continental_with_meta(wx, wz)
     }
 
     /// Evaluates exact open-world height, seamlessly delegating to `sanctuary_fn`
     /// inside `(0, 0)` Ashen Gate Sanctuary (`r <= 92 m` exact, `92..240 m` C2 blend).
     pub fn sample_height(wx: f64, wz: f64, sanctuary_fn: Option<&dyn Fn(f32, f32) -> f32>) -> f64 {
-        let continental = Self::sample_continental_height(wx, wz);
-        let Some(local_fn) = sanctuary_fn else {
-            return continental;
-        };
-        let d = wx.hypot(wz);
-        if d <= SANCTUARY_CORE_RADIUS_M {
-            return f64::from(local_fn(wx as f32, wz as f32));
-        }
-        if d < SANCTUARY_BLEND_RADIUS_M {
-            let t = smootherstep_f64(SANCTUARY_CORE_RADIUS_M, SANCTUARY_BLEND_RADIUS_M, d);
-            let local_h = f64::from(local_fn(
-                wx.clamp(-127.0, 127.0) as f32,
-                wz.clamp(-127.0, 127.0) as f32,
-            ));
-            return lerp_f64(local_h, continental, t);
-        }
-        continental
+        Self::sample_height_and_meta(wx, wz, sanctuary_fn).0
     }
 
-    /// Samples elevation, smooth analytical normal, continuously blended 7-biome
-    /// PBR vertex color, roughness, and ambient occlusion (zero straight-line seams).
-    pub fn sample_surface(
+    /// Shades PBR surface attributes from pre-evaluated height, normal, weights, and road factor.
+    fn shade_surface_from_meta(
         wx: f64,
         wz: f64,
-        eps: f64,
-        sanctuary_fn: Option<&dyn Fn(f32, f32) -> f32>,
+        h: f64,
+        normal: Vec3,
+        avg_nb: f64,
+        w: [f64; RegionId::COUNT],
+        road_f: f64,
     ) -> WorldSurfaceSample {
-        let e = eps.max(0.5);
-        let h = Self::sample_height(wx, wz, sanctuary_fn);
-        let hl = Self::sample_height(wx - e, wz, sanctuary_fn);
-        let hr = Self::sample_height(wx + e, wz, sanctuary_fn);
-        let hd = Self::sample_height(wx, wz - e, sanctuary_fn);
-        let hu = Self::sample_height(wx, wz + e, sanctuary_fn);
-
-        let raw_n = Vec3::new((hl - hr) as f32, (2.0 * e) as f32, (hd - hu) as f32);
-        let normal = if raw_n.length_squared() > 1e-8 && raw_n.is_finite() {
-            raw_n.normalize()
-        } else {
-            Vec3::Y
-        };
         let slope = (1.0 - normal.y.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        let w = Self::sample_biome_weights(wx, wz);
 
         // Dominant region label for HUD telemetry.
         let mut best_idx = 0_usize;
@@ -834,7 +902,7 @@ impl SeoulScaleWorldField {
         let snow_t = smootherstep_f64(280.0, 470.0, h)
             * (1.0 - smootherstep_f64(0.32, 0.62, f64::from(slope)));
         let road_t = if h > RIVER_WATER_LEVEL_M + 2.0 {
-            Self::sample_road_factor(wx, wz) * (1.0 - rock_t * 0.6)
+            road_f * (1.0 - rock_t * 0.6)
         } else {
             0.0
         };
@@ -854,7 +922,6 @@ impl SeoulScaleWorldField {
 
         let roughness = (0.90 - rock_t as f32 * 0.10 - wet_t as f32 * 0.42 - road_t as f32 * 0.08)
             .clamp(0.32, 0.96);
-        let avg_nb = 0.25 * (hl + hr + hd + hu);
         let concavity = ((avg_nb - h) * 0.18).clamp(-0.18, 0.38) as f32;
         let ao = (1.0 - concavity - slope * 0.16).clamp(0.45, 1.0);
 
@@ -866,6 +933,31 @@ impl SeoulScaleWorldField {
             ao,
             region,
         }
+    }
+
+    /// Samples elevation, smooth analytical normal, continuously blended 7-biome
+    /// PBR vertex color, roughness, and ambient occlusion (zero straight-line seams).
+    pub fn sample_surface(
+        wx: f64,
+        wz: f64,
+        eps: f64,
+        sanctuary_fn: Option<&dyn Fn(f32, f32) -> f32>,
+    ) -> WorldSurfaceSample {
+        let e = eps.max(0.5);
+        let (h, w, road_f) = Self::sample_height_and_meta(wx, wz, sanctuary_fn);
+        let hl = Self::sample_height(wx - e, wz, sanctuary_fn);
+        let hr = Self::sample_height(wx + e, wz, sanctuary_fn);
+        let hd = Self::sample_height(wx, wz - e, sanctuary_fn);
+        let hu = Self::sample_height(wx, wz + e, sanctuary_fn);
+
+        let raw_n = Vec3::new((hl - hr) as f32, (2.0 * e) as f32, (hd - hu) as f32);
+        let normal = if raw_n.length_squared() > 1e-8 && raw_n.is_finite() {
+            raw_n.normalize()
+        } else {
+            Vec3::Y
+        };
+        let avg_nb = 0.25 * (hl + hr + hd + hu);
+        Self::shade_surface_from_meta(wx, wz, h, normal, avg_nb, w, road_f)
     }
 }
 
@@ -900,6 +992,7 @@ pub fn world_to_norm_xz(wx: f64, wz: f64) -> [f32; 2] {
 pub struct ConcentricClipmapState {
     anchors_xz: [[f64; 2]; CLIPMAP_RING_COUNT],
     initialized: bool,
+    pending_mask: u16,
     last_tri_counts: [u32; CLIPMAP_RING_COUNT],
 }
 
@@ -915,6 +1008,7 @@ impl ConcentricClipmapState {
         Self {
             anchors_xz: [[0.0; 2]; CLIPMAP_RING_COUNT],
             initialized: false,
+            pending_mask: 0,
             last_tri_counts: [0; CLIPMAP_RING_COUNT],
         }
     }
@@ -971,29 +1065,41 @@ impl ConcentricClipmapState {
     }
 
     /// Updates ring anchors toward `cam_xz`, returning up to `max_rebuilds` dirty rings
-    /// (closest rings prioritized first). When ring `k - 1` shifts, ring `k` is also
-    /// marked dirty if needed so its `24 x 24` inner hole stays aligned.
+    /// (closest rings prioritized first). Deferred rings persist in `pending_mask` so
+    /// no anchor or inner-hole alignment update is ever silently dropped.
     pub fn update_anchors(&mut self, cam_xz: [f64; 2], max_rebuilds: usize) -> Vec<usize> {
         if !self.initialized {
             self.initialized = true;
+            self.pending_mask = 0;
             for (ring_idx, slot) in self.anchors_xz.iter_mut().enumerate() {
                 *slot = Self::snapped_anchor(ring_idx, cam_xz);
             }
             return (0..CLIPMAP_RING_COUNT).collect();
         }
         let budget = max_rebuilds.max(1);
-        let mut dirty = Vec::with_capacity(budget);
-        let mut prev_shifted = false;
-        for (ring_idx, slot) in self.anchors_xz.iter_mut().enumerate() {
+        for (ring_idx, &curr) in self.anchors_xz.iter().enumerate() {
             let next = Self::snapped_anchor(ring_idx, cam_xz);
-            let curr = *slot;
             let moved = (next[0] - curr[0]).abs() > 1e-3 || (next[1] - curr[1]).abs() > 1e-3;
-            if (moved || prev_shifted) && dirty.len() < budget {
-                *slot = next;
+            if moved {
+                self.pending_mask |= 1_u16 << ring_idx;
+            }
+        }
+        let mut dirty = Vec::with_capacity(budget);
+        for ring_idx in 0..CLIPMAP_RING_COUNT {
+            if dirty.len() >= budget {
+                break;
+            }
+            let bit = 1_u16 << ring_idx;
+            if (self.pending_mask & bit) != 0 {
+                let next = Self::snapped_anchor(ring_idx, cam_xz);
+                let prev = self.anchors_xz[ring_idx];
+                let shifted = (next[0] - prev[0]).abs() > 1e-3 || (next[1] - prev[1]).abs() > 1e-3;
+                self.anchors_xz[ring_idx] = next;
+                self.pending_mask &= !bit;
+                if shifted && ring_idx + 1 < CLIPMAP_RING_COUNT {
+                    self.pending_mask |= 1_u16 << (ring_idx + 1);
+                }
                 dirty.push(ring_idx);
-                prev_shifted = moved;
-            } else {
-                prev_shifted = false;
             }
         }
         dirty
@@ -1002,6 +1108,7 @@ impl ConcentricClipmapState {
     /// Forces all 9 rings to snap to `cam_xz` immediately (used after fast-travel warps).
     pub fn force_rebuild_all(&mut self, cam_xz: [f64; 2]) -> Vec<usize> {
         self.initialized = true;
+        self.pending_mask = 0;
         for (ring_idx, slot) in self.anchors_xz.iter_mut().enumerate() {
             *slot = Self::snapped_anchor(ring_idx, cam_xz);
         }
@@ -1057,74 +1164,141 @@ pub fn build_clipmap_ring_mesh(
     };
 
     let stride = (n + 1) as usize;
+    let p_stride = (n + 3) as usize; // 51x51 padded height cache for zero-resample normals
+    let [ox, oz] = inner_hole_offset;
+    let mut heights = vec![0.0_f64; p_stride * p_stride];
+    let mut metas = vec![([0.0_f64; RegionId::COUNT], 0.0_f64); stride * stride];
+
+    // Pass 1: Evaluate each grid height once across the padded `(N+3) x (N+3)` cache.
+    for pz in 0..p_stride {
+        let iz = pz as i32 - 1 - half_n;
+        let wz = anchor_xz[1] + f64::from(iz) * step;
+        let in_z = pz >= 1 && pz <= n as usize + 1;
+        for px in 0..p_stride {
+            let ix = px as i32 - 1 - half_n;
+            // Skip strictly interior hole samples never touched by active quads or normals.
+            if ring_idx > 0 && ix > ox - 10 && ix < ox + 10 && iz > oz - 10 && iz < oz + 10 {
+                continue;
+            }
+            let wx = anchor_xz[0] + f64::from(ix) * step;
+            let in_x = px >= 1 && px <= n as usize + 1;
+            if in_x && in_z {
+                let (h, w, road_f) =
+                    SeoulScaleWorldField::sample_height_and_meta(wx, wz, sanctuary_fn);
+                heights[pz * p_stride + px] = h;
+                metas[(pz - 1) * stride + (px - 1)] = (w, road_f);
+            } else {
+                heights[pz * p_stride + px] =
+                    SeoulScaleWorldField::sample_height(wx, wz, sanctuary_fn);
+            }
+        }
+    }
+
     let mut vertices = Vec::with_capacity(stride * stride + (n as usize) * 8);
     let mut indices = Vec::with_capacity((n as usize) * (n as usize) * 6);
-
     let span_world = WORLD_SPAN_M as f32;
-    let eps = (step * 0.85).max(0.75);
+    let two_step = (2.0 * step) as f32;
     let morph_outer = ring_idx + 1 < CLIPMAP_RING_COUNT;
 
-    for vz in 0..=n {
+    for vz in 0..stride {
         let iz = vz as i32 - half_n;
-        for vx in 0..=n {
+        let lz = (f64::from(iz) * step) as f32;
+        let wz = anchor_xz[1] + f64::from(iz) * step;
+        let v_uv = ((wz + WORLD_HALF_SPAN_M) as f32 / span_world).clamp(0.0, 1.0);
+        for vx in 0..stride {
             let ix = vx as i32 - half_n;
             let lx = (f64::from(ix) * step) as f32;
-            let lz = (f64::from(iz) * step) as f32;
             let wx = anchor_xz[0] + f64::from(ix) * step;
-            let wz = anchor_xz[1] + f64::from(iz) * step;
+            let u_uv = ((wx + WORLD_HALF_SPAN_M) as f32 / span_world).clamp(0.0, 1.0);
 
-            let sample = SeoulScaleWorldField::sample_surface(wx, wz, eps, sanctuary_fn);
-            let mut y = sample.height;
-            let mut normal = sample.normal;
-            let mut albedo = sample.albedo;
-
-            // Exact CDLOD perimeter morph across outer 4-cell band (`20..24`).
-            if morph_outer {
-                let edge_dist = ix.abs().max(iz.abs());
-                if edge_dist > 20 {
-                    let morph = smootherstep_f64(20.0, 24.0, f64::from(edge_dist));
-                    let odd_x = ((wx / step).round() as i64).rem_euclid(2) != 0;
-                    let odd_z = ((wz / step).round() as i64).rem_euclid(2) != 0;
-                    let coarse_pair = if odd_x && odd_z {
-                        Some(((wx - step, wz - step), (wx + step, wz + step)))
-                    } else if odd_x {
-                        Some(((wx - step, wz), (wx + step, wz)))
-                    } else if odd_z {
-                        Some(((wx, wz - step), (wx, wz + step)))
-                    } else {
-                        None
-                    };
-                    if let Some(((ax, az), (bx, bz))) = coarse_pair {
-                        let sa = SeoulScaleWorldField::sample_surface(ax, az, eps, sanctuary_fn);
-                        let sb = SeoulScaleWorldField::sample_surface(bx, bz, eps, sanctuary_fn);
-                        let target_y = 0.5 * (sa.height + sb.height);
-                        y = lerp_f64(y, target_y, morph);
-                        let target_n = (sa.normal + sb.normal).normalize_or(Vec3::Y);
-                        normal = normal.lerp(target_n, morph as f32).normalize_or(Vec3::Y);
-                        let m = morph as f32;
-                        for (c, slot) in albedo.iter_mut().enumerate() {
-                            let tc = 0.5 * (sa.albedo[c] + sb.albedo[c]);
-                            *slot += (tc - *slot) * m;
-                        }
-                    }
-                }
+            if ring_idx > 0 && ix > ox - 10 && ix < ox + 10 && iz > oz - 10 && iz < oz + 10 {
+                vertices.push(PbrVertex::new(
+                    [lx, 0.0, lz],
+                    [0.0, 1.0, 0.0],
+                    [0.1, 0.1, 0.1, 1.0],
+                    [u_uv, v_uv, 0.9, 0.02],
+                    [0.0, 0.0, 0.0],
+                    1.0,
+                ));
+                continue;
             }
 
-            let u = ((wx + WORLD_HALF_SPAN_M) as f32 / span_world).clamp(0.0, 1.0);
-            let v = ((wz + WORLD_HALF_SPAN_M) as f32 / span_world).clamp(0.0, 1.0);
+            let h = heights[(vz + 1) * p_stride + (vx + 1)];
+            let hl = heights[(vz + 1) * p_stride + vx];
+            let hr = heights[(vz + 1) * p_stride + vx + 2];
+            let hd = heights[vz * p_stride + vx + 1];
+            let hu = heights[(vz + 2) * p_stride + vx + 1];
+            let raw_n = Vec3::new((hl - hr) as f32, two_step, (hd - hu) as f32);
+            let normal = if raw_n.length_squared() > 1e-8 && raw_n.is_finite() {
+                raw_n.normalize()
+            } else {
+                Vec3::Y
+            };
+            let avg_nb = 0.25 * (hl + hr + hd + hu);
+            let (w, road_f) = metas[vz * stride + vx];
+            let sample =
+                SeoulScaleWorldField::shade_surface_from_meta(wx, wz, h, normal, avg_nb, w, road_f);
             vertices.push(PbrVertex::new(
-                [lx, y as f32, lz],
-                normal.to_array(),
+                [lx, sample.height as f32, lz],
+                sample.normal.to_array(),
                 [
-                    albedo[0].clamp(0.01, 1.0),
-                    albedo[1].clamp(0.01, 1.0),
-                    albedo[2].clamp(0.01, 1.0),
+                    sample.albedo[0].clamp(0.01, 1.0),
+                    sample.albedo[1].clamp(0.01, 1.0),
+                    sample.albedo[2].clamp(0.01, 1.0),
                     1.0,
                 ],
-                [u, v, sample.roughness, 0.02],
+                [u_uv, v_uv, sample.roughness, 0.02],
                 [0.0, 0.0, 0.0],
                 sample.ao,
             ));
+        }
+    }
+
+    // Pass 2: Zero-resample CDLOD outer perimeter morph using cached even-even neighbors.
+    if morph_outer {
+        for vz in 0..stride {
+            let iz = vz as i32 - half_n;
+            let odd_z = (iz & 1) != 0;
+            for vx in 0..stride {
+                let ix = vx as i32 - half_n;
+                let edge_dist = ix.abs().max(iz.abs());
+                if edge_dist <= 20 {
+                    continue;
+                }
+                let odd_x = (ix & 1) != 0;
+                if !odd_x && !odd_z {
+                    continue;
+                }
+                let (ia, ib) = if odd_x && odd_z {
+                    ((vz - 1) * stride + (vx - 1), (vz + 1) * stride + (vx + 1))
+                } else if odd_x {
+                    (vz * stride + (vx - 1), vz * stride + (vx + 1))
+                } else {
+                    ((vz - 1) * stride + vx, (vz + 1) * stride + vx)
+                };
+                let morph = smootherstep_f64(20.0, 24.0, f64::from(edge_dist)) as f32;
+                let va = vertices[ia];
+                let vb = vertices[ib];
+                let v = &mut vertices[vz * stride + vx];
+                let ty = 0.5 * (va.pos[1] + vb.pos[1]);
+                v.pos[1] += (ty - v.pos[1]) * morph;
+                let tn = (Vec3::from_array(va.normal) + Vec3::from_array(vb.normal))
+                    .normalize_or(Vec3::Y);
+                let mn = Vec3::from_array(v.normal)
+                    .lerp(tn, morph)
+                    .normalize_or(Vec3::Y);
+                v.normal = mn.to_array();
+                for ((slot, &ac), &bc) in v
+                    .color
+                    .iter_mut()
+                    .take(3)
+                    .zip(va.color.iter())
+                    .zip(vb.color.iter())
+                {
+                    let tc = 0.5 * (ac + bc);
+                    *slot += (tc - *slot) * morph;
+                }
+            }
         }
     }
 
@@ -1693,8 +1867,33 @@ fn smooth_terrace_f64(h: f64, step: f64, sharpness: f64) -> f64 {
     (base + smoothed) * s
 }
 
-fn dist_to_polyline(px: f64, pz: f64, pts: &[[f64; 2]]) -> f64 {
-    let mut best = f64::INFINITY;
+#[inline]
+fn dist_sq_to_polyline_aabb(
+    px: f64,
+    pz: f64,
+    pts: &[[f64; 2]],
+    aabb: [f64; 4],
+    max_r_sq: f64,
+) -> f64 {
+    let [min_x, max_x, min_z, max_z] = aabb;
+    let dx_box = if px < min_x {
+        min_x - px
+    } else if px > max_x {
+        px - max_x
+    } else {
+        0.0
+    };
+    let dz_box = if pz < min_z {
+        min_z - pz
+    } else if pz > max_z {
+        pz - max_z
+    } else {
+        0.0
+    };
+    if dx_box * dx_box + dz_box * dz_box >= max_r_sq {
+        return f64::INFINITY;
+    }
+    let mut best = max_r_sq;
     for seg in pts.windows(2) {
         let ax = seg[0][0];
         let az = seg[0][1];
@@ -1708,14 +1907,14 @@ fn dist_to_polyline(px: f64, pz: f64, pts: &[[f64; 2]]) -> f64 {
         } else {
             0.0
         };
-        let cx = ax + abx * t;
-        let cz = az + abz * t;
-        let d = (px - cx).hypot(pz - cz);
-        if d < best {
-            best = d;
+        let dx = px - (ax + abx * t);
+        let dz = pz - (az + abz * t);
+        let d2 = dx * dx + dz * dz;
+        if d2 < best {
+            best = d2;
         }
     }
-    best
+    if best < max_r_sq { best } else { f64::INFINITY }
 }
 
 #[inline]

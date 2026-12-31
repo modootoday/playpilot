@@ -542,6 +542,8 @@ pub struct AshenGameState {
     pub grace_index: usize,
     pub open_world_vista_mode: bool,
     pub hide_player_mesh: bool,
+    pub landmark_base_ys: [f64; MACRO_LANDMARKS.len()],
+    pub grace_ground_ys: [f64; GRACE_WAYPOINTS.len()],
 }
 
 impl AshenGameState {
@@ -564,7 +566,6 @@ impl AshenGameState {
         grass_count: usize,
     ) -> EngineResult<Self> {
         let mut physics = DemoPhysics::new_for_platform();
-        let _ = physics.add_heightfield(&terrain);
         for obs in &obstacles {
             let py = terrain.height_at(obs.x, obs.z);
             let _ = physics.add_static_cylinder(Vec3::new(obs.x, py, obs.z), obs.radius, 12.0);
@@ -594,11 +595,14 @@ impl AshenGameState {
 
         let spawn_y = terrain.height_at(SPAWN_POS.x, SPAWN_POS.z);
         let player_pos = Vec3::new(SPAWN_POS.x, spawn_y, SPAWN_POS.z);
-        let player_body = physics.create_body(&PhysicsBodyDesc::new(
+        let mut player_body_desc = PhysicsBodyDesc::new(
             BodyKind::Kinematic,
             player_pos.as_dvec3() + DVec3::new(0.0, 0.9, 0.0),
             ColliderShapeDesc::capsule(0.55, 0.36),
-        ))?;
+        );
+        // Mark player body as sensor so the character controller never stands on its own capsule.
+        player_body_desc.is_sensor = 1;
+        let player_body = physics.create_body(&player_body_desc)?;
         let player_character = physics
             .create_character(
                 player_pos.as_dvec3() + DVec3::new(0.0, 0.9, 0.0),
@@ -1042,6 +1046,8 @@ impl AshenGameState {
             grace_index: 0,
             open_world_vista_mode: false,
             hide_player_mesh: false,
+            landmark_base_ys: [0.0; MACRO_LANDMARKS.len()],
+            grace_ground_ys: [0.0; GRACE_WAYPOINTS.len()],
         };
         let initial_dirty = state
             .clipmap
@@ -1049,6 +1055,19 @@ impl AshenGameState {
         state.dirty_clipmap_rings = initial_dirty;
         state.rebuild_local_physics_heightfield(f64::from(player_pos.x), f64::from(player_pos.z));
         let sanctuary_fn = |x: f32, z: f32| state.terrain.height_at(x, z);
+        for (slot, lm) in state
+            .landmark_base_ys
+            .iter_mut()
+            .zip(MACRO_LANDMARKS.iter())
+        {
+            *slot = match lm.kind {
+                LandmarkKind::GreatViaduct => -18.0,
+                _ => SeoulScaleWorldField::sample_height(lm.xz[0], lm.xz[1], Some(&sanctuary_fn)),
+            };
+        }
+        for (slot, wp) in state.grace_ground_ys.iter_mut().zip(GRACE_WAYPOINTS.iter()) {
+            *slot = SeoulScaleWorldField::sample_height(wp.xz[0], wp.xz[1], Some(&sanctuary_fn));
+        }
         state.prop_streamer.update(
             f64::from(player_pos.x),
             f64::from(player_pos.z),
@@ -1091,10 +1110,10 @@ impl AshenGameState {
         sample_clipmap_ring0_triangle_y(wx, wz, self.clipmap.anchor(0), Some(&local_fn))
     }
 
-    /// Streams a `65 x 65` (`128 m x 128 m` @ `2 m` spacing) Ring-0-aligned local
+    /// Streams a `33 x 33` (`64 m x 64 m` @ `2 m` spacing) Ring-0-aligned local
     /// heightfield collider around `(cx, cz)` across the `604 km^2` continent.
     pub fn rebuild_local_physics_heightfield(&mut self, cx: f64, cz: f64) {
-        const DIM: u32 = 65;
+        const DIM: u32 = 33;
         let step = CLIPMAP_BASE_STEP_M;
         let snapped_x = (cx / step).round() * step;
         let snapped_z = (cz / step).round() * step;
@@ -1351,6 +1370,14 @@ impl AshenGameState {
         self.camera_pos = Vec3::new(-3.0, self.player_pos.y + 3.45, 32.0);
         self.camera_target = Vec3::new(0.4, 5.2, -32.0);
         self.player_world_pos = self.player_pos.as_dvec3();
+        self.player_vy = 0.0;
+        self.player_grounded = true;
+        self.rebuild_local_physics_heightfield(self.player_world_pos.x, self.player_world_pos.z);
+        if let Some(ch) = self.player_character {
+            let _ = self
+                .physics
+                .set_character_position(ch, self.player_world_pos + DVec3::new(0.0, 0.9, 0.0));
+        }
         self.camera_world_pos = self.camera_pos.as_dvec3();
         self.camera_world_target = self.camera_target.as_dvec3();
         self.render_origin = DVec3::ZERO;
@@ -1428,6 +1455,14 @@ impl AshenGameState {
         self.camera_pos = Vec3::new(-5.2, 2.55, -10.8);
         self.camera_target = Vec3::new(1.2, 3.3, -25.8);
         self.player_world_pos = self.player_pos.as_dvec3();
+        self.player_vy = 0.0;
+        self.player_grounded = true;
+        self.rebuild_local_physics_heightfield(self.player_world_pos.x, self.player_world_pos.z);
+        if let Some(ch) = self.player_character {
+            let _ = self
+                .physics
+                .set_character_position(ch, self.player_world_pos + DVec3::new(0.0, 0.9, 0.0));
+        }
         self.camera_world_pos = self.camera_pos.as_dvec3();
         self.camera_world_target = self.camera_target.as_dvec3();
         self.render_origin = DVec3::ZERO;
@@ -1597,6 +1632,14 @@ impl AshenGameState {
         self.camera_pos = Vec3::new(4.8, 2.6, -10.2);
         self.camera_target = Vec3::new(0.4, 3.6, -26.0);
         self.player_world_pos = self.player_pos.as_dvec3();
+        self.player_vy = 0.0;
+        self.player_grounded = true;
+        self.rebuild_local_physics_heightfield(self.player_world_pos.x, self.player_world_pos.z);
+        if let Some(ch) = self.player_character {
+            let _ = self
+                .physics
+                .set_character_position(ch, self.player_world_pos + DVec3::new(0.0, 0.9, 0.0));
+        }
         self.camera_world_pos = self.camera_pos.as_dvec3();
         self.camera_world_target = self.camera_target.as_dvec3();
         self.render_origin = DVec3::ZERO;
@@ -1806,6 +1849,14 @@ impl AshenGameState {
         self.camera_pos = Vec3::new(-9.6, 5.2, -3.5);
         self.camera_target = Vec3::new(4.5, 3.6, -24.0);
         self.player_world_pos = self.player_pos.as_dvec3();
+        self.player_vy = 0.0;
+        self.player_grounded = true;
+        self.rebuild_local_physics_heightfield(self.player_world_pos.x, self.player_world_pos.z);
+        if let Some(ch) = self.player_character {
+            let _ = self
+                .physics
+                .set_character_position(ch, self.player_world_pos + DVec3::new(0.0, 0.9, 0.0));
+        }
         self.camera_world_pos = self.camera_pos.as_dvec3();
         self.camera_world_target = self.camera_target.as_dvec3();
         self.render_origin = DVec3::ZERO;
@@ -2214,8 +2265,8 @@ impl AshenGameState {
         // Smooth camera spring-arm update with subtle hit-shake (or open-world `f64` tour camera).
         let is_open_world_roam = self.auto_tour_active
             || self.travel_mode != TravelMode::Foot
-            || self.player_world_pos.x.abs() > 140.0
-            || self.player_world_pos.z.abs() > 140.0;
+            || self.player_world_pos.x.abs() >= 120.0
+            || self.player_world_pos.z.abs() >= 120.0;
 
         if self.auto_tour_active {
             // Cancel Auto-Tour cleanly if player presses directional controls.
@@ -2253,7 +2304,7 @@ impl AshenGameState {
                 if self.travel_mode == TravelMode::AerialTour {
                     self.player_world_pos += horiz;
                 } else if let Some(ch) = self.player_character {
-                    self.player_vy = (self.player_vy - 24.0 * dt).max(-45.0);
+                    self.player_vy = (self.player_vy - 28.0 * dt).max(-45.0);
                     let desc = CharacterMoveDesc {
                         displacement: [horiz.x as f32, self.player_vy * dt, horiz.z as f32],
                         half_height: 0.52,
@@ -2287,7 +2338,7 @@ impl AshenGameState {
                 if self.travel_mode != TravelMode::AerialTour
                     && let Some(ch) = self.player_character
                 {
-                    self.player_vy = (self.player_vy - 24.0 * dt).max(-45.0);
+                    self.player_vy = (self.player_vy - 28.0 * dt).max(-45.0);
                     let desc = CharacterMoveDesc {
                         displacement: [0.0, self.player_vy * dt, 0.0],
                         half_height: 0.52,
@@ -2309,10 +2360,10 @@ impl AshenGameState {
             let edge = WORLD_HALF_SPAN_M - 160.0;
             self.player_world_pos.x = self.player_world_pos.x.clamp(-edge, edge);
             self.player_world_pos.z = self.player_world_pos.z.clamp(-edge, edge);
-            // Stream rolling 65x65 physics heightfield whenever player moves >= 32 m from center.
+            // Stream rolling 33x33 physics heightfield whenever player moves >= 20 m from center.
             if (self.player_world_pos.x - self.active_hf_center_xz[0])
                 .hypot(self.player_world_pos.z - self.active_hf_center_xz[1])
-                >= 32.0
+                >= 20.0
             {
                 self.rebuild_local_physics_heightfield(
                     self.player_world_pos.x,
@@ -2329,9 +2380,18 @@ impl AshenGameState {
                 self.player_world_pos.y =
                     (self.player_world_pos.y + vert * f64::from(dt)).clamp(ground_y + 3.0, 1_400.0);
             } else {
-                // Ironclad rendered-triangle anti-sink floor (preserves viaduct bridge height).
+                // Ironclad rendered-triangle anti-sink + downhill anti-float snap
+                // (preserves elevated Great Rift Viaduct decks).
                 let min_floor = ground_y.max(RIVER_WATER_LEVEL_M + 0.6) + 0.02;
-                if self.player_world_pos.y < min_floor {
+                let on_viaduct = Self::is_above_viaduct_deck(
+                    self.player_world_pos.x,
+                    self.player_world_pos.z,
+                    self.player_world_pos.y,
+                );
+                let snap_down = !on_viaduct
+                    && self.player_world_pos.y > min_floor
+                    && (self.player_world_pos.y - min_floor <= 1.8 || self.player_grounded);
+                if self.player_world_pos.y < min_floor || snap_down {
                     self.player_world_pos.y = min_floor;
                     self.player_vy = 0.0;
                     self.player_grounded = true;
@@ -4120,7 +4180,7 @@ impl AshenGameState {
             let delta = pos - self.player_pos;
             if delta.length_squared() > 1e-8 && delta.is_finite() {
                 let desc = CharacterMoveDesc {
-                    displacement: [delta.x, -0.15, delta.z],
+                    displacement: [delta.x, -0.65, delta.z],
                     half_height: 0.52,
                     radius: 0.38,
                     max_slope_deg: 52.0,
@@ -4155,10 +4215,15 @@ impl AshenGameState {
         {
             pos.z = FOG_GATE_POS.z + 0.9;
         }
-        // Guarantee character stands on the exact rendered Ring-0 triangle surface.
+        // Guarantee character stands cleanly on the exact rendered Ring-0 triangle surface
+        // (zero sinking and zero downhill floating inside the sanctuary).
         let tri_y = self.sample_rendered_ground_y(f64::from(pos.x), f64::from(pos.z)) as f32;
-        if !is_player || pos.y < tri_y + 0.02 {
-            pos.y = tri_y + if is_player { 0.02 } else { 0.0 };
+        if is_player {
+            pos.y = tri_y + 0.02;
+            self.player_vy = 0.0;
+            self.player_grounded = true;
+        } else if pos.y < tri_y {
+            pos.y = tri_y;
         }
         if is_player {
             self.player_world_pos = pos.as_dvec3();
@@ -4202,10 +4267,32 @@ impl AshenGameState {
             .map(|s| s.position)
     }
 
+    /// Returns `true` when `(wx, y, wz)` lies on or immediately above one of the
+    /// three Great Rift Viaduct decks (`y_top ~= 42.5 m`).
+    fn is_above_viaduct_deck(wx: f64, wz: f64, y: f64) -> bool {
+        if !(34.0..=46.0).contains(&y) {
+            return false;
+        }
+        for lm in &MACRO_LANDMARKS {
+            if lm.kind != LandmarkKind::GreatViaduct {
+                continue;
+            }
+            let dx = wx - lm.xz[0];
+            let dz = wz - lm.xz[1];
+            let (sin_y, cos_y) = f64::from(lm.yaw_rad).sin_cos();
+            let lx = dx * cos_y - dz * sin_y;
+            let lz = dx * sin_y + dz * cos_y;
+            if lx.abs() <= 12.0 && lz.abs() <= 282.0 {
+                return true;
+            }
+        }
+        false
+    }
+
     fn sync_physics_bodies(&mut self) {
         let _ = self.physics.set_kinematic_target(
             self.player_body,
-            self.player_pos.as_dvec3() + DVec3::new(0.0, 0.9, 0.0),
+            self.player_world_pos + DVec3::new(0.0, 0.9, 0.0),
             Quat::from_rotation_y(self.player_yaw),
         );
         let _ = self.physics.set_kinematic_target(
@@ -4821,6 +4908,111 @@ mod tests {
                         min_y
                     );
                     assert!(state.eval_player_pose().is_finite());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn builtin_physics_wasd_never_floats_or_sinks_in_sanctuary_and_open_world() -> EngineResult<()>
+    {
+        let mut state = make_headless_state()?;
+        // Mirror the WASM web-demo `BuiltinPhysicsWorld` backend and register matching colliders.
+        let mut builtin = DemoPhysics::new_builtin();
+        for obs in &state.obstacles {
+            let py = state.terrain.height_at(obs.x, obs.z);
+            let _ = builtin.add_static_cylinder(Vec3::new(obs.x, py, obs.z), obs.radius, 12.0);
+        }
+        for pc in &state.parapet_colliders {
+            let _ = builtin.add_static_box(pc.center, pc.half_extents, pc.yaw);
+        }
+        for lm in &MACRO_LANDMARKS {
+            if lm.kind == LandmarkKind::GreatViaduct {
+                let deck_center = Vec3::new(lm.xz[0] as f32, 38.0, lm.xz[1] as f32);
+                let _ =
+                    builtin.add_static_box(deck_center, Vec3::new(11.0, 4.5, 280.0), lm.yaw_rad);
+            }
+        }
+        let mut player_body_desc = PhysicsBodyDesc::new(
+            BodyKind::Kinematic,
+            state.player_world_pos + DVec3::new(0.0, 0.9, 0.0),
+            ColliderShapeDesc::capsule(0.55, 0.36),
+        );
+        player_body_desc.is_sensor = 1;
+        state.player_body = builtin.create_body(&player_body_desc)?;
+        state.boss.body = builtin.create_body(&PhysicsBodyDesc::new(
+            BodyKind::Kinematic,
+            state.boss.position.as_dvec3() + DVec3::new(0.0, 1.8, 0.0),
+            ColliderShapeDesc::capsule(1.15, 0.78),
+        ))?;
+        for s in &mut state.sentinels {
+            s.body = builtin.create_body(&PhysicsBodyDesc::new(
+                BodyKind::Kinematic,
+                s.position.as_dvec3() + DVec3::new(0.0, 0.9, 0.0),
+                ColliderShapeDesc::capsule(0.55, 0.42),
+            ))?;
+        }
+        state.player_character = builtin
+            .create_character(
+                state.player_world_pos + DVec3::new(0.0, 0.9, 0.0),
+                0.52,
+                0.38,
+            )
+            .ok();
+        state.fog_gate_collider = None;
+        state.active_hf_collider = None;
+        state.physics = builtin;
+
+        state.setup_overview_shot();
+        let walk = LiveFrameInput {
+            move_z: 1.0,
+            sprint: true,
+            ..Default::default()
+        };
+        for tick in 0..120 {
+            state.update_frame(FIXED_STEP_DT, &walk, 16.67);
+            let gy =
+                state.sample_rendered_ground_y(state.player_world_pos.x, state.player_world_pos.z);
+            let min_y = gy.max(RIVER_WATER_LEVEL_M + 0.6);
+            assert!(
+                state.player_world_pos.y >= min_y - 0.03
+                    && state.player_world_pos.y <= min_y + 0.25,
+                "sanctuary tick {tick}: y={} out of [{}, {}]",
+                state.player_world_pos.y,
+                min_y - 0.03,
+                min_y + 0.25
+            );
+        }
+
+        // Test walking & riding across all 9 Sites of Grace under BuiltinPhysicsWorld.
+        for wp in &GRACE_WAYPOINTS {
+            assert!(state.teleport_to_grace(wp.id));
+            for mode in [TravelMode::Foot, TravelMode::SpectralSteed] {
+                state.travel_mode = mode;
+                for tick in 0..45 {
+                    state.update_frame(FIXED_STEP_DT, &walk, 16.67);
+                    let gy = state.sample_rendered_ground_y(
+                        state.player_world_pos.x,
+                        state.player_world_pos.z,
+                    );
+                    let min_y = gy.max(RIVER_WATER_LEVEL_M + 0.6);
+                    if AshenGameState::is_above_viaduct_deck(
+                        state.player_world_pos.x,
+                        state.player_world_pos.z,
+                        state.player_world_pos.y,
+                    ) {
+                        continue;
+                    }
+                    assert!(
+                        state.player_world_pos.y >= min_y - 0.03
+                            && state.player_world_pos.y <= min_y + 0.25,
+                        "grace {} mode {mode:?} tick {tick}: y={} out of [{}, {}]",
+                        wp.id,
+                        state.player_world_pos.y,
+                        min_y - 0.03,
+                        min_y + 0.25
+                    );
                 }
             }
         }
