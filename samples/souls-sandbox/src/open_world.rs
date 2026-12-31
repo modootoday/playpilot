@@ -958,6 +958,60 @@ impl SeoulScaleWorldField {
     }
 }
 
+// Shared vista vegetation density: the same continuous exclusions and biome
+// weights drive individual roots and approximate distant ground material.
+// No extra terrain evaluations are required when called from the ring cache.
+fn grass_cover_density(
+    x: f64,
+    z: f64,
+    height: f64,
+    normal: Vec3,
+    weights: [f64; RegionId::COUNT],
+    road: f64,
+) -> f64 {
+    if !height.is_finite()
+        || !normal.is_finite()
+        || !road.is_finite()
+        || weights.iter().any(|w| !w.is_finite())
+        || x.hypot(z) <= SANCTUARY_BLEND_RADIUS_M
+        || height <= RIVER_WATER_LEVEL_M + 2.5
+    {
+        return 0.0;
+    }
+    let slope = f64::from(1.0 - normal.y.clamp(0.0, 1.0));
+    let wet = smootherstep_f64(RIVER_WATER_LEVEL_M + 2.5, RIVER_WATER_LEVEL_M + 9.0, height);
+    let rock = 1.0 - smootherstep_f64(0.13, 0.28, slope);
+    let snow = 1.0 - smootherstep_f64(280.0, 470.0, height);
+    let road = 1.0 - smootherstep_f64(0.05, 0.25, road);
+    let sanctuary = smootherstep_f64(SANCTUARY_BLEND_RADIUS_M, 320.0, x.hypot(z));
+    let biome: f64 = weights
+        .iter()
+        .zip([0.65, 0.55, 0.70, 0.85, 0.30, 0.25, 0.08])
+        .map(|(w, v)| w * v)
+        .sum();
+    let patch = 0.30 + 0.70 * value_noise_2d(x / 27.0, z / 27.0);
+    (wet * rock * snow * road * sanctuary * biome * patch).clamp(0.0, 1.0)
+}
+
+fn grass_palette(weights: [f64; RegionId::COUNT]) -> [f32; 3] {
+    let palette = [
+        [0.17, 0.21, 0.08],
+        [0.19, 0.23, 0.12],
+        [0.17, 0.24, 0.10],
+        [0.30, 0.28, 0.11],
+        [0.10, 0.17, 0.09],
+        [0.24, 0.17, 0.08],
+        [0.14, 0.11, 0.07],
+    ];
+    let mut color = [0.0; 3];
+    for (w, rgb) in weights.into_iter().zip(palette) {
+        for (c, v) in color.iter_mut().zip(rgb) {
+            *c += w as f32 * v;
+        }
+    }
+    color
+}
+
 // ---------------------------------------------------------------------------
 // Floating-Origin Coordinate Helpers (`f64` canonical -> `f32` render space)
 // ---------------------------------------------------------------------------
@@ -991,6 +1045,7 @@ pub struct SampleClipmap {
     meshes: Vec<Option<MeshData>>,
     last_field_evaluations: usize,
     surface_revision: u64,
+    grass_cover: bool,
 }
 
 type TerrainMeta = (f64, [f64; RegionId::COUNT], f64);
@@ -1010,6 +1065,7 @@ impl SampleClipmap {
             meshes: vec![None; CLIPMAP_RING_COUNT],
             last_field_evaluations: 0,
             surface_revision: 0,
+            grass_cover: false,
         })
     }
 
@@ -1023,6 +1079,19 @@ impl SampleClipmap {
         force: bool,
         sanctuary: Option<&dyn Fn(f32, f32) -> f32>,
     ) -> EngineResult<Vec<usize>> {
+        self.refresh_with_cover(camera, budget, force, sanctuary, self.grass_cover)
+    }
+
+    /// Stage cover materials with the same dependency group as terrain geometry.
+    pub fn refresh_with_cover(
+        &mut self,
+        camera: [f64; 2],
+        budget: usize,
+        force: bool,
+        sanctuary: Option<&dyn Fn(f32, f32) -> f32>,
+        grass_cover: bool,
+    ) -> EngineResult<Vec<usize>> {
+        let force = force || grass_cover != self.grass_cover;
         let config = GeoClipmapConfig::default();
         if !force
             && self.geometry.rings().len() == CLIPMAP_RING_COUNT
@@ -1048,9 +1117,13 @@ impl SampleClipmap {
         let mut shaded = Vec::with_capacity(dirty.len());
         for &level in &dirty {
             let index = level as usize;
-            shaded.push((index, shade_ring(&staged.rings()[index], &meta)?));
+            shaded.push((
+                index,
+                shade_ring(&staged.rings()[index], &meta, grass_cover)?,
+            ));
         }
         self.geometry = staged;
+        self.grass_cover = grass_cover;
         if !dirty.is_empty() {
             self.surface_revision = self.surface_revision.wrapping_add(1);
         }
@@ -1059,6 +1132,11 @@ impl SampleClipmap {
         }
         self.last_field_evaluations = meta.len();
         Ok(dirty.into_iter().map(|level| level as usize).collect())
+    }
+
+    /// Material cover mode of the committed CPU mesh.
+    pub fn grass_cover(&self) -> bool {
+        self.grass_cover
     }
 
     /// Actual geometry committed by the engine.
@@ -1124,7 +1202,11 @@ impl SampleClipmap {
     }
 }
 
-fn shade_ring(ring: &GeoClipmapRing, meta: &TerrainMetaCache) -> EngineResult<MeshData> {
+fn shade_ring(
+    ring: &GeoClipmapRing,
+    meta: &TerrainMetaCache,
+    grass_cover: bool,
+) -> EngineResult<MeshData> {
     let n = CLIPMAP_GRID_N as usize;
     let stride = n + 1;
     let grid_count = stride * stride;
@@ -1148,8 +1230,16 @@ fn shade_ring(ring: &GeoClipmapRing, meta: &TerrainMetaCache) -> EngineResult<Me
             + sample(ix, iz + 1)?.0)
             * 0.25;
         let normal = Vec3::from_array(v.normal);
-        let shade =
+        let mut shade =
             SeoulScaleWorldField::shade_surface_from_meta(wx, wz, h, normal, avg_nb, w, road);
+        if grass_cover {
+            let density = grass_cover_density(wx, wz, h, normal, w, road) as f32;
+            let color = grass_palette(w);
+            for (value, target) in shade.albedo.iter_mut().zip(color) {
+                *value += (target - *value) * density * 0.72;
+            }
+            shade.roughness += (0.96 - shade.roughness) * density;
+        }
         let uv = [
             ((wx + WORLD_HALF_SPAN_M) / WORLD_SPAN_M) as f32,
             ((wz + WORLD_HALF_SPAN_M) / WORLD_SPAN_M) as f32,
@@ -1196,6 +1286,12 @@ fn shade_ring(ring: &GeoClipmapRing, meta: &TerrainMetaCache) -> EngineResult<Me
                     .take(3)
                 {
                     *c += (0.5 * (a + b) - *c) * t;
+                }
+                if grass_cover {
+                    let a = vertices[(z - dz) * stride + x - dx].uv_rough_metal[2];
+                    let b = vertices[(z + dz) * stride + x + dx].uv_rough_metal[2];
+                    let roughness = &mut vertices[z * stride + x].uv_rough_metal[2];
+                    *roughness += (0.5 * (a + b) - *roughness) * t;
                 }
             }
         }
@@ -1526,6 +1622,201 @@ fn append_cell_props(
         });
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Bounded camera-local vista vegetation. The original sanctuary pool is
+// separate. Stable world cells are retained only in the active window.
+const GRASS_CELL_M: f64 = 16.0;
+const GRASS_CELL_RADIUS: i32 = 4;
+const GRASS_CELL_LIMIT: usize = 81;
+const GRASS_CELL_BUDGET: usize = 8;
+const GRASS_SLOTS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GrassRoot {
+    xz: [f64; 2],
+    scale: f32,
+    height: f32,
+    yaw: f32,
+    phase: f32,
+    color: [f32; 3],
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GrassUpdateReceipt {
+    pub cells: usize,
+    pub filled_cells: usize,
+    pub field_evaluations: usize,
+    pub projected_roots: usize,
+    pub rows: usize,
+}
+
+/// Renderer-neutral sample grass row, also available to headless builds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VistaGrassRow {
+    pub position: Vec3,
+    pub scale: f32,
+    pub height_mul: f32,
+    pub yaw: f32,
+    pub phase: f32,
+    pub color: [f32; 3],
+    pub tip_boost: f32,
+}
+
+#[derive(Debug, Default)]
+pub struct VistaGrass {
+    cells: std::collections::BTreeMap<[i32; 2], Vec<GrassRoot>>,
+    rows: Vec<VistaGrassRow>,
+    projected_revision: Option<u64>,
+    origin: Option<DVec3>,
+    receipt: GrassUpdateReceipt,
+}
+impl VistaGrass {
+    pub fn invalidate(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn rows(&self) -> &[VistaGrassRow] {
+        &self.rows
+    }
+    pub fn receipt(&self) -> GrassUpdateReceipt {
+        self.receipt
+    }
+
+    /// Returns whether the uploaded rows must change. The normal path evaluates
+    /// no more than eight new cells; explicit settle finishes only this window.
+    /// Stationary committed geometry does not reprobe the field or upload rows.
+    pub fn update(
+        &mut self,
+        camera: [f64; 2],
+        origin: DVec3,
+        clipmap: &SampleClipmap,
+        sanctuary: Option<&dyn Fn(f32, f32) -> f32>,
+        settle: bool,
+    ) -> bool {
+        self.receipt = GrassUpdateReceipt::default();
+        if !origin.is_finite()
+            || camera
+                .iter()
+                .any(|v| !v.is_finite() || v.abs() > WORLD_HALF_SPAN_M)
+        {
+            let changed = !self.rows.is_empty();
+            self.invalidate();
+            return changed;
+        }
+        let center = camera.map(|v| (v / GRASS_CELL_M).floor() as i32);
+        let before = self.cells.len();
+        self.cells.retain(|cell, _| {
+            cell.iter()
+                .zip(center)
+                .all(|(v, c)| (*v - c).abs() <= GRASS_CELL_RADIUS)
+        });
+        let mut changed = before != self.cells.len();
+        let mut missing = Vec::with_capacity(GRASS_CELL_LIMIT);
+        for z in -GRASS_CELL_RADIUS..=GRASS_CELL_RADIUS {
+            for x in -GRASS_CELL_RADIUS..=GRASS_CELL_RADIUS {
+                let cell = [center[0] + x, center[1] + z];
+                if !self.cells.contains_key(&cell) {
+                    missing.push((x * x + z * z, cell));
+                }
+            }
+        }
+        missing.sort_unstable();
+        for (_, cell) in missing.into_iter().take(if settle {
+            GRASS_CELL_LIMIT
+        } else {
+            GRASS_CELL_BUDGET
+        }) {
+            let mut roots = Vec::new();
+            for slot in 0..GRASS_SLOTS {
+                // 8 x 8 strata, two independent candidates per stratum.
+                let key = splitmix64(
+                    (cell[0] as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                        ^ (cell[1] as u64).wrapping_mul(0xd6e8feb86659fd93)
+                        ^ (slot as u64).wrapping_mul(0xa0761d6478bd642f),
+                );
+                let rand = |i| (splitmix64(key ^ i) >> 11) as f64 / ((1_u64 << 53) as f64);
+                let x = (f64::from(cell[0]) + (f64::from((slot % 8) as u32) + rand(1)) / 8.0)
+                    * GRASS_CELL_M;
+                let z = (f64::from(cell[1]) + (f64::from(((slot / 8) % 8) as u32) + rand(2)) / 8.0)
+                    * GRASS_CELL_M;
+                if x.abs() > WORLD_HALF_SPAN_M
+                    || z.abs() > WORLD_HALF_SPAN_M
+                    || x.hypot(z) <= SANCTUARY_BLEND_RADIUS_M
+                {
+                    continue;
+                }
+                let (h, w, road) = SeoulScaleWorldField::sample_height_and_meta(x, z, sanctuary);
+                self.receipt.field_evaluations += 1;
+                // Flat terrain supplies an upper bound on the final density:
+                // the slope factor can only reduce it. Reject improbable roots
+                // before four additional analytical height evaluations.
+                let threshold = rand(3);
+                if !h.is_finite()
+                    || !road.is_finite()
+                    || threshold >= grass_cover_density(x, z, h, Vec3::Y, w, road)
+                {
+                    continue;
+                }
+                let hl = SeoulScaleWorldField::sample_height(x - 1.0, z, sanctuary);
+                let hr = SeoulScaleWorldField::sample_height(x + 1.0, z, sanctuary);
+                let hd = SeoulScaleWorldField::sample_height(x, z - 1.0, sanctuary);
+                let hu = SeoulScaleWorldField::sample_height(x, z + 1.0, sanctuary);
+                self.receipt.field_evaluations += 4;
+                let n = Vec3::new((hl - hr) as f32, 2.0, (hd - hu) as f32).normalize();
+                let density = grass_cover_density(x, z, h, n, w, road);
+                if !n.is_finite() || !density.is_finite() || threshold >= density {
+                    continue;
+                }
+                let c = grass_palette(w);
+                roots.push(GrassRoot {
+                    xz: [x, z],
+                    scale: (0.7 + 0.5 * rand(4)) as f32,
+                    height: (0.45 + 0.4 * rand(5)) as f32,
+                    yaw: (TAU * rand(6)) as f32,
+                    phase: (TAU * rand(7)) as f32,
+                    color: c.map(|v| (v * 2.5).clamp(0.0, 1.0)),
+                });
+            }
+            changed = true;
+            self.cells.insert(cell, roots);
+            self.receipt.filled_cells += 1;
+        }
+        if changed
+            || self.projected_revision != Some(clipmap.surface_revision())
+            || self.origin != Some(origin)
+        {
+            let mut rows = Vec::new();
+            for root in self.cells.values().flatten() {
+                self.receipt.projected_roots += 1;
+                if let Some(y) = clipmap.surface_height_at(root.xz[0], root.xz[1])
+                    && y > RIVER_WATER_LEVEL_M + 2.5
+                {
+                    let position = (DVec3::new(root.xz[0], y, root.xz[1]) - origin).as_vec3();
+                    if !position.is_finite() {
+                        continue;
+                    }
+                    rows.push(VistaGrassRow {
+                        position,
+                        scale: root.scale,
+                        height_mul: root.height,
+                        yaw: root.yaw,
+                        phase: root.phase,
+                        color: root.color,
+                        tip_boost: 0.35,
+                    });
+                }
+            }
+            self.projected_revision = Some(clipmap.surface_revision());
+            self.origin = Some(origin);
+            changed = self.rows != rows;
+            self.rows = rows;
+        }
+        self.receipt.cells = self.cells.len();
+        self.receipt.rows = self.rows.len();
+        changed
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2694,6 +2985,86 @@ mod tests {
         validate(&forest, &near, &clipmap)?;
         eprintln!(
             "forest bounded progressive first={first_ms:.2}ms ({first:?}), settled in {frames} updates, total surface_samples={total_probes}, max build update={max_update_ms:.2}ms, stationary max={stationary_max:.3}ms / zero probes and projections, movement max={movement_max:.2}ms / peak projections={peak_projection}, settled={first_settled:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn vista_grass_is_bounded_grounded_and_deterministic() -> EngineResult<()> {
+        let mut clipmap = SampleClipmap::new()?;
+        let mut grass = VistaGrass::default();
+        let camera = [-1250.0, 4100.0];
+        let origin = snap_render_origin(DVec3::new(camera[0], 0.0, camera[1]));
+        clipmap.refresh_with_cover(camera, 3, true, None, true)?;
+        let cover_field_evaluations = clipmap.last_field_evaluations();
+        let started = std::time::Instant::now();
+        grass.update(camera, origin, &clipmap, None, false);
+        let first = grass.receipt();
+        let first_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(first.filled_cells, GRASS_CELL_BUDGET);
+        let mut max_ms = 0.0_f64;
+        while grass.receipt().cells < GRASS_CELL_LIMIT {
+            let started = std::time::Instant::now();
+            grass.update(camera, origin, &clipmap, None, false);
+            let r = grass.receipt();
+            max_ms = max_ms.max(started.elapsed().as_secs_f64() * 1000.0);
+            assert!(
+                r.filled_cells <= GRASS_CELL_BUDGET
+                    && r.field_evaluations <= GRASS_CELL_BUDGET * GRASS_SLOTS * 5
+            );
+        }
+        let rows = grass.rows().to_vec();
+        assert!(!rows.is_empty());
+        assert!(rows.len() <= GRASS_CELL_LIMIT * GRASS_SLOTS);
+        for row in grass.rows() {
+            let pos = row.position.as_dvec3() + origin;
+            let y = clipmap.surface_height_at(pos.x, pos.z).unwrap_or(f64::NAN);
+            assert!((y - pos.y).abs() < 0.003);
+            assert!(pos.y > RIVER_WATER_LEVEL_M + 2.5);
+        }
+        assert!(!grass.update(camera, origin, &clipmap, None, false));
+        assert_eq!(grass.receipt().field_evaluations, 0);
+        assert_eq!(grass.receipt().projected_roots, 0);
+        let mut independent = VistaGrass::default();
+        independent.update(camera, origin, &clipmap, None, true);
+        assert_eq!(independent.rows(), rows);
+        let shifted = origin + DVec3::new(512.0, 0.0, -512.0);
+        assert!(grass.update(camera, shifted, &clipmap, None, false));
+        assert_eq!(grass.receipt().field_evaluations, 0);
+        for (a, b) in rows.iter().zip(grass.rows()) {
+            assert!((a.position - (b.position + (shifted - origin).as_vec3())).length() < 0.0002);
+        }
+        let moved = [camera[0] + 17.0, camera[1] - 17.0];
+        clipmap.refresh_with_cover(moved, 3, false, None, true)?;
+        grass.update(moved, shifted, &clipmap, None, false);
+        assert!(
+            grass.receipt().cells <= GRASS_CELL_LIMIT
+                && grass.receipt().filled_cells <= GRASS_CELL_BUDGET
+        );
+        grass.update([f64::NAN, 0.0], origin, &clipmap, None, false);
+        assert!(grass.rows().is_empty());
+        assert!(grass.cells.is_empty());
+        let weights = [1.0 / 7.0; RegionId::COUNT];
+        for (x, z, h, n, road) in [
+            (0.0, 0.0, 50.0, Vec3::Y, 0.0),
+            (1000.0, 1000.0, RIVER_WATER_LEVEL_M, Vec3::Y, 0.0),
+            (1000.0, 1000.0, 50.0, Vec3::X, 0.0),
+            (1000.0, 1000.0, 500.0, Vec3::Y, 0.0),
+            (1000.0, 1000.0, 50.0, Vec3::Y, 0.3),
+        ] {
+            assert_eq!(grass_cover_density(x, z, h, n, weights, road), 0.0);
+        }
+        assert_eq!(
+            clipmap
+                .refresh_with_cover(camera, 3, true, None, false)?
+                .len(),
+            9
+        );
+        assert_eq!(clipmap.last_field_evaluations(), cover_field_evaluations);
+        assert!(!clipmap.grass_cover());
+        eprintln!(
+            "vista grass first {first:?} {first_ms:.2}ms; progressive peak {max_ms:.2}ms; settled rows={} terrain probes={cover_field_evaluations}, steady zero, rebase and exclusions exact",
+            rows.len()
         );
         Ok(())
     }

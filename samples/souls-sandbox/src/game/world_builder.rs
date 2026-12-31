@@ -379,6 +379,9 @@ pub struct EditablePropTemplate {
 pub struct AshenWorldAssets {
     pub terrain_mesh: GpuMeshId,
     pub grass_mesh: GpuMeshId,
+    pub vista_grass_mesh: GpuMeshId,
+    pub sanctuary_grass: Vec<FoliageInstanceGpu>,
+    pub vista_grass_triangles: usize,
     pub fog_gate_mesh: GpuMeshId,
     pub fog_gate_model: Mat4,
     pub grace_flame_mesh: GpuMeshId,
@@ -482,7 +485,20 @@ pub fn build_and_upload_world_with_grass(
     let bloodstain_mesh = renderer.upload_mesh(&build_bloodstain_mesh())?;
     let slash_arc_mesh = renderer.upload_mesh(&build_slash_arc_mesh())?;
     let shockwave_ring_mesh = renderer.upload_mesh(&build_shockwave_ring_mesh())?;
-    let grass_mesh = renderer.upload_mesh(&build_grass_blade_mesh())?;
+    let blade = build_grass_blade_mesh();
+    let grass_mesh = renderer.upload_mesh(&blade)?;
+    let mut tuft = MeshData::new();
+    for i in 0..3 {
+        let angle = i as f32 * TAU / 3.0;
+        tuft.append_transformed(
+            &blade,
+            Mat4::from_rotation_y(angle) * Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0)),
+            None,
+            None,
+        );
+    }
+    let vista_grass_triangles = tuft.indices.len() / 3;
+    let vista_grass_mesh = renderer.upload_mesh(&tuft)?;
     let cliff_rock = renderer.upload_mesh(&build_rock_cluster_mesh())?;
 
     let mut static_draws = Vec::new();
@@ -959,6 +975,9 @@ pub fn build_and_upload_world_with_grass(
     Ok(AshenWorldAssets {
         terrain_mesh,
         grass_mesh,
+        vista_grass_mesh,
+        sanctuary_grass: gpu_blades,
+        vista_grass_triangles,
         fog_gate_mesh,
         fog_gate_model,
         grace_flame_mesh,

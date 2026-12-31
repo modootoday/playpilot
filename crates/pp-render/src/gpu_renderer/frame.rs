@@ -465,6 +465,7 @@ impl GpuSceneRenderer {
         let upload_start = Instant::now();
         let (written_bytes, write_calls) = self.upload_draw_instances(input.draw_items, optimized);
         let upload_us = elapsed_us(upload_start);
+        self.foliage_receipt.set(Default::default());
         let mut static_receipt = StaticFrameReceipt {
             submitted_items,
             uploaded_items: input.draw_items.len(),
@@ -671,8 +672,8 @@ impl GpuSceneRenderer {
         };
         let solid = self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Solid);
         let cutout = self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Cutout);
-        if index < FOLIAGE_CASCADES {
-            self.draw_foliage(&mut pass, input, &self.pipelines.shadow_foliage);
+        if self.foliage_casts_shadows && index < FOLIAGE_CASCADES {
+            self.draw_foliage(&mut pass, input, &self.pipelines.shadow_foliage, true);
         }
         pass_receipt(solid, cutout)
     }
@@ -743,7 +744,7 @@ impl GpuSceneRenderer {
             shaded: true,
         };
         let solid = self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Solid);
-        self.draw_foliage(&mut pass, input, &self.pipelines.foliage);
+        self.draw_foliage(&mut pass, input, &self.pipelines.foliage, false);
         // Soft edges blend over everything solid behind them.
         let cutout = self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Cutout);
         self.draw_blended(&mut pass, &meshes);
@@ -973,6 +974,7 @@ impl GpuSceneRenderer {
         pass: &mut wgpu::RenderPass<'_>,
         input: &SceneFrameInput<'_>,
         pipeline: &wgpu::RenderPipeline,
+        shadow: bool,
     ) {
         if self.foliage_instance_count > 0
             && let Some(mesh) = input.foliage_mesh.and_then(|id| self.meshes.get(id.0))
@@ -983,6 +985,15 @@ impl GpuSceneRenderer {
             pass.set_vertex_buffer(1, self.foliage_instances.buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.index_count, 0, 0..self.foliage_instance_count);
+            let mut receipt = self.foliage_receipt.get();
+            if shadow {
+                receipt.shadow_draws += 1;
+                receipt.shadow_instances += self.foliage_instance_count as usize;
+            } else {
+                receipt.scene_draws += 1;
+                receipt.scene_instances += self.foliage_instance_count as usize;
+            }
+            self.foliage_receipt.set(receipt);
         }
     }
 
