@@ -152,10 +152,10 @@ use crate::game::world_builder::{
     StaticBoxCollider, causeway_center_x, yaw_facing,
 };
 use crate::open_world::{
-    CLIPMAP_BASE_STEP_M, CLIPMAP_MAX_REBUILDS_PER_FRAME, CellPropStreamer, ConcentricClipmapState,
-    GRACE_WAYPOINTS, LandmarkKind, MACRO_LANDMARKS, RIVER_WATER_LEVEL_M, RegionId,
+    CLIPMAP_BASE_STEP_M, CLIPMAP_MAX_REBUILDS_PER_FRAME, CellPropStreamer, GRACE_WAYPOINTS,
+    LandmarkKind, MACRO_LANDMARKS, RIVER_WATER_LEVEL_M, RegionId, SampleClipmap,
     SeoulScaleWorldField, TravelMode, WORLD_HALF_SPAN_M, sample_auto_tour_spline,
-    sample_clipmap_ring0_triangle_y, snap_render_origin,
+    sample_unloaded_ground_y, snap_render_origin,
 };
 
 pub const GRACE_ID: &str = "grace_ashen_gate";
@@ -530,8 +530,9 @@ pub struct AshenGameState {
     pub camera_world_pos: DVec3,
     pub camera_world_target: DVec3,
     pub render_origin: DVec3,
-    pub clipmap: ConcentricClipmapState,
+    pub clipmap: SampleClipmap,
     pub dirty_clipmap_rings: Vec<usize>,
+    clipmap_force_refresh: bool,
     pub prop_streamer: CellPropStreamer,
     pub travel_mode: TravelMode,
     pub auto_tour_active: bool,
@@ -1034,8 +1035,9 @@ impl AshenGameState {
             camera_world_pos: (player_pos + Vec3::new(0.0, 2.8, 5.2)).as_dvec3(),
             camera_world_target: (player_pos + Vec3::new(0.0, 1.5, -6.0)).as_dvec3(),
             render_origin: DVec3::ZERO,
-            clipmap: ConcentricClipmapState::new(),
+            clipmap: SampleClipmap::new()?,
             dirty_clipmap_rings: Vec::new(),
+            clipmap_force_refresh: false,
             prop_streamer: CellPropStreamer::new(),
             travel_mode: TravelMode::Foot,
             auto_tour_active: false,
@@ -1049,10 +1051,7 @@ impl AshenGameState {
             landmark_base_ys: [0.0; MACRO_LANDMARKS.len()],
             grace_ground_ys: [0.0; GRACE_WAYPOINTS.len()],
         };
-        let initial_dirty = state
-            .clipmap
-            .force_rebuild_all([f64::from(player_pos.x), f64::from(player_pos.z)]);
-        state.dirty_clipmap_rings = initial_dirty;
+        state.refresh_clipmap([f64::from(player_pos.x), f64::from(player_pos.z)], true)?;
         state.rebuild_local_physics_heightfield(f64::from(player_pos.x), f64::from(player_pos.z));
         let sanctuary_fn = |x: f32, z: f32| state.terrain.height_at(x, z);
         for (slot, lm) in state
@@ -1086,30 +1085,42 @@ impl AshenGameState {
         SeoulScaleWorldField::sample_height(wx, wz, Some(&local_fn))
     }
 
-    /// Returns and clears the list of clipmap ring indices awaiting GPU mesh upload.
-    pub fn take_dirty_clipmap_rings(&mut self) -> Vec<usize> {
-        std::mem::take(&mut self.dirty_clipmap_rings)
-    }
-
-    /// Rebuilds the specified clipmap ring index against the current world + sculpted sanctuary.
-    pub fn rebuild_clipmap_ring_mesh(&mut self, ring_idx: usize) -> pp_render::MeshData {
-        let anchor = self.clipmap.anchor(ring_idx);
-        let hole = self.clipmap.inner_hole_offset(ring_idx);
+    /// Refresh engine geometry and sample materials, retaining pending GPU
+    /// dependencies until the renderer acknowledges the entire batch.
+    fn refresh_clipmap(&mut self, camera: [f64; 2], force: bool) -> EngineResult<()> {
         let local_fn = |x: f32, z: f32| self.terrain.height_at(x, z);
-        let mesh =
-            crate::open_world::build_clipmap_ring_mesh(ring_idx, anchor, hole, Some(&local_fn));
-        self.clipmap
-            .set_ring_triangles(ring_idx, (mesh.indices.len() / 3) as u32);
-        mesh
+        let force = force || self.clipmap_force_refresh;
+        let changed = match self.clipmap.refresh(
+            camera,
+            CLIPMAP_MAX_REBUILDS_PER_FRAME,
+            force,
+            Some(&local_fn),
+        ) {
+            Ok(changed) => {
+                self.clipmap_force_refresh = false;
+                changed
+            }
+            Err(err) => {
+                self.clipmap_force_refresh = true;
+                return Err(err);
+            }
+        };
+        for index in changed {
+            if !self.dirty_clipmap_rings.contains(&index) {
+                self.dirty_clipmap_rings.push(index);
+            }
+        }
+        Ok(())
     }
 
-    /// Evaluates the exact rendered Ring-0 triangle surface height at `(wx, wz)` so
-    /// physics contact and `FootLocker` match GPU vertices to sub-millimeter precision.
+    /// Exact rendered Ring-0 triangle surface, with analytical lattice
+    /// fallback only outside the committed solid center.
     pub fn sample_rendered_ground_y(&self, wx: f64, wz: f64) -> f64 {
-        let local_fn = |x: f32, z: f32| self.terrain.height_at(x, z);
-        sample_clipmap_ring0_triangle_y(wx, wz, self.clipmap.anchor(0), Some(&local_fn))
+        self.clipmap.rendered_ground_y(wx, wz).unwrap_or_else(|| {
+            let local_fn = |x: f32, z: f32| self.terrain.height_at(x, z);
+            sample_unloaded_ground_y(wx, wz, Some(&local_fn))
+        })
     }
-
     /// Streams a `33 x 33` (`64 m x 64 m` @ `2 m` spacing) Ring-0-aligned local
     /// heightfield collider around `(cx, cz)` across the `604 km^2` continent.
     pub fn rebuild_local_physics_heightfield(&mut self, cx: f64, cz: f64) {
@@ -1121,12 +1132,11 @@ impl AshenGameState {
         let origin_x = snapped_x - half_span;
         let origin_z = snapped_z - half_span;
         let mut heights = Vec::with_capacity((DIM * DIM) as usize);
-        let local_fn = |x: f32, z: f32| self.terrain.height_at(x, z);
         for rz in 0..DIM {
             let wz = origin_z + f64::from(rz) * step;
             for cx_i in 0..DIM {
                 let wx = origin_x + f64::from(cx_i) * step;
-                heights.push(SeoulScaleWorldField::sample_height(wx, wz, Some(&local_fn)) as f32);
+                heights.push(self.sample_rendered_ground_y(wx, wz) as f32);
             }
         }
         if let Some(old_hf) = self.active_hf_collider.take() {
@@ -1184,7 +1194,9 @@ impl AshenGameState {
         };
         self.camera_rig.clear_lock_on();
         self.render_origin = snap_render_origin(dest);
-        self.dirty_clipmap_rings = self.clipmap.force_rebuild_all([dest.x, dest.z]);
+        if let Err(err) = self.refresh_clipmap([dest.x, dest.z], true) {
+            eprintln!("clipmap warp refresh failed: {err}");
+        }
         self.rebuild_local_physics_heightfield(dest.x, dest.z);
         let exact_tri_y = self
             .sample_rendered_ground_y(dest.x, dest.z)
@@ -1301,7 +1313,9 @@ impl AshenGameState {
         self.camera_target = self.to_render_space(target);
         self.fov_y_rad = 56.0_f32.to_radians();
         self.current_region = SeoulScaleWorldField::region_at(eye.x, eye.z);
-        self.dirty_clipmap_rings = self.clipmap.force_rebuild_all([eye.x, eye.z]);
+        if let Err(err) = self.refresh_clipmap([eye.x, eye.z], true) {
+            eprintln!("clipmap vista refresh failed: {err}");
+        }
         let local_fn = |x: f32, z: f32| self.terrain.height_at(x, z);
         self.prop_streamer.update(eye.x, eye.z, Some(&local_fn));
 
@@ -1969,17 +1983,17 @@ impl AshenGameState {
                 self.player_world_pos.as_vec3(),
             );
             let local_terrain = &self.terrain;
-            let anchor0 = self.clipmap.anchor(0);
+            let clipmap = &self.clipmap;
             let base_y = self.player_world_pos.y as f32;
             self.player_foot_locker
                 .apply(&mut player_pose, p_root, dt, |x, z| {
                     let local_fn = |lx: f32, lz: f32| local_terrain.height_at(lx, lz);
-                    let gy = sample_clipmap_ring0_triangle_y(
-                        f64::from(x),
-                        f64::from(z),
-                        anchor0,
-                        Some(&local_fn),
-                    ) as f32;
+                    let wx = f64::from(x);
+                    let wz = f64::from(z);
+                    let gy = clipmap
+                        .rendered_ground_y(wx, wz)
+                        .unwrap_or_else(|| sample_unloaded_ground_y(wx, wz, Some(&local_fn)))
+                        as f32;
                     Some(gy.clamp(base_y - 0.22, base_y + 0.22))
                 });
         }
@@ -2456,18 +2470,23 @@ impl AshenGameState {
         }
         self.shake_intensity = (self.shake_intensity - dt * 2.2).max(0.0);
 
-        // Amortized open-world Geo-Clipmap updates (<= 2 rings/frame) & bounded 7x7 cell streaming.
+        // Atomic engine clipmap dependency groups (at most three normal rebuilds).
         let cam_xz = [self.camera_world_pos.x, self.camera_world_pos.z];
-        let mut newly_dirty = self
-            .clipmap
-            .update_anchors(cam_xz, CLIPMAP_MAX_REBUILDS_PER_FRAME);
-        if self.terrain_dirty && !newly_dirty.contains(&0) {
-            newly_dirty.push(0);
-        }
-        for idx in newly_dirty {
-            if !self.dirty_clipmap_rings.contains(&idx) {
-                self.dirty_clipmap_rings.push(idx);
+        let previous_anchor = self.clipmap.rings().first().map(|ring| ring.anchor);
+        let force_refresh = self.terrain_dirty || self.clipmap_force_refresh;
+        match self.refresh_clipmap(cam_xz, force_refresh) {
+            Ok(()) => {
+                // Align the rolling collider to the newly committed solid center.
+                if force_refresh
+                    || previous_anchor != self.clipmap.rings().first().map(|ring| ring.anchor)
+                {
+                    self.rebuild_local_physics_heightfield(
+                        self.player_world_pos.x,
+                        self.player_world_pos.z,
+                    );
+                }
             }
+            Err(err) => eprintln!("clipmap refresh failed; retaining committed geometry: {err}"),
         }
         let local_fn = |x: f32, z: f32| self.terrain.height_at(x, z);
         self.prop_streamer

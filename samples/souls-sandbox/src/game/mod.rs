@@ -9,6 +9,30 @@ pub mod systems;
 pub mod web_storage;
 pub mod world_builder;
 
+/// Publish every pending clipmap dependency as one GPU transaction. On
+/// failure retain the dirty set; callers must skip rendering and retry.
+fn upload_clipmap_batch(
+    state: &mut combat_live::AshenGameState,
+    renderer: &mut pp_render::GpuSceneRenderer,
+    assets: &world_builder::AshenWorldAssets,
+) -> pp_base::EngineResult<()> {
+    let mut replacements = Vec::with_capacity(state.dirty_clipmap_rings.len());
+    for &level in &state.dirty_clipmap_rings {
+        let mesh = state.clipmap.mesh(level).ok_or_else(|| {
+            pp_base::EngineError::Internal("missing committed clipmap mesh".into())
+        })?;
+        let id = assets
+            .clipmap_ring_meshes
+            .get(level)
+            .copied()
+            .ok_or_else(|| pp_base::EngineError::Internal("missing clipmap mesh handle".into()))?;
+        replacements.push((id, mesh));
+    }
+    renderer.replace_mesh_batch(&replacements)?;
+    state.dirty_clipmap_rings.clear();
+    Ok(())
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-demo"))]
 mod native_runner {
     use std::sync::{Arc, mpsc};
@@ -108,10 +132,7 @@ mod native_runner {
             DemoShot::WorldVista => state.setup_world_vista_shot(),
             DemoShot::WorldAtlas => state.setup_world_atlas_shot(),
         }
-        for ring_idx in state.take_dirty_clipmap_rings() {
-            let mesh = state.rebuild_clipmap_ring_mesh(ring_idx);
-            let _ = renderer.replace_mesh(assets.clipmap_ring_meshes[ring_idx], &mesh);
-        }
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
 
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
         let draw_count = built.draw_items.len() + built.skinned_draws.len();
@@ -204,10 +225,7 @@ mod native_runner {
             DemoShot::WorldVista => state.setup_world_vista_shot(),
             DemoShot::WorldAtlas => state.setup_world_atlas_shot(),
         }
-        for ring_idx in state.take_dirty_clipmap_rings() {
-            let mesh = state.rebuild_clipmap_ring_mesh(ring_idx);
-            let _ = renderer.replace_mesh(assets.clipmap_ring_meshes[ring_idx], &mesh);
-        }
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
 
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
         let draw_count = built.draw_items.len() + built.skinned_draws.len();
@@ -713,6 +731,14 @@ mod native_runner {
                     }
                 }
                 WindowEvent::RedrawRequested => {
+                    // Retry any previously failed GPU batch before advancing simulation.
+                    if let Err(err) =
+                        super::upload_clipmap_batch(&mut rt.state, &mut rt.renderer, &rt.assets)
+                    {
+                        eprintln!("clipmap upload retry failed: {err}");
+                        rt.window.request_redraw();
+                        return;
+                    }
                     let now = Instant::now();
                     let dt = now
                         .duration_since(rt.last_frame)
@@ -757,11 +783,12 @@ mod native_runner {
                         }
                         rt.state.terrain_dirty = false;
                     }
-                    for ring_idx in rt.state.take_dirty_clipmap_rings() {
-                        let mesh = rt.state.rebuild_clipmap_ring_mesh(ring_idx);
-                        let _ = rt
-                            .renderer
-                            .replace_mesh(rt.assets.clipmap_ring_meshes[ring_idx], &mesh);
+                    if let Err(err) =
+                        super::upload_clipmap_batch(&mut rt.state, &mut rt.renderer, &rt.assets)
+                    {
+                        eprintln!("clipmap upload failed; retaining pending batch: {err}");
+                        rt.window.request_redraw();
+                        return;
                     }
 
                     let (w, h) = rt.renderer.size();
@@ -1238,6 +1265,14 @@ mod web_runner {
                     }
                 }
                 WindowEvent::RedrawRequested => {
+                    // Retry any previously failed GPU batch before advancing simulation.
+                    if let Err(err) =
+                        super::upload_clipmap_batch(&mut rt.state, &mut rt.renderer, &rt.assets)
+                    {
+                        eprintln!("clipmap upload retry failed: {err}");
+                        rt.window.request_redraw();
+                        return;
+                    }
                     let now = Instant::now();
                     let dt = now
                         .duration_since(rt.last_frame)
@@ -1286,11 +1321,12 @@ mod web_runner {
                         }
                         rt.state.terrain_dirty = false;
                     }
-                    for ring_idx in rt.state.take_dirty_clipmap_rings() {
-                        let mesh = rt.state.rebuild_clipmap_ring_mesh(ring_idx);
-                        let _ = rt
-                            .renderer
-                            .replace_mesh(rt.assets.clipmap_ring_meshes[ring_idx], &mesh);
+                    if let Err(err) =
+                        super::upload_clipmap_batch(&mut rt.state, &mut rt.renderer, &rt.assets)
+                    {
+                        eprintln!("clipmap upload failed; retaining pending batch: {err}");
+                        rt.window.request_redraw();
+                        return;
                     }
 
                     let (w, h) = rt.renderer.size();
