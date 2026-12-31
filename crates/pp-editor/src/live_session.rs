@@ -27,7 +27,7 @@ use pp_script::{
     BudgetKind, CameraCommand, LuauRuntime, ScriptBudget, ScriptCameraState, ScriptHealth,
     ScriptId, ScriptRaycastHandler, ScriptRaycastHit,
 };
-use pp_world::{BakedWorld, BakedWorldLoader, ChunkState};
+use pp_world::{BakedWorld, BakedWorldLoader, ChunkState, baked_world::SelectedLodTicket};
 
 use crate::project::{StudioProject, validate_project_relative_path};
 use crate::runtime::ProjectRunConfig;
@@ -423,6 +423,7 @@ pub struct LiveProjectSession {
     streamed_static_scenes: BTreeMap<AssetId, Vec<(SelectedMesh, NodeWorldTransform)>>,
     cooked_draw_order: Vec<LiveCookedDrawSource>,
     static_lod_selection: BTreeMap<AssetId, SelectedMesh>,
+    selected_lod_bounds: BTreeMap<AssetId, ([f32; 3], f32)>,
     last_lod_view: Option<(DVec3, Option<StaticLodDistance>)>,
     last_lod_attempt: Option<(BTreeSet<AssetId>, bool)>,
     world_loader: Option<BakedWorldLoader>,
@@ -498,8 +499,25 @@ impl LiveProjectSession {
         pak_path: impl AsRef<Path>,
         config: &ProjectRunConfig,
     ) -> EngineResult<Self> {
+        Self::open_pak_file_internal(pak_path.as_ref(), config, false)
+    }
+
+    /// Explicit opt-in to warm selected-only LOD ownership for a cooked
+    /// world. Newly owned roots start at base; distance updates may request
+    /// a smaller authored level while the current ready level remains pinned.
+    pub fn open_pak_file_selected_lods(
+        pak_path: impl AsRef<Path>,
+        config: &ProjectRunConfig,
+    ) -> EngineResult<Self> {
+        Self::open_pak_file_internal(pak_path.as_ref(), config, true)
+    }
+
+    fn open_pak_file_internal(
+        path_ref: &Path,
+        config: &ProjectRunConfig,
+        selected_only: bool,
+    ) -> EngineResult<Self> {
         config.validate()?;
-        let path_ref = pak_path.as_ref();
         let reader = PakReader::open_file(path_ref)?;
 
         let mut scene_bytes: Option<&[u8]> = None;
@@ -553,7 +571,7 @@ impl LiveProjectSession {
         };
 
         let mut authored_visual_roots = BTreeSet::new();
-        let world_loader = if let Some(id) = world_id {
+        let mut world_loader = if let Some(id) = world_id {
             // The reader shares its immutable pack bytes; the temporary index
             // copy permits existing per-scene validation below.
             let bundle = PakSceneBundle::from_reader(reader.clone())?;
@@ -579,6 +597,8 @@ impl LiveProjectSession {
 
         let mut cooked_scenes = Vec::with_capacity(binding_ids.len());
         let mut streamed_static_scenes = BTreeMap::new();
+        let mut selected_lod_bounds = BTreeMap::new();
+        let mut selected_candidates = Vec::new();
         let mut cooked_draw_order = Vec::with_capacity(binding_ids.len());
         for binding_id in binding_ids {
             // Keep existing typed scene validation, including all LODs and
@@ -624,6 +644,41 @@ impl LiveProjectSession {
                         }
                     }
                 }
+                if selected_only {
+                    // Rigid CookedScene parts are in binding order, with exactly
+                    // one part per mesh. Keep only the compact base sphere.
+                    for (binding, part) in placed.bindings.meshes.iter().zip(&scene.parts) {
+                        if let [base, coarse] = part.levels.as_slice()
+                            && let [coarse_id] = binding.lods.as_slice()
+                            && instances.iter().any(|(s, _)| s.base == binding.mesh)
+                        {
+                            // Actual static packed vertices + both index windings;
+                            // empty buffers keep a minimum word.
+                            let mesh_bytes = |mesh: &pp_assets::MeshAssetChunk| {
+                                (mesh.vertices.len() * pp_render::PBR_VERTEX_BYTES).max(4)
+                                    + (mesh.indices.len() * std::mem::size_of::<u32>() * 2).max(4)
+                            };
+                            if mesh_bytes(coarse) < mesh_bytes(base)
+                                && reader
+                                    .entry(*coarse_id)
+                                    .zip(reader.entry(binding.mesh))
+                                    .is_some_and(|(c, b)| c.len < b.len)
+                            {
+                                selected_candidates.push((
+                                    binding_id,
+                                    SelectedMesh {
+                                        base: binding.mesh,
+                                        mesh: *coarse_id,
+                                        material: binding.material,
+                                        level: 1,
+                                    },
+                                ));
+                                selected_lod_bounds
+                                    .insert(binding.mesh, (base.bounds_center, base.bounds_radius));
+                            }
+                        }
+                    }
+                }
                 streamed_static_scenes.insert(binding_id, instances);
                 cooked_draw_order.push(LiveCookedDrawSource::StreamedStatic(binding_id));
             } else {
@@ -632,8 +687,14 @@ impl LiveProjectSession {
             }
         }
 
+        if selected_only {
+            let loader = world_loader.as_mut().ok_or_else(|| {
+                EngineError::InvalidArgument("selected-only LOD requires a baked world".into())
+            })?;
+            loader.enable_selected_visual_lods(&selected_candidates)?;
+        }
         let project_id = blueprint.name.clone();
-        Self::build(
+        let mut session = Self::build(
             project_id,
             "pppak",
             SessionBacking::Pak {
@@ -649,7 +710,9 @@ impl LiveProjectSession {
             BTreeMap::new(),
             LiveLightingState::default(),
             config,
-        )
+        )?;
+        session.selected_lod_bounds = selected_lod_bounds;
+        Ok(session)
     }
 
     #[expect(
@@ -720,6 +783,7 @@ impl LiveProjectSession {
             streamed_static_scenes,
             cooked_draw_order,
             static_lod_selection: BTreeMap::new(),
+            selected_lod_bounds: BTreeMap::new(),
             last_lod_view: None,
             last_lod_attempt: None,
             world_loader,
@@ -997,7 +1061,8 @@ impl LiveProjectSession {
         };
         let eye = self.camera.eye_position();
         let view = (eye, policy);
-        if self.last_lod_view == Some(view) {
+        let selected_only = loader.selected_visual_lods_enabled();
+        if !selected_only && self.last_lod_view == Some(view) {
             return Ok(StaticLodUpdate {
                 report: None,
                 budget_denied: self
@@ -1028,16 +1093,18 @@ impl LiveProjectSession {
                     {
                         continue;
                     }
-                    let Some(CookedAsset::Mesh(mesh)) = resolver.asset(base.base) else {
+                    let bounds = if selected_only {
+                        self.selected_lod_bounds.get(&base.base).copied()
+                    } else if let Some(CookedAsset::Mesh(mesh)) = resolver.asset(base.base) {
+                        Some((mesh.bounds_center, mesh.bounds_radius))
+                    } else {
+                        None
+                    };
+                    let Some((center, radius)) = bounds else {
                         continue;
                     };
-                    let distance = authored_bound_distance(
-                        eye,
-                        matrix,
-                        mesh.bounds_center,
-                        mesh.bounds_radius,
-                    )
-                    .unwrap_or(0.0);
+                    let distance =
+                        authored_bound_distance(eye, matrix, center, radius).unwrap_or(0.0);
                     let record = nearest.entry(base.base).or_insert((root, distance));
                     record.1 = record.1.min(distance);
                 }
@@ -1048,6 +1115,14 @@ impl LiveProjectSession {
                     desired.insert(base, (root, selected));
                 }
             }
+        }
+        if selected_only {
+            let bases: BTreeSet<_> = desired.keys().copied().collect();
+            let (report, budget_denied) = loader.request_selected_visual_lods(&bases)?;
+            return Ok(StaticLodUpdate {
+                report: (report != ResolverReport::default()).then_some(report),
+                budget_denied,
+            });
         }
         let desired_ids: BTreeSet<_> = desired
             .values()
@@ -1106,6 +1181,39 @@ impl LiveProjectSession {
             .then_some(selected)
     }
 
+    /// Actual current selected-only mesh and pending CPU pin ticket.
+    pub fn selected_only_lod(
+        &self,
+        base: AssetId,
+    ) -> Option<(SelectedMesh, Option<SelectedLodTicket>)> {
+        self.world_loader.as_ref()?.selected_visual_lod(base)
+    }
+
+    /// Accept complete-root submission feedback from the renderer. This must
+    /// only follow actual successful submission, never merely prepared draws.
+    pub fn acknowledge_selected_only_lods(
+        &mut self,
+        tickets: &[SelectedLodTicket],
+    ) -> EngineResult<ResolverReport> {
+        if let Some(loader) = self.world_loader.as_mut() {
+            loader.acknowledge_selected_visual_lods(tickets)
+        } else {
+            Ok(ResolverReport::default())
+        }
+    }
+
+    /// Explicit memory-pressure adjustment for selected-only sessions. Live
+    /// pins remain protected, and the returned evictions must reach the cache.
+    pub fn set_selected_lod_budget(&mut self, bytes: u64) -> EngineResult<ResolverReport> {
+        let loader = self
+            .world_loader
+            .as_mut()
+            .filter(|loader| loader.selected_visual_lods_enabled())
+            .ok_or_else(|| {
+                EngineError::InvalidArgument("not a selected-only LOD session".into())
+            })?;
+        Ok(loader.set_budget(bytes))
+    }
     /// Returns the optional `.ppworld` streaming loader.
     pub fn world_loader(&self) -> Option<&BakedWorldLoader> {
         self.world_loader.as_ref()

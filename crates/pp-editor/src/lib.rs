@@ -49,7 +49,8 @@ pub use panels::{
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-player"))]
 pub use player::{
     GpuRenderReceipt, GpuStaticLodRenderReceipt, WindowMode, render_project_screenshot,
-    render_project_screenshot_with_lod, run_windowed_player, run_windowed_player_with_lod,
+    render_project_screenshot_selected_lods, render_project_screenshot_with_lod,
+    run_windowed_player, run_windowed_player_selected_lods, run_windowed_player_with_lod,
 };
 pub use pp_base::{DQuat, DVec3, EngineError, EngineResult, FrameStats, Vec3, WorldTransform};
 pub use pp_ecs::{EntityId, LocalTransform, Parent, World};
