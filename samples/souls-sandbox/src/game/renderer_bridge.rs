@@ -55,8 +55,12 @@ pub fn build_scene_frame(
 
     // 1. 9-ring camera-snapped concentric Geo-Clipmap spanning the full 604 km^2 continent.
     for (ring_idx, &ring_mesh) in assets.clipmap_ring_meshes.iter().enumerate() {
-        let anchor = state.clipmap.anchor(ring_idx);
-        let ring_offset = (DVec3::new(anchor[0], 0.0, anchor[1]) - origin).as_vec3();
+        let Some(ring) = state.clipmap.rings().get(ring_idx) else {
+            continue;
+        };
+        let Ok(ring_offset) = ring.translation_from(origin) else {
+            continue;
+        };
         let mut item = SceneDrawItem::new(ring_mesh, Mat4::from_translation(ring_offset))
             .with_material(MaterialAtlasId::MossEarth as u32);
         // Only Ring 0 sits inside the directional shadow frustum; outer rings only receive shadows.

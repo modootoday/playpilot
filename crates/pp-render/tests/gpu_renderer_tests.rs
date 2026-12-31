@@ -1857,3 +1857,50 @@ fn mirrored_draws_keep_their_outside() {
         );
     }
 }
+
+#[test]
+fn mesh_batch_validation_failure_keeps_every_old_buffer_and_allows_retry()
+-> pp_base::EngineResult<()> {
+    let mut renderer = GpuSceneRenderer::new_headless(97, 65)?;
+    let original = build_sphere_mesh(0.8, 12, 16, [0.9, 0.2, 0.1, 1.0], 0.8, 0.0, [0.0; 3]);
+    let replacement = build_sphere_mesh(1.0, 20, 24, [0.1, 0.8, 0.2, 1.0], 0.8, 0.0, [0.0; 3]);
+    let a = renderer.upload_mesh(&original)?;
+    let b = renderer.upload_mesh(&original)?;
+    let draws = [
+        SceneDrawItem::new(a, Mat4::from_translation(Vec3::new(-0.9, 0.0, 0.0))),
+        SceneDrawItem::new(b, Mat4::from_translation(Vec3::new(0.9, 0.0, 0.0))),
+    ];
+    let input = SceneFrameInput {
+        draw_items: &draws,
+        ..SceneFrameInput::default()
+    };
+    let before = renderer.render_frame_to_rgba8(&input)?;
+    let usage = renderer.resource_usage();
+    let mut invalid = original.clone();
+    invalid.indices[0] = u32::MAX;
+    assert!(
+        renderer
+            .replace_mesh_batch(&[(a, &replacement), (b, &invalid)])
+            .is_err()
+    );
+    assert_eq!(renderer.resource_usage(), usage);
+    assert_eq!(renderer.render_frame_to_rgba8(&input)?, before);
+    assert!(
+        renderer
+            .replace_mesh_batch(&[(a, &replacement), (a, &replacement)])
+            .is_err()
+    );
+    assert_eq!(renderer.resource_usage(), usage);
+    renderer.replace_mesh_batch(&[(a, &replacement), (b, &replacement)])?;
+    assert_eq!(renderer.resource_usage().meshes, 2);
+    assert!(renderer.resource_usage().mesh_bytes > usage.mesh_bytes);
+    let after = renderer.render_frame_to_rgba8(&input)?;
+    assert!(count_diff_pixels(&before, &after, 10) > 10);
+    renderer.release_mesh(a)?;
+    renderer.release_mesh(b)?;
+    assert_eq!(
+        renderer.resource_usage(),
+        pp_render::GpuResourceUsage::default()
+    );
+    Ok(())
+}

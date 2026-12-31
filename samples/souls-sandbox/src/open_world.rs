@@ -6,8 +6,9 @@
 
 use core::f64::consts::TAU;
 
-use pp_base::{DVec3, Vec3};
+use pp_base::{DVec3, EngineError, EngineResult, Vec3};
 use pp_render::{MeshData, PbrVertex};
+use pp_world::{GeoClipmap, GeoClipmapConfig, GeoClipmapRing};
 
 // ---------------------------------------------------------------------------
 // Canonical World Dimensions (`24,576 m x 24,576 m = 603.98 km^2`, ~Seoul)
@@ -41,11 +42,7 @@ pub const CLIPMAP_GRID_N: u32 = 48;
 /// Base cell spacing of inner ring `0` in meters.
 pub const CLIPMAP_BASE_STEP_M: f64 = 2.0;
 /// Maximum dirty rings rebuilt per normal frame (amortized; full rebuild on warp/init).
-#[cfg(target_arch = "wasm32")]
-pub const CLIPMAP_MAX_REBUILDS_PER_FRAME: usize = 1;
-/// Maximum dirty rings rebuilt per normal frame (amortized; full rebuild on warp/init).
-#[cfg(not(target_arch = "wasm32"))]
-pub const CLIPMAP_MAX_REBUILDS_PER_FRAME: usize = 2;
+pub const CLIPMAP_MAX_REBUILDS_PER_FRAME: usize = 3;
 
 // ---------------------------------------------------------------------------
 // Bounded Logical Cell Streaming (`192 x 192 = 36,864` cells, `7 x 7` active)
@@ -987,152 +984,241 @@ pub fn world_to_norm_xz(wx: f64, wz: f64) -> [f32; 2] {
 // Concentric Camera-Snapped Geo-Clipmap (`9` Rings, `N = 48`)
 // ---------------------------------------------------------------------------
 
-/// Tracks the snapped `f64` anchors of all 9 nested Geo-Clipmap terrain rings.
+/// Sample-only material adapter over the engine's single clipmap implementation.
 #[derive(Debug, Clone)]
-pub struct ConcentricClipmapState {
-    anchors_xz: [[f64; 2]; CLIPMAP_RING_COUNT],
-    initialized: bool,
-    pending_mask: u16,
-    last_tri_counts: [u32; CLIPMAP_RING_COUNT],
+pub struct SampleClipmap {
+    geometry: GeoClipmap,
+    meshes: Vec<Option<MeshData>>,
+    last_field_evaluations: usize,
 }
 
-impl Default for ConcentricClipmapState {
-    fn default() -> Self {
-        Self::new()
+type TerrainMeta = (f64, [f64; RegionId::COUNT], f64);
+type TerrainMetaCache = std::collections::HashMap<(u64, u64), TerrainMeta>;
+
+fn coordinate_key(x: f64, z: f64) -> (u64, u64) {
+    // Treat signed zero as the same world point.
+    let bits = |v: f64| if v == 0.0 { 0 } else { v.to_bits() };
+    (bits(x), bits(z))
+}
+
+impl SampleClipmap {
+    /// Initializes an empty clipmap, with no duplicated anchor scheduler.
+    pub fn new() -> EngineResult<Self> {
+        Ok(Self {
+            geometry: GeoClipmap::new(GeoClipmapConfig::default())?,
+            meshes: vec![None; CLIPMAP_RING_COUNT],
+            last_field_evaluations: 0,
+        })
     }
-}
 
-impl ConcentricClipmapState {
-    /// Creates an uninitialized clipmap state ready for its first full ring build.
-    pub const fn new() -> Self {
-        Self {
-            anchors_xz: [[0.0; 2]; CLIPMAP_RING_COUNT],
-            initialized: false,
-            pending_mask: 0,
-            last_tri_counts: [0; CLIPMAP_RING_COUNT],
+    /// Update engine geometry and sample material meshes as one CPU transaction.
+    /// The temporary memo is shared across dirty rings and dropped at the end;
+    /// no stale samples survive terrain edits or coordinate changes.
+    pub fn refresh(
+        &mut self,
+        camera: [f64; 2],
+        budget: usize,
+        force: bool,
+        sanctuary: Option<&dyn Fn(f32, f32) -> f32>,
+    ) -> EngineResult<Vec<usize>> {
+        let config = GeoClipmapConfig::default();
+        if !force
+            && self.geometry.rings().len() == CLIPMAP_RING_COUNT
+            && self.geometry.rings().iter().all(|ring| {
+                config
+                    .snapped_anchor(ring.level, camera)
+                    .is_ok_and(|target| target == [ring.anchor.x, ring.anchor.z])
+            })
+        {
+            self.last_field_evaluations = 0;
+            return Ok(Vec::new());
         }
+        let meta = std::cell::RefCell::new(TerrainMetaCache::new());
+        let field = |x: f64, z: f64| {
+            meta.borrow_mut()
+                .entry(coordinate_key(x, z))
+                .or_insert_with(|| SeoulScaleWorldField::sample_height_and_meta(x, z, sanctuary))
+                .0
+        };
+        let mut staged = self.geometry.clone();
+        let dirty = staged.update(&field, camera, budget, force)?;
+        let meta = meta.into_inner();
+        let mut shaded = Vec::with_capacity(dirty.len());
+        for &level in &dirty {
+            let index = level as usize;
+            shaded.push((index, shade_ring(&staged.rings()[index], &meta)?));
+        }
+        self.geometry = staged;
+        for (index, mesh) in shaded {
+            self.meshes[index] = Some(mesh);
+        }
+        self.last_field_evaluations = meta.len();
+        Ok(dirty.into_iter().map(|level| level as usize).collect())
     }
 
-    /// Cell spacing in meters of clipmap ring `ring_idx` (`2, 4, 8, ..., 512 m`).
-    #[inline]
-    pub const fn ring_step(ring_idx: usize) -> f64 {
-        CLIPMAP_BASE_STEP_M * (1_u64 << ring_idx) as f64
+    /// Actual geometry committed by the engine.
+    pub fn rings(&self) -> &[GeoClipmapRing] {
+        self.geometry.rings()
     }
 
-    /// Computes the quantized anchor coordinate for `ring_idx` so vertices never swim.
-    #[inline]
-    pub fn snapped_anchor(ring_idx: usize, cam_xz: [f64; 2]) -> [f64; 2] {
-        let snap = Self::ring_step(ring_idx) * 2.0;
-        [
-            (cam_xz[0] / snap).round() * snap,
-            (cam_xz[1] / snap).round() * snap,
-        ]
+    /// Render-ready mesh for an actual committed level.
+    pub fn mesh(&self, level: usize) -> Option<&MeshData> {
+        self.meshes.get(level).and_then(Option::as_ref)
     }
 
-    /// Returns the current world-space `(X, Z)` anchor of `ring_idx`.
-    #[inline]
-    pub fn anchor(&self, ring_idx: usize) -> [f64; 2] {
-        self.anchors_xz.get(ring_idx).copied().unwrap_or([0.0, 0.0])
+    /// Number of unique expensive field evaluations in the latest refresh.
+    pub fn last_field_evaluations(&self) -> usize {
+        self.last_field_evaluations
     }
 
-    /// Total triangles across all 9 active clipmap rings.
+    /// Count triangles from committed engine geometry, not a shadow counter.
     pub fn total_triangles(&self) -> u32 {
-        self.last_tri_counts.iter().copied().sum()
+        self.rings()
+            .iter()
+            .map(|ring| ring.triangle_count() as u32)
+            .sum()
     }
 
-    /// Records the triangle count emitted for `ring_idx`.
-    pub fn set_ring_triangles(&mut self, ring_idx: usize, tris: u32) {
-        if let Some(slot) = self.last_tri_counts.get_mut(ring_idx) {
-            *slot = tris;
+    /// Exact rendered triangle-plane height inside the committed solid center.
+    /// Outside that footprint callers must use the analytical terrain field.
+    pub fn rendered_ground_y(&self, wx: f64, wz: f64) -> Option<f64> {
+        let ring = self.rings().first()?;
+        let n = CLIPMAP_GRID_N as usize;
+        let half = n as f64 * 0.5;
+        let x = (wx - ring.anchor.x) / ring.step + half;
+        let z = (wz - ring.anchor.z) / ring.step + half;
+        if !x.is_finite() || !z.is_finite() || x < 0.0 || z < 0.0 || x > n as f64 || z > n as f64 {
+            return None;
         }
-    }
-
-    /// Computes the exact integer cell offset of ring `ring_idx - 1`'s center relative
-    /// to ring `ring_idx`'s anchor (`[-1..=1, -1..=1]`), ensuring zero seam gap when
-    /// adjacent rings snap on staggered `2 * step_k` grids.
-    #[inline]
-    pub fn inner_hole_offset(&self, ring_idx: usize) -> [i32; 2] {
-        if ring_idx == 0 || ring_idx >= CLIPMAP_RING_COUNT {
-            return [0, 0];
-        }
-        let step = Self::ring_step(ring_idx);
-        let prev = self.anchors_xz[ring_idx - 1];
-        let curr = self.anchors_xz[ring_idx];
-        [
-            (((prev[0] - curr[0]) / step).round() as i32).clamp(-1, 1),
-            (((prev[1] - curr[1]) / step).round() as i32).clamp(-1, 1),
-        ]
-    }
-
-    /// Updates ring anchors toward `cam_xz`, returning up to `max_rebuilds` dirty rings
-    /// (closest rings prioritized first). Deferred rings persist in `pending_mask` so
-    /// no anchor or inner-hole alignment update is ever silently dropped.
-    pub fn update_anchors(&mut self, cam_xz: [f64; 2], max_rebuilds: usize) -> Vec<usize> {
-        if !self.initialized {
-            self.initialized = true;
-            self.pending_mask = 0;
-            for (ring_idx, slot) in self.anchors_xz.iter_mut().enumerate() {
-                *slot = Self::snapped_anchor(ring_idx, cam_xz);
-            }
-            return (0..CLIPMAP_RING_COUNT).collect();
-        }
-        let budget = max_rebuilds.max(1);
-        for (ring_idx, &curr) in self.anchors_xz.iter().enumerate() {
-            let next = Self::snapped_anchor(ring_idx, cam_xz);
-            let moved = (next[0] - curr[0]).abs() > 1e-3 || (next[1] - curr[1]).abs() > 1e-3;
-            if moved {
-                self.pending_mask |= 1_u16 << ring_idx;
-            }
-        }
-        let mut dirty = Vec::with_capacity(budget);
-        for ring_idx in 0..CLIPMAP_RING_COUNT {
-            if dirty.len() >= budget {
-                break;
-            }
-            let bit = 1_u16 << ring_idx;
-            if (self.pending_mask & bit) != 0 {
-                let next = Self::snapped_anchor(ring_idx, cam_xz);
-                let prev = self.anchors_xz[ring_idx];
-                let shifted = (next[0] - prev[0]).abs() > 1e-3 || (next[1] - prev[1]).abs() > 1e-3;
-                self.anchors_xz[ring_idx] = next;
-                self.pending_mask &= !bit;
-                if shifted && ring_idx + 1 < CLIPMAP_RING_COUNT {
-                    self.pending_mask |= 1_u16 << (ring_idx + 1);
-                }
-                dirty.push(ring_idx);
-            }
-        }
-        dirty
-    }
-
-    /// Forces all 9 rings to snap to `cam_xz` immediately (used after fast-travel warps).
-    pub fn force_rebuild_all(&mut self, cam_xz: [f64; 2]) -> Vec<usize> {
-        self.initialized = true;
-        self.pending_mask = 0;
-        for (ring_idx, slot) in self.anchors_xz.iter_mut().enumerate() {
-            *slot = Self::snapped_anchor(ring_idx, cam_xz);
-        }
-        (0..CLIPMAP_RING_COUNT).collect()
+        let ix = (x.floor() as usize).min(n - 1);
+        let iz = (z.floor() as usize).min(n - 1);
+        let tx = x - ix as f64;
+        let tz = z - iz as f64;
+        let stride = n + 1;
+        let a = iz * stride + ix;
+        let h00 = f64::from(ring.vertices[a].position[1]);
+        let h10 = f64::from(ring.vertices[a + 1].position[1]);
+        let h01 = f64::from(ring.vertices[a + stride].position[1]);
+        let h11 = f64::from(ring.vertices[a + stride + 1].position[1]);
+        let local = if tx <= tz {
+            h00 + (h01 - h00) * tz + (h11 - h01) * tx
+        } else {
+            h00 + (h10 - h00) * tx + (h11 - h10) * tz
+        };
+        Some(ring.anchor.y + local)
     }
 }
 
-/// Evaluates the exact rendered Ring-0 triangle-plane height at `(wx, wz)` using
-/// PlayPilot's canonical quad diagonal `(i00, i01, i11)` / `(i00, i11, i10)` (`step = 2 m`).
-pub fn sample_clipmap_ring0_triangle_y(
+fn shade_ring(ring: &GeoClipmapRing, meta: &TerrainMetaCache) -> EngineResult<MeshData> {
+    let n = CLIPMAP_GRID_N as usize;
+    let stride = n + 1;
+    let grid_count = stride * stride;
+    let sample = |ix: i32, iz: i32| -> EngineResult<TerrainMeta> {
+        let x = ring.anchor.x + f64::from(ix) * ring.step;
+        let z = ring.anchor.z + f64::from(iz) * ring.step;
+        meta.get(&coordinate_key(x, z)).copied().ok_or_else(|| {
+            EngineError::Internal("missing cached sample terrain metadata".to_owned())
+        })
+    };
+    let mut vertices = Vec::with_capacity(ring.vertices.len());
+    for (idx, v) in ring.vertices[..grid_count].iter().enumerate() {
+        let ix = (idx % stride) as i32 - n as i32 / 2;
+        let iz = (idx / stride) as i32 - n as i32 / 2;
+        let wx = ring.anchor.x + f64::from(ix) * ring.step;
+        let wz = ring.anchor.z + f64::from(iz) * ring.step;
+        let (h, w, road) = sample(ix, iz)?;
+        let avg_nb = (sample(ix - 1, iz)?.0
+            + sample(ix + 1, iz)?.0
+            + sample(ix, iz - 1)?.0
+            + sample(ix, iz + 1)?.0)
+            * 0.25;
+        let normal = Vec3::from_array(v.normal);
+        let shade =
+            SeoulScaleWorldField::shade_surface_from_meta(wx, wz, h, normal, avg_nb, w, road);
+        let uv = [
+            ((wx + WORLD_HALF_SPAN_M) / WORLD_SPAN_M) as f32,
+            ((wz + WORLD_HALF_SPAN_M) / WORLD_SPAN_M) as f32,
+        ];
+        vertices.push(PbrVertex::new(
+            v.position,
+            v.normal,
+            [
+                shade.albedo[0].clamp(0.01, 1.0),
+                shade.albedo[1].clamp(0.01, 1.0),
+                shade.albedo[2].clamp(0.01, 1.0),
+                1.0,
+            ],
+            [
+                uv[0].clamp(0.0, 1.0),
+                uv[1].clamp(0.0, 1.0),
+                shade.roughness,
+                0.02,
+            ],
+            [0.0, 0.0, 0.0],
+            shade.ao,
+        ));
+    }
+    // Preserve the sample's color-only transition. Geometry and normals are
+    // already exact engine results; no second mesh/height morph is performed.
+    if ring.level + 1 < CLIPMAP_RING_COUNT as u32 {
+        for z in 0..=n {
+            for x in 0..=n {
+                let edge = (x as i32 - n as i32 / 2)
+                    .abs()
+                    .max((z as i32 - n as i32 / 2).abs());
+                if edge <= 20 || (x % 2 == 0 && z % 2 == 0) {
+                    continue;
+                }
+                let dx = x % 2;
+                let dz = z % 2;
+                let a = vertices[(z - dz) * stride + x - dx].color;
+                let b = vertices[(z + dz) * stride + x + dx].color;
+                let t = smootherstep_f64(20.0, 24.0, f64::from(edge)) as f32;
+                for (c, (a, b)) in vertices[z * stride + x]
+                    .color
+                    .iter_mut()
+                    .zip(a.into_iter().zip(b))
+                    .take(3)
+                {
+                    *c += (0.5 * (a + b) - *c) * t;
+                }
+            }
+        }
+    }
+    // Engine skirts are emitted in north/south/west/east segment pairs.
+    // Use the same material attributes as the corresponding grid vertex.
+    for (idx, v) in ring.vertices[grid_count..].iter().enumerate() {
+        let segment = idx / 8;
+        let endpoint = idx % 2;
+        let parent = match (idx % 8) / 2 {
+            0 => segment + endpoint,
+            1 => n * stride + segment + endpoint,
+            2 => (segment + endpoint) * stride,
+            _ => (segment + endpoint) * stride + n,
+        };
+        let mut shaded = vertices[parent];
+        shaded.pos = v.position;
+        shaded.normal = v.normal;
+        vertices.push(shaded);
+    }
+    Ok(MeshData {
+        vertices,
+        indices: ring.indices.clone(),
+    })
+}
+
+/// Analytical triangle-plane fallback outside the committed solid mesh.
+/// Use the same global ring-zero lattice and diagonal as the engine.
+pub fn sample_unloaded_ground_y(
     wx: f64,
     wz: f64,
-    anchor0: [f64; 2],
     sanctuary_fn: Option<&dyn Fn(f32, f32) -> f32>,
 ) -> f64 {
     let step = CLIPMAP_BASE_STEP_M;
-    let fx = (wx - anchor0[0]) / step;
-    let fz = (wz - anchor0[1]) / step;
-    let ix = fx.floor();
-    let iz = fz.floor();
-    let tx = (fx - ix).clamp(0.0, 1.0);
-    let tz = (fz - iz).clamp(0.0, 1.0);
-    let x0 = anchor0[0] + ix * step;
-    let z0 = anchor0[1] + iz * step;
+    let x0 = (wx / step).floor() * step;
+    let z0 = (wz / step).floor() * step;
+    let tx = ((wx - x0) / step).clamp(0.0, 1.0);
+    let tz = ((wz - z0) / step).clamp(0.0, 1.0);
     let h00 = SeoulScaleWorldField::sample_height(x0, z0, sanctuary_fn);
     let h10 = SeoulScaleWorldField::sample_height(x0 + step, z0, sanctuary_fn);
     let h01 = SeoulScaleWorldField::sample_height(x0, z0 + step, sanctuary_fn);
@@ -1142,213 +1228,6 @@ pub fn sample_clipmap_ring0_triangle_y(
     } else {
         h00 + (h10 - h00) * tx + (h11 - h10) * tz
     }
-}
-
-/// Builds one camera-snapped Geo-Clipmap ring mesh in ring-local `f32` coordinates
-/// relative to `anchor_xz`, centering its inner `24 x 24` hole at `inner_hole_offset`
-/// and morphing its outer `4`-cell perimeter onto ring `k + 1`'s exact coarse edges.
-pub fn build_clipmap_ring_mesh(
-    ring_idx: usize,
-    anchor_xz: [f64; 2],
-    inner_hole_offset: [i32; 2],
-    sanctuary_fn: Option<&dyn Fn(f32, f32) -> f32>,
-) -> MeshData {
-    let n = CLIPMAP_GRID_N;
-    let half_n = (n / 2) as i32; // 24
-    let step = ConcentricClipmapState::ring_step(ring_idx);
-    let inner_hole_half = 12_i32; // exact match to ring k-1's outer boundary (±24 * step/2)
-    let skirt_drop = if ring_idx + 1 < CLIPMAP_RING_COUNT {
-        (step * 0.12).max(1.2) as f32
-    } else {
-        (step * 0.75).max(2.0) as f32
-    };
-
-    let stride = (n + 1) as usize;
-    let p_stride = (n + 3) as usize; // 51x51 padded height cache for zero-resample normals
-    let [ox, oz] = inner_hole_offset;
-    let mut heights = vec![0.0_f64; p_stride * p_stride];
-    let mut metas = vec![([0.0_f64; RegionId::COUNT], 0.0_f64); stride * stride];
-
-    // Pass 1: Evaluate each grid height once across the padded `(N+3) x (N+3)` cache.
-    for pz in 0..p_stride {
-        let iz = pz as i32 - 1 - half_n;
-        let wz = anchor_xz[1] + f64::from(iz) * step;
-        let in_z = pz >= 1 && pz <= n as usize + 1;
-        for px in 0..p_stride {
-            let ix = px as i32 - 1 - half_n;
-            // Skip strictly interior hole samples never touched by active quads or normals.
-            if ring_idx > 0 && ix > ox - 10 && ix < ox + 10 && iz > oz - 10 && iz < oz + 10 {
-                continue;
-            }
-            let wx = anchor_xz[0] + f64::from(ix) * step;
-            let in_x = px >= 1 && px <= n as usize + 1;
-            if in_x && in_z {
-                let (h, w, road_f) =
-                    SeoulScaleWorldField::sample_height_and_meta(wx, wz, sanctuary_fn);
-                heights[pz * p_stride + px] = h;
-                metas[(pz - 1) * stride + (px - 1)] = (w, road_f);
-            } else {
-                heights[pz * p_stride + px] =
-                    SeoulScaleWorldField::sample_height(wx, wz, sanctuary_fn);
-            }
-        }
-    }
-
-    let mut vertices = Vec::with_capacity(stride * stride + (n as usize) * 8);
-    let mut indices = Vec::with_capacity((n as usize) * (n as usize) * 6);
-    let span_world = WORLD_SPAN_M as f32;
-    let two_step = (2.0 * step) as f32;
-    let morph_outer = ring_idx + 1 < CLIPMAP_RING_COUNT;
-
-    for vz in 0..stride {
-        let iz = vz as i32 - half_n;
-        let lz = (f64::from(iz) * step) as f32;
-        let wz = anchor_xz[1] + f64::from(iz) * step;
-        let v_uv = ((wz + WORLD_HALF_SPAN_M) as f32 / span_world).clamp(0.0, 1.0);
-        for vx in 0..stride {
-            let ix = vx as i32 - half_n;
-            let lx = (f64::from(ix) * step) as f32;
-            let wx = anchor_xz[0] + f64::from(ix) * step;
-            let u_uv = ((wx + WORLD_HALF_SPAN_M) as f32 / span_world).clamp(0.0, 1.0);
-
-            if ring_idx > 0 && ix > ox - 10 && ix < ox + 10 && iz > oz - 10 && iz < oz + 10 {
-                vertices.push(PbrVertex::new(
-                    [lx, 0.0, lz],
-                    [0.0, 1.0, 0.0],
-                    [0.1, 0.1, 0.1, 1.0],
-                    [u_uv, v_uv, 0.9, 0.02],
-                    [0.0, 0.0, 0.0],
-                    1.0,
-                ));
-                continue;
-            }
-
-            let h = heights[(vz + 1) * p_stride + (vx + 1)];
-            let hl = heights[(vz + 1) * p_stride + vx];
-            let hr = heights[(vz + 1) * p_stride + vx + 2];
-            let hd = heights[vz * p_stride + vx + 1];
-            let hu = heights[(vz + 2) * p_stride + vx + 1];
-            let raw_n = Vec3::new((hl - hr) as f32, two_step, (hd - hu) as f32);
-            let normal = if raw_n.length_squared() > 1e-8 && raw_n.is_finite() {
-                raw_n.normalize()
-            } else {
-                Vec3::Y
-            };
-            let avg_nb = 0.25 * (hl + hr + hd + hu);
-            let (w, road_f) = metas[vz * stride + vx];
-            let sample =
-                SeoulScaleWorldField::shade_surface_from_meta(wx, wz, h, normal, avg_nb, w, road_f);
-            vertices.push(PbrVertex::new(
-                [lx, sample.height as f32, lz],
-                sample.normal.to_array(),
-                [
-                    sample.albedo[0].clamp(0.01, 1.0),
-                    sample.albedo[1].clamp(0.01, 1.0),
-                    sample.albedo[2].clamp(0.01, 1.0),
-                    1.0,
-                ],
-                [u_uv, v_uv, sample.roughness, 0.02],
-                [0.0, 0.0, 0.0],
-                sample.ao,
-            ));
-        }
-    }
-
-    // Pass 2: Zero-resample CDLOD outer perimeter morph using cached even-even neighbors.
-    if morph_outer {
-        for vz in 0..stride {
-            let iz = vz as i32 - half_n;
-            let odd_z = (iz & 1) != 0;
-            for vx in 0..stride {
-                let ix = vx as i32 - half_n;
-                let edge_dist = ix.abs().max(iz.abs());
-                if edge_dist <= 20 {
-                    continue;
-                }
-                let odd_x = (ix & 1) != 0;
-                if !odd_x && !odd_z {
-                    continue;
-                }
-                let (ia, ib) = if odd_x && odd_z {
-                    ((vz - 1) * stride + (vx - 1), (vz + 1) * stride + (vx + 1))
-                } else if odd_x {
-                    (vz * stride + (vx - 1), vz * stride + (vx + 1))
-                } else {
-                    ((vz - 1) * stride + vx, (vz + 1) * stride + vx)
-                };
-                let morph = smootherstep_f64(20.0, 24.0, f64::from(edge_dist)) as f32;
-                let va = vertices[ia];
-                let vb = vertices[ib];
-                let v = &mut vertices[vz * stride + vx];
-                let ty = 0.5 * (va.pos[1] + vb.pos[1]);
-                v.pos[1] += (ty - v.pos[1]) * morph;
-                let tn = (Vec3::from_array(va.normal) + Vec3::from_array(vb.normal))
-                    .normalize_or(Vec3::Y);
-                let mn = Vec3::from_array(v.normal)
-                    .lerp(tn, morph)
-                    .normalize_or(Vec3::Y);
-                v.normal = mn.to_array();
-                for ((slot, &ac), &bc) in v
-                    .color
-                    .iter_mut()
-                    .take(3)
-                    .zip(va.color.iter())
-                    .zip(vb.color.iter())
-                {
-                    let tc = 0.5 * (ac + bc);
-                    *slot += (tc - *slot) * morph;
-                }
-            }
-        }
-    }
-
-    let stride_u = n + 1;
-    let [ox, oz] = inner_hole_offset;
-    for cz in 0..n {
-        let iz = cz as i32 - half_n;
-        for cx in 0..n {
-            let ix = cx as i32 - half_n;
-            if ring_idx > 0
-                && ix >= ox - inner_hole_half
-                && ix < ox + inner_hole_half
-                && iz >= oz - inner_hole_half
-                && iz < oz + inner_hole_half
-            {
-                continue;
-            }
-            let i00 = cz * stride_u + cx;
-            let i10 = i00 + 1;
-            let i01 = i00 + stride_u;
-            let i11 = i01 + 1;
-            indices.extend_from_slice(&[i00, i01, i11, i00, i11, i10]);
-        }
-    }
-
-    // Add outer perimeter downward skirts so silhouette edges never expose sky cracks.
-    let mut push_skirt_edge = |a_idx: u32, b_idx: u32, flip: bool| {
-        let va = vertices[a_idx as usize];
-        let vb = vertices[b_idx as usize];
-        let mut da = va;
-        let mut db = vb;
-        da.pos[1] -= skirt_drop;
-        db.pos[1] -= skirt_drop;
-        let base = vertices.len() as u32;
-        vertices.push(da);
-        vertices.push(db);
-        if flip {
-            indices.extend_from_slice(&[a_idx, base, base + 1, a_idx, base + 1, b_idx]);
-        } else {
-            indices.extend_from_slice(&[a_idx, b_idx, base + 1, a_idx, base + 1, base]);
-        }
-    };
-    for k in 0..n {
-        push_skirt_edge(k, k + 1, false); // north edge (-Z outward)
-        push_skirt_edge(n * stride_u + k, n * stride_u + k + 1, true); // south edge (+Z outward)
-        push_skirt_edge(k * stride_u, (k + 1) * stride_u, true); // west edge (-X outward)
-        push_skirt_edge(k * stride_u + n, (k + 1) * stride_u + n, false); // east edge (+X outward)
-    }
-
-    MeshData { vertices, indices }
 }
 
 // ---------------------------------------------------------------------------
@@ -1670,9 +1549,9 @@ pub struct WorldTourSmokeReport {
 
 /// Runs a deterministic headless tour visiting all 9 Sites of Grace, all 7 regions,
 /// and 200 spline checkpoints across the `603.98 km^2` continent.
-pub fn run_world_tour_smoke() -> WorldTourSmokeReport {
+pub fn run_world_tour_smoke() -> EngineResult<WorldTourSmokeReport> {
     let mut regions_seen = [false; RegionId::COUNT];
-    let mut clipmap = ConcentricClipmapState::new();
+    let mut clipmap = SampleClipmap::new()?;
     let mut streamer = CellPropStreamer::new();
     let mut max_active_cells = 0_u32;
     let mut max_streamed_props = 0_usize;
@@ -1683,10 +1562,7 @@ pub fn run_world_tour_smoke() -> WorldTourSmokeReport {
     let mut prev_pos: Option<DVec3> = None;
     let mut digest = 0xCBF2_9CE4_8422_2325_u64;
 
-    let mut visit = |wx: f64,
-                     wz: f64,
-                     clipmap: &mut ConcentricClipmapState,
-                     streamer: &mut CellPropStreamer| {
+    let mut visit = |wx: f64, wz: f64, streamer: &mut CellPropStreamer| {
         let h = SeoulScaleWorldField::sample_height(wx, wz, None);
         if h.is_finite() {
             elev_min_m = elev_min_m.min(h);
@@ -1706,7 +1582,6 @@ pub fn run_world_tour_smoke() -> WorldTourSmokeReport {
         }
         prev_pos = Some(pos);
 
-        let _ = clipmap.update_anchors([wx, wz], CLIPMAP_MAX_REBUILDS_PER_FRAME);
         streamer.update(wx, wz, None);
         max_active_cells = max_active_cells.max(streamer.active_cell_count());
         max_streamed_props = max_streamed_props.max(streamer.props().len());
@@ -1720,14 +1595,15 @@ pub fn run_world_tour_smoke() -> WorldTourSmokeReport {
 
     // Visit every Site of Grace waypoint.
     for wp in &GRACE_WAYPOINTS {
-        visit(wp.xz[0], wp.xz[1], &mut clipmap, &mut streamer);
+        visit(wp.xz[0], wp.xz[1], &mut streamer);
+        clipmap.refresh(wp.xz, CLIPMAP_MAX_REBUILDS_PER_FRAME, true, None)?;
     }
 
     // Also traverse the full closed-loop aerial Auto-Tour spline.
     for step in 0..=200 {
         let t = step as f64 / 200.0;
         let (eye, _) = sample_auto_tour_spline(t);
-        visit(eye.x, eye.z, &mut clipmap, &mut streamer);
+        visit(eye.x, eye.z, &mut streamer);
     }
 
     // Sample peak and riverbed extremes explicitly.
@@ -1737,14 +1613,10 @@ pub fn run_world_tour_smoke() -> WorldTourSmokeReport {
         elev_max_m = elev_max_m.max(h);
     }
 
-    // Compute exact clipmap ring triangle count once (constant across the whole continent).
-    let mut clipmap_tris = 0_u32;
-    for ring_idx in 0..CLIPMAP_RING_COUNT {
-        let mesh = build_clipmap_ring_mesh(ring_idx, [0.0, 0.0], [0, 0], None);
-        clipmap_tris = clipmap_tris.saturating_add((mesh.indices.len() / 3) as u32);
-    }
+    // Count the actual engine meshes from the final committed waypoint.
+    let clipmap_tris = clipmap.total_triangles();
 
-    WorldTourSmokeReport {
+    Ok(WorldTourSmokeReport {
         area_km2: WORLD_AREA_KM2,
         span_m: WORLD_SPAN_M,
         regions_visited: regions_seen.iter().filter(|&&v| v).count() as u32,
@@ -1757,7 +1629,7 @@ pub fn run_world_tour_smoke() -> WorldTourSmokeReport {
         clipmap_tris,
         max_origin_err_m,
         digest,
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1937,9 +1809,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn world_tour_smoke_is_deterministic_and_within_invariants() {
-        let a = run_world_tour_smoke();
-        let b = run_world_tour_smoke();
+    fn world_tour_smoke_is_deterministic_and_within_invariants() -> EngineResult<()> {
+        let a = run_world_tour_smoke()?;
+        let b = run_world_tour_smoke()?;
         assert_eq!(a.digest, b.digest);
         assert!(a.area_km2 >= 600.0 && a.area_km2 <= 605.0);
         assert_eq!(a.regions_visited, RegionId::COUNT as u32);
@@ -1959,6 +1831,7 @@ mod tests {
         assert!(a.max_streamed_props <= MAX_STREAMED_PROPS);
         assert!(a.max_origin_err_m <= MAX_ORIGIN_OFFSET_M);
         assert!(a.clipmap_tris > 20_000 && a.clipmap_tris < 65_000);
+        Ok(())
     }
 
     #[test]
@@ -1983,13 +1856,13 @@ mod tests {
     }
 
     #[test]
-    fn clipmap_ring_meshes_are_finite_and_ccw() {
-        let mut clipmap = ConcentricClipmapState::new();
-        let _ = clipmap.force_rebuild_all([3_421.0, -5_189.0]);
+    fn clipmap_ring_meshes_are_finite_and_ccw() -> EngineResult<()> {
+        let mut clipmap = SampleClipmap::new()?;
+        clipmap.refresh([3_421.0, -5_189.0], 3, true, None)?;
         for ring_idx in 0..CLIPMAP_RING_COUNT {
-            let anchor = clipmap.anchor(ring_idx);
-            let hole = clipmap.inner_hole_offset(ring_idx);
-            let mesh = build_clipmap_ring_mesh(ring_idx, anchor, hole, None);
+            let mesh = clipmap
+                .mesh(ring_idx)
+                .ok_or_else(|| EngineError::Internal("missing shaded ring".to_owned()))?;
             assert!(!mesh.vertices.is_empty());
             assert_eq!(mesh.indices.len() % 3, 0);
             for v in &mesh.vertices {
@@ -2001,6 +1874,7 @@ mod tests {
                 assert!((idx as usize) < mesh.vertices.len());
             }
         }
+        Ok(())
     }
 
     #[test]
@@ -2048,55 +1922,122 @@ mod tests {
     }
 
     #[test]
-    fn clipmap_ring_boundaries_match_coarser_ring_without_cracks() {
-        let mut clipmap = ConcentricClipmapState::new();
-        let _ = clipmap.force_rebuild_all([1_237.0, -3_491.0]);
-        for k in 0..CLIPMAP_RING_COUNT - 1 {
-            let step = ConcentricClipmapState::ring_step(k);
-            let a_fine = clipmap.anchor(k);
-            let fine = build_clipmap_ring_mesh(k, a_fine, clipmap.inner_hole_offset(k), None);
-            let step_c = ConcentricClipmapState::ring_step(k + 1);
-            let a_coarse = clipmap.anchor(k + 1);
-            let stride = (CLIPMAP_GRID_N + 1) as usize;
-            let half = (CLIPMAP_GRID_N / 2) as i32;
-
-            for vz in 0..=CLIPMAP_GRID_N {
-                let iz = vz as i32 - half;
-                for vx in 0..=CLIPMAP_GRID_N {
-                    let ix = vx as i32 - half;
-                    if ix.abs() != half && iz.abs() != half {
-                        continue;
-                    }
-                    let v = fine.vertices[vz as usize * stride + vx as usize];
-                    let wx = a_fine[0] + f64::from(v.pos[0]);
-                    let wz = a_fine[1] + f64::from(v.pos[2]);
-                    // Evaluate exact triangle-plane height on coarse ring `k + 1`.
-                    let fx = (wx - a_coarse[0]) / step_c;
-                    let fz = (wz - a_coarse[1]) / step_c;
-                    let cix = fx.floor();
-                    let ciz = fz.floor();
-                    let tx = (fx - cix).clamp(0.0, 1.0);
-                    let tz = (fz - ciz).clamp(0.0, 1.0);
-                    let x0 = a_coarse[0] + cix * step_c;
-                    let z0 = a_coarse[1] + ciz * step_c;
-                    let h00 = SeoulScaleWorldField::sample_height(x0, z0, None);
-                    let h10 = SeoulScaleWorldField::sample_height(x0 + step_c, z0, None);
-                    let h01 = SeoulScaleWorldField::sample_height(x0, z0 + step_c, None);
-                    let h11 = SeoulScaleWorldField::sample_height(x0 + step_c, z0 + step_c, None);
-                    let y_coarse = if tx <= tz {
-                        h00 + (h01 - h00) * tz + (h11 - h01) * tx
+    fn clipmap_ring_boundaries_match_coarser_ring_without_cracks() -> EngineResult<()> {
+        let mut clipmap = SampleClipmap::new()?;
+        clipmap.refresh([1_237.0, -3_491.0], 3, true, None)?;
+        for (k, pair) in clipmap.rings().windows(2).enumerate() {
+            let fine = &pair[0];
+            let coarse = &pair[1];
+            let stride = CLIPMAP_GRID_N as usize + 1;
+            let half = CLIPMAP_GRID_N as f64 / 2.0;
+            let mesh = clipmap
+                .mesh(k)
+                .ok_or_else(|| EngineError::Internal("missing shaded ring".to_owned()))?;
+            for q in 0..stride {
+                for i in [
+                    q,
+                    (stride - 1) * stride + q,
+                    q * stride,
+                    q * stride + stride - 1,
+                ] {
+                    let v = fine.vertices[i];
+                    assert_eq!(mesh.vertices[i].pos, v.position);
+                    assert_eq!(mesh.vertices[i].normal, v.normal);
+                    let wx = fine.anchor.x + f64::from(v.position[0]);
+                    let wz = fine.anchor.z + f64::from(v.position[2]);
+                    let x = (wx - coarse.anchor.x) / coarse.step + half;
+                    let z = (wz - coarse.anchor.z) / coarse.step + half;
+                    let cx = x.floor() as usize;
+                    let cz = z.floor() as usize;
+                    let tx = x - cx as f64;
+                    let tz = z - cz as f64;
+                    let a = cz * stride + cx;
+                    let weights = if tx <= tz {
+                        [(a, 1.0 - tz), (a + stride, tz - tx), (a + stride + 1, tx)]
                     } else {
-                        h00 + (h10 - h00) * tx + (h11 - h10) * tz
+                        [(a, 1.0 - tx), (a + stride + 1, tz), (a + 1, tx - tz)]
                     };
-                    let err = (f64::from(v.pos[1]) - y_coarse).abs();
-                    assert!(
-                        err < 0.05,
-                        "clipmap seam gap ring {k}->{}: step={step} err={err:.4} at ({wx},{wz})",
-                        k + 1
-                    );
+                    let y = weights
+                        .iter()
+                        .map(|&(idx, w)| f64::from(coarse.vertices[idx].position[1]) * w)
+                        .sum::<f64>()
+                        + coarse.anchor.y;
+                    assert!((fine.anchor.y + f64::from(v.position[1]) - y).abs() < 0.001);
+                    let normal = weights
+                        .iter()
+                        .map(|&(idx, w)| Vec3::from_array(coarse.vertices[idx].normal) * w as f32)
+                        .sum::<Vec3>()
+                        .normalize();
+                    assert!((Vec3::from_array(v.normal) - normal).length() < 1e-5);
                 }
             }
         }
+        assert_eq!(clipmap.total_triangles(), 35_712);
+        assert!(clipmap.last_field_evaluations() < 24_209);
+        Ok(())
+    }
+
+    #[test]
+    fn sample_clipmap_streams_cached_geometry_and_rolls_back_on_invalid_field() -> EngineResult<()>
+    {
+        let mut clipmap = SampleClipmap::new()?;
+        let sanctuary = |x: f32, z: f32| x * 0.125 + z * 0.25 + 2.0;
+        let initial = clipmap.refresh([0.0, 0.0], 3, false, Some(&sanctuary))?;
+        assert_eq!(initial.len(), CLIPMAP_RING_COUNT);
+        let evaluated = clipmap.last_field_evaluations();
+        assert!(evaluated < 24_209);
+        eprintln!("sample initial shared metadata evaluations={evaluated}");
+        let mut updates = 0;
+        for i in 1..=100 {
+            let camera = [f64::from(i) * 0.25, -f64::from(i) * 0.125];
+            let changed = clipmap.refresh(camera, 3, false, Some(&sanctuary))?;
+            assert!(changed.len() <= 3);
+            updates += changed.len();
+            for level in changed {
+                let ring = &clipmap.rings()[level];
+                let mesh = clipmap
+                    .mesh(level)
+                    .ok_or_else(|| EngineError::Internal("missing dirty mesh".into()))?;
+                assert_eq!(mesh.indices, ring.indices);
+                assert_eq!(mesh.vertices[0].pos, ring.vertices[0].position);
+                assert_eq!(mesh.vertices[0].normal, ring.vertices[0].normal);
+            }
+        }
+        assert!(updates > 0);
+        let camera = [25.0, -12.5];
+        for _ in 0..CLIPMAP_RING_COUNT {
+            clipmap.refresh(camera, 3, false, Some(&sanctuary))?;
+        }
+        assert!(
+            clipmap
+                .refresh(camera, 3, false, Some(&sanctuary))?
+                .is_empty()
+        );
+        assert_eq!(clipmap.last_field_evaluations(), 0);
+        let ring = &clipmap.rings()[0];
+        let stride = CLIPMAP_GRID_N as usize + 1;
+        let vertex = ring.vertices[17 * stride + 21];
+        let wx = ring.anchor.x + f64::from(vertex.position[0]);
+        let wz = ring.anchor.z + f64::from(vertex.position[2]);
+        assert_eq!(
+            clipmap.rendered_ground_y(wx, wz),
+            Some(ring.anchor.y + f64::from(vertex.position[1]))
+        );
+        assert!(clipmap.rendered_ground_y(1.0e6, 1.0e6).is_none());
+        let previous = clipmap.clone();
+        let bad = |_: f32, _: f32| f32::NAN;
+        assert!(clipmap.refresh([0.0, 0.0], 3, true, Some(&bad)).is_err());
+        assert_eq!(clipmap.rings(), previous.rings());
+        for level in 0..CLIPMAP_RING_COUNT {
+            assert_eq!(clipmap.mesh(level), previous.mesh(level));
+        }
+        assert_eq!(
+            clipmap.refresh([-4300.0, 5700.0], 3, true, None)?.len(),
+            CLIPMAP_RING_COUNT
+        );
+        assert_eq!(clipmap.total_triangles(), 35_712);
+        eprintln!("sample clipmap 100 normal steps: {updates} dependency updates, full warp 9");
+        Ok(())
     }
 
     #[test]

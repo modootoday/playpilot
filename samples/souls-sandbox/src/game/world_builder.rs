@@ -3,7 +3,7 @@
 
 use core::f32::consts::{PI, TAU};
 
-use pp_base::{EngineResult, Mat4, Quat, Vec3};
+use pp_base::{EngineError, EngineResult, Mat4, Quat, Vec3};
 use pp_render::{
     FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, HUMANOID_BONE_COUNT,
     HumanoidMeshConfig, MaterialAtlasId, MeshData, PbrVertex, SceneDrawItem, build_box_mesh,
@@ -15,8 +15,8 @@ use pp_world::{FoliageSystem, HeightmapTerrain, ScatterConfig};
 
 use crate::game::cape::{CAPE_BONE_COUNT, build_skinned_cape_mesh, remove_rigid_mantle};
 use crate::open_world::{
-    CLIPMAP_RING_COUNT, RIVER_WATER_LEVEL_M, SeoulScaleWorldField, WORLD_HALF_SPAN_M, WORLD_SPAN_M,
-    build_clipmap_ring_mesh,
+    CLIPMAP_RING_COUNT, RIVER_WATER_LEVEL_M, SampleClipmap, SeoulScaleWorldField,
+    WORLD_HALF_SPAN_M, WORLD_SPAN_M,
 };
 
 /// Terrain grid resolution (129x129 vertices).
@@ -907,10 +907,14 @@ pub fn build_and_upload_world_with_grass(
     // Upload Seoul-scale open-world concentric Geo-Clipmap rings, river ribbon, Grace beacons,
     // macro-sightline megastructures, and reusable biome streaming props.
     let sanctuary_fn = |x: f32, z: f32| terrain.height_at(x, z);
+    let mut clipmap = SampleClipmap::new()?;
+    clipmap.refresh([0.0, 0.0], CLIPMAP_RING_COUNT, true, Some(&sanctuary_fn))?;
     let mut clipmap_ring_meshes = [terrain_mesh; CLIPMAP_RING_COUNT];
     for (ring_idx, slot) in clipmap_ring_meshes.iter_mut().enumerate() {
-        let ring_data = build_clipmap_ring_mesh(ring_idx, [0.0, 0.0], [0, 0], Some(&sanctuary_fn));
-        *slot = renderer.upload_mesh(&ring_data)?;
+        let mesh = clipmap
+            .mesh(ring_idx)
+            .ok_or_else(|| EngineError::Internal("missing initial clipmap mesh".into()))?;
+        *slot = renderer.upload_mesh(mesh)?;
     }
     let river_water_mesh = renderer.upload_mesh(&build_ashen_river_mesh())?;
     let grace_beacon_mesh = renderer.upload_mesh(&build_grace_beacon_mesh())?;

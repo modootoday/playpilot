@@ -157,8 +157,13 @@ fn main() -> ExitCode {
     }
 
     if mode == RunMode::WorldTourSmoke {
-        let first = run_world_tour_smoke();
-        let second = run_world_tour_smoke();
+        let (first, second) = match (run_world_tour_smoke(), run_world_tour_smoke()) {
+            (Ok(first), Ok(second)) => (first, second),
+            (Err(err), _) | (_, Err(err)) => {
+                eprintln!("souls-sandbox world-tour-smoke failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
         if first.digest != second.digest {
             eprintln!(
                 "souls-sandbox world-tour-smoke determinism failure: run1={:#018x} run2={:#018x}",

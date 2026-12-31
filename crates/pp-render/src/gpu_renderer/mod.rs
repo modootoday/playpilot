@@ -891,6 +891,46 @@ impl GpuSceneRenderer {
         Ok(())
     }
 
+    /// Stage all mesh buffers before publishing any replacement. Handles and
+    /// material bindings remain stable; recoverable upload errors leave all old buffers live.
+    /// Asynchronous device loss or GPU out-of-memory is not recoverable here.
+    pub fn replace_mesh_batch(&mut self, meshes: &[(GpuMeshId, &MeshData)]) -> EngineResult<()> {
+        for (index, &(id, _)) in meshes.iter().enumerate() {
+            if meshes[..index].iter().any(|(previous, _)| *previous == id) {
+                return Err(EngineError::InvalidArgument(
+                    "duplicate mesh replacement handle".into(),
+                ));
+            }
+            self.meshes.get(id.0).ok_or_else(|| unknown(id))?;
+        }
+        let mut staged: Vec<(GpuMeshId, GpuMesh)> = Vec::with_capacity(meshes.len());
+        for &(id, mesh) in meshes {
+            let textures = self.meshes.get(id.0).ok_or_else(|| unknown(id))?.textures;
+            match upload_mesh_buffers(&self.device, mesh) {
+                Ok(buffers) => staged.push((
+                    id,
+                    GpuMesh {
+                        textures,
+                        ..buffers
+                    },
+                )),
+                Err(err) => {
+                    for (_, buffers) in staged {
+                        buffers.destroy();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        // Every distinct handle was checked, and no slot-map mutation has
+        // occurred since validation. Publishing cannot fail for valid IDs.
+        for (id, replacement) in staged {
+            let slot = self.meshes.get_mut(id.0).ok_or_else(|| unknown(id))?;
+            std::mem::replace(slot, replacement).destroy();
+        }
+        Ok(())
+    }
+
     /// Uploads or replaces the persistent GPU-instanced foliage array.
     pub fn update_foliage_instances(&mut self, instances: &[FoliageInstanceGpu]) {
         self.foliage_instance_count = u32::try_from(instances.len()).unwrap_or(u32::MAX);
