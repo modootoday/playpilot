@@ -14,6 +14,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -24,10 +25,26 @@ impl Temp {
             .duration_since(UNIX_EPOCH)
             .map_err(|e| EngineError::Internal(e.to_string()))?
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("pp-nav-plugin-{}-{stamp}", std::process::id()));
-        fs::create_dir(&path).map_err(|e| EngineError::Io(e.to_string()))?;
-        Ok(Self(path))
+        Self::with_stamp(stamp)
+    }
+
+    fn with_stamp(stamp: u128) -> EngineResult<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..16 {
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "pp-nav-plugin-{}-{stamp}-{seq}",
+                std::process::id()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(EngineError::Io(e.to_string())),
+            }
+        }
+        Err(EngineError::Io(
+            "temporary plugin directory allocation exhausted".to_owned(),
+        ))
     }
 }
 impl Drop for Temp {
@@ -41,6 +58,39 @@ impl Drop for Temp {
             let _ = fs::remove_dir_all(path);
         }
     }
+}
+
+#[test]
+fn temp_dirs_are_unique_with_identical_parallel_timestamps() -> EngineResult<()> {
+    // Model a coarse clock: every allocation uses exactly the same timestamp.
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| EngineError::Internal(e.to_string()))?
+        .as_nanos();
+    let barrier = std::sync::Barrier::new(4);
+    let dirs = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    (0..8)
+                        .map(|_| Temp::with_stamp(stamp))
+                        .collect::<EngineResult<Vec<_>>>()
+                })
+            })
+            .collect();
+        let mut dirs = Vec::new();
+        for worker in workers {
+            dirs.extend(worker.join().map_err(|_| {
+                EngineError::Internal("temporary directory worker panicked".to_owned())
+            })??);
+        }
+        Ok::<_, EngineError>(dirs)
+    })?;
+    let paths: std::collections::BTreeSet<_> = dirs.iter().map(|dir| &dir.0).collect();
+    assert_eq!(paths.len(), 32);
+    assert!(paths.iter().all(|path| path.is_dir()));
+    Ok(())
 }
 
 fn compile(dir: &Path) -> EngineResult<PathBuf> {
