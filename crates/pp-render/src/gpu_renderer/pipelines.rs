@@ -151,6 +151,10 @@ impl ShaderSources {
         Self(SceneShader::ALL.map(|shader| Cow::Borrowed(shader.builtin_source())))
     }
 
+    pub(super) fn is_builtin(&self, shader: SceneShader) -> bool {
+        self.0[shader as usize].as_ref() == shader.builtin_source()
+    }
+
     /// Returns a copy with one program replaced.
     #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     pub(super) fn with(&self, shader: SceneShader, wgsl: &str) -> Self {
