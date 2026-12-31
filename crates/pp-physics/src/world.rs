@@ -1030,7 +1030,7 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
 
         let mut target = start_pos;
         let mut hit_wall = false;
-        let mut grounded = false;
+        let mut body_support_seen = false;
         let mut slope_deg = 0.0_f32;
         let mut active_step_delta = step_delta;
 
@@ -1119,7 +1119,7 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
                     if active_step_delta.y < 0.0 {
                         active_step_delta.y = 0.0;
                     }
-                    grounded = true;
+                    body_support_seen = true;
                     slope_deg = 0.0;
                     continue;
                 }
@@ -1145,7 +1145,7 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
                         if active_step_delta.y < 0.0 {
                             active_step_delta.y = 0.0;
                         }
-                        grounded = true;
+                        body_support_seen = true;
                         slope_deg = normal.y.clamp(-1.0, 1.0).acos().to_degrees();
                     }
                 }
@@ -1153,6 +1153,8 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
         }
 
         // 3. Unconditional terrain footprint anti-sink + walkable ground snap.
+        // Grounded describes the resulting position, not an earlier substep.
+        let mut grounded = false;
         let cur_foot_y = target.y - total_foot_offset;
         let hf_ground = self.highest_terrain_at_footprint(target.x, target.z, f64::from(radius));
         let body_ground =
@@ -1188,6 +1190,28 @@ impl PhysicsBackend for BuiltinPhysicsWorld {
                 target.y = gy + total_foot_offset;
                 grounded = true;
                 slope_deg = g_slope_deg;
+            }
+        }
+
+        // Dynamic bodies are deliberately excluded from the static ground-snap
+        // query. Preserve actual terminal body support after a supporting
+        // contact, without snapping or changing the resolved movement. A
+        // downward contact probe uses the existing solver and ground epsilon
+        // so a touching (already depenetrated) capsule still qualifies.
+        if !grounded && body_support_seen {
+            let probe = target - DVec3::Y * GROUND_SNAP_EPS;
+            for (_, body) in self.bodies.iter() {
+                if body.is_sensor {
+                    continue;
+                }
+                if let Some((_, normal, _)) =
+                    resolve_character_vs_body(probe, half_height, radius, body)
+                    && normal.y >= min_walkable_ny
+                {
+                    grounded = true;
+                    slope_deg = normal.y.clamp(-1.0, 1.0).acos().to_degrees();
+                    break;
+                }
             }
         }
 

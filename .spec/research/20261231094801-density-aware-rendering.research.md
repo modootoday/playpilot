@@ -3,7 +3,7 @@ id: research:playpilot/20261231094801
 title: Density-aware vegetation and scene HLOD research addendum
 status: active
 created: 2026-12-31T09:48:01Z
-updated: 2026-12-31T09:48:01Z
+updated: 2026-12-31T16:06:22Z
 tags: [research, rendering, vegetation, density, hlod, culling]
 verify: [manual]
 rel:
@@ -18,7 +18,7 @@ Which methods can improve visible near grass, distant forest and later urban sce
 
 ## Method
 
-Non-normative candidate-only primary source and author metadata survey, not a complete literature review, historical adoption claim, reproduced result or authorization to change engine contracts. The baseline register [[research:playpilot/20261231080809]] retains its 95 IDs. This addendum adds 19 distinct candidate source families: 16 academic/author works, two original developer talks and one pinned API documentation family. Existing families GEO-005, VEG-005, VEG-001, GEO-002 and VEG-003 are not duplicated. The Haar/Aaltonen talk is registered once, and Khronos extension and WebGPU revision references below are aliases, not new works.
+Non-normative primary source and author metadata survey, not a complete literature review, historical adoption claim, reproduced result or authorization to change engine contracts. The baseline register [[research:playpilot/20261231080809]] originally retained 95 IDs and now records 98, including three later consulted technical document families. This addendum adds 19 distinct candidate source families: 16 academic/author works, two original developer talks and one pinned API documentation family. Existing families GEO-005, VEG-005, VEG-001, GEO-002 and VEG-003 are not duplicated. The Haar/Aaltonen talk is registered once, and Khronos extension and WebGPU revision references below are aliases, not new works.
 
 ## Findings
 
@@ -70,4 +70,4 @@ Existing DOC-004 revision alias: [W3C WebGPU CRD, 2026-11-16](https://www.w3.org
 
 ## Evidence and boundary
 
-Integrated evidence through #107 is in [[research:playpilot/20261231080810]]. #103 canopy mask IoU and coverage are approximate and not accepted dense-forest targets; #104 demonstrates exact static-row preparation rather than geometry reduction; #106 adds bounded sparse rooted tufts and approximate terrain cover; #107 proves one high fixture is off-frustum and six full/selected native image pairs identical, without a universal FPS benefit. These support scoped experiments, not adoption of the 19 source families. Current shape experiment is a shared tuft geometry change at fixed root population, not a new density/LOD contract. Future near child density, forest/city HLOD and GPU visibility remain candidates. No code/assets copied from reference works.
+Integrated evidence through #117 is in [[research:playpilot/20261231080810]]. #103 canopy mask IoU and coverage are approximate and not accepted dense-forest targets; #104 demonstrates exact static-row preparation rather than geometry reduction; #106 adds bounded sparse rooted tufts and approximate terrain cover; #107 proves one high fixture is off-frustum and six full/selected native image pairs identical, without a universal FPS benefit. These support scoped experiments, not adoption of the 19 source families. Integrated #108 changes the shared tuft geometry at fixed root population, not a new density/LOD contract. #109 cites DHLOD-001/002 as context for reusable two-tier CPU coverage readiness, with actual forest handoff, not reproduction of the authors’ branch simplification or textured cluster implementation. The 19 source families remain distinct; GPU residency, arbitrary hierarchies and urban HLOD are not established by that change. Future near child density, forest/city HLOD and GPU visibility remain candidates. No code/assets copied from reference works.
