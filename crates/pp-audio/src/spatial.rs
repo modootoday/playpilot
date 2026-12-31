@@ -159,6 +159,23 @@ pub fn compute_spatial_gains(
     source_pos: Vec3,
     params: &SpatialParams,
 ) -> SpatialGains {
+    let (pan_left, pan_right, distance_gain) =
+        spatial_pan_and_distance(listener, source_pos, params);
+    SpatialGains {
+        left: (pan_left * distance_gain).clamp(0.0, 1.0),
+        right: (pan_right * distance_gain).clamp(0.0, 1.0),
+        distance_gain,
+    }
+}
+
+// Unattenuated stereo amplitudes and independent distance gain. Keeping the
+// pan factors before attenuation avoids reconstructing a pan coordinate from
+// squared channel gains (which are power shares, not a geometric pan).
+pub(crate) fn spatial_pan_and_distance(
+    listener: &AudioListener,
+    source_pos: Vec3,
+    params: &SpatialParams,
+) -> (f32, f32, f32) {
     if !listener.position.is_finite()
         || !source_pos.is_finite()
         || !params.ref_distance.is_finite()
@@ -166,7 +183,7 @@ pub fn compute_spatial_gains(
         || !params.rolloff.is_finite()
         || params.ref_distance <= 0.0
     {
-        return SpatialGains::SILENT;
+        return (0.0, 0.0, 0.0);
     }
 
     let ref_d = params.ref_distance;
@@ -176,7 +193,7 @@ pub fn compute_spatial_gains(
     let offset = source_pos - listener.position;
     let distance = offset.length();
     if !distance.is_finite() || distance >= max_d {
-        return SpatialGains::SILENT;
+        return (0.0, 0.0, 0.0);
     }
 
     let clamped_d = distance.max(ref_d);
@@ -197,12 +214,7 @@ pub fn compute_spatial_gains(
     // Equal-power law: angle in [0, pi/2] keeps pan_left^2 + pan_right^2 == 1.0.
     let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
     let (pan_right, pan_left) = angle.sin_cos();
-
-    SpatialGains {
-        left: (pan_left * distance_gain).clamp(0.0, 1.0),
-        right: (pan_right * distance_gain).clamp(0.0, 1.0),
-        distance_gain,
-    }
+    (pan_left, pan_right, distance_gain)
 }
 
 /// Spherical environmental reverb zone with smooth radial falloff.
