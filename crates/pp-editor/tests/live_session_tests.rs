@@ -471,3 +471,251 @@ end
     assert_eq!(next.anim_triggers, 0);
     Ok(())
 }
+
+#[test]
+fn live_save_rejects_stale_external_script_without_writing_project() -> EngineResult<()> {
+    let temp = TempDirGuard::new("save_conflict")?;
+    let root = temp.path.join("save_conflict_project");
+    let _ = StudioProject::scaffold(&root, "save-conflict", "Save Conflict")?;
+    let path = root.join(pp_editor::DEFAULT_STARTER_SCRIPT);
+    let manifest = root.join(pp_editor::PROJECT_MANIFEST_FILENAME);
+    let scene = root.join(pp_editor::DEFAULT_ENTRY_SCENE);
+    let a = "function on_tick(dt) host.play_audio('source_a') end\n";
+    let b = "function on_tick(dt) host.play_audio('source_b') end\n";
+    let c = "error('candidate_c')\n";
+    fs::write(&path, a).map_err(|e| EngineError::Io(e.to_string()))?;
+    let mut live = LiveProjectSession::open_project_dir(&root, &ProjectRunConfig::default())?;
+    let first = live.step_fixed_tick()?;
+    assert_eq!(first.audio_cues[0].cue_id, "source_a");
+    fs::write(&path, b).map_err(|e| EngineError::Io(e.to_string()))?;
+    assert_eq!(live.reload_scripts_from_disk()?, 1);
+    assert_eq!(live.step_fixed_tick()?.audio_cues[0].cue_id, "source_b");
+    live.select_entity(Some(1));
+    live.commit_selected_transform([3.0, 0.0, 0.0], 0.0, 1.0)?;
+    let _ = live.undo()?;
+    let _ = live.redo()?;
+    let history = live.history_counts();
+    let entities = live.blueprint_entities_world();
+    let before_manifest = fs::read(&manifest).map_err(|e| EngineError::Io(e.to_string()))?;
+    let before_scene = fs::read(&scene).map_err(|e| EngineError::Io(e.to_string()))?;
+    let result = live.save_project();
+    let after_script = fs::read(&path).map_err(|e| EngineError::Io(e.to_string()))?;
+    let after_manifest = fs::read(&manifest).map_err(|e| EngineError::Io(e.to_string()))?;
+    let after_scene = fs::read(&scene).map_err(|e| EngineError::Io(e.to_string()))?;
+    println!(
+        "stale external B: save_ok={} script_kept={} old_a_overwrote={} manifest_equal={} scene_equal={} history={history:?}",
+        result.is_ok(),
+        after_script == b.as_bytes(),
+        after_script == a.as_bytes(),
+        after_manifest == before_manifest,
+        after_scene == before_scene
+    );
+    assert_eq!(
+        after_script,
+        b.as_bytes(),
+        "ordinary scene save must not overwrite external B"
+    );
+    assert_eq!(after_manifest, before_manifest);
+    assert_eq!(after_scene, before_scene);
+    let err = result.expect_err("stale managed script must block Save");
+    assert!(err.to_string().contains(pp_editor::DEFAULT_STARTER_SCRIPT));
+    assert_eq!(live.history_counts(), history);
+    assert_eq!(live.blueprint_entities_world(), entities);
+    assert_eq!(live.step_fixed_tick()?.audio_cues[0].cue_id, "source_b");
+
+    fs::write(&path, c).map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(live.reload_scripts_from_disk().is_err());
+    assert!(live.save_project().is_err());
+    assert_eq!(
+        fs::read(&path).map_err(|e| EngineError::Io(e.to_string()))?,
+        c.as_bytes()
+    );
+    assert_eq!(
+        fs::read(&manifest).map_err(|e| EngineError::Io(e.to_string()))?,
+        before_manifest
+    );
+    assert_eq!(
+        fs::read(&scene).map_err(|e| EngineError::Io(e.to_string()))?,
+        before_scene
+    );
+    assert_eq!(live.history_counts(), history);
+    assert_eq!(live.blueprint_entities_world(), entities);
+    assert_eq!(live.step_fixed_tick()?.audio_cues[0].cue_id, "source_b");
+    println!("failed candidate C stays on disk; running B and unsaved scene/history preserved");
+
+    fs::write(&path, b).map_err(|e| EngineError::Io(e.to_string()))?;
+    let mut reopened = LiveProjectSession::open_project_dir(&root, &ProjectRunConfig::default())?;
+    assert_eq!(reopened.step_fixed_tick()?.audio_cues[0].cue_id, "source_b");
+    reopened.select_entity(Some(1));
+    reopened.commit_selected_transform([4.0, 0.0, 0.0], 0.0, 1.0)?;
+    reopened.save_project()?;
+    assert_eq!(
+        fs::read(&path).map_err(|e| EngineError::Io(e.to_string()))?,
+        b.as_bytes()
+    );
+    let saved = StudioProject::open(&root)?;
+    assert_eq!(
+        saved.session().document().blueprint.entities[0].position,
+        [4.0, 0.0, 0.0]
+    );
+    println!("explicit reopen B, normal scene save succeeds and preserves script");
+    Ok(())
+}
+
+#[test]
+fn live_save_preserves_failed_external_reload_source() -> EngineResult<()> {
+    let temp = TempDirGuard::new("failed_reload_save")?;
+    let root = temp.path.join("failed_reload_project");
+    let _ = StudioProject::scaffold(&root, "failed-reload-save", "Failed Reload Save")?;
+    let path = root.join(pp_editor::DEFAULT_STARTER_SCRIPT);
+    let a = "function on_tick(dt) host.play_audio('old') end\n";
+    let c = "error('authoring candidate C')\n";
+    fs::write(&path, a).map_err(|e| EngineError::Io(e.to_string()))?;
+    let mut live = LiveProjectSession::open_project_dir(&root, &ProjectRunConfig::default())?;
+    assert_eq!(live.step_fixed_tick()?.audio_cues[0].cue_id, "old");
+    fs::write(&path, c).map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(live.reload_scripts_from_disk().is_err());
+    let result = live.save_project();
+    let actual = fs::read(&path).map_err(|e| EngineError::Io(e.to_string()))?;
+    println!(
+        "failed external C: save_ok={} script_kept={} old_a_overwrote={}",
+        result.is_ok(),
+        actual == c.as_bytes(),
+        actual == a.as_bytes()
+    );
+    assert_eq!(actual, c.as_bytes());
+    assert!(result.is_err());
+    assert_eq!(live.step_fixed_tick()?.audio_cues[0].cue_id, "old");
+    Ok(())
+}
+
+#[test]
+fn live_save_normalizes_line_endings_and_recreates_missing_script() -> EngineResult<()> {
+    let temp = TempDirGuard::new("save_normalization")?;
+    let root = temp.path.join("normalization_project");
+    let _ = StudioProject::scaffold(&root, "save-normalization", "Save Normalization")?;
+    let path = root.join(pp_editor::DEFAULT_STARTER_SCRIPT);
+    let lf = "function on_tick(dt) host.play_audio('same') end\n";
+    let crlf = lf.replace("\n", "\r\n");
+    fs::write(&path, &crlf).map_err(|e| EngineError::Io(e.to_string()))?;
+    let mut live = LiveProjectSession::open_project_dir(&root, &ProjectRunConfig::default())?;
+    live.select_entity(Some(1));
+    live.commit_selected_transform([1.0, 0.0, 0.0], 0.0, 1.0)?;
+    live.save_project()?;
+    assert_eq!(
+        fs::read(&path).map_err(|e| EngineError::Io(e.to_string()))?,
+        lf.as_bytes()
+    );
+    live.commit_selected_transform([2.0, 0.0, 0.0], 0.0, 1.0)?;
+    live.save_project()?;
+    assert_eq!(
+        fs::read(&path).map_err(|e| EngineError::Io(e.to_string()))?,
+        lf.as_bytes()
+    );
+    fs::remove_file(&path).map_err(|e| EngineError::Io(e.to_string()))?;
+    live.save_project()?;
+    assert_eq!(
+        fs::read(&path).map_err(|e| EngineError::Io(e.to_string()))?,
+        lf.as_bytes()
+    );
+    let reopened = StudioProject::open(&root)?;
+    assert_eq!(
+        reopened.session().document().blueprint.entities[0].position,
+        [2.0, 0.0, 0.0]
+    );
+    println!(
+        "ordinary CRLF first and second Save preserved logical source; missing embedded fallback recreated"
+    );
+    Ok(())
+}
+
+#[test]
+fn live_save_checks_all_managed_files_but_authoring_remains_intentional() -> EngineResult<()> {
+    use pp_editor::{AiStudioCommand, AiStudioCommandBatch, StudioScriptAttachment};
+    let temp = TempDirGuard::new("save_multiple")?;
+    let root = temp.path.join("multiple_project");
+    let mut project = StudioProject::scaffold(&root, "save-multiple", "Save Multiple")?;
+    let second_id = "scripts/nested\\secondary.luau";
+    let second_path = root.join("scripts/nested/secondary.luau");
+    let main_path = root.join(pp_editor::DEFAULT_STARTER_SCRIPT);
+    let manifest = root.join(pp_editor::PROJECT_MANIFEST_FILENAME);
+    let scene = root.join(pp_editor::DEFAULT_ENTRY_SCENE);
+    let old = "return 2\n";
+    let updated = "return 3\n";
+    let batch = |source: &str| {
+        AiStudioCommandBatch::new(
+            "author_script",
+            vec![AiStudioCommand::AttachScript {
+                entity_id: 1,
+                script: StudioScriptAttachment {
+                    script_id: second_id.to_owned(),
+                    source: source.to_owned(),
+                    enabled: false,
+                },
+            }],
+        )
+    };
+    project.execute_batch_and_save(&batch(old))?;
+    let mut live = LiveProjectSession::open_project_dir(&root, &ProjectRunConfig::default())?;
+    live.select_entity(Some(1));
+    live.commit_selected_transform([5.0, 0.0, 0.0], 0.0, 1.0)?;
+    let before_manifest = fs::read(&manifest).map_err(|e| EngineError::Io(e.to_string()))?;
+    let before_scene = fs::read(&scene).map_err(|e| EngineError::Io(e.to_string()))?;
+    let before_main = fs::read(&main_path).map_err(|e| EngineError::Io(e.to_string()))?;
+    // One later, disabled managed attachment differs even though the preceding
+    // main script still matches. It is still a target of generic persistence.
+    fs::write(&second_path, updated).map_err(|e| EngineError::Io(e.to_string()))?;
+    let err = live.save_project().expect_err("secondary conflict");
+    assert!(err.to_string().contains(second_id));
+    assert_eq!(
+        fs::read(&second_path).map_err(|e| EngineError::Io(e.to_string()))?,
+        updated.as_bytes()
+    );
+    for (path, expected) in [
+        (&manifest, &before_manifest),
+        (&scene, &before_scene),
+        (&main_path, &before_main),
+    ] {
+        assert_eq!(
+            fs::read(path).map_err(|e| EngineError::Io(e.to_string()))?,
+            *expected
+        );
+    }
+
+    fs::write(&second_path, [0xff, 0xfe]).map_err(|e| EngineError::Io(e.to_string()))?;
+    let err = live.save_project().expect_err("invalid UTF-8");
+    assert!(err.to_string().contains("secondary.luau"));
+    assert_eq!(
+        fs::read(&second_path).map_err(|e| EngineError::Io(e.to_string()))?,
+        [0xff, 0xfe]
+    );
+    assert_eq!(
+        fs::read(&scene).map_err(|e| EngineError::Io(e.to_string()))?,
+        before_scene
+    );
+
+    fs::remove_file(&second_path).map_err(|e| EngineError::Io(e.to_string()))?;
+    fs::create_dir(&second_path).map_err(|e| EngineError::Io(e.to_string()))?;
+    let err = live.save_project().expect_err("nonregular existing target");
+    assert!(err.to_string().contains("not a regular file"));
+    assert!(err.to_string().contains(second_id));
+    assert!(second_path.is_dir());
+    assert_eq!(
+        fs::read(&scene).map_err(|e| EngineError::Io(e.to_string()))?,
+        before_scene
+    );
+    fs::remove_dir(&second_path).map_err(|e| EngineError::Io(e.to_string()))?;
+    fs::write(&second_path, updated).map_err(|e| EngineError::Io(e.to_string()))?;
+
+    // The explicitly authored generic batch remains allowed to replace a file.
+    let authored = "return 4\n";
+    project.execute_batch_and_save(&batch(authored))?;
+    assert_eq!(
+        fs::read(&second_path).map_err(|e| EngineError::Io(e.to_string()))?,
+        authored.as_bytes()
+    );
+    println!(
+        "disabled second managed attachment lexical backslash alias preflight; invalid UTF-8/nonregular target rejected; explicit authoring still replaces script"
+    );
+    Ok(())
+}

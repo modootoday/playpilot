@@ -248,6 +248,54 @@ impl StudioProject {
         Ok(())
     }
 
+    /// Saves live scene edits only when existing managed script files still
+    /// match the loaded document, using the ordinary save's LF normalization.
+    ///
+    /// Preflight all script targets before the first project write. Missing
+    /// files retain the existing embedded-source fallback. This prevents an
+    /// observed external edit from being overwritten, not concurrent changes
+    /// between preflight and write or a general filesystem transaction.
+    pub(crate) fn save_live_scene(&self) -> EngineResult<()> {
+        let document = self.session.document();
+        document.validate()?;
+        for attachments in document.scripts.values() {
+            for attachment in attachments {
+                if !attachment.script_id.starts_with("scripts/") {
+                    continue;
+                }
+                let rel = validate_project_relative_path(&attachment.script_id)?;
+                let path = self.root.join(rel);
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) if !metadata.is_file() => {
+                        return Err(EngineError::Io(format!(
+                            "live scene save blocked: managed script '{}' is not a regular file",
+                            attachment.script_id
+                        )));
+                    }
+                    Ok(_) => {
+                        let disk_source = read_utf8(&path)?;
+                        if disk_source.replace("\r\n", "\n")
+                            != attachment.source.replace("\r\n", "\n")
+                        {
+                            return Err(EngineError::InvalidArgument(format!(
+                                "live scene save blocked: managed script '{}' differs from the loaded document; resolve the external edit and unsaved scene changes before reopening",
+                                attachment.script_id
+                            )));
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(EngineError::Io(format!(
+                            "live scene save blocked: could not inspect managed script '{}': {err}",
+                            attachment.script_id
+                        )));
+                    }
+                }
+            }
+        }
+        self.save()
+    }
+
     /// Executes `batch` atomically, registers any newly attached script paths under `scripts/`,
     /// and saves the updated project back to disk.
     pub fn execute_batch_and_save(
