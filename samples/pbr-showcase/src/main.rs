@@ -52,6 +52,8 @@ enum ShowcaseMode {
     #[cfg(feature = "native-demo")]
     RenderAnimation(String),
     #[cfg(feature = "native-demo")]
+    RenderMaskedAnimation(String),
+    #[cfg(feature = "native-demo")]
     BenchFrames(u32),
 }
 
@@ -89,6 +91,12 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<ShowcaseMo
             ShowcaseMode::RenderAnimation(value_of(&mut args, &arg, "an output directory path")?)
         }
         #[cfg(feature = "native-demo")]
+        "--render-masked-anim" => ShowcaseMode::RenderMaskedAnimation(value_of(
+            &mut args,
+            &arg,
+            "an output directory path",
+        )?),
+        #[cfg(feature = "native-demo")]
         "--bench-frames" => {
             let count = value_of(&mut args, &arg, "a frame count")?;
             let count = count.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
@@ -100,7 +108,7 @@ fn parse_mode(args: impl IntoIterator<Item = String>) -> EngineResult<ShowcaseMo
         }
         other => {
             return Err(EngineError::InvalidArgument(format!(
-                "unsupported argument '{other}' (expected --headless-smoke, or with the native-demo feature --render-screenshot <path>, --render-cc0-test <dir>, --render-character <glb> <dir>, --render-pack <pppak> <dir>, --render-lookdev <dir>, --render-anim <dir>, or --bench-frames <N>)"
+                "unsupported argument '{other}' (expected --headless-smoke, or with the native-demo feature --render-screenshot <path>, --render-cc0-test <dir>, --render-character <glb> <dir>, --render-pack <pppak> <dir>, --render-lookdev <dir>, --render-anim <dir>, --render-masked-anim <dir>, or --bench-frames <N>)"
             )));
         }
     };
@@ -139,6 +147,8 @@ fn run(mode: ShowcaseMode) -> EngineResult<()> {
         ShowcaseMode::RenderLookdev(dir) => lookdev::render_lookdev(&dir)?,
         #[cfg(feature = "native-demo")]
         ShowcaseMode::RenderAnimation(dir) => animation::render_animation(&dir)?,
+        #[cfg(feature = "native-demo")]
+        ShowcaseMode::RenderMaskedAnimation(dir) => gallery::render_masked_animation(&dir)?,
         #[cfg(feature = "native-demo")]
         ShowcaseMode::BenchFrames(count) => ruins::bench_frames(count)?,
     }
@@ -188,6 +198,11 @@ mod tests {
         );
         assert!(parse(&["--render-character", "person.glb"]).is_err());
         assert!(parse(&["--render-pack", "game.pppak"]).is_err());
+        assert_eq!(
+            parse(&["--render-masked-anim", "out"]).ok(),
+            Some(ShowcaseMode::RenderMaskedAnimation("out".into()))
+        );
+        assert!(parse(&["--render-masked-anim"]).is_err());
         assert_eq!(
             parse(&["--render-anim", "out"]).ok(),
             Some(ShowcaseMode::RenderAnimation("out".into()))

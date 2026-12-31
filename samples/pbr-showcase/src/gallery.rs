@@ -3,8 +3,8 @@
 use std::path::Path;
 use std::time::Instant;
 
-use pp_anim::{RigPlayback, RigTransition};
-use pp_base::{EngineResult, Mat4, Vec3};
+use pp_anim::{RigJointMask, RigPlayback, RigTransition};
+use pp_base::{EngineError, EngineResult, Mat4, Vec3};
 use pp_render::{
     AtmosphereParams, ColorGradingPreset, EnvironmentMood, GpuMeshId, GpuSceneRenderer,
     MaterialAtlasId, PointLightGpu, RenderCamera, RenderSettings, SceneDrawItem, SceneFrameInput,
@@ -350,6 +350,171 @@ pub(crate) fn render_character(model: &str, out_dir: &str) -> EngineResult<()> {
     if let Some(stats) = FrameTimes::of(&mut times_ms) {
         println!("character frames ok: frames={TIMED_FRAMES} size={WIDTH}x{HEIGHT} {stats}");
     }
+    Ok(())
+}
+
+/// Renders a neutral upper-body override on the existing pinned CC0 character.
+/// The default gallery and all existing playback paths are unchanged.
+pub(crate) fn render_masked_animation(out_dir: &str) -> EngineResult<()> {
+    let out_dir = Path::new(out_dir);
+    let mut renderer = GpuSceneRenderer::new_headless(WIDTH, HEIGHT)?;
+    let studio = Studio::new(&mut renderer)?;
+    let person = Character::load(&mut renderer, "blocky_01_hero")?;
+    let mut layered = person.player();
+    let mut baseline = person.player();
+    let rig = layered.rig().clone();
+    // Explicit sample-only policy: neck/head and both shoulder subtrees.
+    // Keep hips, spine ancestors and the independent leg chains untouched.
+    let names = [
+        "mixamorig:Neck",
+        "mixamorig:Head",
+        "mixamorig:LeftShoulder",
+        "mixamorig:LeftArm",
+        "mixamorig:LeftForeArm",
+        "mixamorig:LeftHand",
+        "mixamorig:RightShoulder",
+        "mixamorig:RightArm",
+        "mixamorig:RightForeArm",
+        "mixamorig:RightHand",
+    ];
+    let mut weights = vec![0.0; rig.joints().len()];
+    for name in names {
+        let i = rig
+            .joint_index(name)
+            .ok_or_else(|| EngineError::InvalidArgument(format!("gallery rig missing {name}")))?;
+        weights[i] = 1.0;
+    }
+    let mask = RigJointMask::new(rig, weights)?;
+    let idle = person.clip("idle")?;
+    let placement = Placement {
+        base: Vec3::ZERO,
+        yaw: 0.35,
+        height: 1.8,
+    };
+    let mut pairs = 0;
+    let mut unchanged_checks = 0;
+    let mut upper_matrix_changes = 0;
+    for index in 0..120 {
+        if index == 0 || index == 60 {
+            let clip = person.clip(if index == 0 { "walk" } else { "run" })?;
+            let playback = RigPlayback {
+                transition: if index == 0 {
+                    RigTransition::Cut
+                } else {
+                    RigTransition::Inertialize {
+                        half_life_sec: 0.08,
+                    }
+                },
+                ..RigPlayback::default()
+            };
+            baseline.play(clip, playback)?;
+            layered.play(clip, playback)?;
+        }
+        baseline.advance(1.0 / 60.0);
+        layered.advance(1.0 / 60.0);
+        if baseline.pose() != layered.pose()
+            || baseline.skin_matrices() != layered.skin_matrices()
+            || baseline.current() != layered.current()
+        {
+            return Err(EngineError::InvalidArgument(
+                "override changed base playback".into(),
+            ));
+        }
+        layered.override_masked(idle, 0.35, &mask, 0.75)?;
+        for (i, &weight) in mask.weights().iter().enumerate() {
+            if weight == 0.0 {
+                if layered.effective_pose()[i] != baseline.pose()[i]
+                    || layered.joint_matrices()[i] != baseline.joint_matrices()[i]
+                    || layered.skin_matrices()[i] != baseline.skin_matrices()[i]
+                {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "unselected gallery joint {i} changed"
+                    )));
+                }
+                unchanged_checks += 1;
+            } else if layered.skin_matrices()[i] != baseline.skin_matrices()[i] {
+                upper_matrix_changes += 1;
+            }
+        }
+
+        if index == 30 || index == 90 {
+            let phase = if index == 30 { "walk" } else { "run" };
+            let mut draw = |player: &pp_anim::RiggedSkeletonPlayer| -> EngineResult<Vec<u8>> {
+                let mut frame = FrameDraws {
+                    items: vec![studio.floor()],
+                    ..Default::default()
+                };
+                person.draw_pose(player, placement, &mut frame);
+                let shot = frame.view(
+                    "",
+                    Vec3::new(0.0, 1.3, 4.6),
+                    Vec3::new(0.0, 0.92, 0.0),
+                    26.0,
+                );
+                renderer.render_frame_to_rgba8(&shot.input(&studio))
+            };
+            let start = Instant::now();
+            let before = draw(&baseline)?;
+            let before_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let start = Instant::now();
+            let after = draw(&layered)?;
+            let after_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let mut upper = 0;
+            let mut lower = 0;
+            for (i, (a, b)) in before
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(after.as_chunks::<4>().0)
+                .enumerate()
+            {
+                if a != b {
+                    if i < (WIDTH * HEIGHT / 2) as usize {
+                        upper += 1;
+                    } else {
+                        lower += 1;
+                    }
+                }
+            }
+            if upper == 0 {
+                return Err(EngineError::InvalidArgument(
+                    "masked gallery upper image did not change".into(),
+                ));
+            }
+            layered.clear_masked_override()?;
+            let replay = draw(&layered)?;
+            if replay != before {
+                return Err(EngineError::InvalidArgument(
+                    "cleared gallery override did not restore reference image".into(),
+                ));
+            }
+            let details = format!(
+                "asset=blocky_01_hero phase={phase} joints={} tris={} masked_joints={} alpha=0.75 upper_half_changed={upper} lower_half_changed={lower} cleared_exact=true",
+                person.joints(),
+                person.triangles,
+                names.len()
+            );
+            GpuSceneRenderer::save_rgba8_png(
+                out_dir.join(format!("masked_{phase}_base.png")),
+                WIDTH,
+                HEIGHT,
+                &before,
+            )?;
+            GpuSceneRenderer::save_rgba8_png(
+                out_dir.join(format!("masked_{phase}_override.png")),
+                WIDTH,
+                HEIGHT,
+                &after,
+            )?;
+            println!(
+                "masked render ok: {details} base_readback_ms={before_ms:.2} override_readback_ms={after_ms:.2}"
+            );
+            pairs += 1;
+        }
+    }
+    println!(
+        "masked animation: frames=120 pairs={pairs} unselected_local_model_skin_exact={unchanged_checks} selected_skin_changes={upper_matrix_changes} base_clocks_unchanged=true"
+    );
     Ok(())
 }
 
