@@ -1589,6 +1589,7 @@ mod streamed_static_tests {
         lod: bool,
         lod_a: bool,
         multi_lod: bool,
+        terrain: bool,
         active_global_second: bool,
         active_global_b: bool,
         direct_base_b: bool,
@@ -1632,13 +1633,29 @@ mod streamed_static_tests {
             root(&mut writer, "shared", &[-1.3], [50, 255, 30, 255])?
         };
         let global = root(&mut writer, "global", &[-2.6], [220, 160, 40, 255])?;
+        let terrain = if options.terrain {
+            let name = "terrain/grid.ppfh";
+            let id = AssetId::from_path(name);
+            writer.add_entry(
+                id,
+                AssetKind::Heightfield,
+                name,
+                pp_assets::encode_heightfield(3, 3, &[2., 3., 4., 3., 4., 5., 4., 5., 6.])?,
+            )?;
+            Some(pp_world::BakedTerrain {
+                heightfield: id,
+                sample_spacing: 8.0,
+            })
+        } else {
+            None
+        };
         let world = BakedWorld {
             version: BAKED_WORLD_VERSION,
             cell_size: 16.0,
             chunks: vec![
                 BakedWorldChunk {
                     coord: [0, 0],
-                    terrain: None,
+                    terrain: terrain.clone(),
                     visual_assets: vec![a.0, shared.0],
                     active_assets: if options.active_b {
                         vec![b.0, global.0]
@@ -1648,7 +1665,7 @@ mod streamed_static_tests {
                 },
                 BakedWorldChunk {
                     coord: [1, 0],
-                    terrain: None,
+                    terrain: terrain.clone(),
                     visual_assets: if options.direct_shared_base_second {
                         vec![shared.0, shared.1.base]
                     } else {
@@ -1664,7 +1681,7 @@ mod streamed_static_tests {
                 },
                 BakedWorldChunk {
                     coord: [10, 0],
-                    terrain: None,
+                    terrain: terrain.clone(),
                     visual_assets: if options.direct_base_b {
                         vec![b.0, shared.1.base]
                     } else {
@@ -2859,6 +2876,104 @@ mod streamed_static_tests {
         Ok(())
     }
 
+    #[test]
+    fn terrain_ownership_independent_of_visual_lod_pins() -> EngineResult<()> {
+        let fixture = fixture_variant(FixtureOptions {
+            lod: true,
+            terrain: true,
+            ..FixtureOptions::default()
+        })?;
+        let cfg = ProjectRunConfig::default();
+        let terrain = AssetId::from_path("terrain/grid.ppfh");
+        let a = pp_world::ChunkCoord::new(0, 0);
+        let shared = pp_world::ChunkCoord::new(1, 0);
+        let ray_a = DVec3::new(8., 40., 8.);
+        let ray_shared = DVec3::new(24., 40., 8.);
+        let policy = StaticLodDistance::new(16.0)?;
+        for mode in 0..3 {
+            let mut session = if mode == 2 {
+                LiveProjectSession::open_pak_file_selected_lods(&fixture.path, &cfg)?
+            } else {
+                LiveProjectSession::open_pak_file(&fixture.path, &cfg)?
+            };
+            let report = session.step_fixed_tick()?.resolver_report.unwrap();
+            let initial = session.active_terrain_snapshot();
+            assert_eq!(initial.len(), 1); // default eye just beyond the second active radius
+            assert!(initial.contains_key(&a));
+            assert_eq!(
+                session
+                    .world_loader()
+                    .unwrap()
+                    .resolver()
+                    .ref_count(terrain),
+                2
+            );
+            assert!((session.terrain_test_ray(ray_a)?.unwrap().point[1] - 4.).abs() < 0.05);
+            let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+            let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+            gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+            let near_used = session.world_loader().unwrap().resolver().used_bytes();
+            *session.camera_mut() =
+                crate::OrbitCamera::from_eye_and_target([0., 30., 6.], DVec3::new(0., 0.5, 0.));
+            gpu.sync_streamed_with_lod(
+                &mut renderer,
+                &mut session,
+                None,
+                (mode != 0).then_some(policy),
+            )?;
+            let (draws, _, tickets) =
+                gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+            assert_eq!(readback(&mut renderer, &session, &draws)?.len(), 230400);
+            gpu.accept_selected_submission(&mut renderer, &mut session, true, &tickets)?;
+            if mode == 2 {
+                assert_eq!(
+                    session
+                        .selected_only_lod(fixture.shared.1.base)
+                        .unwrap()
+                        .0
+                        .level,
+                    1
+                );
+                let report = session.set_selected_lod_budget(near_used)?;
+                assert!(report.evicted.iter().any(|e| e.id == fixture.shared.1.base));
+                gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+                let _ = session.set_selected_lod_budget(cfg.stream_budget_bytes)?;
+            }
+            assert_eq!(session.active_terrain_snapshot(), initial);
+            assert_eq!(
+                session
+                    .world_loader()
+                    .unwrap()
+                    .resolver()
+                    .ref_count(terrain),
+                2
+            );
+            assert!((session.terrain_test_ray(ray_a)?.unwrap().point[1] - 4.).abs() < 0.05);
+            *session.camera_mut() =
+                crate::OrbitCamera::from_eye_and_target([36., 2., 8.], DVec3::new(36., 0., 12.));
+            let report = session.step_fixed_tick()?.resolver_report.unwrap();
+            gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+            let loader = session.world_loader().unwrap();
+            assert_eq!(loader.state_of(a), pp_world::ChunkState::Visual);
+            assert_eq!(loader.state_of(shared), pp_world::ChunkState::Active);
+            assert_eq!(loader.resolver().ref_count(terrain), 2);
+            assert_eq!(
+                session
+                    .active_terrain_snapshot()
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![shared]
+            );
+            assert!(session.terrain_test_ray(ray_a)?.is_none());
+            assert!((session.terrain_test_ray(ray_shared)?.unwrap().point[1] - 4.).abs() < 0.05);
+            assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+            println!(
+                "actual native terrain mode {mode}: terrain hard refs2, independent LOD selection/pressure, Active→Visual removes ray while shared Active stays; GPU release leaks0"
+            );
+        }
+        Ok(())
+    }
     #[test]
     fn warm_selected_static_lod_releases_previous_base_pin() -> EngineResult<()> {
         let fixture = fixture_with_options(false, true)?;

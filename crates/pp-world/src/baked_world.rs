@@ -108,6 +108,19 @@ pub struct WorldLoadReport {
     pub streaming: ResolverReport,
 }
 
+/// Borrowed decoded authored terrain for a currently resident chunk.
+/// Physics consumers must separately require Active residency; Visual assets
+/// are deliberately resident too. No collider or CDLOD allocation occurs.
+#[derive(Debug, Clone, Copy)]
+pub struct ResidentTerrain<'a> {
+    pub heightfield: AssetId,
+    pub center_world: [f64; 2],
+    pub corner_world: [f64; 2],
+    pub width: u32,
+    pub depth: u32,
+    pub sample_spacing: f32,
+    pub heights: &'a [f32],
+}
 /// An owned heightfield and matching terrain-local CDLOD leaves for one chunk.
 #[derive(Debug)]
 pub struct LoadedTerrainView {
@@ -863,6 +876,48 @@ impl BakedWorldLoader {
         })
     }
 
+    /// Actual resident terrain payload without copying samples or decoding
+    /// unloaded assets. The grid is centered using its authored extents,
+    /// including a tolerated footprint difference from the nominal cell.
+    pub fn resident_terrain(&self, coord: ChunkCoord) -> EngineResult<Option<ResidentTerrain<'_>>> {
+        let state = self.state_of(coord);
+        if state == ChunkState::Unloaded {
+            return Ok(None);
+        }
+        let Some(meta) = self.chunks.get(&coord).and_then(|c| c.terrain.as_ref()) else {
+            return Ok(None);
+        };
+        if !self
+            .effective_chunk_assets(coord, state)
+            .is_some_and(|ids| ids.contains(&meta.heightfield))
+            || self.resolver.ref_count(meta.heightfield) == 0
+        {
+            return Err(invalid("resident terrain has no hard owner"));
+        }
+        let Some(CookedAsset::Heightfield(h)) = self.resolver.asset(meta.heightfield) else {
+            return Err(invalid("resident terrain payload missing"));
+        };
+        let size = self.streamer.cell_size();
+        validate_terrain_footprint(h.width, h.depth, meta.sample_spacing, size)?;
+        let (x, z) = coord.center_world(size);
+        let spacing = f64::from(meta.sample_spacing);
+        let corner = [
+            x - f64::from(h.width - 1) * spacing * 0.5,
+            z - f64::from(h.depth - 1) * spacing * 0.5,
+        ];
+        if !corner.iter().chain([x, z].iter()).all(|v| v.is_finite()) {
+            return Err(invalid("resident terrain origin is not finite"));
+        }
+        Ok(Some(ResidentTerrain {
+            heightfield: meta.heightfield,
+            center_world: [x, z],
+            corner_world: corner,
+            width: h.width,
+            depth: h.depth,
+            sample_spacing: meta.sample_spacing,
+            heights: &h.heights,
+        }))
+    }
     /// Select CDLOD patches from absolute world-space camera coordinates.
     /// The returned transient CPU view is separate from the residency budget.
     pub fn terrain_view(
@@ -870,21 +925,15 @@ impl BakedWorldLoader {
         coord: ChunkCoord,
         camera_world: [f64; 2],
     ) -> EngineResult<Option<LoadedTerrainView>> {
-        if self.state_of(coord) == ChunkState::Unloaded {
-            return Ok(None);
-        }
-        let Some(meta) = self.chunks.get(&coord).and_then(|c| c.terrain.as_ref()) else {
+        let Some(source) = self.resident_terrain(coord)? else {
             return Ok(None);
         };
-        let Some(CookedAsset::Heightfield(h)) = self.resolver.asset(meta.heightfield) else {
-            return Err(invalid("resident terrain payload missing"));
-        };
-        let (x, z) = coord.center_world(self.streamer.cell_size());
+        let [x, z] = source.center_world;
         let terrain = HeightmapTerrain::from_heights(
-            h.width,
-            h.depth,
-            meta.sample_spacing,
-            h.heights.clone(),
+            source.width,
+            source.depth,
+            source.sample_spacing,
+            source.heights.to_vec(),
         )?;
         let patches = terrain.cdlod_patches([camera_world[0] - x, camera_world[1] - z])?;
         Ok(Some(LoadedTerrainView {
@@ -1120,6 +1169,50 @@ mod tests {
         assert!(report.streaming.evicted.iter().any(|e| e.id == shared));
     }
 
+    #[test]
+    fn resident_terrain_borrows_actual_payload_and_tolerated_extent() {
+        let (bundle, table, _, _, _) = fixture();
+        let mut manifest = BakedWorld::from_pack(&bundle, table).unwrap();
+        let ca = ChunkCoord::new(25_000, -25_000);
+        let spacing = f32::from_bits(5.0f32.to_bits() + 1);
+        let chunk = manifest
+            .chunks
+            .iter_mut()
+            .find(|c| chunk_coord(c) == ca)
+            .unwrap();
+        chunk.terrain.as_mut().unwrap().sample_spacing = spacing;
+        let mut world = BakedWorldLoader::new(manifest, bundle, 10_000, 5., 15., 25.).unwrap();
+        assert!(world.resident_terrain(ca).unwrap().is_none());
+        let (x, z) = ca.center_world(10.);
+        world.update(x, z).unwrap();
+        let source = world.resident_terrain(ca).unwrap().unwrap();
+        assert_eq!(source.center_world, [x, z]);
+        assert_eq!(
+            (source.width, source.depth, source.sample_spacing),
+            (3, 3, spacing)
+        );
+        assert_eq!(
+            source.corner_world,
+            [x - f64::from(spacing), z - f64::from(spacing)]
+        );
+        assert_ne!(source.corner_world, [x - 5., z - 5.]);
+        let Some(CookedAsset::Heightfield(decoded)) = world.resolver().asset(source.heightfield)
+        else {
+            panic!("missing decoded heightfield")
+        };
+        assert_eq!(source.heights.as_ptr(), decoded.heights.as_ptr());
+        assert_eq!(source.heights.len(), 9);
+        let id = source.heightfield;
+        world.update(x + 10., z).unwrap();
+        assert_eq!(world.state_of(ca), ChunkState::Visual);
+        assert!(world.resident_terrain(ca).unwrap().is_some());
+        assert!(world.resolver().ref_count(id) > 0);
+        world.update(x + 1000., z).unwrap();
+        assert!(world.resident_terrain(ca).unwrap().is_none());
+        println!(
+            "actual borrowed height samples and non-nominal f64 corner, Active/Visual/Unloaded ownership"
+        );
+    }
     #[test]
     fn bad_world_metadata_or_insufficient_budget_never_commits_chunk_state() {
         let (bundle, table, _, _, _) = fixture();

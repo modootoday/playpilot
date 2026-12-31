@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::active_terrain::ActiveTerrainColliders;
 use pp_assets::{
     AssetId, AssetKind, PakReader, PakSceneBundle, decode_scene_bindings_with_transforms,
     validate_node_world_transform,
@@ -27,7 +28,7 @@ use pp_script::{
     BudgetKind, CameraCommand, LuauRuntime, ScriptBudget, ScriptCameraState, ScriptHealth,
     ScriptId, ScriptRaycastHandler, ScriptRaycastHit,
 };
-use pp_world::{BakedWorld, BakedWorldLoader, ChunkState};
+use pp_world::{BakedWorld, BakedWorldLoader};
 use serde::{Deserialize, Serialize};
 
 use crate::project::StudioProject;
@@ -451,6 +452,7 @@ fn execute_headless(
     let mut anim_triggers_emitted = 0usize;
     let mut camera_commands_applied = 0usize;
     let mut last_stream_xz: Option<[f64; 2]> = None;
+    let mut active_terrain = ActiveTerrainColliders::default();
 
     let mut script_ids = Vec::with_capacity(scripts.len());
     for (name, source) in scripts {
@@ -465,24 +467,21 @@ fn execute_headless(
     }
 
     let mut physics_substeps = 0u32;
-    for tick in 0..config.ticks {
+    for _ in 0..config.ticks {
         if let Some(loader) = world_loader.as_mut() {
             let cam_xz = [camera_state.position.x, camera_state.position.z];
             let needs_update = last_stream_xz.is_none_or(|prev| {
                 (prev[0] - cam_xz[0]).abs() > 1e-6 || (prev[1] - cam_xz[1]).abs() > 1e-6
             });
             if needs_update {
-                let report = loader.update(cam_xz[0], cam_xz[1])?;
-                last_stream_xz = Some(cam_xz);
-                if tick == 0 || !report.transitions.activated.is_empty() {
-                    let active_coords: Vec<_> = loader
-                        .resident_chunks()
-                        .filter_map(|(coord, state)| (state == ChunkState::Active).then_some(coord))
-                        .collect();
-                    for coord in active_coords {
-                        let _ = loader.terrain_view(coord, cam_xz)?;
-                    }
+                loader.update(cam_xz[0], cam_xz[1])?;
+                {
+                    let mut physics = physics
+                        .lock()
+                        .map_err(|_| EngineError::Internal("physics mutex poisoned".into()))?;
+                    active_terrain.reconcile(&mut *physics, loader)?;
                 }
+                last_stream_xz = Some(cam_xz);
             }
         }
 
@@ -560,6 +559,12 @@ fn execute_headless(
 
     // Release closure borrows on `physics` and `body_to_entity` cleanly before shutdown.
     luau.set_raycast_handler(None);
+    {
+        let mut physics = physics
+            .lock()
+            .map_err(|_| EngineError::Internal("physics mutex poisoned".into()))?;
+        active_terrain.clear(&mut *physics)?;
+    }
 
     let mut active_scripts = 0usize;
     let mut quarantined_scripts = 0usize;

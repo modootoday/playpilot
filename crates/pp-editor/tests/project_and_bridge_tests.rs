@@ -955,3 +955,227 @@ fn project_stage_cook_and_run_streams_authored_world_chunks_e2e() -> EngineResul
     }
     Ok(())
 }
+
+#[test]
+fn authored_active_terrain_raycast_live_and_headless_e2e() -> EngineResult<()> {
+    use pp_editor::{LiveProjectSession, OrbitCamera};
+    use pp_world::{ChunkCoord, ChunkState};
+    let bin = env!("CARGO_BIN_EXE_playpilot");
+    let cooker = std::path::Path::new(bin)
+        .parent()
+        .unwrap()
+        .join(if cfg!(windows) {
+            "pp-cook.exe"
+        } else {
+            "pp-cook"
+        });
+    if !cooker.is_file() {
+        println!("external cooker not built; build pp-cook for authored terrain E2E");
+        return Ok(());
+    }
+    let temp = TempDirGuard::new("active_terrain_e2e")?;
+    let proj = temp.path.join("project");
+    let pak = temp.path.join("terrain.pppak");
+    let mut project = StudioProject::scaffold(&proj, "active-terrain", "Active terrain fixture")?;
+    let script = r#"
+local function check(label, x, z, y, nx, nz)
+    local h = host.raycast(x, 40, z, 0, -1, 0, 80)
+    if h ~= nil and h.entity_raw == 0 and math.abs(h.px-x) < 0.001 and math.abs(h.pz-z) < 0.001
+        and math.abs(h.py-y) < 0.05 and math.abs(h.distance-(40-y)) < 0.05
+        and h.ny > 0.95 and math.abs(h.nx-nx) < 0.03 and math.abs(h.nz-nz) < 0.03 then
+        host.set_flag(label, true)
+        host.play_audio(label, 0.5, 1.0)
+    end
+end
+function on_init()
+    if host.raycast(24,40,40,0,-1,0,80) == nil then
+        host.set_flag("init_clear", true)
+    end
+end
+function on_tick(_dt)
+    check("terrain_a",24,40,7.5,-0.1238,-0.0619)
+    check("terrain_shared",88,40,7.5,-0.1238,-0.0619)
+    check("terrain_b",540,-360,12.5,0.1204,-0.2408)
+end
+"#;
+    project.execute_batch_and_save(&AiStudioCommandBatch::new(
+        "ground_probe",
+        vec![AiStudioCommand::AttachScript {
+            entity_id: 1,
+            script: StudioScriptAttachment {
+                script_id: "scripts/terrain_probe.luau".into(),
+                source: script.into(),
+                enabled: true,
+            },
+        }],
+    ))?;
+    let terrain = proj.join("assets/terrain");
+    fs::create_dir_all(&terrain).map_err(|e| EngineError::Io(e.to_string()))?;
+    let grid = |width: u32, spacing: f32, heights: Vec<f32>| serde_json::json!({"schema":"heightfield","schema_version":1,"width":width,"depth":width,"cell_size_meters":spacing,"heights":heights});
+    let a = grid(
+        3,
+        32.0,
+        (0..3)
+            .flat_map(|z| (0..3).map(move |x| 2.0 + 4.0 * x as f32 + 2.0 * z as f32))
+            .collect(),
+    );
+    let b = grid(
+        5,
+        16.0,
+        (0..5)
+            .flat_map(|z| (0..5).map(move |x| 10.0 - 2.0 * x as f32 + 4.0 * z as f32))
+            .collect(),
+    );
+    fs::write(
+        terrain.join("a.heightfield.json"),
+        serde_json::to_vec(&a).unwrap(),
+    )
+    .map_err(|e| EngineError::Io(e.to_string()))?;
+    fs::write(
+        terrain.join("b.heightfield.json"),
+        serde_json::to_vec(&b).unwrap(),
+    )
+    .map_err(|e| EngineError::Io(e.to_string()))?;
+    let worlds = proj.join("worlds");
+    fs::create_dir_all(&worlds).map_err(|e| EngineError::Io(e.to_string()))?;
+    let world = serde_json::json!({"version":1,"cell_size":64.0,"chunks":[
+        {"coord":[0,0],"terrain":{"heightfield":"assets/terrain/a.heightfield.json","sample_spacing":32.0},"visual_assets":[],"active_assets":[]},
+        {"coord":[1,0],"terrain":{"heightfield":"assets/terrain/a.heightfield.json","sample_spacing":32.0},"visual_assets":[],"active_assets":[]},
+        {"coord":[8,-6],"terrain":{"heightfield":"assets/terrain/b.heightfield.json","sample_spacing":16.0},"visual_assets":[],"active_assets":[]}
+    ]});
+    fs::write(
+        worlds.join("terrain.world-chunks.json"),
+        serde_json::to_vec(&world).unwrap(),
+    )
+    .map_err(|e| EngineError::Io(e.to_string()))?;
+    let cooked = Command::new(bin)
+        .arg("cook")
+        .arg(&proj)
+        .arg("--output")
+        .arg(&pak)
+        .arg("--cooker")
+        .arg(&cooker)
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(
+        cooked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cooked.stderr)
+    );
+    let verified = Command::new(&cooker)
+        .args(["verify", "--input"])
+        .arg(&pak)
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    println!(
+        "actual external authoring cook+verify {}",
+        String::from_utf8_lossy(&verified.stdout).trim()
+    );
+
+    let cases = [
+        ([32.0, 2.0, 32.0], 3),
+        ([180.0, 2.0, 32.0], 2),
+        ([544.0, 2.0, -352.0], 2),
+    ];
+    let mut observed = Vec::new();
+    for (eye, wanted) in cases {
+        let camera = format!("{},{},{}", eye[0], eye[1], eye[2]);
+        let run = Command::new(bin)
+            .arg("run")
+            .arg(&pak)
+            .args(["--ticks", "3", "--render-frames", "0", "--camera", &camera])
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))?;
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(report["passed"], true);
+        assert_eq!(report["source_kind"], "pppak");
+        let flags = report["world_flags_set"].as_u64().unwrap();
+        println!(
+            "headless authored terrain eye={eye:?} affirmative flags={flags} required={wanted} report={report}"
+        );
+        observed.push(flags);
+    }
+    let cfg = ProjectRunConfig {
+        camera_position: cases[0].0,
+        ..ProjectRunConfig::default()
+    };
+    let mut session = LiveProjectSession::open_pak_file(&pak, &cfg)?;
+    let mut live = Vec::new();
+    for eye in [cases[0].0, cases[0].0, cases[1].0, cases[2].0, cases[0].0] {
+        *session.camera_mut() =
+            OrbitCamera::from_eye_and_target(eye, DVec3::new(eye[0], 0.0, eye[2] + 4.0));
+        let tick = session.step_fixed_tick()?;
+        assert_eq!(tick.quarantined_scripts, 0);
+        let loader = session.world_loader().unwrap();
+        let states = [
+            loader.state_of(ChunkCoord::new(0, 0)),
+            loader.state_of(ChunkCoord::new(1, 0)),
+            loader.state_of(ChunkCoord::new(8, -6)),
+        ];
+        if eye == cases[1].0 {
+            assert_eq!(states[0], ChunkState::Visual);
+            assert!(
+                loader
+                    .resolver()
+                    .asset(AssetId::from_path("assets/terrain/a.ppfh"))
+                    .is_some()
+            );
+        }
+        let mut cues: Vec<_> = tick.audio_cues.into_iter().map(|cue| cue.cue_id).collect();
+        cues.sort();
+        println!(
+            "live authored terrain eye={eye:?} states={states:?} affirmative cues={cues:?} {}",
+            session.script_status_summary()
+        );
+        live.push(cues);
+    }
+    assert_eq!(
+        observed,
+        vec![3, 2, 2],
+        "headless Active terrain affirmative ray checks, including unchanged init miss"
+    );
+    assert_eq!(
+        live,
+        vec![
+            vec!["terrain_a".to_owned(), "terrain_shared".to_owned()],
+            vec!["terrain_a".to_owned(), "terrain_shared".to_owned()],
+            vec!["terrain_shared".to_owned()],
+            vec!["terrain_b".to_owned()],
+            vec!["terrain_a".to_owned(), "terrain_shared".to_owned()]
+        ],
+        "live terrain physics follows Active coordinates, not resolver residency"
+    );
+    let rectangular = serde_json::json!({"schema":"heightfield","schema_version":1,
+        "width":3,"depth":2,"cell_size_meters":32.0,"heights":[2.,6.,10.,4.,8.,12.]});
+    fs::write(
+        terrain.join("a.heightfield.json"),
+        serde_json::to_vec(&rectangular).unwrap(),
+    )
+    .map_err(|e| EngineError::Io(e.to_string()))?;
+    let invalid = Command::new(bin)
+        .arg("cook")
+        .arg(&proj)
+        .arg("--output")
+        .arg(temp.path.join("invalid.pppak"))
+        .arg("--cooker")
+        .arg(&cooker)
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    let error = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        !invalid.status.success() && error.contains("footprint"),
+        "{error}"
+    );
+    println!("actual authored rectangular terrain footprint rejected: {error}");
+    Ok(())
+}
