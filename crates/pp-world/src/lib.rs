@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod baked_world;
+pub mod biome;
 pub mod cdlod;
 pub mod coverage;
 pub mod foliage;
@@ -19,6 +20,7 @@ pub use baked_world::{
     BAKED_WORLD_VERSION, BakedTerrain, BakedWorld, BakedWorldChunk, BakedWorldLoader,
     LoadedTerrainView, WorldLoadReport,
 };
+pub use biome::normalize_squared_weights;
 pub use coverage::{CoverageReadiness, CoverageTier};
 pub use foliage::{FoliageInstance, FoliageSystem, PaintPatchConfig, ScatterConfig};
 pub use geo_clipmap::{

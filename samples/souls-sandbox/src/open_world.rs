@@ -9,7 +9,10 @@ use std::sync::OnceLock;
 
 use pp_base::{DVec3, EngineError, EngineResult, Vec3};
 use pp_render::{MeshData, PbrVertex};
-use pp_world::{GeoClipmap, GeoClipmapConfig, GeoClipmapRing, PlanarAabb, PolylineField};
+use pp_world::{
+    GeoClipmap, GeoClipmapConfig, GeoClipmapRing, PlanarAabb, PolylineField,
+    normalize_squared_weights,
+};
 
 // ---------------------------------------------------------------------------
 // Canonical World Dimensions (`24,576 m x 24,576 m = 603.98 km^2`, ~Seoul)
@@ -586,9 +589,30 @@ impl SeoulScaleWorldField {
         pts
     }
 
-    /// Evaluates a smooth domain-warped 7-biome partition-of-unity weight vector
-    /// (`w_i in [0, 1]`, `sum(w_i) == 1.0`) driving both geomorphology and PBR palettes.
+    /// Evaluates a smooth domain-warped seven-biome weight vector for
+    /// geomorphology and PBR palettes. Finite valid scores are an approximate
+    /// partition of unity; invalid/degenerate input selects the sanctuary lane.
     pub fn sample_biome_weights(wx: f64, wz: f64) -> [f64; RegionId::COUNT] {
+        // The three-octave noise lattice addresses adjacent i64 cells. Keep
+        // out-of-range coordinates away from integer saturation/overflow;
+        // this numerical guard is far beyond the authored world extent.
+        const LATTICE_LIMIT: f64 = (i64::MAX as f64 * 0.5) / (0.00014 * 2.03 * 2.03);
+        let normalized = if wx.abs() <= LATTICE_LIMIT && wz.abs() <= LATTICE_LIMIT {
+            normalize_squared_weights(Self::raw_biome_scores(wx, wz), 1e-12)
+        } else {
+            None
+        };
+        match normalized {
+            Some(weights) => weights,
+            None => {
+                let mut fallback = [0.0_f64; RegionId::COUNT];
+                fallback[0] = 1.0;
+                fallback
+            }
+        }
+    }
+
+    fn raw_biome_scores(wx: f64, wz: f64) -> [f64; RegionId::COUNT] {
         // Gentle domain warp eliminates geometric arcs and straight borders.
         let warp_x = (fbm_2d(wx * 0.00014 + 11.7, wz * 0.00014 - 4.3, 3) - 0.5) * 1_900.0;
         let warp_z = (fbm_2d(wx * 0.00014 - 6.1, wz * 0.00014 + 9.4, 3) - 0.5) * 1_900.0;
@@ -621,7 +645,7 @@ impl SeoulScaleWorldField {
         // 6. Duskcrag Caldera southern volcanic massif.
         let s_dusk = gauss(qx + 2_200.0, qz - 8_400.0, 4_800.0, 4_000.0) * 1.35;
 
-        let raw = [
+        [
             s_sanctuary + 0.04,
             s_crown + 0.02,
             s_sunken + 0.02,
@@ -629,23 +653,7 @@ impl SeoulScaleWorldField {
             s_mire + 0.02,
             s_cinder + 0.02,
             s_dusk + 0.02,
-        ];
-        // Mild sharpening keeps biomes distinct while remaining C2-smooth everywhere.
-        let mut shaped = [0.0_f64; RegionId::COUNT];
-        let mut sum = 0.0_f64;
-        for (slot, &v) in shaped.iter_mut().zip(raw.iter()) {
-            let s = v * v;
-            *slot = s;
-            sum += s;
-        }
-        if sum > 1e-12 {
-            for slot in &mut shaped {
-                *slot /= sum;
-            }
-        } else {
-            shaped[0] = 1.0;
-        }
-        shaped
+        ]
     }
 
     /// Classifies the canonical [`RegionId`] owning world position `(wx, wz)`.
@@ -2882,6 +2890,100 @@ mod tests {
     }
 
     #[test]
+    fn actual_biome_weights_keep_original_ordered_bits() {
+        use std::{hint::black_box, time::Instant};
+        // Test-only arithmetic reference to the original seven-lane loop.
+        let original = |raw: [f64; RegionId::COUNT]| {
+            let mut shaped = [0.0_f64; RegionId::COUNT];
+            let mut sum = 0.0_f64;
+            for (slot, &v) in shaped.iter_mut().zip(raw.iter()) {
+                let s = v * v;
+                *slot = s;
+                sum += s;
+            }
+            assert!(sum > 1e-12 && sum.is_finite());
+            for slot in &mut shaped {
+                *slot /= sum;
+            }
+            (shaped, sum)
+        };
+        let mut probes = Vec::new();
+        for ix in -32..=32 {
+            for iz in -32..=32 {
+                probes.push([f64::from(ix) * 384.0, f64::from(iz) * 384.0]);
+            }
+        }
+        for wp in &GRACE_WAYPOINTS {
+            probes.push(wp.xz);
+        }
+        for step in 0..400 {
+            let x = -6000.0 + f64::from(step) * 32.0;
+            probes.push([x, 1200.0]);
+            probes.push([x + 16.0, 1200.0]);
+        }
+        let mut min_total = f64::INFINITY;
+        let mut max_error = 0.0f64;
+        for &[x, z] in &probes {
+            let raw = SeoulScaleWorldField::raw_biome_scores(x, z);
+            let (expected, total) = original(raw);
+            let actual = SeoulScaleWorldField::sample_biome_weights(x, z);
+            min_total = min_total.min(total);
+            max_error = max_error.max((actual.into_iter().sum::<f64>() - 1.0).abs());
+            assert_eq!(
+                actual.map(f64::to_bits),
+                expected.map(f64::to_bits),
+                "weight bits at ({x}, {z})"
+            );
+        }
+        assert!(min_total >= 0.004 - 1e-15);
+        assert!(max_error < 1e-9);
+        let sanctuary = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        for invalid in [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+            -f64::MAX,
+        ] {
+            assert_eq!(
+                SeoulScaleWorldField::sample_biome_weights(invalid, 0.0),
+                sanctuary
+            );
+            assert_eq!(
+                SeoulScaleWorldField::sample_biome_weights(0.0, invalid),
+                sanctuary
+            );
+        }
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let start = Instant::now();
+            for &[x, z] in &probes {
+                black_box(
+                    original(SeoulScaleWorldField::raw_biome_scores(
+                        black_box(x),
+                        black_box(z),
+                    ))
+                    .0,
+                );
+            }
+            let old = start.elapsed().as_micros();
+            let start = Instant::now();
+            for &[x, z] in &probes {
+                black_box(SeoulScaleWorldField::sample_biome_weights(
+                    black_box(x),
+                    black_box(z),
+                ));
+            }
+            times.push([old, start.elapsed().as_micros()]);
+        }
+        println!(
+            "actual biome raw/normalized parity {} points / {} lanes, minimum squared total={min_total:.12}, max partition error={max_error:e}; paired debug CPU batches old/new us={times:?}",
+            probes.len(),
+            probes.len() * RegionId::COUNT
+        );
+    }
+
+    #[test]
     fn biome_weights_form_smooth_partition_of_unity() {
         let mut dominant = [false; RegionId::COUNT];
         for iz in -10..=10 {
@@ -2919,6 +3021,7 @@ mod tests {
             .sqrt();
             max_delta = max_delta.max(d);
         }
+        println!("existing biome 441-grid/400-transect max color delta={max_delta:.8}");
         assert!(
             max_delta < 0.08,
             "detected sharp biome color jump: max_delta={max_delta}"
