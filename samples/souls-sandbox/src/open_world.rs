@@ -990,6 +990,7 @@ pub struct SampleClipmap {
     geometry: GeoClipmap,
     meshes: Vec<Option<MeshData>>,
     last_field_evaluations: usize,
+    surface_revision: u64,
 }
 
 type TerrainMeta = (f64, [f64; RegionId::COUNT], f64);
@@ -1008,6 +1009,7 @@ impl SampleClipmap {
             geometry: GeoClipmap::new(GeoClipmapConfig::default())?,
             meshes: vec![None; CLIPMAP_RING_COUNT],
             last_field_evaluations: 0,
+            surface_revision: 0,
         })
     }
 
@@ -1049,6 +1051,9 @@ impl SampleClipmap {
             shaded.push((index, shade_ring(&staged.rings()[index], &meta)?));
         }
         self.geometry = staged;
+        if !dirty.is_empty() {
+            self.surface_revision = self.surface_revision.wrapping_add(1);
+        }
         for (index, mesh) in shaded {
             self.meshes[index] = Some(mesh);
         }
@@ -1059,6 +1064,16 @@ impl SampleClipmap {
     /// Actual geometry committed by the engine.
     pub fn rings(&self) -> &[GeoClipmapRing] {
         self.geometry.rings()
+    }
+
+    /// Increases only when a new committed terrain surface is published.
+    pub fn surface_revision(&self) -> u64 {
+        self.surface_revision
+    }
+
+    /// Committed surface height across all rings, excluding moving holes.
+    pub fn surface_height_at(&self, wx: f64, wz: f64) -> Option<f64> {
+        self.geometry.surface_height_at(wx, wz)
     }
 
     /// Render-ready mesh for an actual committed level.
@@ -1310,7 +1325,7 @@ impl CellPropStreamer {
         self.props.clear();
         self.active_cells = 0;
 
-        let half_dim = CELL_GRID_DIM / 2;
+        let mut stats = CellProbeStats::default();
         let r = STREAM_WINDOW_RADIUS_CELLS;
         for dz in -r..=r {
             for dx in -r..=r {
@@ -1321,159 +1336,584 @@ impl CellPropStreamer {
                 }
                 self.active_cells += 1;
 
-                // Leave the handcrafted `(0, 0)` sanctuary clear of procedural clutter.
-                let rel_x = cx - half_dim;
-                let rel_z = cz - half_dim;
-                if rel_x.abs() <= 1 && rel_z.abs() <= 1 {
-                    continue;
-                }
-
-                let mut seed = splitmix64(
-                    ((cx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                        ^ ((cz as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-                        ^ 0xA54E_6A7E_2026,
-                );
-                let count = 2 + (seed % 4) as usize;
-                for _ in 0..count {
-                    if self.props.len() >= MAX_STREAMED_PROPS {
-                        return;
-                    }
-                    seed = splitmix64(seed);
-                    let fx = (seed & 0xFFFF) as f64 / 65_535.0;
-                    seed = splitmix64(seed);
-                    let fz = (seed & 0xFFFF) as f64 / 65_535.0;
-                    seed = splitmix64(seed);
-                    let fyaw = ((seed & 0xFFFF) as f64 / 65_535.0) * TAU;
-                    seed = splitmix64(seed);
-                    let fscale = (seed & 0xFFFF) as f64 / 65_535.0;
-                    seed = splitmix64(seed);
-                    let pick = (seed % 100) as u32;
-
-                    let px = (rel_x as f64 + 0.08 + fx * 0.84) * CELL_SIZE_M;
-                    let pz = (rel_z as f64 + 0.08 + fz * 0.84) * CELL_SIZE_M;
-                    // Keep props clear of continental stone-causeway roadbeds.
-                    if SeoulScaleWorldField::sample_road_factor(px, pz) > 0.25 {
-                        continue;
-                    }
-                    let surf = SeoulScaleWorldField::sample_surface(px, pz, 2.5, sanctuary_fn);
-                    let py = surf.height;
-                    if py < RIVER_WATER_LEVEL_M + 2.5 || surf.normal.y < 0.72 {
-                        continue;
-                    }
-
-                    // Ecotone probabilistic biome selection from smooth partition-of-unity weights.
-                    let bw = SeoulScaleWorldField::sample_biome_weights(px, pz);
-                    let u_biome = (seed & 0xFFFF) as f64 / 65_535.0;
-                    let mut acc = 0.0_f64;
-                    let mut chosen = 0_usize;
-                    for (idx, &wi) in bw.iter().enumerate() {
-                        acc += wi;
-                        if u_biome <= acc {
-                            chosen = idx;
-                            break;
-                        }
-                    }
-                    let (kind, scale, tint) = match chosen {
-                        3 => {
-                            if pick < 68 {
-                                (
-                                    StreamPropKind::SpectralTree,
-                                    (1.1 + fscale * 1.1) as f32,
-                                    [1.15, 0.96, 0.56, 1.0],
-                                )
-                            } else {
-                                (
-                                    StreamPropKind::GothicPillar,
-                                    (1.2 + fscale * 0.8) as f32,
-                                    [0.95, 0.88, 0.72, 1.0],
-                                )
-                            }
-                        }
-                        5 | 6 => {
-                            if pick < 55 {
-                                (
-                                    StreamPropKind::BasaltMonolith,
-                                    (1.8 + fscale * 2.2) as f32,
-                                    [0.32, 0.27, 0.26, 1.0],
-                                )
-                            } else if pick < 85 {
-                                (
-                                    StreamPropKind::RuinedArch,
-                                    (1.1 + fscale * 0.7) as f32,
-                                    [0.52, 0.42, 0.36, 1.0],
-                                )
-                            } else {
-                                (StreamPropKind::RoadBrazier, 1.25, [1.0, 0.85, 0.62, 1.0])
-                            }
-                        }
-                        4 => {
-                            if pick < 60 {
-                                (
-                                    StreamPropKind::GothicPillar,
-                                    (1.4 + fscale * 1.2) as f32,
-                                    [0.52, 0.58, 0.62, 1.0],
-                                )
-                            } else {
-                                (
-                                    StreamPropKind::SpectralTree,
-                                    (0.95 + fscale * 0.9) as f32,
-                                    [0.45, 0.56, 0.52, 1.0],
-                                )
-                            }
-                        }
-                        1 => {
-                            if pick < 45 {
-                                (
-                                    StreamPropKind::BasaltMonolith,
-                                    (2.2 + fscale * 2.4) as f32,
-                                    [0.56, 0.58, 0.64, 1.0],
-                                )
-                            } else if pick < 80 {
-                                (
-                                    StreamPropKind::SpectralTree,
-                                    (0.9 + fscale * 0.85) as f32,
-                                    [0.72, 0.76, 0.82, 1.0],
-                                )
-                            } else {
-                                (
-                                    StreamPropKind::RuinedArch,
-                                    (1.2 + fscale * 0.9) as f32,
-                                    [0.70, 0.72, 0.78, 1.0],
-                                )
-                            }
-                        }
-                        _ => {
-                            if pick < 48 {
-                                (
-                                    StreamPropKind::SpectralTree,
-                                    (0.95 + fscale * 0.85) as f32,
-                                    [0.86, 0.82, 0.68, 1.0],
-                                )
-                            } else if pick < 78 {
-                                (
-                                    StreamPropKind::RuinedArch,
-                                    (1.0 + fscale * 0.6) as f32,
-                                    [0.78, 0.76, 0.72, 1.0],
-                                )
-                            } else {
-                                (
-                                    StreamPropKind::GothicPillar,
-                                    (1.0 + fscale * 0.7) as f32,
-                                    [0.76, 0.74, 0.70, 1.0],
-                                )
-                            }
-                        }
-                    };
-                    self.props.push(StreamedProp {
-                        kind,
-                        world_pos: DVec3::new(px, py, pz),
-                        yaw_rad: fyaw as f32,
-                        scale,
-                        tint,
-                    });
+                if append_cell_props(
+                    cx,
+                    cz,
+                    sanctuary_fn,
+                    &mut self.props,
+                    MAX_STREAMED_PROPS,
+                    &mut stats,
+                ) {
+                    return;
                 }
             }
         }
+    }
+}
+
+/// Counts generation work, not GPU visibility.
+#[derive(Debug, Default, Clone, Copy)]
+struct CellProbeStats {
+    slots: usize,
+    surface_samples: usize,
+}
+
+/// Appends the original canonical slot stream in its original order.
+/// True means the caller's exact global cap interrupted candidate enumeration.
+fn append_cell_props(
+    cx: i32,
+    cz: i32,
+    sanctuary_fn: Option<&dyn Fn(f32, f32) -> f32>,
+    props: &mut Vec<StreamedProp>,
+    cap: usize,
+    stats: &mut CellProbeStats,
+) -> bool {
+    if !(0..CELL_GRID_DIM).contains(&cx) || !(0..CELL_GRID_DIM).contains(&cz) {
+        return false;
+    }
+    let half_dim = CELL_GRID_DIM / 2;
+    // Leave the handcrafted `(0, 0)` sanctuary clear of procedural clutter.
+    let rel_x = cx - half_dim;
+    let rel_z = cz - half_dim;
+    if rel_x.abs() <= 1 && rel_z.abs() <= 1 {
+        return false;
+    }
+
+    let mut seed = splitmix64(
+        ((cx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            ^ ((cz as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            ^ 0xA54E_6A7E_2026,
+    );
+    let count = 2 + (seed % 4) as usize;
+    for _ in 0..count {
+        if props.len() >= cap {
+            return true;
+        }
+        stats.slots += 1;
+        seed = splitmix64(seed);
+        let fx = (seed & 0xFFFF) as f64 / 65_535.0;
+        seed = splitmix64(seed);
+        let fz = (seed & 0xFFFF) as f64 / 65_535.0;
+        seed = splitmix64(seed);
+        let fyaw = ((seed & 0xFFFF) as f64 / 65_535.0) * TAU;
+        seed = splitmix64(seed);
+        let fscale = (seed & 0xFFFF) as f64 / 65_535.0;
+        seed = splitmix64(seed);
+        let pick = (seed % 100) as u32;
+
+        let px = (rel_x as f64 + 0.08 + fx * 0.84) * CELL_SIZE_M;
+        let pz = (rel_z as f64 + 0.08 + fz * 0.84) * CELL_SIZE_M;
+        // Keep props clear of continental stone-causeway roadbeds.
+        if SeoulScaleWorldField::sample_road_factor(px, pz) > 0.25 {
+            continue;
+        }
+        stats.surface_samples += 1;
+        let surf = SeoulScaleWorldField::sample_surface(px, pz, 2.5, sanctuary_fn);
+        let py = surf.height;
+        if py < RIVER_WATER_LEVEL_M + 2.5 || surf.normal.y < 0.72 {
+            continue;
+        }
+
+        // Ecotone probabilistic biome selection from smooth partition-of-unity weights.
+        let bw = SeoulScaleWorldField::sample_biome_weights(px, pz);
+        let u_biome = (seed & 0xFFFF) as f64 / 65_535.0;
+        let mut acc = 0.0_f64;
+        let mut chosen = 0_usize;
+        for (idx, &wi) in bw.iter().enumerate() {
+            acc += wi;
+            if u_biome <= acc {
+                chosen = idx;
+                break;
+            }
+        }
+        let (kind, scale, tint) = match chosen {
+            3 => {
+                if pick < 68 {
+                    (
+                        StreamPropKind::SpectralTree,
+                        (1.1 + fscale * 1.1) as f32,
+                        [1.15, 0.96, 0.56, 1.0],
+                    )
+                } else {
+                    (
+                        StreamPropKind::GothicPillar,
+                        (1.2 + fscale * 0.8) as f32,
+                        [0.95, 0.88, 0.72, 1.0],
+                    )
+                }
+            }
+            5 | 6 => {
+                if pick < 55 {
+                    (
+                        StreamPropKind::BasaltMonolith,
+                        (1.8 + fscale * 2.2) as f32,
+                        [0.32, 0.27, 0.26, 1.0],
+                    )
+                } else if pick < 85 {
+                    (
+                        StreamPropKind::RuinedArch,
+                        (1.1 + fscale * 0.7) as f32,
+                        [0.52, 0.42, 0.36, 1.0],
+                    )
+                } else {
+                    (StreamPropKind::RoadBrazier, 1.25, [1.0, 0.85, 0.62, 1.0])
+                }
+            }
+            4 => {
+                if pick < 60 {
+                    (
+                        StreamPropKind::GothicPillar,
+                        (1.4 + fscale * 1.2) as f32,
+                        [0.52, 0.58, 0.62, 1.0],
+                    )
+                } else {
+                    (
+                        StreamPropKind::SpectralTree,
+                        (0.95 + fscale * 0.9) as f32,
+                        [0.45, 0.56, 0.52, 1.0],
+                    )
+                }
+            }
+            1 => {
+                if pick < 45 {
+                    (
+                        StreamPropKind::BasaltMonolith,
+                        (2.2 + fscale * 2.4) as f32,
+                        [0.56, 0.58, 0.64, 1.0],
+                    )
+                } else if pick < 80 {
+                    (
+                        StreamPropKind::SpectralTree,
+                        (0.9 + fscale * 0.85) as f32,
+                        [0.72, 0.76, 0.82, 1.0],
+                    )
+                } else {
+                    (
+                        StreamPropKind::RuinedArch,
+                        (1.2 + fscale * 0.9) as f32,
+                        [0.70, 0.72, 0.78, 1.0],
+                    )
+                }
+            }
+            _ => {
+                if pick < 48 {
+                    (
+                        StreamPropKind::SpectralTree,
+                        (0.95 + fscale * 0.85) as f32,
+                        [0.86, 0.82, 0.68, 1.0],
+                    )
+                } else if pick < 78 {
+                    (
+                        StreamPropKind::RuinedArch,
+                        (1.0 + fscale * 0.6) as f32,
+                        [0.78, 0.76, 0.72, 1.0],
+                    )
+                } else {
+                    (
+                        StreamPropKind::GothicPillar,
+                        (1.0 + fscale * 0.7) as f32,
+                        [0.76, 0.74, 0.70, 1.0],
+                    )
+                }
+            }
+        };
+        props.push(StreamedProp {
+            kind,
+            world_pos: DVec3::new(px, py, pz),
+            yaw_rad: fyaw as f32,
+            scale,
+            tint,
+        });
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Bounded distant forest representation across fixed 1024m cells.
+// ---------------------------------------------------------------------------
+const FOREST_TILE_CELLS: i32 = 8;
+const FOREST_TILES_PER_SIDE: i32 = CELL_GRID_DIM / FOREST_TILE_CELLS;
+const FOREST_TILE_M: f64 = CELL_SIZE_M * FOREST_TILE_CELLS as f64;
+const FOREST_MAX_REFINED_TILES: usize = 25;
+const FOREST_FINE_ENTER_M: f64 = 1400.0;
+const FOREST_FINE_EXIT_M: f64 = 1800.0;
+const FOREST_MEDIUM_CELL_BUDGET: usize = 64;
+const FOREST_COARSE_TILE_BUDGET: usize = 24;
+const FAR_ROOTS_PER_QUADRANT: usize = 4;
+
+/// Opaque shared canopy proxies, not a count of full-detail individual trees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForestDetail {
+    Medium,
+    Far,
+}
+
+/// One canonical root and low-detail canopy instance.
+#[derive(Debug, Clone, Copy)]
+pub struct ForestProxy {
+    pub world_pos: DVec3,
+    pub yaw_rad: f32,
+    pub scale: f32,
+    pub tint: [f32; 4],
+    pub detail: ForestDetail,
+}
+
+/// Actual CPU generation and committed-surface projection work for one update.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ForestUpdateReceipt {
+    pub coarse_tiles: usize,
+    pub catalog_tiles_ready: usize,
+    pub catalog_tiles_total: usize,
+    pub refined_tiles: usize,
+    pub medium_cells_evaluated: usize,
+    pub candidate_slots: usize,
+    pub surface_samples: usize,
+    pub projected_roots: usize,
+    pub medium_instances: usize,
+    pub far_instances: usize,
+}
+
+#[derive(Debug, Clone)]
+struct ForestTile {
+    x: i32,
+    z: i32,
+    far: Vec<ForestProxy>,
+    initialized: bool,
+    medium: Vec<ForestProxy>,
+    refined: bool,
+    progress: usize,
+}
+impl ForestTile {
+    fn min_cell(&self) -> [i32; 2] {
+        [self.x * FOREST_TILE_CELLS, self.z * FOREST_TILE_CELLS]
+    }
+    fn distance(&self, cam: [f64; 2]) -> f64 {
+        let lo_x = f64::from(self.x) * FOREST_TILE_M - WORLD_HALF_SPAN_M;
+        let lo_z = f64::from(self.z) * FOREST_TILE_M - WORLD_HALF_SPAN_M;
+        let dx = (lo_x - cam[0])
+            .max(cam[0] - (lo_x + FOREST_TILE_M))
+            .max(0.0);
+        let dz = (lo_z - cam[1])
+            .max(cam[1] - (lo_z + FOREST_TILE_M))
+            .max(0.0);
+        dx.hypot(dz)
+    }
+    fn intersects_near(&self, near: [i32; 2]) -> bool {
+        let [x, z] = self.min_cell();
+        let r = STREAM_WINDOW_RADIUS_CELLS;
+        x <= near[0] + r
+            && x + FOREST_TILE_CELLS > near[0] - r
+            && z <= near[1] + r
+            && z + FOREST_TILE_CELLS > near[1] - r
+    }
+}
+fn forest_proxy(p: StreamedProp, detail: ForestDetail) -> ForestProxy {
+    ForestProxy {
+        world_pos: p.world_pos,
+        yaw_rad: p.yaw_rad,
+        scale: p.scale,
+        tint: p.tint,
+        detail,
+    }
+}
+fn near_owns(pos: DVec3, near: [i32; 2]) -> bool {
+    let cell = CellPropStreamer::world_to_cell(pos.x, pos.z);
+    let r = STREAM_WINDOW_RADIUS_CELLS;
+    (cell[0] - near[0]).abs() <= r && (cell[1] - near[1]).abs() <= r
+}
+
+// Deterministic stratified representative groves: one sampled canonical 128m
+// cell per 512m quadrant, from the original biome tree slot distribution.
+// Additional small root proxies represent local aggregate canopy coverage,
+// not individual tree identities; they retain realistic tree heights.
+fn coarse_forest_tile(
+    x: i32,
+    z: i32,
+    sanctuary: Option<&dyn Fn(f32, f32) -> f32>,
+    stats: &mut CellProbeStats,
+) -> ForestTile {
+    let mut far = Vec::new();
+    let mut scratch = Vec::with_capacity(5);
+    for qz in 0..2 {
+        for qx in 0..2 {
+            let cell_x = x * FOREST_TILE_CELLS + qx * 4;
+            let cell_z = z * FOREST_TILE_CELLS + qz * 4;
+            let mut seed = splitmix64(
+                (cell_x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (cell_z as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                    ^ 0xF041_2026,
+            );
+            let cx = cell_x + (seed & 3) as i32;
+            let cz = cell_z + ((seed >> 2) & 3) as i32;
+            scratch.clear();
+            append_cell_props(cx, cz, sanctuary, &mut scratch, usize::MAX, stats);
+            let trees: Vec<_> = scratch
+                .iter()
+                .copied()
+                .filter(|p| p.kind == StreamPropKind::SpectralTree)
+                .collect();
+            let mut roots = 0;
+            for tree in &trees {
+                if roots >= FAR_ROOTS_PER_QUADRANT {
+                    break;
+                }
+                far.push(forest_proxy(*tree, ForestDetail::Far));
+                roots += 1;
+                // Spread two additional low-poly crowns around the canonical
+                // representative, each grounded independently. This avoids
+                // giant stretched tree trunks and broad floating patches.
+                for _ in 0..2 {
+                    if roots >= FAR_ROOTS_PER_QUADRANT {
+                        break;
+                    }
+                    seed = splitmix64(seed);
+                    let a = (seed & 0xffff) as f64 / 65535.0 * TAU;
+                    seed = splitmix64(seed);
+                    let r = 22.0 + (seed & 0xffff) as f64 / 65535.0 * 34.0;
+                    let px = tree.world_pos.x + a.cos() * r;
+                    let pz = tree.world_pos.z + a.sin() * r;
+                    let cell = CellPropStreamer::world_to_cell(px, pz);
+                    if !(cell_x..cell_x + 4).contains(&cell[0])
+                        || !(cell_z..cell_z + 4).contains(&cell[1])
+                    {
+                        continue;
+                    }
+                    let half = CELL_GRID_DIM / 2;
+                    if (cell[0] - half).abs() <= 1 && (cell[1] - half).abs() <= 1 {
+                        continue;
+                    }
+                    if SeoulScaleWorldField::sample_road_factor(px, pz) > 0.25 {
+                        continue;
+                    }
+                    stats.surface_samples += 1;
+                    let surface = SeoulScaleWorldField::sample_surface(px, pz, 2.5, sanctuary);
+                    if surface.height < RIVER_WATER_LEVEL_M + 2.5 || surface.normal.y < 0.72 {
+                        continue;
+                    }
+                    let mut p = *tree;
+                    p.world_pos = DVec3::new(px, surface.height, pz);
+                    p.yaw_rad = a as f32;
+                    p.scale *= 0.9;
+                    far.push(forest_proxy(p, ForestDetail::Far));
+                    roots += 1;
+                }
+            }
+        }
+    }
+    ForestTile {
+        x,
+        z,
+        far,
+        initialized: true,
+        medium: Vec::new(),
+        refined: false,
+        progress: 0,
+    }
+}
+
+/// Cached canonical forest catalog. The coarse tile lattice is fixed for the
+/// continent; medium child cells are refined within a bounded work budget.
+/// An entire refined tile replaces its coarse representation atomically.
+#[derive(Debug, Clone, Default)]
+pub struct DistantForest {
+    tiles: Vec<ForestTile>,
+    selected: Vec<ForestProxy>,
+    projected: Vec<ForestProxy>,
+    last_near: Option<[i32; 2]>,
+    last_revision: Option<u64>,
+    receipt: ForestUpdateReceipt,
+}
+
+impl DistantForest {
+    /// Discard cached field-dependent selection after a terrain edit.
+    pub fn invalidate(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Current committed grounded canopy roots, excluding near cell ownership.
+    pub fn proxies(&self) -> &[ForestProxy] {
+        &self.projected
+    }
+    /// Actual last update's work and resulting submitted representation counts.
+    pub fn receipt(&self) -> ForestUpdateReceipt {
+        self.receipt
+    }
+
+    /// Update the stable catalogue and bounded child selection. On first vista
+    /// initialize the finite tile lattice; regular updates generate at most
+    /// 24 coarse tiles and 64 medium cells, while explicit settle fills pending tiles.
+    /// Reproject roots only on selection or actual committed surface revision.
+    pub fn update(
+        &mut self,
+        cam: [f64; 2],
+        near: &CellPropStreamer,
+        clipmap: &SampleClipmap,
+        sanctuary: Option<&dyn Fn(f32, f32) -> f32>,
+        settle: bool,
+    ) {
+        self.receipt = ForestUpdateReceipt::default();
+        if cam
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > WORLD_HALF_SPAN_M + FOREST_TILE_M)
+        {
+            self.selected.clear();
+            self.projected.clear();
+            self.last_near = None;
+            self.last_revision = None;
+            return;
+        }
+        let Some(near_cell) = near.center_cell else {
+            self.selected.clear();
+            self.projected.clear();
+            self.last_near = None;
+            self.last_revision = None;
+            return;
+        };
+        let mut probes = CellProbeStats::default();
+        let mut changed = self.last_near != Some(near_cell);
+        if self.tiles.is_empty() {
+            for z in 0..FOREST_TILES_PER_SIDE {
+                for x in 0..FOREST_TILES_PER_SIDE {
+                    self.tiles.push(ForestTile {
+                        x,
+                        z,
+                        far: Vec::new(),
+                        initialized: false,
+                        medium: Vec::new(),
+                        refined: false,
+                        progress: 0,
+                    });
+                }
+            }
+            changed = true;
+        }
+        let mut wanted: Vec<_> = self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let d = t.distance(cam);
+                let needed = t.intersects_near(near_cell);
+                let limit = if t.refined || t.progress > 0 {
+                    FOREST_FINE_EXIT_M
+                } else {
+                    FOREST_FINE_ENTER_M
+                };
+                (needed || d <= limit).then_some((i, needed, d))
+            })
+            .collect();
+        wanted.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.total_cmp(&b.2)).then(a.0.cmp(&b.0)));
+        wanted.truncate(FOREST_MAX_REFINED_TILES);
+        let mut wanted_mask = vec![false; self.tiles.len()];
+        for (i, _, _) in &wanted {
+            wanted_mask[*i] = true;
+        }
+        // Publish a bounded progressive coarse catalogue, nearest non-refined
+        // tiles first; settled screenshots may finish the finite catalogue.
+        let mut pending: Vec<_> = self
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| !t.initialized)
+            .map(|(i, t)| (i, wanted_mask[i], t.distance(cam)))
+            .collect();
+        pending.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)).then(a.0.cmp(&b.0)));
+        let coarse_budget = if settle {
+            self.tiles.len()
+        } else {
+            FOREST_COARSE_TILE_BUDGET
+        };
+        for (i, _, _) in pending.into_iter().take(coarse_budget) {
+            let t = &mut self.tiles[i];
+            let coarse = coarse_forest_tile(t.x, t.z, sanctuary, &mut probes);
+            t.far = coarse.far;
+            t.initialized = true;
+            self.receipt.coarse_tiles += 1;
+            changed |= !t.refined && !t.intersects_near(near_cell);
+        }
+        for (i, t) in self.tiles.iter_mut().enumerate() {
+            if !wanted_mask[i] && (t.refined || t.progress > 0) {
+                changed |= t.refined;
+                t.refined = false;
+                t.progress = 0;
+                t.medium = Vec::new();
+            }
+        }
+        let cells_per_tile = (FOREST_TILE_CELLS * FOREST_TILE_CELLS) as usize;
+        let mut budget = if settle {
+            FOREST_MAX_REFINED_TILES * cells_per_tile
+        } else {
+            FOREST_MEDIUM_CELL_BUDGET
+        };
+        let mut scratch = Vec::with_capacity(5);
+        for (i, _, _) in wanted {
+            let t = &mut self.tiles[i];
+            while !t.refined && budget > 0 {
+                let [ox, oz] = t.min_cell();
+                let cx = ox + (t.progress % FOREST_TILE_CELLS as usize) as i32;
+                let cz = oz + (t.progress / FOREST_TILE_CELLS as usize) as i32;
+                scratch.clear();
+                append_cell_props(cx, cz, sanctuary, &mut scratch, usize::MAX, &mut probes);
+                t.medium.extend(
+                    scratch
+                        .iter()
+                        .copied()
+                        .filter(|p| p.kind == StreamPropKind::SpectralTree)
+                        .map(|p| forest_proxy(p, ForestDetail::Medium)),
+                );
+                t.progress += 1;
+                budget -= 1;
+                self.receipt.medium_cells_evaluated += 1;
+                if t.progress == cells_per_tile {
+                    t.refined = true;
+                    changed = true;
+                }
+            }
+            if budget == 0 {
+                break;
+            }
+        }
+        if changed {
+            self.selected.clear();
+            for t in &self.tiles {
+                if t.refined {
+                    self.selected.extend(
+                        t.medium
+                            .iter()
+                            .copied()
+                            .filter(|p| !near_owns(p.world_pos, near_cell)),
+                    );
+                } else if !t.intersects_near(near_cell) {
+                    self.selected.extend_from_slice(&t.far);
+                }
+            }
+        }
+        let rev = clipmap.surface_revision();
+        if changed || self.last_revision != Some(rev) {
+            self.projected.clear();
+            for mut p in self.selected.iter().copied() {
+                self.receipt.projected_roots += 1;
+                if let Some(y) = clipmap.surface_height_at(p.world_pos.x, p.world_pos.z)
+                    && y >= RIVER_WATER_LEVEL_M + 1.0
+                {
+                    p.world_pos.y = y;
+                    self.projected.push(p);
+                }
+            }
+            self.last_revision = Some(rev);
+        }
+        self.last_near = Some(near_cell);
+        self.receipt.catalog_tiles_ready = self.tiles.iter().filter(|t| t.initialized).count();
+        self.receipt.catalog_tiles_total = self.tiles.len();
+        self.receipt.refined_tiles = self.tiles.iter().filter(|t| t.refined).count();
+        self.receipt.candidate_slots = probes.slots;
+        self.receipt.surface_samples = probes.surface_samples;
+        self.receipt.medium_instances = self
+            .projected
+            .iter()
+            .filter(|p| p.detail == ForestDetail::Medium)
+            .count();
+        self.receipt.far_instances = self.projected.len() - self.receipt.medium_instances;
     }
 }
 
@@ -2058,6 +2498,204 @@ mod tests {
                 p.world_pos
             );
         }
+    }
+
+    #[test]
+    fn near_prop_ordered_snapshot_is_stable() {
+        // A stable ordered receipt of the original near generator. Quantize
+        // world transforms below their practical render precision to avoid
+        // platform math-library last-bit noise; preserve type, order and tint.
+        let mut hash = 0xcbf29ce484222325_u64;
+        let mut mix = |v: u64| {
+            for b in v.to_le_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        };
+        let mut stream = CellPropStreamer::new();
+        let probes = [
+            (0.0, 0.0),
+            (-1250.0, 4100.0),
+            (2600.0, 3600.0),
+            (-8000.0, 5500.0),
+            (7800.0, -2100.0),
+            (12000.0, 12000.0),
+            (-12000.0, -12000.0),
+            (128.0, 0.0),
+        ];
+        let mut counts = Vec::new();
+        for (x, z) in probes {
+            stream.update(x, z, None);
+            mix(u64::from(stream.active_cell_count()));
+            mix(stream.props().len() as u64);
+            counts.push(stream.props().len());
+            for prop in stream.props() {
+                mix(prop.kind as u64);
+                for v in prop.world_pos.to_array() {
+                    mix((v * 1000.0).round() as i64 as u64);
+                }
+                mix((f64::from(prop.yaw_rad) * 100000.0).round() as i64 as u64);
+                mix((f64::from(prop.scale) * 100000.0).round() as i64 as u64);
+                for c in prop.tint {
+                    mix(u64::from(c.to_bits()));
+                }
+            }
+        }
+        eprintln!("near prop original ordered snapshot hash=0x{hash:016x}, counts={counts:?}");
+        assert_eq!(hash, 0xec5bbb212a4d4788);
+        assert_eq!(counts, [109, 168, 38, 165, 155, 123, 112, 111]);
+    }
+
+    #[test]
+    fn distant_forest_is_bounded_grounded_and_stable_across_streaming() -> EngineResult<()> {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::time::Instant;
+        let mut near = CellPropStreamer::new();
+        let mut clipmap = SampleClipmap::new()?;
+        let mut forest = DistantForest::default();
+        let start = [-1250.0, 4100.0];
+        near.update(start[0], start[1], None);
+        clipmap.refresh(start, 3, true, None)?;
+        let validate = |forest: &DistantForest,
+                        near: &CellPropStreamer,
+                        clipmap: &SampleClipmap| {
+            let r = forest.receipt();
+            assert!(r.refined_tiles <= FOREST_MAX_REFINED_TILES);
+            assert!(
+                r.far_instances
+                    <= FOREST_TILES_PER_SIDE as usize
+                        * FOREST_TILES_PER_SIDE as usize
+                        * 4
+                        * FAR_ROOTS_PER_QUADRANT
+            );
+            assert!(r.medium_instances <= FOREST_MAX_REFINED_TILES * 64 * 5);
+            let near_cell = near
+                .center_cell
+                .ok_or_else(|| EngineError::Internal("near missing".into()))?;
+            let mut identities = BTreeSet::new();
+            let mut tiles = BTreeMap::new();
+            for p in forest.proxies() {
+                assert!(p.world_pos.is_finite() && p.scale.is_finite() && p.scale > 0.0);
+                assert!(!near_owns(p.world_pos, near_cell));
+                assert!(
+                    p.world_pos.x.abs() <= WORLD_HALF_SPAN_M
+                        && p.world_pos.z.abs() <= WORLD_HALF_SPAN_M
+                );
+                assert!(p.world_pos.y >= RIVER_WATER_LEVEL_M + 1.0);
+                assert!(
+                    SeoulScaleWorldField::sample_road_factor(p.world_pos.x, p.world_pos.z) <= 0.25
+                );
+                assert!(identities.insert((p.world_pos.x.to_bits(), p.world_pos.z.to_bits())));
+                let [x, z] = CellPropStreamer::world_to_cell(p.world_pos.x, p.world_pos.z);
+                if let Some(detail) =
+                    tiles.insert([x / FOREST_TILE_CELLS, z / FOREST_TILE_CELLS], p.detail)
+                {
+                    assert_eq!(detail, p.detail);
+                }
+                let h = clipmap
+                    .surface_height_at(p.world_pos.x, p.world_pos.z)
+                    .ok_or_else(|| {
+                        EngineError::Internal("root outside committed terrain".into())
+                    })?;
+                assert!((p.world_pos.y - h).abs() < 1e-9);
+            }
+            Ok::<(), EngineError>(())
+        };
+        let started = Instant::now();
+        forest.update(start, &near, &clipmap, None, false);
+        let first_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let first = forest.receipt();
+        assert_eq!(first.coarse_tiles, FOREST_COARSE_TILE_BUDGET);
+        assert!(first.medium_cells_evaluated <= FOREST_MEDIUM_CELL_BUDGET);
+        assert!(first.far_instances > 0);
+        let mut frames = 1;
+        let mut max_update_ms = first_ms;
+        let mut total_probes = first.surface_samples;
+        while forest.receipt().catalog_tiles_ready < forest.receipt().catalog_tiles_total
+            || forest.receipt().medium_cells_evaluated > 0
+        {
+            let started = Instant::now();
+            forest.update(start, &near, &clipmap, None, false);
+            max_update_ms = max_update_ms.max(started.elapsed().as_secs_f64() * 1000.0);
+            let r = forest.receipt();
+            total_probes += r.surface_samples;
+            assert!(
+                r.coarse_tiles <= FOREST_COARSE_TILE_BUDGET
+                    && r.medium_cells_evaluated <= FOREST_MEDIUM_CELL_BUDGET
+            );
+            frames += 1;
+            assert!(frames <= 40, "catalog never settled");
+        }
+        validate(&forest, &near, &clipmap)?;
+        let first_settled = forest.receipt();
+        assert!(first_settled.far_instances > 100 && first_settled.medium_instances > 0);
+        let identities = |forest: &DistantForest| {
+            forest
+                .proxies()
+                .iter()
+                .map(|p| {
+                    (
+                        p.world_pos.x.to_bits(),
+                        p.world_pos.z.to_bits(),
+                        p.world_pos.y.to_bits(),
+                        p.detail,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let original = identities(&forest);
+        let mut stationary_max = 0.0_f64;
+        for _ in 0..100 {
+            let t = Instant::now();
+            forest.update(start, &near, &clipmap, None, false);
+            stationary_max = stationary_max.max(t.elapsed().as_secs_f64() * 1000.0);
+            let r = forest.receipt();
+            assert_eq!(
+                (r.candidate_slots, r.surface_samples, r.projected_roots),
+                (0, 0, 0)
+            );
+            assert_eq!(identities(&forest), original);
+        }
+        let mut movement_max = 0.0_f64;
+        let mut peak_projection = 0;
+        for i in 1..=12 {
+            let cam = [
+                start[0] + f64::from(i) * 128.0,
+                start[1] - f64::from(i) * 48.0,
+            ];
+            near.update(cam[0], cam[1], None);
+            clipmap.refresh(cam, 3, false, None)?;
+            let t = Instant::now();
+            forest.update(cam, &near, &clipmap, None, false);
+            movement_max = movement_max.max(t.elapsed().as_secs_f64() * 1000.0);
+            let r = forest.receipt();
+            peak_projection = peak_projection.max(r.projected_roots);
+            assert!(r.medium_cells_evaluated <= FOREST_MEDIUM_CELL_BUDGET && r.coarse_tiles == 0);
+            validate(&forest, &near, &clipmap)?;
+        }
+        // A camera and near cell window may disagree (e.g. teleport); near
+        // ownership is always the actual near stream, not the current camera.
+        near.update(0.0, 0.0, None);
+        forest.update(start, &near, &clipmap, None, false);
+        validate(&forest, &near, &clipmap)?;
+        forest.update([f64::NAN, 0.0], &near, &clipmap, None, false);
+        assert!(forest.proxies().is_empty());
+        forest.update(start, &near, &clipmap, None, false);
+        validate(&forest, &near, &clipmap)?;
+        let warp = [7800.0, -2100.0];
+        near.update(warp[0], warp[1], None);
+        clipmap.refresh(warp, 3, true, None)?;
+        forest.update(warp, &near, &clipmap, None, true);
+        validate(&forest, &near, &clipmap)?;
+        assert_eq!(forest.receipt().coarse_tiles, 0);
+        forest.invalidate();
+        forest.update(warp, &near, &clipmap, None, false);
+        assert_eq!(forest.receipt().coarse_tiles, FOREST_COARSE_TILE_BUDGET);
+        validate(&forest, &near, &clipmap)?;
+        eprintln!(
+            "forest bounded progressive first={first_ms:.2}ms ({first:?}), settled in {frames} updates, total surface_samples={total_probes}, max build update={max_update_ms:.2}ms, stationary max={stationary_max:.3}ms / zero probes and projections, movement max={movement_max:.2}ms / peak projections={peak_projection}, settled={first_settled:?}"
+        );
+        Ok(())
     }
 
     #[test]

@@ -2,9 +2,11 @@
 
 use std::f32::consts::{PI, TAU};
 
-use pp_base::Vec3;
+use pp_base::{Mat4, Vec3};
 
-use crate::mesh::{MeshData, PbrVertex, lerp, lerp_col4, push_sweep};
+use crate::mesh::{
+    MeshData, PbrVertex, build_cylinder_mesh, build_sphere_mesh, lerp, lerp_col4, push_sweep,
+};
 use crate::sweep::Sweep;
 
 /// Main limbs leaving the trunk.
@@ -40,6 +42,118 @@ pub fn build_spectral_tree_mesh(
     tree.roots();
     tree.trunk_and_limbs();
     tree.mesh
+}
+
+/// Two inexpensive procedural crown silhouettes sharing a tree's height and palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeProxyDetail {
+    /// Individual tree visible in the middle distance.
+    Medium,
+    /// Tree-shaped representative of a distant canopy cluster.
+    Far,
+}
+
+/// Builds a rooted, opaque low-poly trunk and clustered crown proxy.
+///
+/// Shares the detailed spectral tree's bark and leaf palette, rather than a
+/// large full-detail tree or a view-facing texture. Far grove coverage is
+/// represented by multiple independently rooted instances of this proxy.
+pub fn build_spectral_tree_proxy_mesh(
+    height: f32,
+    trunk_color: [f32; 4],
+    glow_color: [f32; 3],
+    detail: TreeProxyDetail,
+) -> MeshData {
+    let h = height.abs().max(4.0);
+    let leaf = |bark: [f32; 3], glow: [f32; 3], limit: [f32; 3]| {
+        let channel = |i: usize| (trunk_color[i] * bark[i] + glow_color[i] * glow[i]).min(limit[i]);
+        [channel(0), channel(1), channel(2), 1.0]
+    };
+    let inner = leaf([0.55, 0.48, 0.32], [0.52, 0.42, 0.16], [0.96, 0.84, 0.42]);
+    let outer = leaf([0.72, 0.50, 0.24], [0.24, 0.18, 0.08], [0.82, 0.58, 0.24]);
+    let mut mesh = MeshData::new();
+    let trunk = build_cylinder_mesh(
+        h * 0.043,
+        h * 0.016,
+        h * 0.62,
+        if detail == TreeProxyDetail::Far { 4 } else { 6 },
+        trunk_color,
+        [0.78, 0.04],
+        [0.0; 3],
+    );
+    mesh.append_transformed(
+        &trunk,
+        Mat4::from_translation(Vec3::Y * h * 0.29),
+        None,
+        None,
+    );
+    let (rings, segments, lobes): (_, _, &[(Vec3, Vec3)]) = match detail {
+        TreeProxyDetail::Medium => (
+            3,
+            6,
+            &[
+                (Vec3::new(0.0, 0.79, 0.0), Vec3::new(0.22, 0.20, 0.23)),
+                (Vec3::new(-0.22, 0.64, 0.04), Vec3::new(0.19, 0.15, 0.18)),
+                (Vec3::new(0.22, 0.67, -0.04), Vec3::new(0.19, 0.17, 0.18)),
+                (Vec3::new(0.04, 0.65, 0.22), Vec3::new(0.19, 0.14, 0.18)),
+                (Vec3::new(-0.04, 0.69, -0.22), Vec3::new(0.19, 0.16, 0.18)),
+            ],
+        ),
+        TreeProxyDetail::Far => (
+            3,
+            6,
+            &[
+                (Vec3::new(0.0, 0.76, 0.0), Vec3::new(0.30, 0.23, 0.32)),
+                (Vec3::new(-0.21, 0.65, 0.09), Vec3::new(0.28, 0.17, 0.26)),
+                (Vec3::new(0.22, 0.68, -0.09), Vec3::new(0.28, 0.18, 0.26)),
+            ],
+        ),
+    };
+    for (index, (center, radii)) in lobes.iter().enumerate() {
+        let tint = if index == 0 { inner } else { outer };
+        let emission = [
+            glow_color[0] * 0.16,
+            glow_color[1] * 0.12,
+            glow_color[2] * 0.045,
+        ];
+        let crown = if detail == TreeProxyDetail::Far {
+            build_faceted_canopy(tint, emission)
+        } else {
+            build_sphere_mesh(1.0, rings, segments, tint, 0.62, 0.0, emission)
+        };
+        mesh.append_transformed(
+            &crown,
+            Mat4::from_translation(*center * h) * Mat4::from_scale(*radii * h),
+            None,
+            None,
+        );
+    }
+    mesh
+}
+
+// Twelve-triangle, smoothly shaded sixfold crown for subpixel/far silhouettes.
+// This is intentionally a volume proxy rather than an exact leaf representation.
+fn build_faceted_canopy(color: [f32; 4], emissive: [f32; 3]) -> MeshData {
+    let mut mesh = MeshData::new();
+    let vertex = |p: Vec3| {
+        PbrVertex::new(
+            p.to_array(),
+            p.normalize_or(Vec3::Y).to_array(),
+            color,
+            [0.0, 0.0, 0.62, 0.0],
+            emissive,
+            1.0,
+        )
+    };
+    for k in 0..6 {
+        let angle = k as f32 * TAU / 6.0;
+        let next = (k + 1) as f32 * TAU / 6.0;
+        let p = Vec3::new(angle.cos(), 0.0, angle.sin());
+        let q = Vec3::new(next.cos(), 0.0, next.sin());
+        mesh.push_tri(vertex(Vec3::Y), vertex(q), vertex(p));
+        mesh.push_tri(vertex(-Vec3::Y), vertex(p), vertex(q));
+    }
+    mesh
 }
 
 struct Tree {
@@ -247,5 +361,107 @@ impl Tree {
         self.mesh.push_quad(front(0), front(1), front(2), front(3));
         let back = |index| corner(index, -up);
         self.mesh.push_quad(back(0), back(3), back(2), back(1));
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+
+    // Orthographic triangle coverage, independent of the proxy generator.
+    // Compare three azimuths against the detailed tree at a fixed 64px scale.
+    fn silhouette(mesh: &MeshData, yaw: f32) -> Vec<bool> {
+        let mut mask = vec![false; 64 * 64];
+        let (sin, cos) = yaw.sin_cos();
+        let point = |id: u32| {
+            let [x, y, z] = mesh.vertices[id as usize].pos;
+            [32.0 + (x * cos + z * sin) * 3.0, 58.0 - y * 3.0]
+        };
+        let edge = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| {
+            (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+        };
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = [point(tri[0]), point(tri[1]), point(tri[2])];
+            if edge(a, b, c).abs() < 1e-6 {
+                continue;
+            }
+            let bounds = |axis: usize| {
+                let min = a[axis].min(b[axis]).min(c[axis]).floor().clamp(0.0, 63.0) as usize;
+                let max = a[axis].max(b[axis]).max(c[axis]).ceil().clamp(0.0, 63.0) as usize;
+                min..=max
+            };
+            for y in bounds(1) {
+                for x in bounds(0) {
+                    let p = [x as f32 + 0.5, y as f32 + 0.5];
+                    let e = [edge(a, b, p), edge(b, c, p), edge(c, a, p)];
+                    if e.iter().all(|v| *v >= 0.0) || e.iter().all(|v| *v <= 0.0) {
+                        mask[y * 64 + x] = true;
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    #[test]
+    fn proxy_triangle_cost_and_projected_coverage_against_detailed_tree() {
+        let bark = [0.36, 0.24, 0.14, 1.0];
+        let glow = [1.0, 0.7, 0.3];
+        let full = build_spectral_tree_mesh(16.0, bark, glow);
+        let medium = build_spectral_tree_proxy_mesh(16.0, bark, glow, TreeProxyDetail::Medium);
+        let far = build_spectral_tree_proxy_mesh(16.0, bark, glow, TreeProxyDetail::Far);
+        assert!(full.indices.len() > medium.indices.len());
+        assert!(medium.indices.len() > far.indices.len());
+        assert_eq!(far.indices.len() / 3, 52);
+        for mesh in [&medium, &far] {
+            assert!(
+                mesh.indices
+                    .iter()
+                    .all(|i| (*i as usize) < mesh.vertices.len())
+            );
+            assert!(
+                mesh.vertices
+                    .iter()
+                    .all(|v| v.pos.iter().chain(&v.normal).all(|x| x.is_finite()))
+            );
+            let min = mesh
+                .vertices
+                .iter()
+                .map(|v| v.pos[1])
+                .fold(f32::INFINITY, f32::min);
+            let max = mesh
+                .vertices
+                .iter()
+                .map(|v| v.pos[1])
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!(min <= 0.0 && min > -1.0 && max > 14.0 && max <= 16.0);
+        }
+        eprintln!(
+            "tree triangles: full={} medium={} far={}",
+            full.indices.len() / 3,
+            medium.indices.len() / 3,
+            far.indices.len() / 3
+        );
+        for yaw in [0.0, 0.7, 1.4] {
+            let reference = silhouette(&full, yaw);
+            let n = reference.iter().filter(|b| **b).count();
+            for (kind, mesh) in [("medium", &medium), ("far", &far)] {
+                let proxy = silhouette(mesh, yaw);
+                let p = proxy.iter().filter(|b| **b).count();
+                let intersection = proxy
+                    .iter()
+                    .zip(&reference)
+                    .filter(|(a, b)| **a && **b)
+                    .count();
+                let union = n + p - intersection;
+                eprintln!(
+                    "{kind} yaw={yaw}: detailed={n}px proxy={p}px coverage ratio={:.3} IoU={:.3}",
+                    p as f64 / n as f64,
+                    intersection as f64 / union as f64
+                );
+                assert!(intersection > 0 && p > 0);
+                assert!(p * 4 >= n && p <= n * 3);
+            }
+        }
     }
 }

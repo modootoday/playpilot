@@ -6,10 +6,11 @@ use core::f32::consts::{PI, TAU};
 use pp_base::{EngineError, EngineResult, Mat4, Quat, Vec3};
 use pp_render::{
     FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, HUMANOID_BONE_COUNT,
-    HumanoidMeshConfig, MaterialAtlasId, MeshData, PbrVertex, SceneDrawItem, build_box_mesh,
-    build_cylinder_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
+    HumanoidMeshConfig, MaterialAtlasId, MeshData, PbrVertex, SceneDrawItem, TreeProxyDetail,
+    build_box_mesh, build_cylinder_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
     build_heater_shield_mesh, build_ruin_arch_mesh, build_skinned_humanoid_mesh,
-    build_spectral_tree_mesh, build_sphere_mesh, build_tapered_blade_mesh, build_terrain_mesh,
+    build_spectral_tree_mesh, build_spectral_tree_proxy_mesh, build_sphere_mesh,
+    build_tapered_blade_mesh, build_terrain_mesh,
 };
 use pp_world::{FoliageSystem, HeightmapTerrain, ScatterConfig};
 
@@ -414,6 +415,10 @@ pub struct AshenWorldAssets {
     pub macro_viaduct_mesh: GpuMeshId,
     pub macro_monolith_mesh: GpuMeshId,
     pub prop_tree_mesh: GpuMeshId,
+    pub forest_medium_mesh: GpuMeshId,
+    pub forest_far_mesh: GpuMeshId,
+    pub forest_medium_triangles: usize,
+    pub forest_far_triangles: usize,
     pub prop_pillar_mesh: GpuMeshId,
     pub prop_arch_mesh: GpuMeshId,
     pub prop_basalt_mesh: GpuMeshId,
@@ -934,6 +939,23 @@ pub fn build_and_upload_world_with_grass(
         [0.72, 0.50, 0.18],
     ))?;
 
+    let forest_medium_data = build_spectral_tree_proxy_mesh(
+        14.0,
+        [0.24, 0.18, 0.10, 1.0],
+        [0.72, 0.50, 0.18],
+        TreeProxyDetail::Medium,
+    );
+    let forest_far_data = build_spectral_tree_proxy_mesh(
+        14.0,
+        [0.24, 0.18, 0.10, 1.0],
+        [0.72, 0.50, 0.18],
+        TreeProxyDetail::Far,
+    );
+    let forest_medium_triangles = forest_medium_data.indices.len() / 3;
+    let forest_far_triangles = forest_far_data.indices.len() / 3;
+    let forest_medium_mesh = renderer.upload_mesh(&forest_medium_data)?;
+    let forest_far_mesh = renderer.upload_mesh(&forest_far_data)?;
+
     Ok(AshenWorldAssets {
         terrain_mesh,
         grass_mesh,
@@ -972,6 +994,10 @@ pub fn build_and_upload_world_with_grass(
         macro_viaduct_mesh,
         macro_monolith_mesh,
         prop_tree_mesh,
+        forest_medium_mesh,
+        forest_far_mesh,
+        forest_medium_triangles,
+        forest_far_triangles,
         prop_pillar_mesh: pillar_tall,
         prop_arch_mesh: arch_med,
         prop_basalt_mesh: monolith,

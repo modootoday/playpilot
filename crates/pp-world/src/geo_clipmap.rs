@@ -461,6 +461,88 @@ impl GeoClipmap {
         &self.rings
     }
 
+    /// Height of the actual committed surface at canonical world X/Z.
+    ///
+    /// Queries the finest covering ring first, excludes its actual moving
+    /// inner-hole cells and never samples skirts or the analytical field.
+    /// Interpolation follows the rendered a–d triangle diagonal using the
+    /// stored f32 vertex coordinates promoted to f64. Outside the committed
+    /// footprint, or on an uninitialized clipmap, returns None.
+    pub fn surface_height_at(&self, world_x: f64, world_z: f64) -> Option<f64> {
+        if !world_x.is_finite() || !world_z.is_finite() {
+            return None;
+        }
+        let n = self.config.grid_cells as usize;
+        let stride = n + 1;
+        for ring in &self.rings {
+            let x = world_x - ring.anchor.x;
+            let z = world_z - ring.anchor.z;
+            let axis = |i: usize, horizontal: bool| {
+                let v = if horizontal {
+                    &ring.vertices[i]
+                } else {
+                    &ring.vertices[i * stride]
+                };
+                f64::from(v.position[if horizontal { 0 } else { 2 }])
+            };
+            if x < axis(0, true) || x > axis(n, true) || z < axis(0, false) || z > axis(n, false) {
+                continue;
+            }
+            // Actual stored positions, not ideal grid spacing. Binary search
+            // keeps arbitrary configured step and f32-local rounding honest.
+            let containing = |value: f64, horizontal: bool| {
+                let (mut lo, mut hi) = (0, n + 1);
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if axis(mid, horizontal) <= value {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo.saturating_sub(1).min(n - 1)
+            };
+            let ix = containing(x, true);
+            let iz = containing(z, false);
+            // On an exact grid edge also consider the adjacent cell. This is
+            // useful at the moving hole boundary, where one cell is absent.
+            let alternate_x = ix.checked_sub(1).filter(|_| x == axis(ix, true));
+            let alternate_z = iz.checked_sub(1).filter(|_| z == axis(iz, false));
+            for cz in [Some(iz), alternate_z].into_iter().flatten() {
+                for cx in [Some(ix), alternate_x].into_iter().flatten() {
+                    if let Some([ox, oz]) = ring.inner_hole_offset {
+                        let half = n as i32 / 2;
+                        let hole_half = n as i32 / 4;
+                        let (gx, gz) = (cx as i32 - half, cz as i32 - half);
+                        if (ox - hole_half..ox + hole_half).contains(&gx)
+                            && (oz - hole_half..oz + hole_half).contains(&gz)
+                        {
+                            continue;
+                        }
+                    }
+                    let (x0, x1) = (axis(cx, true), axis(cx + 1, true));
+                    let (z0, z1) = (axis(cz, false), axis(cz + 1, false));
+                    if !(x1 > x0 && z1 > z0) {
+                        continue;
+                    }
+                    let tx = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                    let tz = ((z - z0) / (z1 - z0)).clamp(0.0, 1.0);
+                    let a = cz * stride + cx;
+                    let h = |i: usize| f64::from(ring.vertices[i].position[1]);
+                    let (h00, h10, h01, h11) = (h(a), h(a + 1), h(a + stride), h(a + stride + 1));
+                    let local = if tx <= tz {
+                        h00 + (h01 - h00) * tz + (h11 - h01) * tx
+                    } else {
+                        h00 + (h10 - h00) * tx + (h11 - h10) * tz
+                    };
+                    let result = ring.anchor.y + local;
+                    return result.is_finite().then_some(result);
+                }
+            }
+        }
+        None
+    }
+
     /// Refresh dirty levels with a bounded, atomic dependency group.
     ///
     /// Initial load, explicit field invalidation/warp, or camera departure
