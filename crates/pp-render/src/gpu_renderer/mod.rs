@@ -48,9 +48,9 @@ use types::{MAX_MATERIALS, material_index};
 pub use cooked::{GpuCookedMesh, GpuCookedPart, GpuCookedScene};
 pub use pak_cache::GpuPakCache;
 pub use types::{
-    FoliageFrameReceipt, FoliageInstanceGpu, GpuMeshId, GpuResourceUsage, GpuSkinnedMeshId,
-    GpuTextureSetId, MaterialTextures, ParticleGpu, PbrMaterial, PointLightGpu, RenderCamera,
-    RenderSettings, RibbonVertex, SceneDepthMode, SceneDrawItem, SceneFrameInput,
+    FoliageCullView, FoliageFrameReceipt, FoliageInstanceGpu, GpuMeshId, GpuResourceUsage,
+    GpuSkinnedMeshId, GpuTextureSetId, MaterialTextures, ParticleGpu, PbrMaterial, PointLightGpu,
+    RenderCamera, RenderSettings, RibbonVertex, SceneDepthMode, SceneDrawItem, SceneFrameInput,
     SceneLightingParams, SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt,
     StaticPreparationReceipt, SurfaceLobe,
 };
@@ -1018,6 +1018,39 @@ impl GpuSceneRenderer {
             std::mem::replace(slot, replacement).destroy();
         }
         Ok(())
+    }
+
+    /// Builds a lossless camera-only selection volume for the actual raster
+    /// projection and mesh. Shadow-casting or reloaded foliage shaders are
+    /// deliberately unfiltered, as their visibility/deformation is unknown.
+    pub fn foliage_cull_view(&self, mesh: GpuMeshId, camera: RenderCamera) -> FoliageCullView {
+        if self.foliage_casts_shadows
+            || !self.shader_sources.is_builtin(SceneShader::Foliage)
+            || self.width == 0
+            || self.height == 0
+            || !camera.position.is_finite()
+            || !camera.target.is_finite()
+            || !camera.up.is_finite()
+            || !camera.fov_y_rad.is_finite()
+            || !camera.near.is_finite()
+            || !camera.far.is_finite()
+            || (camera.target - camera.position).length_squared() < 1e-6
+        {
+            return FoliageCullView::default();
+        }
+        let Some(mesh) = self.meshes.get(mesh.0) else {
+            return FoliageCullView::default();
+        };
+        if !mesh.bounds_min.is_finite() || !mesh.bounds_max.is_finite() {
+            return FoliageCullView::default();
+        }
+        let vp = camera
+            .proj_matrix_for_depth(self.width as f32 / self.height as f32, self.depth_mode)
+            * camera.view_matrix();
+        if !vp.is_finite() {
+            return FoliageCullView::default();
+        }
+        FoliageCullView::from_view_projection(vp, mesh.bounds_min, mesh.bounds_max)
     }
 
     /// Select foliage shadow submission without affecting static mesh shadows.

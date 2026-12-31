@@ -38,6 +38,22 @@ pub struct BuiltSceneFrame {
     pub hud: GameHudFrame,
 }
 
+/// One camera contract for rendering and conservative grass selection.
+pub(super) fn scene_camera(state: &AshenGameState) -> RenderCamera {
+    RenderCamera {
+        position: state.to_render_space(state.camera_world_pos),
+        target: state.to_render_space(state.camera_world_target),
+        up: Vec3::Y,
+        fov_y_rad: state.fov_y_rad,
+        near: if state.open_world_vista_mode {
+            0.2
+        } else {
+            0.25
+        },
+        far: 18_500.0,
+    }
+}
+
 /// Builds both the 3D scene input buffers and the composed dark-fantasy HUD frame.
 pub fn build_scene_frame(
     state: &AshenGameState,
@@ -587,18 +603,7 @@ pub fn build_scene_frame(
         icount += 1;
     }
 
-    let camera = RenderCamera {
-        position: state.to_render_space(state.camera_world_pos),
-        target: state.to_render_space(state.camera_world_target),
-        up: Vec3::Y,
-        fov_y_rad: state.fov_y_rad,
-        near: if state.open_world_vista_mode {
-            0.2
-        } else {
-            0.25
-        },
-        far: 18_500.0,
-    };
+    let camera = scene_camera(state);
 
     let lighting = SceneLightingParams {
         atmosphere: state.current_atm,

@@ -265,6 +265,104 @@ pub struct FoliageFrameReceipt {
     pub shadow_instances: usize,
 }
 
+/// Conservative full raster frustum for the built-in foliage vertex program.
+/// A default view retains every instance (e.g. custom shader or unknown mesh).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct FoliageCullView {
+    planes: Option<[FoliagePlane; 6]>,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FoliagePlane {
+    coefficients: [f64; 4],
+    magnitude: [f64; 4],
+}
+
+impl FoliageCullView {
+    pub(super) fn from_view_projection(vp: Mat4, bounds_min: Vec3, bounds_max: Vec3) -> Self {
+        if !vp.is_finite()
+            || !bounds_min.is_finite()
+            || !bounds_max.is_finite()
+            || bounds_min.cmpgt(bounds_max).any()
+        {
+            return Self::default();
+        }
+        let [x, y, z, w] = [0, 1, 2, 3].map(|i| vp.row(i).to_array().map(f64::from));
+        let plane = |a: [f64; 4], b: [f64; 4], sign: f64| FoliagePlane {
+            coefficients: std::array::from_fn(|i| a[i] + sign * b[i]),
+            // Bound shader clip-dot errors before cancellation in w +/- axis.
+            magnitude: std::array::from_fn(|i| a[i].abs() + b[i].abs()),
+        };
+        Self {
+            planes: Some([
+                plane(w, x, 1.0),
+                plane(w, x, -1.0),
+                plane(w, y, 1.0),
+                plane(w, y, -1.0),
+                plane(z, [0.0; 4], 1.0),
+                plane(w, z, -1.0),
+            ]),
+            bounds_min,
+            bounds_max,
+        }
+    }
+
+    /// Classifies only provably excluded instances. Deformation bounds include
+    /// every wind phase and all four possible interactor impulses. This is not
+    /// an occlusion or screen-size heuristic.
+    pub fn may_be_visible(&self, instance: &FoliageInstanceGpu) -> bool {
+        let Some(planes) = self.planes else {
+            return true;
+        };
+        if !instance.position.is_finite()
+            || !instance.scale.is_finite()
+            || !instance.height_mul.is_finite()
+            || !instance.yaw.is_finite()
+            || !instance.phase.is_finite()
+        {
+            return true;
+        }
+        // Built-in upload clamps scale/height and fixes stiffness at 1. The
+        // horizontal radial bound covers every yaw (including trig rounding).
+        let scale = f64::from(instance.scale.max(0.05));
+        let height = f64::from(instance.height_mul.max(0.1));
+        let max_x = f64::from(self.bounds_min.x.abs().max(self.bounds_max.x.abs()));
+        let max_z = f64::from(self.bounds_min.z.abs().max(self.bounds_max.z.abs()));
+        let radius = max_x.hypot(max_z) * scale;
+        // Gust <= .8, front in [0,1], sway <= 1.04. Each of up to four
+        // pushes contributes <= .65 horizontally and .28 downward.
+        // Outward rounding margin also covers shader f32 position arithmetic.
+        let root = instance.position.as_dvec3();
+        let local_lo = pp_base::DVec3::new(
+            -radius - 0.35 - 2.6,
+            f64::from(self.bounds_min.y) * scale * height - 0.032 - 1.12,
+            -radius - 0.115 - 2.6,
+        );
+        let local_hi = pp_base::DVec3::new(
+            radius + 0.35 + 2.6,
+            f64::from(self.bounds_max.y) * scale * height,
+            radius + 0.115 + 2.6,
+        );
+        let pad = (root.abs().max(local_lo.abs()).max(local_hi.abs()) + pp_base::DVec3::ONE)
+            * (32.0 * f64::from(f32::EPSILON));
+        let lo = root + local_lo - pad;
+        let hi = root + local_hi + pad;
+        if !lo.is_finite() || !hi.is_finite() {
+            return true;
+        }
+        planes.iter().all(|plane| {
+            let [a, b, c, w] = plane.coefficients;
+            let n = pp_base::DVec3::new(a, b, c);
+            let support = (n * lo).max(n * hi).element_sum() + w;
+            let [a, b, c, d] = plane.magnitude;
+            let magnitude = pp_base::DVec3::new(a, b, c).dot(lo.abs().max(hi.abs())) + d;
+            !support.is_finite() || support >= -(magnitude + 1.0) * 32.0 * f64::from(f32::EPSILON)
+        })
+    }
+}
+
 /// Camera-facing billboard particle instance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParticleGpu {
@@ -620,6 +718,161 @@ fn perspective_rh_zo(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> Ma
 mod tests {
     use super::*;
     use crate::gpu_renderer::GpuMeshId;
+
+    #[test]
+    fn foliage_frustum_is_conservative_against_deformed_vertex_oracle() {
+        use crate::mesh::{MeshData, build_grass_blade_mesh};
+        let blade = build_grass_blade_mesh();
+        let mut tuft = MeshData::new();
+        for i in 0..3 {
+            tuft.append_transformed(
+                &blade,
+                Mat4::from_rotation_y(i as f32 * core::f32::consts::TAU / 3.0)
+                    * Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0)),
+                None,
+                None,
+            );
+        }
+        let (lo, hi) = tuft.vertices.iter().fold(
+            (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+            |(lo, hi), v| {
+                let p = Vec3::from_array(v.pos);
+                (lo.min(p), hi.max(p))
+            },
+        );
+        let mut checked = 0;
+        let mut rejected = 0;
+        for offset in [Vec3::ZERO, Vec3::new(1_000_000.0, 10.0, -1_000_000.0)] {
+            let camera = RenderCamera {
+                position: offset,
+                target: offset + Vec3::NEG_Z,
+                up: Vec3::Y,
+                fov_y_rad: 56.0_f32.to_radians(),
+                near: 0.2,
+                far: 18_500.0,
+            };
+            for mode in [
+                SceneDepthMode::ForwardFinite,
+                SceneDepthMode::ReverseInfinite,
+            ] {
+                let vp = camera.proj_matrix_for_depth(1.5, mode) * camera.view_matrix();
+                let view = FoliageCullView::from_view_projection(vp, lo, hi);
+                for i in 0..240 {
+                    let x = (((i * 37) % 181) as f32 - 90.0) * 0.7;
+                    let z = match i % 5 {
+                        0 => -18_500.0 + (i % 9) as f32 - 4.0,
+                        1 => -30_000.0,
+                        2 => 0.1,
+                        3 => -5.0,
+                        _ => -40.0,
+                    };
+                    let row = FoliageInstanceGpu {
+                        position: offset + Vec3::new(x, ((i * 13) % 17) as f32 - 8.0, z),
+                        scale: 0.4 + (i % 17) as f32 * 0.12,
+                        height_mul: 0.3 + (i % 11) as f32 * 0.15,
+                        yaw: i as f32 * 0.23,
+                        phase: i as f32 * 0.31,
+                        color: [1.0; 3],
+                        tip_boost: 0.3,
+                    };
+                    checked += 1;
+                    if view.may_be_visible(&row) {
+                        continue;
+                    }
+                    rejected += 1;
+                    // Independent literal vertex oracle: evaluate real mesh vertices,
+                    // shader yaw, gust and four sequential radial pushes at sampled
+                    // times. Every rejected mesh must lie entirely outside at least
+                    // one homogeneous clipping plane, not merely lack an inside vertex.
+                    for time in [0.0_f32, 7.4, 48.2] {
+                        let mut max_clip = [f32::NEG_INFINITY; 6];
+                        for v in &tuft.vertices {
+                            let p =
+                                Vec3::new(v.pos[0], v.pos[1] * row.height_mul.max(0.1), v.pos[2])
+                                    * row.scale.max(0.05);
+                            let (sin, cos) = row.yaw.sin_cos();
+                            let mut wp = row.position
+                                + Vec3::new(p.x * cos - p.z * sin, p.y, p.x * sin + p.z * cos);
+                            let bend = v.uv_rough_metal[1].clamp(0.0, 1.0).powi(2);
+                            let front =
+                                (time * 0.62 + wp.x * 0.055 + wp.z * 0.041).sin() * 0.5 + 0.5;
+                            let gust = (time * 1.45 + wp.x * 0.16 + wp.z * 0.13 + row.phase).sin()
+                                * 0.55
+                                + (time * 3.10 + wp.x * 0.42 - wp.z * 0.35 + row.phase * 1.7).sin()
+                                    * 0.25;
+                            let sway = gust * (0.55 + 0.75 * front);
+                            wp += Vec3::new(
+                                (sway * 0.20 + 0.05 + front * 0.09) * bend,
+                                -sway.abs() * 0.03 * bend,
+                                sway * 0.11 * bend,
+                            );
+                            for j in 0..4 {
+                                let src =
+                                    row.position + Vec3::new((j as f32 - 1.5) * 0.4, 0.0, 0.7);
+                                let diff = Vec3::new(wp.x - src.x, 0.0, wp.z - src.z);
+                                let d = diff.length();
+                                if d < 2.8 && d > 1e-4 {
+                                    let push = (1.0 - d / 2.8) * bend;
+                                    wp += diff / d * push * 0.65 - Vec3::Y * push * 0.28;
+                                }
+                            }
+                            let q = vp * wp.extend(1.0);
+                            for (max, val) in max_clip.iter_mut().zip([
+                                q.w + q.x,
+                                q.w - q.x,
+                                q.w + q.y,
+                                q.w - q.y,
+                                q.z,
+                                q.w - q.z,
+                            ]) {
+                                *max = max.max(val);
+                            }
+                        }
+                        assert!(
+                            max_clip.iter().any(|d| *d < 0.0),
+                            "oracle false negative {mode:?} {row:?}"
+                        );
+                    }
+                }
+                let far_row = FoliageInstanceGpu {
+                    position: offset + Vec3::NEG_Z * 30_000.0,
+                    scale: 1.0,
+                    height_mul: 1.0,
+                    yaw: 0.0,
+                    phase: 0.0,
+                    color: [1.0; 3],
+                    tip_boost: 0.0,
+                };
+                // Finite far exclusion is intentionally fail-open when
+                // source-row rounding uncertainty dominates the clip margin
+                // (especially huge translated origins). Infinite projection
+                // must never reject this central distant mesh on logical far.
+                if mode == SceneDepthMode::ReverseInfinite {
+                    assert!(view.may_be_visible(&far_row));
+                } else if offset == Vec3::ZERO {
+                    let far_clear = FoliageInstanceGpu {
+                        position: Vec3::NEG_Z * 100_000.0,
+                        ..far_row
+                    };
+                    assert!(!view.may_be_visible(&far_clear));
+                }
+                let near_row = FoliageInstanceGpu {
+                    position: offset + Vec3::NEG_Z * 0.1,
+                    ..far_row
+                };
+                assert!(view.may_be_visible(&near_row));
+                assert!(view.may_be_visible(&FoliageInstanceGpu {
+                    position: Vec3::splat(f32::NAN),
+                    ..far_row
+                }));
+                assert!(FoliageCullView::default().may_be_visible(&far_row));
+            }
+        }
+        assert!(rejected > 0 && rejected < checked);
+        eprintln!(
+            "foliage deformed vertex oracle: {checked} rows, {rejected} exclusions, three phases/four pushes, zero observed false negatives; reverse far vs finite and near crossing checked"
+        );
+    }
 
     #[test]
     fn material_and_lobe_builders_pack_independently_of_call_order() {
