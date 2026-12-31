@@ -18,6 +18,10 @@ use crate::csm::{CsmConfig, CsmSplit, compute_csm_splits, unit_or};
 use crate::frame_plan::{FrameFeatures, FramePass};
 use crate::mesh::DebugLineBatch;
 use crate::post::color_grading_params;
+use crate::sky_model::{
+    MIE_ANISOTROPY, MIE_EXTINCTION, MIE_SCALE_HEIGHT, MIE_SCATTERING, RAYLEIGH,
+    RAYLEIGH_SCALE_HEIGHT,
+};
 
 /// Farthest view depth that receives sun shadows, in meters.
 const SHADOW_DISTANCE: f32 = 95.0;
@@ -949,6 +953,19 @@ impl GpuSceneRenderer {
             });
             w.push(&raw);
         }
+        // Append to preserve every existing frame-uniform field offset.
+        w.vec(RAYLEIGH, RAYLEIGH_SCALE_HEIGHT);
+        w.push(&[
+            MIE_SCATTERING,
+            MIE_EXTINCTION,
+            MIE_SCALE_HEIGHT,
+            MIE_ANISOTROPY,
+        ]);
+        let aerial = self.aerial_perspective.map_or([0.0; 4], |settings| {
+            let [rayleigh, aerosol] = settings.density_scales();
+            [rayleigh, aerosol, settings.camera_altitude_m() as f32, 1.0]
+        });
+        w.push(&aerial);
         self.queue
             .write_buffer(&self.frame_uniforms, 0, bytemuck::cast_slice(&w.finish()));
 
@@ -1121,6 +1138,576 @@ mod tests {
             assert_eq!(a.light_view, b.light_view);
             assert_eq!((a.near, a.far), (b.near, b.far));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn aerial_perspective_validates_absolute_altitude_and_density() -> EngineResult<()> {
+        use crate::AerialPerspective;
+        let settings = AerialPerspective::new(-25.0, 0.0, 64.0)?;
+        assert_eq!(settings.camera_altitude_m(), -25.0);
+        assert_eq!(settings.density_scales(), [0.0, 64.0]);
+        for (height, r, m) in [
+            (f64::NAN, 1.0, 1.0),
+            (1e7, 1.0, 1.0),
+            (0.0, -1.0, 1.0),
+            (0.0, 1.0, 65.0),
+            (0.0, 1.0, f32::INFINITY),
+        ] {
+            assert!(AerialPerspective::new(height, r, m).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    const AERIAL_RAYS: [Vec3; 9] = [
+        Vec3::ZERO,
+        Vec3::new(0.0, 0.0, -0.2),
+        Vec3::new(0.0, 0.0, -1000.0),
+        Vec3::new(0.0, 0.0, -18000.0),
+        Vec3::new(0.0, 0.0, -18500.0),
+        Vec3::new(16000.0, 6000.0, 0.0),
+        Vec3::new(16000.0, -6000.0, 0.0),
+        Vec3::new(0.0, 1000.0, 0.0),
+        Vec3::new(18000.0, 0.0, 0.0),
+    ];
+
+    // The diagnostic runs the actual packed WGSL transfer rather than a second
+    // GPU implementation. The independent CPU oracle below integrates f64 samples.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    fn read_aerial_diagnostic(renderer: &GpuSceneRenderer) -> EngineResult<[[f32; 4]; 21]> {
+        use std::sync::mpsc;
+        let device = &renderer.device;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("aerial-diagnostic"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("../shaders/frame_common.wgsl"),
+                    include_str!("../shaders/aerial_perspective.wgsl"),
+                    r#"
+@group(0) @binding(1) var hdr: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read_write> result: array<vec4<f32>,21>;
+@compute @workgroup_size(1) fn main() {
+    let rays = array<vec3<f32>,9>(
+        vec3<f32>(0.0), vec3<f32>(0.0,0.0,-0.2),vec3<f32>(0.0,0.0,-1000.0),
+        vec3<f32>(0.0,0.0,-18000.0),vec3<f32>(0.0,0.0,-18500.0),
+        vec3<f32>(16000.0,6000.0,0.0),vec3<f32>(16000.0,-6000.0,0.0),
+        vec3<f32>(0.0,1000.0,0.0),vec3<f32>(18000.0,0.0,0.0));
+    for (var i=0u; i<9u; i=i+1u) {
+        let a = aerial_transfer(frame.camera_pos_time.xyz + rays[i]);
+        result[i*2u] = vec4<f32>(a.transmittance,1.0);
+        result[i*2u+1u] = vec4<f32>(a.inscatter,1.0);
+    }
+    let center = vec2<i32>(textureDimensions(hdr))/2;
+    result[18] = textureLoad(hdr,center-vec2<i32>(8,0),0);
+    result[19] = textureLoad(hdr,center+vec2<i32>(8,0),0);
+    result[20] = textureLoad(hdr,center,0);
+}
+"#
+                )
+                .into(),
+            ),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("aerial-diagnostic"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        const SIZE: u64 = 21 * 16;
+        let storage = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aerial-diagnostic-storage"),
+            size: SIZE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("aerial-diagnostic-readback"),
+            size: SIZE,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("aerial-diagnostic-bindings"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: renderer.frame_uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&renderer.targets.hdr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: storage.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&storage, 0, &readback, 0, SIZE);
+        renderer.queue.submit(Some(encoder.finish()));
+        let slice = readback.slice(..);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv()
+            .map_err(|err| pp_base::EngineError::Internal(err.to_string()))?
+            .map_err(|err| pp_base::EngineError::Internal(err.to_string()))?;
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|err| pp_base::EngineError::Internal(err.to_string()))?;
+        let values = *bytemuck::from_bytes::<[[f32; 4]; 21]>(&mapped);
+        drop(mapped);
+        readback.unmap();
+        Ok(values)
+    }
+
+    // Independent numerical midpoint integration, using literal reference
+    // sea-level coefficients and f64, then the explicitly path-averaged source.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    fn reference_aerial(
+        ray: Vec3,
+        altitude: f64,
+        scales: [f32; 2],
+        atm: crate::AtmosphereParams,
+    ) -> ([f64; 3], [f64; 3]) {
+        let distance = ray.as_dvec3().length();
+        if distance == 0.0 {
+            return ([1.0; 3], [0.0; 3]);
+        }
+        let samples = 8192;
+        let ds = distance / f64::from(samples);
+        let mut r = 0.0;
+        let mut m = 0.0;
+        for i in 0..samples {
+            let h =
+                (altitude + f64::from(ray.y) * (f64::from(i) + 0.5) / f64::from(samples)).max(0.0);
+            r += (-h / 8000.0).exp() * ds;
+            m += (-h / 1200.0).exp() * ds;
+        }
+        let mu = ray
+            .as_dvec3()
+            .normalize()
+            .dot(atm.sun_direction.as_dvec3().normalize())
+            .clamp(-1.0, 1.0);
+        let pr = 3.0 * (1.0 + mu * mu) / (16.0 * std::f64::consts::PI);
+        let g = 0.8_f64;
+        let pm =
+            (1.0 - g * g) / (4.0 * std::f64::consts::PI * (1.0 + g * g - 2.0 * g * mu).powf(1.5));
+        let m_ext = m * 4.44e-6 * f64::from(scales[1]);
+        let m_s = m * 3.996e-6 * f64::from(scales[1]);
+        let beta = [5.802e-6, 13.558e-6, 33.1e-6];
+        let mut t = [0.0; 3];
+        let mut l = [0.0; 3];
+        for ch in 0..3 {
+            let r_tau = r * beta[ch] * f64::from(scales[0]);
+            let tau = r_tau + m_ext;
+            t[ch] = (-tau).exp();
+            let source = f64::from(atm.sun_color[ch])
+                * f64::from(atm.sun_intensity)
+                * (r_tau * pr + m_s * pm)
+                + 0.5 * f64::from(atm.zenith_color[ch] + atm.horizon_color[ch]) * (r_tau + m_s);
+            l[ch] = if tau == 0.0 {
+                0.0
+            } else {
+                source * (-(-tau).exp_m1()) / tau
+            };
+        }
+        (t, l)
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    #[test]
+    fn aerial_gpu_matches_independent_columns_and_preserves_absolute_altitude() -> EngineResult<()>
+    {
+        use super::super::{RenderCamera, RenderSettings, SceneLightingParams};
+        use crate::{AerialPerspective, AtmosphereParams, EnvironmentMood};
+        let mut renderer = GpuSceneRenderer::new_headless(97, 65)?;
+        renderer.set_depth_mode(SceneDepthMode::ReverseInfinite);
+        renderer.set_settings(RenderSettings {
+            cloud_coverage: 0.0,
+            antialiasing: false,
+            ..Default::default()
+        });
+        let mut atm = AtmosphereParams::from_mood(EnvironmentMood::Noon);
+        // Near-horizontal effective key, including a forward-scattering ray.
+        atm.sun_direction = Vec3::new(1.0, 0.01, 0.0).normalize();
+        atm.sun_color = Vec3::new(1.0, 0.75, 0.45);
+        atm.sun_intensity = 2.0;
+        let camera = RenderCamera {
+            position: Vec3::ZERO,
+            target: -Vec3::Z,
+            near: 0.2,
+            far: 18_500.0,
+            ..Default::default()
+        };
+        let lighting = SceneLightingParams {
+            atmosphere: atm,
+            enable_ssao: false,
+            enable_god_rays: false,
+            bloom_intensity: 0.0,
+            ..Default::default()
+        };
+        let base = SceneFrameInput {
+            camera,
+            lighting,
+            ..Default::default()
+        };
+        let mut max_t = 0.0_f64;
+        let mut max_l = 0.0_f64;
+        let mut sea_level = [[0.0; 4]; 21];
+        for (height, scales) in [
+            (0.0, [1.0, 1.0]),
+            (433.0, [1.0, 1.0]),
+            (-120.0, [1.0, 1.0]),
+            (15000.0, [1.0, 1.0]),
+            (0.0, [0.0, 0.0]),
+            (0.0, [8.0, 4.0]),
+        ] {
+            renderer.set_aerial_perspective(Some(AerialPerspective::new(
+                height, scales[0], scales[1],
+            )?));
+            renderer.render_frame_to_rgba8(&base)?;
+            let actual = read_aerial_diagnostic(&renderer)?;
+            for (i, ray) in AERIAL_RAYS.into_iter().enumerate() {
+                let (t, l) = reference_aerial(ray, height, scales, atm);
+                for ch in 0..3 {
+                    let gt = f64::from(actual[i * 2][ch]);
+                    let gl = f64::from(actual[i * 2 + 1][ch]);
+                    max_t = max_t.max((gt - t[ch]).abs());
+                    max_l = max_l.max((gl - l[ch]).abs());
+                    assert!(
+                        gt.is_finite() && (0.0..=1.0).contains(&gt) && (gt - t[ch]).abs() < 1e-5,
+                        "T height={height} scales={scales:?} ray={ray:?} ch={ch} actual={gt} reference={}",
+                        t[ch]
+                    );
+                    assert!(
+                        gl.is_finite() && gl >= 0.0 && (gl - l[ch]).abs() < 2e-4,
+                        "L height={height} scales={scales:?} ray={ray:?} ch={ch} actual={gl} reference={}",
+                        l[ch]
+                    );
+                    if i == 0 || scales == [0.0, 0.0] {
+                        assert_eq!((gt, gl), (1.0, 0.0));
+                    }
+                }
+            }
+            if height == 0.0 && scales == [1.0, 1.0] {
+                sea_level = actual;
+            }
+        }
+        // Analytical homogeneous sea level values independently calculated.
+        for (ch, expected) in [0.8273917467, 0.7167967151, 0.4993290409]
+            .into_iter()
+            .enumerate()
+        {
+            assert!((f64::from(sea_level[8][ch]) - expected).abs() < 2e-6);
+            assert!(
+                sea_level[2][ch] >= sea_level[4][ch]
+                    && sea_level[4][ch] >= sea_level[6][ch]
+                    && sea_level[6][ch] >= sea_level[8][ch]
+            );
+        }
+        assert!(sea_level[8][0] > sea_level[8][1] && sea_level[8][1] > sea_level[8][2]);
+        // Rebased local coordinates, same canonical altitude, same ray transfer.
+        renderer.set_aerial_perspective(Some(AerialPerspective::earth_like(433.0)?));
+        renderer.render_frame_to_rgba8(&base)?;
+        let original = read_aerial_diagnostic(&renderer)?;
+        let offset = Vec3::new(512.0, -256.0, 1024.0);
+        renderer.render_frame_to_rgba8(&SceneFrameInput {
+            camera: RenderCamera {
+                position: offset,
+                target: offset - Vec3::Z,
+                ..camera
+            },
+            ..base
+        })?;
+        let shifted = read_aerial_diagnostic(&renderer)?;
+        for i in 0..18 {
+            for ch in 0..3 {
+                assert!((original[i][ch] - shifted[i][ch]).abs() < 2e-6);
+            }
+        }
+        eprintln!(
+            "aerial GPU independent oracle max abs T={max_t:.8} L={max_l:.8}; sea level near={:?} 1km={:?} 18km={:?} 18.5km={:?}; origin invariant",
+            sea_level[2], sea_level[4], sea_level[6], sea_level[8]
+        );
+        Ok(())
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    #[test]
+    fn aerial_gpu_surface_contrast_and_additive_effects_are_attenuated() -> EngineResult<()> {
+        use super::super::{RenderCamera, RenderSettings, SceneLightingParams};
+        use crate::{AerialPerspective, GpuResourceUsage, MeshData, PbrVertex};
+        let mut renderer = GpuSceneRenderer::new_headless(97, 65)?;
+        assert_eq!(renderer.aerial_perspective(), None);
+        renderer.set_settings(RenderSettings {
+            cloud_coverage: 0.0,
+            antialiasing: false,
+            ..Default::default()
+        });
+        let camera = RenderCamera {
+            position: Vec3::ZERO,
+            target: -Vec3::Z,
+            near: 0.2,
+            far: 18_500.0,
+            ..Default::default()
+        };
+        let mut lighting = SceneLightingParams {
+            color_grading: crate::ColorGradingPreset::Neutral,
+            bloom_intensity: 0.0,
+            enable_ssao: false,
+            enable_god_rays: false,
+            ..Default::default()
+        };
+        lighting.atmosphere.fog_density = 0.0;
+        lighting.atmosphere.sun_intensity = 0.0;
+        lighting.atmosphere.ambient_intensity = 0.0;
+        let base = SceneFrameInput {
+            camera,
+            lighting,
+            ..Default::default()
+        };
+        let vertex = |x, y| {
+            PbrVertex::new(
+                [x, y, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0; 3],
+                1.0,
+            )
+        };
+        let mut plane = MeshData::new();
+        plane.push_quad(
+            vertex(-1.0, -1.0),
+            vertex(1.0, -1.0),
+            vertex(1.0, 1.0),
+            vertex(-1.0, 1.0),
+        );
+        let mesh = renderer.upload_mesh(&plane)?;
+        let item = |d: f32, x: f32, e: f32| {
+            let mut draw = SceneDrawItem::new(
+                mesh,
+                Mat4::from_scale_rotation_translation(
+                    Vec3::new(d * 0.08, d * 0.20, 1.0),
+                    pp_base::Quat::IDENTITY,
+                    Vec3::new(x * d * 0.08, 0.0, -d),
+                ),
+            );
+            draw.emissive_override = Some([e; 3]);
+            draw.casts_shadow = false;
+            draw
+        };
+        for mode in [
+            SceneDepthMode::ForwardFinite,
+            SceneDepthMode::ReverseInfinite,
+        ] {
+            renderer.set_depth_mode(mode);
+            let mut contrasts = Vec::new();
+            for distance in [1.0, 1000.0, 18000.0] {
+                let items = [item(distance, -1.0, 0.0), item(distance, 1.0, 1.0)];
+                let input = SceneFrameInput {
+                    draw_items: &items,
+                    ..base.clone()
+                };
+                renderer.set_aerial_perspective(None);
+                let off = renderer.render_frame_to_rgba8(&input)?;
+                let raw_off = read_aerial_diagnostic(&renderer)?;
+                renderer.set_aerial_perspective(Some(AerialPerspective::earth_like(0.0)?));
+                renderer.render_frame_to_rgba8(&input)?;
+                let raw_on = read_aerial_diagnostic(&renderer)?;
+                let ratios = std::array::from_fn::<_, 3, _>(|ch| {
+                    let original = raw_off[19][ch] - raw_off[18][ch];
+                    assert!(
+                        original > 0.5,
+                        "bad emissive fixture: {:?}",
+                        &raw_off[18..20]
+                    );
+                    (raw_on[19][ch] - raw_on[18][ch]) / original
+                });
+                let (expect, _) = reference_aerial(
+                    Vec3::new(0.0, 0.0, -distance),
+                    0.0,
+                    [1.0, 1.0],
+                    lighting.atmosphere,
+                );
+                for ch in 0..3 {
+                    assert!(
+                        (f64::from(ratios[ch]) - expect[ch]).abs() < 0.025,
+                        "mode={mode:?} distance={distance} ratios={ratios:?} expected={expect:?}"
+                    );
+                }
+                contrasts.push(ratios);
+                renderer.set_aerial_perspective(None);
+                assert_eq!(renderer.render_frame_to_rgba8(&input)?, off);
+            }
+            for ((near, middle), far) in contrasts[0].iter().zip(&contrasts[1]).zip(&contrasts[2]) {
+                assert!(near > middle && middle > far);
+            }
+            assert!(contrasts[2][0] > contrasts[2][1] && contrasts[2][1] > contrasts[2][2]);
+            eprintln!("aerial real HDR contrast {mode:?}: {contrasts:?}; off switchback exact");
+        }
+        renderer.set_depth_mode(SceneDepthMode::ReverseInfinite);
+        let sky = renderer.render_frame_to_rgba8(&base)?;
+        let sky_raw = read_aerial_diagnostic(&renderer)?;
+        let d = 18000.0;
+        let particle = ParticleGpu {
+            position: Vec3::new(0.0, 0.0, -d),
+            size: d * 0.15,
+            color: [1.0; 4],
+            additive: true,
+            softness: 1.0,
+            rotation: 0.0,
+        };
+        let particles = [particle];
+        let input = SceneFrameInput {
+            particles: &particles,
+            ..base.clone()
+        };
+        renderer.render_frame_to_rgba8(&input)?;
+        let off = read_aerial_diagnostic(&renderer)?;
+        renderer.set_aerial_perspective(Some(AerialPerspective::earth_like(0.0)?));
+        assert_eq!(renderer.render_frame_to_rgba8(&base)?, sky);
+        renderer.render_frame_to_rgba8(&input)?;
+        let on = read_aerial_diagnostic(&renderer)?;
+        let ratios = std::array::from_fn::<_, 3, _>(|ch| {
+            let untreated = off[20][ch] - sky_raw[20][ch];
+            assert!(untreated > 0.2);
+            (on[20][ch] - sky_raw[20][ch]) / untreated
+        });
+        let (expected, _) = reference_aerial(
+            Vec3::new(0.0, 0.0, -d),
+            0.0,
+            [1.0, 1.0],
+            lighting.atmosphere,
+        );
+        for ch in 0..3 {
+            assert!(
+                (f64::from(ratios[ch]) - expected[ch]).abs() < 0.02,
+                "particle T={ratios:?}, expected={expected:?}"
+            );
+        }
+        eprintln!("aerial additive particle HDR delta ratio {ratios:?}; sky unchanged");
+
+        // Ribbon's hot emissive core is attenuated as well as its colored body.
+        // Put the center pixel at v=.84, with every corner close to the same ray distance.
+        let ribbon_vertex = |x, y, v| RibbonVertex {
+            pos: [x * d * 0.10, y * d * 0.10, -d],
+            uv: [0.5, v],
+            color: [1.0; 4],
+        };
+        let a = ribbon_vertex(-1.0, -1.0, 0.68);
+        let b = ribbon_vertex(1.0, -1.0, 0.68);
+        let c = ribbon_vertex(1.0, 1.0, 1.0);
+        let e = ribbon_vertex(-1.0, 1.0, 1.0);
+        let ribbon = [a, b, c, a, c, e];
+        let ribbon_input = SceneFrameInput {
+            ribbon_vertices: &ribbon,
+            ..base.clone()
+        };
+        renderer.set_aerial_perspective(None);
+        renderer.render_frame_to_rgba8(&ribbon_input)?;
+        let ribbon_off = read_aerial_diagnostic(&renderer)?;
+        renderer.set_aerial_perspective(Some(AerialPerspective::earth_like(0.0)?));
+        renderer.render_frame_to_rgba8(&ribbon_input)?;
+        let ribbon_on = read_aerial_diagnostic(&renderer)?;
+        let ribbon_ratio = std::array::from_fn::<_, 3, _>(|ch| {
+            let delta = ribbon_off[20][ch] - sky_raw[20][ch];
+            assert!(delta > 0.2);
+            (ribbon_on[20][ch] - sky_raw[20][ch]) / delta
+        });
+        // Ribbon transfer is evaluated at vertices and perspective-interpolated.
+        // Here all four vertices have equal clip w, with two equal top and
+        // bottom column lengths, so the center oracle is their arithmetic mean.
+        let (top, _) = reference_aerial(
+            Vec3::new(d * 0.10, d * 0.10, -d),
+            0.0,
+            [1.0, 1.0],
+            lighting.atmosphere,
+        );
+        let (bottom, _) = reference_aerial(
+            Vec3::new(d * 0.10, -d * 0.10, -d),
+            0.0,
+            [1.0, 1.0],
+            lighting.atmosphere,
+        );
+        let ribbon_expected = std::array::from_fn::<_, 3, _>(|ch| (top[ch] + bottom[ch]) * 0.5);
+        for ch in 0..3 {
+            assert!(
+                (f64::from(ribbon_ratio[ch]) - ribbon_expected[ch]).abs() < 0.004,
+                "ribbon T={ribbon_ratio:?}, interpolated expected={ribbon_expected:?}"
+            );
+        }
+        eprintln!(
+            "aerial additive ribbon HDR delta ratio {ribbon_ratio:?}; vertex-interpolated reference {ribbon_expected:?}"
+        );
+
+        // The physical mode must not apply the old volumetric fog a second
+        // time; the distinct screen-space shafts remain an optional overlay.
+        let mut shaft_atm = lighting.atmosphere;
+        shaft_atm.sun_direction = Vec3::new(0.0, 0.1, -1.0).normalize();
+        shaft_atm.sun_intensity = 2.0;
+        shaft_atm.fog_density = 0.0;
+        let shaft_lighting = SceneLightingParams {
+            atmosphere: shaft_atm,
+            enable_god_rays: true,
+            god_ray_intensity: 1.0,
+            ..lighting
+        };
+        let shafts = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            lighting: shaft_lighting,
+            ..base.clone()
+        })?;
+        let dense_legacy = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            lighting: SceneLightingParams {
+                atmosphere: crate::AtmosphereParams {
+                    fog_density: 0.04,
+                    ..shaft_atm
+                },
+                ..shaft_lighting
+            },
+            ..base.clone()
+        })?;
+        assert_eq!(
+            shafts, dense_legacy,
+            "legacy fog density affected physical mode"
+        );
+        let no_shafts = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            lighting: SceneLightingParams {
+                enable_god_rays: false,
+                ..shaft_lighting
+            },
+            ..base
+        })?;
+        let shaft_pixels = shafts
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(no_shafts.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(shaft_pixels > 0, "screen-space shaft overlay disappeared");
+        eprintln!(
+            "physical mode legacy fog-density change exact pixels; artistic shaft overlay changes {shaft_pixels} pixels"
+        );
+        renderer.release_mesh(mesh)?;
+        assert_eq!(renderer.resource_usage(), GpuResourceUsage::default());
         Ok(())
     }
 

@@ -25,6 +25,7 @@ use pp_base::{EngineError, EngineResult, Mat4, SlotMap, Vec3};
 use wgpu::BindingResource;
 use wgpu::util::DeviceExt;
 
+use crate::atmosphere::AerialPerspective;
 use crate::cloud_noise::{CLOUD_NOISE_SIZE, generate_cloud_noise};
 use crate::cooked::SurfaceCoverage;
 use crate::frame_plan::{
@@ -53,7 +54,7 @@ pub use types::{
     SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt, SurfaceLobe,
 };
 
-const FRAME_UNIFORM_FLOATS: usize = 324;
+const FRAME_UNIFORM_FLOATS: usize = 336;
 const SHADOW_UNIFORM_FLOATS: usize = 36;
 const POST_UNIFORM_FLOATS: usize = 8;
 const DRAW_INSTANCE_FLOATS: usize = 28;
@@ -173,6 +174,7 @@ pub struct GpuSceneRenderer {
     pipelines: Pipelines,
     shader_sources: ShaderSources,
     depth_mode: SceneDepthMode,
+    aerial_perspective: Option<AerialPerspective>,
     targets: RenderTargets,
     /// Pass order of the last frame, reused until its effects or the viewport size change.
     schedule: Option<(FrameFeatures, Vec<FramePass>)>,
@@ -555,6 +557,7 @@ impl GpuSceneRenderer {
             pipelines,
             shader_sources,
             depth_mode: SceneDepthMode::default(),
+            aerial_perspective: None,
             targets,
             schedule: None,
             #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
@@ -653,6 +656,19 @@ impl GpuSceneRenderer {
             );
             self.depth_mode = mode;
         }
+    }
+
+    /// Current opt-in physical aerial perspective; None retains existing artistic fog.
+    pub fn aerial_perspective(&self) -> Option<AerialPerspective> {
+        self.aerial_perspective
+    }
+
+    /// Replaces aerial perspective settings for the next frame, independently of depth mode.
+    /// Supply the camera's absolute altitude even when render coordinates are rebased.
+    /// Built-in scene/effect shaders implement this transfer; custom hot-reloaded programs
+    /// must retain the corresponding aerial uniform fields and transfer functions.
+    pub fn set_aerial_perspective(&mut self, settings: Option<AerialPerspective>) {
+        self.aerial_perspective = settings;
     }
 
     /// Actual static upload/opaque and cutout draw receipt for the last encoded frame.

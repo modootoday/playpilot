@@ -30,7 +30,8 @@ pub mod textures;
 pub mod tree;
 
 pub use atmosphere::{
-    AtmosphereParams, EnvironmentMood, VolumetricFogParams, henyey_greenstein, interpolate_mood,
+    AerialPerspective, AtmosphereParams, EnvironmentMood, VolumetricFogParams, henyey_greenstein,
+    interpolate_mood,
 };
 pub use cloud_noise::{CLOUD_NOISE_SIZE, generate_cloud_noise};
 pub use cooked::{

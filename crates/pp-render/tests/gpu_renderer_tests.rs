@@ -185,6 +185,50 @@ fn headless_gpu_renderer_produces_lit_non_uniform_rgba8_frame() {
     eprintln!(
         "mixed RZ pixels >8: {changed}/{pixels}; foliage effect={foliage_changed}, particles={particles_changed}, debug={debug_changed}; forward switchback exact"
     );
+    renderer.set_depth_mode(SceneDepthMode::ReverseInfinite);
+    renderer.set_aerial_perspective(Some(
+        pp_render::AerialPerspective::earth_like(3.8).expect("aerial settings"),
+    ));
+    let physical = renderer
+        .render_frame_to_rgba8(&input)
+        .expect("physical mixed scene");
+    let physical_no_foliage = renderer
+        .render_frame_to_rgba8(&SceneFrameInput {
+            foliage_mesh: None,
+            ..input.clone()
+        })
+        .expect("physical mixed scene without foliage");
+    let visible_foliage = count_diff_pixels(&physical, &physical_no_foliage, 5);
+    assert!(visible_foliage > 0);
+    let alpha_puff = [ParticleGpu {
+        additive: false,
+        ..particles[0]
+    }];
+    let smoke = renderer
+        .render_frame_to_rgba8(&SceneFrameInput {
+            particles: &alpha_puff,
+            ..input.clone()
+        })
+        .expect("physical haze alpha particles");
+    let no_smoke = renderer
+        .render_frame_to_rgba8(&SceneFrameInput {
+            particles: &[],
+            ..input.clone()
+        })
+        .expect("physical haze without alpha particles");
+    let visible_smoke = count_diff_pixels(&smoke, &no_smoke, 5);
+    assert!(visible_smoke > 0);
+    renderer.set_aerial_perspective(None);
+    renderer.set_depth_mode(SceneDepthMode::ForwardFinite);
+    assert_eq!(
+        renderer
+            .render_frame_to_rgba8(&input)
+            .expect("physical mode switchback"),
+        rgba
+    );
+    eprintln!(
+        "physical mixed scene foliage={visible_foliage} and alpha smoke={visible_smoke} pixels; off switchback exact"
+    );
 }
 
 #[test]

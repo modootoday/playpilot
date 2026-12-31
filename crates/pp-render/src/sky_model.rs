@@ -7,11 +7,12 @@ use crate::atmosphere::AtmosphereParams;
 const PLANET_RADIUS: f32 = 6_360_000.0;
 const ATMOSPHERE_RADIUS: f32 = 6_420_000.0;
 /// Rayleigh scattering per meter at sea level for red, green, and blue.
-const RAYLEIGH: Vec3 = Vec3::new(5.802e-6, 13.558e-6, 33.1e-6);
-const RAYLEIGH_SCALE_HEIGHT: f32 = 8_000.0;
-const MIE_SCATTERING: f32 = 3.996e-6;
-const MIE_EXTINCTION: f32 = 4.44e-6;
-const MIE_SCALE_HEIGHT: f32 = 1_200.0;
+pub(crate) const RAYLEIGH: Vec3 = Vec3::new(5.802e-6, 13.558e-6, 33.1e-6);
+pub(crate) const RAYLEIGH_SCALE_HEIGHT: f32 = 8_000.0;
+pub(crate) const MIE_SCATTERING: f32 = 3.996e-6;
+pub(crate) const MIE_EXTINCTION: f32 = 4.44e-6;
+pub(crate) const MIE_SCALE_HEIGHT: f32 = 1_200.0;
+pub(crate) const MIE_ANISOTROPY: f32 = 0.8;
 const OZONE_ABSORPTION: Vec3 = Vec3::new(0.650e-6, 1.881e-6, 0.085e-6);
 /// Top-of-atmosphere solar irradiance in renderer radiance units.
 const SUN_IRRADIANCE: f32 = 7.0;
@@ -76,7 +77,7 @@ fn sky_radiance(dir: Vec3, sun_dir: Vec3) -> Vec3 {
     };
     let mu = dir.dot(sun_dir);
     let phase_rayleigh = 3.0 / (16.0 * core::f32::consts::PI) * (1.0 + mu * mu);
-    let phase_mie = crate::atmosphere::henyey_greenstein(mu, 0.8);
+    let phase_mie = crate::atmosphere::henyey_greenstein(mu, MIE_ANISOTROPY);
     const STEPS: u32 = 24;
     let mut radiance = Vec3::ZERO;
     let mut through = Vec3::ONE;
