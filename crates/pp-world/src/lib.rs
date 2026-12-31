@@ -15,6 +15,7 @@ pub mod polyline;
 pub mod state;
 pub mod streaming;
 pub mod terrain;
+pub mod terrain_ops;
 
 pub use baked_world::{
     BAKED_WORLD_VERSION, BakedTerrain, BakedWorld, BakedWorldChunk, BakedWorldLoader,
