@@ -1274,6 +1274,125 @@ pub fn build_grass_blade_mesh() -> MeshData {
     m
 }
 
+/// Builds a compact splayed six-leaf grass tuft for the wind-instancing
+/// shader. Each irregular tapered ribbon is two quads and a true tip triangle
+/// (30 triangles total). World density, tint, scale, yaw and phase remain
+/// instance inputs; the shared geometry alone supplies local shape variation.
+pub fn build_grass_tuft_mesh() -> MeshData {
+    let mut mesh = MeshData::new();
+    // Fixed unequal azimuth, height, width, outward lean, lateral curl and
+    // small radial root offsets. All blades stay in the original tuft envelope.
+    let leaves = [
+        (0.00_f32, 0.94, 0.054, 0.15, 0.012, 0.018),
+        (0.91, 0.88, 0.059, 0.13, -0.018, 0.023),
+        (2.13, 0.92, 0.052, 0.14, 0.014, 0.020),
+        (3.05, 0.82, 0.060, 0.12, -0.014, 0.025),
+        (4.23, 0.91, 0.051, 0.15, -0.011, 0.017),
+        (5.47, 0.86, 0.057, 0.13, 0.019, 0.022),
+    ];
+    let base_col = [0.13, 0.155, 0.070, 1.0];
+    let tip_col = [0.38, 0.36, 0.15, 1.0];
+    for (yaw, height, width, lean, curl, root) in leaves {
+        let (s, c) = yaw.sin_cos();
+        let rotate = |v: Vec3| Vec3::new(v.x * c - v.z * s, v.y, v.x * s + v.z * c);
+        let vertex = |t: f32, side: f32| {
+            let taper = if t == 1.0 {
+                0.0
+            } else {
+                (0.72 + 0.9 * t) * (1.0 - t * t)
+            };
+            let pos = rotate(Vec3::new(
+                curl * t * t + side * width * taper,
+                height * t,
+                root + lean * t * t,
+            ));
+            let normal = rotate(Vec3::new(side * 0.40, -2.0 * lean * t / height, 1.0)).normalize();
+            PbrVertex::new(
+                pos.to_array(),
+                normal.to_array(),
+                lerp_col4(base_col, tip_col, t),
+                [side * 0.5 + 0.5, t, 0.68, 0.0],
+                [0.0; 3],
+                0.55 + 0.45 * t,
+            )
+        };
+        for (a, b) in [(0.0, 0.34), (0.34, 0.70)] {
+            mesh.push_quad(
+                vertex(a, -1.0),
+                vertex(a, 1.0),
+                vertex(b, 1.0),
+                vertex(b, -1.0),
+            );
+        }
+        mesh.push_tri(vertex(0.70, -1.0), vertex(0.70, 1.0), vertex(1.0, 0.0));
+    }
+    mesh
+}
+
+#[cfg(test)]
+#[test]
+fn six_leaf_tuft_stays_within_original_physical_envelope() {
+    let blade = build_grass_blade_mesh();
+    let mut old = MeshData::new();
+    for i in 0..3 {
+        old.append_transformed(
+            &blade,
+            Mat4::from_rotation_y(i as f32 * core::f32::consts::TAU / 3.0)
+                * Mat4::from_scale(Vec3::new(2.0, 1.0, 1.0)),
+            None,
+            None,
+        );
+    }
+    let new = build_grass_tuft_mesh();
+    let radial = |m: &MeshData| {
+        m.vertices
+            .iter()
+            .map(|v| v.pos[0].hypot(v.pos[2]))
+            .fold(0.0_f32, f32::max)
+    };
+    let height = |m: &MeshData| m.vertices.iter().map(|v| v.pos[1]).fold(0.0_f32, f32::max);
+    assert_eq!(old.indices.len() / 3, 36);
+    assert_eq!(new.indices.len() / 3, 30);
+    assert!(radial(&new) <= radial(&old) && height(&new) <= height(&old) + 1e-6);
+    for triangle in new.indices.as_chunks::<3>().0 {
+        let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|i| new.vertices[i as usize]);
+        let normal = (Vec3::from_array(b.pos) - Vec3::from_array(a.pos))
+            .cross(Vec3::from_array(c.pos) - Vec3::from_array(a.pos));
+        assert!(normal.is_finite() && normal.length_squared() > 1e-12);
+        for v in [a, b, c] {
+            assert!(Vec3::from_array(v.pos).is_finite() && v.pos[1] >= 0.0);
+            assert!((Vec3::from_array(v.normal).length() - 1.0).abs() < 1e-5);
+            assert!(normal.dot(Vec3::from_array(v.normal)) > 0.0);
+            assert!((0.0..=1.0).contains(&v.uv_rough_metal[1]));
+        }
+    }
+    assert_eq!(
+        new.vertices
+            .iter()
+            .filter(|v| v.uv_rough_metal[1] == 1.0)
+            .count(),
+        6
+    );
+    assert!(
+        new.vertices
+            .iter()
+            .filter(|v| v.uv_rough_metal[1] == 0.0)
+            .all(|v| v.pos[1] == 0.0)
+    );
+    eprintln!(
+        "tuft geometry old/new vertices {}/{}, indices {}/{}, triangles 36/30, radial {:.6}/{:.6}m max-height {:.6}/{:.6}m, vertex stride {}B",
+        old.vertices.len(),
+        new.vertices.len(),
+        old.indices.len(),
+        new.indices.len(),
+        radial(&old),
+        radial(&new),
+        height(&old),
+        height(&new),
+        PBR_VERTEX_BYTES
+    );
+}
+
 /// Unlit 3D debug line vertex (`pos`, `color`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DebugLineVertex {

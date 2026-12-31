@@ -57,8 +57,8 @@ pub use graph::{
 pub use mesh::{
     DebugLineBatch, DebugLineVertex, MeshData, PBR_VERTEX_BYTES, PBR_VERTEX_FLOATS, PbrVertex,
     build_box_mesh, build_cylinder_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
-    build_heater_shield_mesh, build_ruin_arch_mesh, build_sphere_mesh, build_tapered_blade_mesh,
-    build_terrain_mesh,
+    build_grass_tuft_mesh, build_heater_shield_mesh, build_ruin_arch_mesh, build_sphere_mesh,
+    build_tapered_blade_mesh, build_terrain_mesh,
 };
 pub use particles::{
     GpuParticleConfig, PARTICLE_STATE_STRIDE_BYTES, ParticleBufferDesc, compute_particle_dispatch,
