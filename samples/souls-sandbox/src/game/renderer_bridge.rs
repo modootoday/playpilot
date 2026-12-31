@@ -57,10 +57,11 @@ pub fn build_scene_frame(
     for (ring_idx, &ring_mesh) in assets.clipmap_ring_meshes.iter().enumerate() {
         let anchor = state.clipmap.anchor(ring_idx);
         let ring_offset = (DVec3::new(anchor[0], 0.0, anchor[1]) - origin).as_vec3();
-        draw_items.push(
-            SceneDrawItem::new(ring_mesh, Mat4::from_translation(ring_offset))
-                .with_material(MaterialAtlasId::MossEarth as u32),
-        );
+        let mut item = SceneDrawItem::new(ring_mesh, Mat4::from_translation(ring_offset))
+            .with_material(MaterialAtlasId::MossEarth as u32);
+        // Only Ring 0 sits inside the directional shadow frustum; outer rings only receive shadows.
+        item.casts_shadow = ring_idx == 0;
+        draw_items.push(item);
     }
 
     // 1b. Meandering reflective Ashen Rift River ribbon across the continent.
@@ -74,12 +75,8 @@ pub fn build_scene_frame(
     });
 
     // 1c. Always-visible 10 macro-sightline megastructures across the 24.6 km span.
-    let sanctuary_fn = |x: f32, z: f32| state.terrain.height_at(x, z);
-    for lm in &MACRO_LANDMARKS {
-        let base_y = match lm.kind {
-            LandmarkKind::GreatViaduct => -18.0,
-            _ => SeoulScaleWorldField::sample_height(lm.xz[0], lm.xz[1], Some(&sanctuary_fn)),
-        };
+    for (idx, lm) in MACRO_LANDMARKS.iter().enumerate() {
+        let base_y = state.landmark_base_ys[idx];
         let lm_pos = (DVec3::new(lm.xz[0], base_y - 6.0, lm.xz[1]) - origin).as_vec3();
         let (mesh, tint, emissive) = match lm.kind {
             LandmarkKind::RadiantWorldTree => (
@@ -116,8 +113,8 @@ pub fn build_scene_frame(
     }
 
     // 1d. Golden beacon light pillars marking all 9 Sites of Grace across the continent.
-    for wp in &GRACE_WAYPOINTS {
-        let gy = SeoulScaleWorldField::sample_height(wp.xz[0], wp.xz[1], Some(&sanctuary_fn));
+    for (idx, wp) in GRACE_WAYPOINTS.iter().enumerate() {
+        let gy = state.grace_ground_ys[idx];
         let gp = (DVec3::new(wp.xz[0], gy + 130.0, wp.xz[1]) - origin).as_vec3();
         let dist = state
             .camera_world_pos
@@ -743,8 +740,8 @@ pub fn build_scene_frame(
 
     let world_atlas = Some({
         let mut markers = Vec::with_capacity(GRACE_WAYPOINTS.len() + MACRO_LANDMARKS.len());
-        for wp in &GRACE_WAYPOINTS {
-            let elev = SeoulScaleWorldField::sample_height(wp.xz[0], wp.xz[1], Some(&sanctuary_fn));
+        for (idx, wp) in GRACE_WAYPOINTS.iter().enumerate() {
+            let elev = state.grace_ground_ys[idx];
             markers.push(WorldMapMarker {
                 id: wp.id.to_owned(),
                 label: wp.name.to_owned(),
@@ -754,8 +751,8 @@ pub fn build_scene_frame(
                 kind: WorldMarkerKind::FastTravel,
             });
         }
-        for lm in &MACRO_LANDMARKS {
-            let elev = SeoulScaleWorldField::sample_height(lm.xz[0], lm.xz[1], Some(&sanctuary_fn));
+        for (idx, lm) in MACRO_LANDMARKS.iter().enumerate() {
+            let elev = state.landmark_base_ys[idx];
             markers.push(WorldMapMarker {
                 id: lm.id.to_owned(),
                 label: lm.name.to_owned(),

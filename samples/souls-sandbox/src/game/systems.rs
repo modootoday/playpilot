@@ -53,6 +53,12 @@ impl DemoPhysics {
         }
     }
 
+    /// Instantiates the pure-Rust `BuiltinPhysicsWorld` backend (used by tests to mirror WASM).
+    #[cfg(test)]
+    pub fn new_builtin() -> Self {
+        Self::Builtin(Box::new(BuiltinPhysicsWorld::new()))
+    }
+
     /// Short human-readable backend label for Studio telemetry.
     pub fn backend_label(&self) -> &'static str {
         match self {

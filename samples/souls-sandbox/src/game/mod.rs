@@ -944,7 +944,7 @@ mod web_runner {
                 return;
             };
 
-            let dpr = web_win.device_pixel_ratio().max(1.0);
+            let dpr = web_win.device_pixel_ratio().clamp(1.0, 1.5);
             let css_w = web_win
                 .inner_width()
                 .ok()
