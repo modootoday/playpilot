@@ -208,7 +208,8 @@ impl LuauRuntime {
     ///
     /// Executes the script's top-level chunk under [`BudgetKind::Init`]. If a script
     /// with the same `id` already exists, it is replaced only if the new source
-    /// compiles and initializes cleanly.
+    /// compiles and initializes cleanly. Failed top-level initialization also
+    /// restores pending gameplay effects; diagnostic logs and query activity remain.
     pub fn load_script(&mut self, id: impl Into<ScriptId>, source: &str) -> EngineResult<()> {
         let id = id.into();
         let new_entry = self.compile_and_init(&id, source)?;
@@ -224,6 +225,8 @@ impl LuauRuntime {
     /// Compilation and top-level initialization run inside a fresh environment table
     /// before swapping, so a broken reload preserves the previous entry. On success,
     /// consecutive error counts are reset and quarantined scripts become active again.
+    /// Failed initialization restores this runtime's pending gameplay effects, not
+    /// external query activity or diagnostics. This is per script, not a batch or hook transaction.
     pub fn reload_script(&mut self, id: &ScriptId, new_source: &str) -> EngineResult<()> {
         let Some(prev_reloads) = self.scripts.get(id).map(|entry| entry.reloads) else {
             return Err(EngineError::NotFound(format!(
@@ -442,6 +445,23 @@ impl LuauRuntime {
     }
 
     fn compile_and_init(&self, id: &ScriptId, source: &str) -> EngineResult<LoadedScript> {
+        // The public load/reload methods require exclusive runtime access. Release
+        // the host lock before evaluation: installed Lua callbacks acquire it.
+        let savepoint = lock_host(&self.host)?.init_effect_savepoint();
+        match self.compile_and_init_inner(id, source) {
+            Ok(entry) => Ok(entry),
+            Err(err) => {
+                lock_host(&self.host)?.rollback_init_effects(savepoint);
+                // A failed registry insertion can leave a dropped candidate key
+                // awaiting expiration. Reclaim it without touching active keys.
+                self.lua.expire_registry_values();
+                let _ = self.lua.gc_collect();
+                Err(err)
+            }
+        }
+    }
+
+    fn compile_and_init_inner(&self, id: &ScriptId, source: &str) -> EngineResult<LoadedScript> {
         let env = self
             .create_script_env(id)
             .map_err(|err| self.finish_script_error(id, err, BudgetKind::Init))?;
@@ -1193,4 +1213,264 @@ fn map_mlua_error(err: MluaError, script_id: Option<&ScriptId>) -> EngineError {
 fn lock_host(host: &Mutex<ScriptHost>) -> EngineResult<MutexGuard<'_, ScriptHost>> {
     host.lock()
         .map_err(|_| EngineError::Internal("script host lock poisoned".to_owned()))
+}
+
+#[cfg(test)]
+mod init_effect_tests {
+    use super::*;
+    use crate::host::DEFAULT_MAX_WORLD_FLAGS;
+
+    fn assert_pending_effects_equal(vm: &LuauRuntime, expected: &ScriptHost) {
+        let mut actual = lock_host(&vm.host).expect("host").clone();
+        let mut expected = expected.clone();
+        assert_eq!(actual.world_flags(), expected.world_flags());
+        assert_eq!(
+            actual.drain_flag_mutations(),
+            expected.drain_flag_mutations()
+        );
+        assert_eq!(actual.drain_events(), expected.drain_events());
+        assert_eq!(actual.drain_commands(), expected.drain_commands());
+        assert_eq!(actual.drain_anim_triggers(), expected.drain_anim_triggers());
+        assert_eq!(actual.drain_audio_cues(), expected.drain_audio_cues());
+        assert_eq!(
+            actual.drain_camera_commands(),
+            expected.drain_camera_commands()
+        );
+    }
+
+    const CANDIDATE_EFFECTS: &str = r#"
+host.set_flag("existing", false)
+host.set_flag("previous_false", true)
+host.set_flag("new", true)
+host.set_flag("new", false)
+assert(host.get_flag("existing") == false)
+assert(host.get_flag("new") == false)
+host.emit_event("candidate", 1)
+host.spawn_entity("candidate_prop", 1, 2, 3)
+host.trigger_anim(0, 1, "candidate", 0.1)
+host.play_audio("candidate")
+host.camera_set_fov(90)
+host.log("warn", "candidate diagnostic")
+host.raycast(0, 2, 0, 0, -1, 0, 5)
+"#;
+
+    #[test]
+    fn failed_init_preserves_pending_effects_and_fifo_eviction() -> EngineResult<()> {
+        let mut vm = LuauRuntime::new(ScriptBudget::headless_ci())?;
+        *lock_host(&vm.host)? = ScriptHost::with_limits(16, 2, 16);
+        let old = ScriptId::new("old");
+        let sibling = ScriptId::new("sibling");
+        vm.load_script(
+            old.clone(),
+            r#"
+host.set_flag("existing", true)
+host.set_flag("previous_false", false)
+host.emit_event("old", 3)
+host.spawn_entity("old_prop", 0, 0, 0)
+host.trigger_anim(0, 1, "old", 0.1)
+host.play_audio("old")
+host.camera_set_fov(50)
+host.log("info", "old diagnostic")
+function ping() return "old" end
+"#,
+        )?;
+        vm.load_script(
+            sibling.clone(),
+            r#"
+host.emit_event("sibling", 4)
+host.spawn_entity("sibling_prop", 2, 0, 0)
+host.trigger_anim(0, 1, "sibling", 0.1)
+host.play_audio("sibling")
+host.camera_set_fov(60)
+host.log("info", "sibling diagnostic")
+function ping() return "sibling" end
+"#,
+        )?;
+        {
+            let mut host = lock_host(&vm.host)?;
+            for i in 0..DEFAULT_MAX_WORLD_FLAGS {
+                host.set_world_flag("fifo", i % 2 == 0, true)?;
+            }
+        }
+        let queries = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&queries);
+        vm.set_raycast_handler(Some(ScriptRaycastHandler::new(move |_, _, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            None
+        })));
+        let before = lock_host(&vm.host)?.clone();
+        let old_stats = vm.script_stats(&old);
+        let sibling_stats = vm.script_stats(&sibling);
+        let mut drained = before.clone();
+        let fifo = drained.drain_flag_mutations();
+        assert_eq!(fifo.len(), DEFAULT_MAX_WORLD_FLAGS);
+        assert_eq!(fifo[0], ("fifo".to_owned(), true));
+        assert!(before.world_flags().contains_key("previous_false"));
+        assert!(!before.world_flags().contains_key("new"));
+        let bad = format!("{CANDIDATE_EFFECTS}\nerror('failed initializer')");
+        let failed = vm.reload_script(&old, &bad).expect_err("failed reload");
+        assert!(failed.to_string().contains("failed initializer"));
+        assert_pending_effects_equal(&vm, &before);
+        assert_eq!(vm.script_stats(&old), old_stats);
+        assert_eq!(vm.script_stats(&sibling), sibling_stats);
+        assert_eq!(queries.load(Ordering::Relaxed), 1);
+        assert!(vm.load_script(old.clone(), &bad).is_err());
+        assert_pending_effects_equal(&vm, &before);
+        assert_eq!(vm.script_stats(&old), old_stats);
+        let fresh = ScriptId::new("fresh");
+        assert!(vm.load_script(fresh.clone(), &bad).is_err());
+        assert!(vm.script_stats(&fresh).is_none());
+        assert_eq!(vm.script_count(), 2);
+        assert_pending_effects_equal(&vm, &before);
+        assert!(vm.reload_script(&old, "function broken( end").is_err());
+        assert_pending_effects_equal(&vm, &before);
+        assert_eq!(queries.load(Ordering::Relaxed), 3);
+        {
+            let mut host = lock_host(&vm.host)?;
+            assert_eq!(host.dropped_logs(), 3);
+            let logs = host.drain_logs();
+            assert_eq!(logs.len(), 2);
+            assert!(
+                logs.iter()
+                    .all(|entry| entry.message == "candidate diagnostic")
+            );
+        }
+        assert_eq!(
+            vm.call_hook(&old, "ping", &[], BudgetKind::Event)?.as_str(),
+            Some("old")
+        );
+        assert_eq!(
+            vm.call_hook(&sibling, "ping", &[], BudgetKind::Event)?
+                .as_str(),
+            Some("sibling")
+        );
+
+        // The same effects on success commit once, including exact FIFO eviction.
+        vm.reload_script(
+            &old,
+            &format!("{CANDIDATE_EFFECTS}\nfunction ping() return 'new' end"),
+        )?;
+        let flag_mutations = vm.drain_flag_mutations();
+        let expected_fifo = fifo[4..]
+            .iter()
+            .cloned()
+            .chain([
+                ("existing".to_owned(), false),
+                ("previous_false".to_owned(), true),
+                ("new".to_owned(), true),
+                ("new".to_owned(), false),
+            ])
+            .collect::<Vec<_>>();
+        assert_eq!(flag_mutations, expected_fifo);
+        assert_eq!(
+            vm.drain_events()
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            ["old", "sibling", "candidate"]
+        );
+        assert_eq!(vm.drain_commands().len(), 3);
+        assert_eq!(
+            vm.drain_anim_triggers()
+                .iter()
+                .map(|v| v.trigger.as_str())
+                .collect::<Vec<_>>(),
+            ["old", "sibling", "candidate"]
+        );
+        assert_eq!(
+            vm.drain_audio_cues()
+                .iter()
+                .map(|v| v.cue_id.as_str())
+                .collect::<Vec<_>>(),
+            ["old", "sibling", "candidate"]
+        );
+        assert_eq!(
+            vm.drain_camera_commands(),
+            [
+                CameraCommand::SetFov { fov_deg: 50.0 },
+                CameraCommand::SetFov { fov_deg: 60.0 },
+                CameraCommand::SetFov { fov_deg: 90.0 }
+            ]
+        );
+        assert_eq!(vm.script_stats(&old).unwrap().reloads, 1);
+        assert_eq!(
+            vm.call_hook(&old, "ping", &[], BudgetKind::Event)?.as_str(),
+            Some("new")
+        );
+        assert_eq!(queries.load(Ordering::Relaxed), 4);
+        println!(
+            "4096 FIFO exact after 3 failed initializers; 5 append-only queues preserved; 3 diagnostic drops; healthy old+sibling; success commits 4 mutations with expected eviction and 5 effects"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn init_budget_and_queue_failures_restore_pending_effects() -> EngineResult<()> {
+        let budget = ScriptBudget {
+            init_budget_ms: 100.0,
+            memory_limit_bytes: 1024 * 1024,
+            ..ScriptBudget::headless_ci()
+        };
+        let mut vm = LuauRuntime::new(budget)?;
+        *lock_host(&vm.host)? = ScriptHost::with_limits(1, 0, 1);
+        let id = ScriptId::new("old");
+        vm.load_script(
+            id.clone(),
+            "host.emit_event('old', 1); function ping() return 'old' end",
+        )?;
+        let before = lock_host(&vm.host)?.clone();
+        let stats = vm.script_stats(&id);
+        let cases = [
+            (
+                "capacity",
+                "host.set_flag('failed', true); host.log('capacity'); host.emit_event('over', 2)",
+            ),
+            (
+                "timeout",
+                "host.set_flag('failed', true); host.play_audio('timeout'); host.log('timeout'); while true do end",
+            ),
+            (
+                "memory",
+                "host.set_flag('failed', true); host.play_audio('memory'); host.log('memory'); local data = {}; local chunk = string.rep('a', 4096); for i=1,2000 do data[i] = chunk .. tostring(i) end",
+            ),
+        ];
+        for (label, code) in cases {
+            let err = vm
+                .reload_script(&id, code)
+                .expect_err("initializer must fail");
+            println!("initializer {label}: {err}");
+            if label == "capacity" {
+                assert!(err.to_string().contains("queue reached limit"));
+            } else {
+                assert!(matches!(err, EngineError::BudgetExceeded(_)));
+                if label == "memory" {
+                    assert!(err.to_string().contains("memory limit exceeded"));
+                } else {
+                    assert!(err.to_string().contains("Init budget"));
+                }
+            }
+            assert_pending_effects_equal(&vm, &before);
+            assert_eq!(vm.script_stats(&id), stats);
+            assert!(vm.used_memory_bytes() <= 1024 * 1024);
+        }
+        assert_eq!(lock_host(&vm.host)?.dropped_logs(), 3);
+        assert_eq!(
+            vm.call_hook(&id, "ping", &[], BudgetKind::Event)?.as_str(),
+            Some("old")
+        );
+        vm.reload_script(
+            &id,
+            "host.set_flag('success', true); function ping() return 'new' end",
+        )?;
+        assert_eq!(vm.drain_flag_mutations(), [("success".to_owned(), true)]);
+        assert_eq!(vm.drain_events()[0].name, "old");
+        assert_eq!(
+            vm.call_hook(&id, "ping", &[], BudgetKind::Event)?.as_str(),
+            Some("new")
+        );
+        println!(
+            "queue capacity, real init timeout, actual memory cap rollback; zero-cap diagnostics dropped=3; old and valid replacement execute"
+        );
+        Ok(())
+    }
 }
