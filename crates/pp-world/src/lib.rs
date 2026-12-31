@@ -6,6 +6,7 @@
 
 pub mod baked_world;
 pub mod cdlod;
+pub mod coverage;
 pub mod foliage;
 pub mod geo_clipmap;
 pub mod net_trace;
@@ -17,6 +18,7 @@ pub use baked_world::{
     BAKED_WORLD_VERSION, BakedTerrain, BakedWorld, BakedWorldChunk, BakedWorldLoader,
     LoadedTerrainView, WorldLoadReport,
 };
+pub use coverage::{CoverageReadiness, CoverageTier};
 pub use foliage::{FoliageInstance, FoliageSystem, PaintPatchConfig, ScatterConfig};
 pub use geo_clipmap::{
     AnalyticalHeightField, GeoClipmap, GeoClipmapConfig, GeoClipmapRing, GeoClipmapVertex,

@@ -1856,6 +1856,10 @@ pub struct ForestUpdateReceipt {
     pub catalog_tiles_ready: usize,
     pub catalog_tiles_total: usize,
     pub refined_tiles: usize,
+    /// Complete children retained while their coarse fallback is pending.
+    pub retained_children: usize,
+    /// Domains with neither a ready parent nor complete children.
+    pub unavailable_tiles: usize,
     pub medium_cells_evaluated: usize,
     pub candidate_slots: usize,
     pub surface_samples: usize,
@@ -1875,6 +1879,13 @@ struct ForestTile {
     progress: usize,
 }
 impl ForestTile {
+    fn coverage(&self) -> pp_world::CoverageReadiness {
+        pp_world::CoverageReadiness {
+            parent_ready: self.initialized,
+            children_complete: self.refined,
+        }
+    }
+
     fn min_cell(&self) -> [i32; 2] {
         [self.x * FOREST_TILE_CELLS, self.z * FOREST_TILE_CELLS]
     }
@@ -2025,6 +2036,23 @@ impl DistantForest {
     pub fn proxies(&self) -> &[ForestProxy] {
         &self.projected
     }
+    #[cfg(test)]
+    pub(crate) fn omitted_by_previous_near_rule(&self, proxy: &ForestProxy) -> bool {
+        if proxy.detail != ForestDetail::Far {
+            return false;
+        }
+        let [x, z] = CellPropStreamer::world_to_cell(proxy.world_pos.x, proxy.world_pos.z);
+        let tile = [
+            x.div_euclid(FOREST_TILE_CELLS),
+            z.div_euclid(FOREST_TILE_CELLS),
+        ];
+        self.last_near.is_some_and(|near| {
+            self.tiles
+                .iter()
+                .any(|t| [t.x, t.z] == tile && t.intersects_near(near))
+        })
+    }
+
     /// Actual last update's work and resulting submitted representation counts.
     pub fn receipt(&self) -> ForestUpdateReceipt {
         self.receipt
@@ -2106,24 +2134,42 @@ impl DistantForest {
             .iter()
             .enumerate()
             .filter(|(_, t)| !t.initialized)
-            .map(|(i, t)| (i, wanted_mask[i], t.distance(cam)))
+            .map(|(i, t)| {
+                (
+                    i,
+                    !wanted_mask[i] && t.refined,
+                    wanted_mask[i],
+                    t.distance(cam),
+                )
+            })
             .collect();
-        pending.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2)).then(a.0.cmp(&b.0)));
+        // Release occupied child slots only after a complete parent can take
+        // over. Prioritize these parents within the existing coarse budget.
+        pending.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then(a.2.cmp(&b.2))
+                .then(a.3.total_cmp(&b.3))
+                .then(a.0.cmp(&b.0))
+        });
         let coarse_budget = if settle {
             self.tiles.len()
         } else {
             FOREST_COARSE_TILE_BUDGET
         };
-        for (i, _, _) in pending.into_iter().take(coarse_budget) {
+        for (i, _, _, _) in pending.into_iter().take(coarse_budget) {
             let t = &mut self.tiles[i];
             let coarse = coarse_forest_tile(t.x, t.z, sanctuary, &mut probes);
             t.far = coarse.far;
             t.initialized = true;
             self.receipt.coarse_tiles += 1;
-            changed |= !t.refined && !t.intersects_near(near_cell);
+            changed |= !t.refined;
         }
         for (i, t) in self.tiles.iter_mut().enumerate() {
             if !wanted_mask[i] && (t.refined || t.progress > 0) {
+                if t.coverage().select(false) == pp_world::CoverageTier::Children {
+                    self.receipt.retained_children += 1;
+                    continue;
+                }
                 changed |= t.refined;
                 t.refined = false;
                 t.progress = 0;
@@ -2137,8 +2183,15 @@ impl DistantForest {
             FOREST_MEDIUM_CELL_BUDGET
         };
         let mut scratch = Vec::with_capacity(5);
+        let mut occupied = self.tiles.iter().filter(|t| t.progress > 0).count();
         for (i, _, _) in wanted {
             let t = &mut self.tiles[i];
+            if !t.refined && t.progress == 0 && budget > 0 {
+                if occupied >= FOREST_MAX_REFINED_TILES {
+                    continue;
+                }
+                occupied += 1;
+            }
             while !t.refined && budget > 0 {
                 let [ox, oz] = t.min_cell();
                 let cx = ox + (t.progress % FOREST_TILE_CELLS as usize) as i32;
@@ -2166,17 +2219,21 @@ impl DistantForest {
         }
         if changed {
             self.selected.clear();
-            for t in &self.tiles {
-                if t.refined {
-                    self.selected.extend(
-                        t.medium
-                            .iter()
-                            .copied()
-                            .filter(|p| !near_owns(p.world_pos, near_cell)),
-                    );
-                } else if !t.intersects_near(near_cell) {
-                    self.selected.extend_from_slice(&t.far);
-                }
+            for (i, t) in self.tiles.iter().enumerate() {
+                let roots = match t.coverage().select(wanted_mask[i]) {
+                    pp_world::CoverageTier::Parent => &t.far,
+                    pp_world::CoverageTier::Children => &t.medium,
+                    pp_world::CoverageTier::Unavailable => continue,
+                };
+                // A partially overlapping parent still covers non-near root
+                // domains. Near ownership is independent of the camera and
+                // applies to either representation, including aggregate roots.
+                self.selected.extend(
+                    roots
+                        .iter()
+                        .copied()
+                        .filter(|p| !near_owns(p.world_pos, near_cell)),
+                );
             }
         }
         let rev = clipmap.surface_revision();
@@ -2197,6 +2254,11 @@ impl DistantForest {
         self.receipt.catalog_tiles_ready = self.tiles.iter().filter(|t| t.initialized).count();
         self.receipt.catalog_tiles_total = self.tiles.len();
         self.receipt.refined_tiles = self.tiles.iter().filter(|t| t.refined).count();
+        self.receipt.unavailable_tiles = self
+            .tiles
+            .iter()
+            .filter(|t| !t.initialized && !t.refined)
+            .count();
         self.receipt.candidate_slots = probes.slots;
         self.receipt.surface_samples = probes.surface_samples;
         self.receipt.medium_instances = self
@@ -2986,6 +3048,123 @@ mod tests {
         eprintln!(
             "forest bounded progressive first={first_ms:.2}ms ({first:?}), settled in {frames} updates, total surface_samples={total_probes}, max build update={max_update_ms:.2}ms, stationary max={stationary_max:.3}ms / zero probes and projections, movement max={movement_max:.2}ms / peak projections={peak_projection}, settled={first_settled:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn forest_coverage_keeps_ready_parent_and_reserves_reverse_fallback() -> EngineResult<()> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut near = CellPropStreamer::new();
+        let mut clipmap = SampleClipmap::new()?;
+        let mut forest = DistantForest::default();
+        let start = [-1250.0, 4100.0];
+        near.update(start[0], start[1], None);
+        clipmap.refresh(start, 3, true, None)?;
+        // Cold progression produces a complete medium tile while its parent
+        // is still uninitialized. A distant move must produce its fallback
+        // before releasing those children, using no extra budget.
+        forest.update(start, &near, &clipmap, None, false);
+        let old = forest
+            .tiles
+            .iter()
+            .position(|t| t.refined && !t.initialized)
+            .ok_or_else(|| {
+                EngineError::Internal("expected completed children with pending parent".into())
+            })?;
+        let warp = [8192.0, -8192.0];
+        near.update(warp[0], warp[1], None);
+        clipmap.refresh(warp, 3, true, None)?;
+        forest.update(warp, &near, &clipmap, None, false);
+        assert!(forest.tiles[old].initialized);
+        assert_eq!(
+            forest.tiles[old].coverage().select(false),
+            pp_world::CoverageTier::Parent
+        );
+        assert!(forest.receipt().coarse_tiles <= FOREST_COARSE_TILE_BUDGET);
+        assert!(forest.receipt().medium_cells_evaluated <= FOREST_MEDIUM_CELL_BUDGET);
+        // Settle the real catalogue, then move the near window and camera
+        // to a different tile boundary. The new selection keeps non-near
+        // parent representatives during progressive refinement.
+        forest.update(warp, &near, &clipmap, None, true);
+        near.update(start[0], start[1], None);
+        clipmap.refresh(start, 3, true, None)?;
+        forest.update(start, &near, &clipmap, None, false);
+        let near_cell = near
+            .center_cell
+            .ok_or_else(|| EngineError::Internal("near missing".into()))?;
+        let formerly_omitted = forest
+            .proxies()
+            .iter()
+            .filter(|p| forest.omitted_by_previous_near_rule(p))
+            .count();
+        assert!(formerly_omitted > 0);
+        let mut roots = BTreeSet::new();
+        let mut tiers = BTreeMap::new();
+        for p in forest.proxies() {
+            assert!(!near_owns(p.world_pos, near_cell));
+            assert!(roots.insert((p.world_pos.x.to_bits(), p.world_pos.z.to_bits())));
+            let [x, z] = CellPropStreamer::world_to_cell(p.world_pos.x, p.world_pos.z);
+            if let Some(previous) =
+                tiers.insert([x / FOREST_TILE_CELLS, z / FOREST_TILE_CELLS], p.detail)
+            {
+                assert_eq!(previous, p.detail);
+            }
+            assert_eq!(
+                clipmap.surface_height_at(p.world_pos.x, p.world_pos.z),
+                Some(p.world_pos.y)
+            );
+        }
+        assert!(near.active_cell_count() <= 49 && near.props().len() <= 220);
+        assert_eq!(forest.receipt().unavailable_tiles, 0);
+        eprintln!(
+            "forest transient restored {formerly_omitted} non-near parent roots, receipt {:?}",
+            forest.receipt()
+        );
+        forest.update(start, &near, &clipmap, None, true);
+        assert!(
+            !forest
+                .proxies()
+                .iter()
+                .any(|p| forest.omitted_by_previous_near_rule(p))
+        );
+        // Adversarial valid-empty readiness state: all 25 slots are complete
+        // children without parents, so a normal budget of 24 cannot release
+        // every slot on the same update. A completed empty tier is still
+        // available, and counts toward the capacity until replaced.
+        let mut stress = DistantForest::default();
+        for z in 0..FOREST_TILES_PER_SIDE {
+            for x in 0..FOREST_TILES_PER_SIDE {
+                let refined = (z * FOREST_TILES_PER_SIDE + x) < FOREST_MAX_REFINED_TILES as i32;
+                stress.tiles.push(ForestTile {
+                    x,
+                    z,
+                    far: Vec::new(),
+                    initialized: false,
+                    medium: Vec::new(),
+                    refined,
+                    progress: if refined { 64 } else { 0 },
+                });
+            }
+        }
+        near.update(warp[0], warp[1], None);
+        clipmap.refresh(warp, 3, true, None)?;
+        stress.update(warp, &near, &clipmap, None, false);
+        assert_eq!(stress.receipt().coarse_tiles, 24);
+        assert_eq!(stress.receipt().retained_children, 1);
+        assert!(stress.tiles.iter().filter(|t| t.progress > 0).count() <= FOREST_MAX_REFINED_TILES);
+        assert_eq!(
+            stress
+                .tiles
+                .iter()
+                .take(25)
+                .filter(|t| t.coverage().select(false) == pp_world::CoverageTier::Unavailable)
+                .count(),
+            0
+        );
+        eprintln!("forest 25-slot reverse stress: {:?}", stress.receipt());
+        stress.update(warp, &near, &clipmap, None, false);
+        assert_eq!(stress.receipt().retained_children, 0);
+        assert!(stress.tiles.iter().take(25).all(|t| t.initialized));
         Ok(())
     }
 

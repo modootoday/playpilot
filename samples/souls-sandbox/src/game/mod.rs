@@ -868,6 +868,124 @@ mod native_runner {
         assert_eq!(renderer.render_frame_to_rgba8(&moved)?, optimized_moved);
         assert_eq!(renderer.static_frame_receipt(), moved_counts);
         eprintln!("forest moved/rebase exact reference: {moved_prep:?}");
+
+        // Shift the desired catalogue away, then return to this exact camera
+        // and near window with only the normal single-update child budget.
+        // Compare the former whole-tile omission policy to the actual
+        // readiness-gated parent rows without changing any root transforms.
+        let mut distant_near = crate::open_world::CellPropStreamer::new();
+        distant_near.update(8192.0, -8192.0, None);
+        let local = |x: f32, z: f32| state.terrain.height_at(x, z);
+        state.distant_forest.update(
+            [8192.0, -8192.0],
+            &distant_near,
+            &state.clipmap,
+            Some(&local),
+            true,
+        );
+        state.refresh_distant_forest(false);
+        let transient = build_scene_frame(&state, &assets, width as f32 / height as f32);
+        let forest_range = transient.forest_draw_range.clone();
+        let mut old_items = transient.draw_items[..forest_range.start].to_vec();
+        let mut restored = Vec::new();
+        for (proxy, item) in state
+            .distant_forest
+            .proxies()
+            .iter()
+            .zip(&transient.draw_items[forest_range.clone()])
+        {
+            if state.distant_forest.omitted_by_previous_near_rule(proxy) {
+                restored.push(*proxy);
+            } else {
+                old_items.push(*item);
+            }
+        }
+        old_items.extend_from_slice(&transient.draw_items[forest_range.end..]);
+        assert!(!restored.is_empty());
+        let transient_render = |renderer: &mut GpuSceneRenderer,
+                                camera: pp_render::RenderCamera,
+                                items: &[pp_render::SceneDrawItem]| {
+            renderer.render_frame_to_rgba8(&SceneFrameInput {
+                camera,
+                lighting: transient.lighting,
+                draw_items: items,
+                skinned_draws: &transient.skinned_draws,
+                bone_matrices: &transient.bone_matrices,
+                ribbon_vertices: &transient.ribbon_vertices,
+                point_lights: &transient.point_lights,
+                particles: &transient.particles,
+                foliage_mesh: None,
+                debug_lines: transient.debug_lines.as_ref(),
+            })
+        };
+        // Also inspect a fixed diagnostic view of a representative in the
+        // real transient cut. The normal aerial view may occlude some roots.
+        let selected = restored[0];
+        let position = (selected.world_pos - state.render_origin).as_vec3();
+        let low_camera = pp_render::RenderCamera {
+            position: position + pp_base::Vec3::new(0.0, 15.0, 60.0),
+            target: position + pp_base::Vec3::Y * 6.0,
+            ..transient.camera
+        };
+        let mut changes = 0;
+        for (label, camera) in [("vista", transient.camera), ("diagnostic", low_camera)] {
+            renderer.set_static_preparation_optimized(true);
+            let old_image = transient_render(&mut renderer, camera, &old_items)?;
+            let old_receipt = renderer.static_frame_receipt();
+            let new_image = transient_render(&mut renderer, camera, &transient.draw_items)?;
+            let new_receipt = renderer.static_frame_receipt();
+            let actual_writes = renderer.static_preparation_receipt();
+            assert_eq!(
+                transient_render(&mut renderer, camera, &transient.draw_items)?,
+                new_image
+            );
+            assert_eq!(renderer.static_preparation_receipt().written_bytes, 0);
+            renderer.set_static_preparation_optimized(false);
+            assert_eq!(
+                transient_render(&mut renderer, camera, &transient.draw_items)?,
+                new_image
+            );
+            assert_eq!(renderer.static_frame_receipt(), new_receipt);
+            let delta = old_image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(new_image.as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count();
+            changes += delta;
+            eprintln!(
+                "forest coverage {label}: restored={} pixel delta={delta}, old={old_receipt:?} new={new_receipt:?}, actual writes={actual_writes:?}",
+                restored.len()
+            );
+            if let Some(dir) = std::env::var_os("PLAYPILOT_FOREST_EVIDENCE_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                for (variant, image) in [("old", &old_image), ("new", &new_image)] {
+                    GpuSceneRenderer::save_rgba8_png(
+                        dir.join(format!("forest-coverage-{label}-{variant}.png")),
+                        width,
+                        height,
+                        image,
+                    )?;
+                }
+            }
+        }
+        assert!(changes > 0);
+        state.refresh_distant_forest(true);
+        assert!(
+            !state
+                .distant_forest
+                .proxies()
+                .iter()
+                .any(|p| state.distant_forest.omitted_by_previous_near_rule(p))
+        );
+        let settled = build_scene_frame(&state, &assets, width as f32 / height as f32);
+        assert_eq!(settled.draw_items.len(), built.draw_items.len());
+        assert_eq!(render(&mut renderer, &settled.draw_items)?, full);
+        eprintln!(
+            "forest coverage settled original exact {} pixels",
+            width * height
+        );
         Ok(())
     }
 
