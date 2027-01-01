@@ -31,6 +31,7 @@ Usage:
   playpilot stage <dir> --output <staging-dir>
   playpilot cook <dir> --output <out.pppak> [--cooker <pp-cook-bin>]
   playpilot run <dir-or-pppak> [--ticks <u32>] [--stream-budget-mb <u64>] [--render-frames <u32>] [--camera <x,y,z>] [--windowed] [--render-screenshot <out.png>] [--width <u32>] [--height <u32>]
+  playpilot audit-corridor-surface <input.ppfh> --corner <x,z> --spacing <meters> --sample-id <id> --sample-id <id> [--sample-id <id> ...] --max-face-grade <ratio> --max-samples <count> --max-segments <count> --max-faces <count>
   playpilot plan-corridor <input.ppfh> --corner <x,z> --spacing <meters> --start-grid <ix,iz> --goal-grid <ix,iz> --max-grade <ratio> --grade-weight <lambda> --max-samples <count> --max-work <count> --max-points <count> [--blocked-sample <id> ...]
   playpilot grade-corridor <input.ppfh> --output <new.ppfh> --corner <x,z> --spacing <meters> --point <x,y,z> --point <x,y,z> [--point <x,y,z> ...] --core-half-width <meters> --outer-half-width <meters> --max-samples <count> --max-segments <count> --max-work <count>
   playpilot terrain-route <pppak> --camera <x,y,z> --start <x,y,z> --goal <x,y,z> --max-snap <meters> --max-slope <degrees> --max-triangles <count> --max-waypoints <count> [--stream-budget-mb <u64>]
@@ -69,6 +70,7 @@ Usage:
             "stage" => cmd_stage(&args[1..]),
             "cook" => cmd_cook(&args[1..]),
             "run" => cmd_run(&args[1..]),
+            "audit-corridor-surface" => cmd_audit_corridor_surface(&args[1..]),
             "plan-corridor" => cmd_plan_corridor(&args[1..]),
             "grade-corridor" => cmd_grade_corridor(&args[1..]),
             "terrain-route" => cmd_terrain_route(&args[1..]),
@@ -332,6 +334,128 @@ Usage:
         Ok(out)
     }
 
+    fn cmd_audit_corridor_surface(args: &[String]) -> EngineResult<()> {
+        use pp_world::corridor_grade::{MAX_GRADE_SAMPLES, MAX_GRADE_SEGMENTS};
+        use pp_world::corridor_surface::MAX_AUDIT_FACES;
+        let invalid = |message: String| EngineError::InvalidArgument(message);
+        let io_error = |e: io::Error| EngineError::Io(e.to_string());
+        let input = args
+            .first()
+            .ok_or_else(|| invalid("audit-corridor-surface requires an input .ppfh".into()))?;
+        let mut options = std::collections::BTreeMap::<&str, &str>::new();
+        let mut ids = Vec::new();
+        for pair in args[1..].chunks(2) {
+            let flag = pair[0].as_str();
+            let value = pair
+                .get(1)
+                .ok_or_else(|| invalid(format!("missing value for {flag}")))?;
+            if flag == "--sample-id" {
+                if ids.len() > MAX_GRADE_SEGMENTS {
+                    return Err(EngineError::OutOfCapacity(
+                        "surface audit sample IDs".into(),
+                    ));
+                }
+                ids.push(
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| invalid("invalid sample ID".into()))?,
+                );
+            } else {
+                if !matches!(
+                    flag,
+                    "--corner"
+                        | "--spacing"
+                        | "--max-face-grade"
+                        | "--max-samples"
+                        | "--max-segments"
+                        | "--max-faces"
+                ) {
+                    return Err(invalid(format!(
+                        "unknown audit-corridor-surface argument {flag}"
+                    )));
+                }
+                if options.insert(flag, value).is_some() {
+                    return Err(invalid(format!("duplicate {flag}")));
+                }
+            }
+        }
+        let get = |flag: &str| {
+            options
+                .get(flag)
+                .copied()
+                .ok_or_else(|| invalid(format!("missing required {flag}")))
+        };
+        let number = |flag: &str| -> EngineResult<f64> {
+            get(flag)?
+                .parse()
+                .map_err(|_| invalid(format!("invalid {flag}")))
+        };
+        let count = |flag: &str| -> EngineResult<usize> {
+            get(flag)?
+                .parse()
+                .map_err(|_| invalid(format!("invalid {flag}")))
+        };
+        let (x, z) = get("--corner")?
+            .split_once(',')
+            .ok_or_else(|| invalid("corner must be x,z".into()))?;
+        let request = pp_world::CorridorSurfaceAuditRequest {
+            corner: [
+                x.parse().map_err(|_| invalid("invalid corner X".into()))?,
+                z.parse().map_err(|_| invalid("invalid corner Z".into()))?,
+            ],
+            spacing: number("--spacing")?,
+            sample_ids: &ids,
+            max_face_grade: number("--max-face-grade")?,
+            max_samples: count("--max-samples")?,
+            max_segments: count("--max-segments")?,
+            max_faces: count("--max-faces")?,
+        };
+        if request.max_samples == 0
+            || request.max_samples > MAX_GRADE_SAMPLES
+            || request.max_segments == 0
+            || request.max_segments > MAX_GRADE_SEGMENTS
+            || request.max_faces == 0
+            || request.max_faces > MAX_AUDIT_FACES
+        {
+            return Err(EngineError::OutOfCapacity("surface audit limits".into()));
+        }
+        if Path::new(input).extension().and_then(|s| s.to_str()) != Some("ppfh") {
+            return Err(invalid(
+                "audit-corridor-surface requires a .ppfh input".into(),
+            ));
+        }
+        let max_bytes = request.max_samples as u64 * 4 + 20;
+        let file = fs::File::open(input).map_err(io_error)?;
+        if !file.metadata().map_err(io_error)?.is_file() {
+            return Err(invalid("surface audit input must be a regular file".into()));
+        }
+        let mut bytes = Vec::new();
+        file.take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(EngineError::OutOfCapacity(
+                "surface audit input bytes".into(),
+            ));
+        }
+        let grid = pp_assets::decode_heightfield(&bytes)?;
+        let result = pp_world::audit_heightfield_corridor_surface(
+            grid.width,
+            grid.depth,
+            &grid.heights,
+            request,
+        )?;
+        let faces: Vec<_> = result
+            .faces
+            .iter()
+            .map(|f| json!({"face_id":f.face_id,"grade":f.grade,"violates":f.violates}))
+            .collect();
+        let edges:Vec<_>=result.edges.iter().map(|e|json!({"from_sample":e.from_sample,"to_sample":e.to_sample,"grade":e.grade,"face_ids":e.face_ids})).collect();
+        // A valid failed slope check is diagnostic data, not a CLI error.
+        let json = json!({"passed":result.passed,"max_face_grade":result.max_face_grade,"max_edge_grade":result.max_edge_grade,
+            "unique_faces":result.faces.len(),"violating_faces":result.violating_faces,"faces":faces,"edges":edges});
+        print_stdout(&format!("{json}\n"))
+    }
     fn cmd_plan_corridor(args: &[String]) -> EngineResult<()> {
         use pp_world::corridor_grade::{MAX_GRADE_SAMPLES, MAX_GRADE_SEGMENTS, MAX_GRADE_WORK};
         let invalid = |message: String| EngineError::InvalidArgument(message);

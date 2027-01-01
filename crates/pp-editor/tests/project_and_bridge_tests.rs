@@ -2143,6 +2143,109 @@ fn authored_offline_centerline_planner_cli_detours_and_grades() -> EngineResult<
     }
     assert_eq!(fs::read(&input).unwrap(), original);
 
+    // Independent brute-force cross-product oracle over the actual graded
+    // canonical triangle grid, then ask the new read-only audit capability.
+    let mut expected_faces = BTreeMap::new();
+    for z in 0..4 {
+        for x in 0..4 {
+            let a = z * 5 + x;
+            let b = a + 1;
+            let c = a + 5;
+            let d = c + 1;
+            for (triangle, face) in [[a, c, d], [a, d, b]].into_iter().enumerate() {
+                if !ids
+                    .windows(2)
+                    .any(|edge| face.contains(&edge[0]) && face.contains(&edge[1]))
+                {
+                    continue;
+                }
+                let point = |id: usize| {
+                    DVec3::new(
+                        (id % 5) as f64 * 4.,
+                        f64::from(decoded.heights[id]),
+                        (id / 5) as f64 * 4.,
+                    )
+                };
+                let n = (point(face[1]) - point(face[0])).cross(point(face[2]) - point(face[0]));
+                expected_faces.insert((z * 4 + x) * 2 + triangle, n.x.hypot(n.z) / n.y.abs());
+            }
+        }
+    }
+    let maximum = expected_faces.values().copied().fold(0.0_f64, f64::max);
+    let violating = expected_faces.values().filter(|&&v| v > 1.).count();
+    assert!(maximum > 1. && violating > 0);
+    println!(
+        "actual graded planner independent raw incident-face oracle: faces={} violating={violating} maximum={maximum}, actual longitudinal grade0",
+        expected_faces.len()
+    );
+    let mut audit = Command::new(bin);
+    audit.arg("audit-corridor-surface").arg(&output).args([
+        "--corner",
+        "0,0",
+        "--spacing",
+        "4",
+        "--max-face-grade",
+        "1",
+        "--max-samples",
+        "25",
+        "--max-segments",
+        "24",
+        "--max-faces",
+        "48",
+    ]);
+    for id in &ids {
+        audit.arg("--sample-id").arg(id.to_string());
+    }
+    let audited = audit.output().map_err(|e| EngineError::Io(e.to_string()))?;
+    println!(
+        "actual audit-corridor-surface exit={:?} stdout={} stderr={}",
+        audited.status.code(),
+        String::from_utf8_lossy(&audited.stdout),
+        String::from_utf8_lossy(&audited.stderr)
+    );
+    assert!(
+        audited.status.success(),
+        "explicit authored corridor incident-face diagnostic capability: {}",
+        String::from_utf8_lossy(&audited.stderr)
+    );
+    let diagnostic: serde_json::Value = serde_json::from_slice(&audited.stdout).unwrap();
+    assert_eq!(diagnostic["passed"], false);
+    assert_eq!(diagnostic["max_edge_grade"].as_f64(), Some(0.));
+    assert_eq!(
+        diagnostic["unique_faces"].as_u64(),
+        Some(expected_faces.len() as u64)
+    );
+    assert_eq!(
+        diagnostic["violating_faces"].as_u64(),
+        Some(violating as u64)
+    );
+    assert!((diagnostic["max_face_grade"].as_f64().unwrap() - maximum).abs() < 1e-12);
+    let returned_faces = diagnostic["faces"].as_array().unwrap();
+    assert_eq!(returned_faces.len(), expected_faces.len());
+    let returned_ids: Vec<_> = returned_faces
+        .iter()
+        .map(|face| face["face_id"].as_u64().unwrap() as usize)
+        .collect();
+    assert_eq!(
+        returned_ids,
+        expected_faces.keys().copied().collect::<Vec<_>>()
+    );
+    for face in diagnostic["faces"].as_array().unwrap() {
+        let id = face["face_id"].as_u64().unwrap() as usize;
+        assert!((face["grade"].as_f64().unwrap() - expected_faces[&id]).abs() < 1e-12);
+    }
+    assert_eq!(
+        audit
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))?
+            .stdout,
+        audited.stdout
+    );
+    assert_eq!(fs::read(&input).unwrap(), original);
+    assert_eq!(
+        fs::read(&output).unwrap(),
+        encode_heightfield(5, 5, &decoded.heights)?
+    );
     let cooker = PathBuf::from(bin).with_file_name(if cfg!(windows) {
         "pp-cook.exe"
     } else {
@@ -2342,5 +2445,222 @@ end
             "actual same-camera bare terrain planner before/after native PNG changes, both25 vertices/32 tris/2184B, teardown0"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn authored_corridor_surface_audit_cli_axis_diagonal_controls() -> EngineResult<()> {
+    let bin = env!("CARGO_BIN_EXE_playpilot");
+    let temp = TempDirGuard::new("surface_audit")?;
+    let input = temp.path.join("face.ppfh");
+    let heights = [0., 0., 4., 0.];
+    let bytes = encode_heightfield(2, 2, &heights)?;
+    fs::write(&input, &bytes).map_err(|e| EngineError::Io(e.to_string()))?;
+    // Canonical diagonal a→d is flat in height while the a,c,d face
+    // has an independent cross-product slope sqrt(8). a,d,b is level.
+    let a = DVec3::new(0., 0., 0.);
+    let c = DVec3::new(0., 4., 2.);
+    let d = DVec3::new(2., 0., 2.);
+    let n = (c - a).cross(d - a);
+    let reference = n.x.hypot(n.z) / n.y.abs();
+    assert_eq!(reference, 8.0_f64.sqrt());
+    println!("independent raw diagonal slope oracle: edge0, face0 {reference}, face1 0");
+    let audit = |ids: &[usize]| -> EngineResult<serde_json::Value> {
+        let mut cmd = Command::new(bin);
+        cmd.arg("audit-corridor-surface").arg(&input).args([
+            "--corner",
+            "0,0",
+            "--spacing",
+            "2",
+            "--max-face-grade",
+            "1",
+            "--max-samples",
+            "4",
+            "--max-segments",
+            "4",
+            "--max-faces",
+            "8",
+        ]);
+        for id in ids {
+            cmd.arg("--sample-id").arg(id.to_string());
+        }
+        let out = cmd.output().map_err(|e| EngineError::Io(e.to_string()))?;
+        println!(
+            "actual axis/diagonal audit exit={:?} stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success(),
+            "explicit authored incident-face audit capability: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).map_err(|e| EngineError::Io(e.to_string()))
+    };
+    let diagonal = audit(&[0, 3])?;
+    assert_eq!(diagonal["passed"], false);
+    assert_eq!(diagonal["max_edge_grade"], 0.);
+    assert_eq!(diagonal["unique_faces"], 2);
+    assert_eq!(diagonal["violating_faces"], 1);
+    assert!((diagonal["max_face_grade"].as_f64().unwrap() - reference).abs() < 1e-12);
+    let axis = audit(&[0, 1])?;
+    assert_eq!(axis["passed"], true);
+    assert_eq!(axis["unique_faces"], 1);
+    assert_eq!(axis["max_face_grade"], 0.);
+    let repeated = audit(&[0, 3, 1, 0])?;
+    assert_eq!(repeated["unique_faces"], 2);
+    assert_eq!(fs::read(&input).unwrap(), bytes);
+
+    // Malformed and bounded requests are unsuccessful without JSON output.
+    for (ids, limit, faces) in [
+        (&[1, 2][..], "1", "8"),
+        (&[0, 0][..], "1", "8"),
+        (&[0, 4][..], "1", "8"),
+        (&[0, 3][..], "NaN", "8"),
+        (&[0, 3][..], "1", "1"),
+    ] {
+        let mut cmd = Command::new(bin);
+        cmd.arg("audit-corridor-surface").arg(&input).args([
+            "--corner",
+            "0,0",
+            "--spacing",
+            "2",
+            "--max-face-grade",
+            limit,
+            "--max-samples",
+            "4",
+            "--max-segments",
+            "4",
+            "--max-faces",
+            faces,
+        ]);
+        for id in ids {
+            cmd.arg("--sample-id").arg(id.to_string());
+        }
+        let out = cmd.output().map_err(|e| EngineError::Io(e.to_string()))?;
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+    assert_eq!(fs::read(&input).unwrap(), bytes);
+
+    // Separate positive planar authored field, all incident faces slope .5.
+    let dir = temp.path.join("plane");
+    fs::create_dir(&dir).map_err(|e| EngineError::Io(e.to_string()))?;
+    let planar = dir.join("plane.ppfh");
+    let plane_bytes = encode_heightfield(3, 3, &[0., 1., 2., 0., 1., 2., 0., 1., 2.])?;
+    fs::write(&planar, &plane_bytes).map_err(|e| EngineError::Io(e.to_string()))?;
+    let out = Command::new(bin)
+        .arg("audit-corridor-surface")
+        .arg(&planar)
+        .args([
+            "--corner",
+            "0,0",
+            "--spacing",
+            "2",
+            "--sample-id",
+            "0",
+            "--sample-id",
+            "4",
+            "--sample-id",
+            "8",
+            "--max-face-grade",
+            "0.5",
+            "--max-samples",
+            "9",
+            "--max-segments",
+            "2",
+            "--max-faces",
+            "4",
+        ])
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let positive: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(positive["passed"], true);
+    assert_eq!(positive["max_face_grade"], 0.5);
+    assert_eq!(positive["unique_faces"], 4);
+    assert_eq!(positive["violating_faces"], 0);
+    println!("actual separate positive planar audit equality: {positive}");
+    let cooker = PathBuf::from(bin).with_file_name(if cfg!(windows) {
+        "pp-cook.exe"
+    } else {
+        "pp-cook"
+    });
+    if !cooker.is_file() {
+        println!(
+            "external cooker absent; positive planar raw audit executed, cooked route control skipped"
+        );
+        return Ok(());
+    }
+    let world = serde_json::json!({"version":1,"cell_size":4.0,"chunks":[{"coord":[0,0],"terrain":{"heightfield":"plane.ppfh","sample_spacing":2.0},"visual_assets":[],"active_assets":[]}]});
+    fs::write(
+        dir.join("plane.world-chunks.json"),
+        serde_json::to_vec(&world).unwrap(),
+    )
+    .map_err(|e| EngineError::Io(e.to_string()))?;
+    let pack = temp.path.join("plane.pppak");
+    let out = Command::new(&cooker)
+        .args(["cook", "--input"])
+        .arg(&dir)
+        .arg("--output")
+        .arg(&pack)
+        .arg("--validate-refs")
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = Command::new(&cooker)
+        .args(["verify", "--input"])
+        .arg(&pack)
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    println!(
+        "actual positive planar original cooker verify {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let route = Command::new(bin)
+        .arg("terrain-route")
+        .arg(&pack)
+        .args([
+            "--camera",
+            "2,2,2",
+            "--start",
+            "0,0,0",
+            "--goal",
+            "4,2,4",
+            "--max-snap",
+            "0.05",
+            "--max-slope",
+            "45",
+            "--max-triangles",
+            "64",
+            "--max-waypoints",
+            "64",
+        ])
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(
+        route.status.success(),
+        "{}",
+        String::from_utf8_lossy(&route.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&route.stdout).unwrap();
+    assert!(result["waypoints"].as_array().unwrap().len() >= 2);
+    println!(
+        "actual separate planar runtime route positive (not a raw audit certification) {result}"
+    );
+    assert_eq!(fs::read(&planar).unwrap(), plane_bytes);
     Ok(())
 }
