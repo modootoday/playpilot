@@ -3,7 +3,7 @@ id: research:playpilot/20261231080809
 title: PlayPilot technical research bibliography
 status: active
 created: 2026-12-31T08:08:09Z
-updated: 2027-01-01T03:49:44Z
+updated: 2027-01-01T12:23:15Z
 tags: [research, bibliography, rendering, terrain, physics, ai, navigation]
 verify: [manual]
 rel:
@@ -90,7 +90,7 @@ These are newly consulted candidate primary references, not recovered historical
 | FLU-001 | Particle-Based Fluid Simulation for Interactive Applications — Müller, Charypar & Gross, 2003 | — | https://diglib.eg.org/items/fb9edf26-94b0-4302-8cfc-52632841cae7 | SPH local fluid; not global CFD default | R/P |
 | FLU-002 | Position Based Fluids — Macklin & Müller, 2013 | — | https://blog.mmacklin.com/position-based-fluids/ | density constraint; volume/conservation tests | R/P |
 | FLU-003 | Stable Fluids — Stam, 1999 | — | https://www.josstam.com/publications | publication index, stable advection does not imply conservation/accuracy | R |
-| FLU-004 | Shallow-water simulation — exact title/year/authors pending verification | — | https://diglib.eg.org/items/d0320015-4b07-416b-8f41-047485c9f7f3 | lake-at-rest, positivity, volume; reader unavailable on recheck | R/P |
+| FLU-004 | Real-time Simulation of Large Bodies of Water with Small Scale Details — Chentanez & Müller, 2010, SCA pp. 197–206 | 10.2312/SCA/SCA10/197-206 | https://diglib.eg.org/items/d0320015-4b07-416b-8f41-047485c9f7f3 | shallow heightfield/particle hybrid with wet-dry and boundaries; verified original publisher metadata and paper excerpt, no PlayPilot or WebGPU implementation | R/P |
 | FLU-005 | A Fast Variational Framework for Accurate Solid-Fluid Coupling — Batty, Bertails & Bridson, 2007 | — | https://www.cs.ubc.ca/~rbridson/docs/batty-siggraph2007-variationalcoupling.pdf | two-way coupling; explicitly separate cosmetic one-way approximation | R/P |
 
 ### Road networks and procedural settlements
@@ -170,6 +170,10 @@ The bounded public audit at main `79a2048d9743f331641c86b3150da3b8b17a60a9` cove
 
 Examples of method names in code, not evidence of historical paper adoption: FABRIK and Verlet/inertialization in pp-anim; A*, funnel and velocity-obstacle variant in pp-nav; GGX/Smith and Rayleigh/Henyey-Greenstein in pp-render; geo clipmaps and CDLOD in pp-world; glTF 2.0 in pp-cook. The implementation and validation ledger is separately grounded in actual PRs. In particular, current aerial perspective is a flat path-averaged single-scattering approximation, projected tree proxies are not billboard clouds or full multiscale canopy lighting, and bounded vista grass geometry and approximate terrain material cover are now implemented in #106, and conservative vista grass frustum selection in #107. Higher apparent grass density, deeper forest representation, HLOD, NPCs, cities and caves remain candidate improvements. Individual distant grass visibility is not universally established.
 
+### Subsequent reference screening and provenance
+
+Published PRs #136–141 add no new explicit external historical reference family: the corridor-face audit/repair, ground-fog transfer, sample grass cover, explicit foliage batches and bounded medium geometry use existing context without reproducing an original paper. The later comprehensive screening is separately registered in [[research:playpilot/20270101113934]]: 61 candidate families (60 identifiable mixed-depth candidates and one held original source), not 61 implemented methods or full-text papers. The 103 existing stable IDs and separate 19 density families remain unchanged.
+
 ### Unresolved bibliography and boundaries
 
-FLU-004 title/year/authors are unverified, and the linked reader was unavailable on recheck. Treat it as a provisional reference target; do not cite a numerical or title claim from it. Exact dates for DOC-006 and some rolling product documentation are not established. Metadata-only records are marked as such. Prior mentions of Epic pose warping, ACL, significance budgets, NASA lift/drag and PBRT phase functions have no established exact reviewed versions in this bounded source set; retrieve and verify before assigning citations. No reference implies a new dependency, source or asset import, platform-support promise, release, or license change.
+FLU-004 was provisional at the earlier cutoff; the same original Eurographics item is now identified by publisher metadata and paper excerpt (Chentanez & Müller, 2010, DOI 10.2312/SCA/SCA10/197-206). This repairs metadata without allocating a new ID. No numerical result, full-text reproduction or implementation claim is inferred. Exact dates for DOC-006 and some rolling product documentation are not established. Metadata-only records are marked as such. Prior mentions of Epic pose warping, ACL, significance budgets, NASA lift/drag and PBRT phase functions have no established exact reviewed versions in this bounded source set; retrieve and verify before assigning citations. No reference implies a new dependency, source or asset import, platform-support promise, release, or license change.

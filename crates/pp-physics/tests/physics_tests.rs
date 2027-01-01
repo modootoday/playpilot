@@ -903,3 +903,427 @@ fn rapier_heightfield_axis_parity_and_anti_sink() -> EngineResult<()> {
     );
     Ok(())
 }
+
+/// Actual neutral utility-box fixed-step control. Corner interval projections
+/// independently establish separation; both poses are observed before any
+/// assertion can hide a second fixture's result.
+#[test]
+fn oriented_utility_boxes_do_not_resolve_separated_bounds() -> EngineResult<()> {
+    use pp_base::DQuat;
+    let angle = std::f32::consts::FRAC_PI_4;
+    let yaw = Quat::from_rotation_y(angle);
+    let cross =
+        Quat::from_rotation_z(angle) * Quat::from_rotation_y(angle) * Quat::from_rotation_x(angle);
+    let promoted = |q: [f32; 4]| {
+        DQuat::from_xyzw(
+            f64::from(q[0]),
+            f64::from(q[1]),
+            f64::from(q[2]),
+            f64::from(q[3]),
+        )
+        .normalize()
+    };
+    let short = promoted(yaw.normalize().to_array()) * DVec3::Z;
+    let cases = [
+        (
+            "parallel-short-gap",
+            Vec3::new(2., 0.5, 0.2),
+            yaw,
+            yaw,
+            short * 0.6,
+            false,
+        ),
+        (
+            "cross-axis-gap",
+            Vec3::new(2., 0.4, 0.3),
+            Quat::IDENTITY,
+            cross,
+            DVec3::new(-1.5, -0.5, -1.75),
+            false,
+        ),
+        (
+            "aligned-touch",
+            Vec3::new(2., 0.5, 0.25),
+            Quat::IDENTITY,
+            Quat::IDENTITY,
+            DVec3::new(0., 0., 0.5),
+            false,
+        ),
+        (
+            "aligned-positive",
+            Vec3::new(2., 0.5, 0.25),
+            Quat::IDENTITY,
+            Quat::IDENTITY,
+            DVec3::new(0., 0., 0.375),
+            false,
+        ),
+        (
+            "sensor-positive",
+            Vec3::new(2., 0.5, 0.25),
+            Quat::IDENTITY,
+            Quat::IDENTITY,
+            DVec3::new(0., 0., 0.375),
+            true,
+        ),
+    ];
+    let mut results = Vec::new();
+    for (name, half, qa, qb, delta, sensor) in cases {
+        let mut world = BuiltinPhysicsWorld::with_gravity(Vec3::ZERO)?;
+        let origin = DVec3::new(0., 10., 0.);
+        let mut a = PhysicsBodyDesc::new(BodyKind::Static, origin, ColliderShapeDesc::cuboid(half));
+        a.rotation = qa.to_array();
+        a.is_sensor = u8::from(sensor);
+        let mut b = PhysicsBodyDesc::new(
+            BodyKind::Dynamic,
+            origin + delta,
+            ColliderShapeDesc::cuboid(half),
+        );
+        b.rotation = qb.to_array();
+        b.use_gravity = 0;
+        b.linear_damping = 0.;
+        let ha = world.create_body(&a)?;
+        let hb = world.create_body(&b)?;
+        let before_a = world.get_body_pose(ha)?;
+        let before_b = world.get_body_pose(hb)?;
+        let qa = promoted(before_a.rotation);
+        let qb = promoted(before_b.rotation);
+        let axes = [DVec3::X, DVec3::Y, DVec3::Z];
+        let aa = axes.map(|axis| qa * axis);
+        let bb = axes.map(|axis| qb * axis);
+        let delta = before_b.position_dvec3() - before_a.position_dvec3();
+        let corners = |q: DQuat, center: DVec3| {
+            std::array::from_fn::<_, 8, _>(|i| {
+                let p = DVec3::new(
+                    f64::from(half.x) * if i & 1 == 0 { -1. } else { 1. },
+                    f64::from(half.y) * if i & 2 == 0 { -1. } else { 1. },
+                    f64::from(half.z) * if i & 4 == 0 { -1. } else { 1. },
+                );
+                center + q * p
+            })
+        };
+        let ac = corners(qa, DVec3::ZERO);
+        let bc = corners(qb, delta);
+        let gap = |axis: DVec3| {
+            let interval = |corners: &[DVec3; 8]| {
+                corners
+                    .iter()
+                    .map(|p| p.dot(axis))
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                        (lo.min(p), hi.max(p))
+                    })
+            };
+            let (al, ah) = interval(&ac);
+            let (bl, bh) = interval(&bc);
+            (bl - ah).max(al - bh)
+        };
+        let face = [
+            gap(aa[0]),
+            gap(aa[1]),
+            gap(aa[2]),
+            gap(bb[0]),
+            gap(bb[1]),
+            gap(bb[2]),
+        ];
+        let cross_gap = if name == "cross-axis-gap" {
+            gap(aa[0].cross(bb[0]).normalize())
+        } else {
+            0.
+        };
+        assert_eq!(world.step(FIXED_STEP_DT)?, 1);
+        let after_a = world.get_body_pose(ha)?;
+        let after_b = world.get_body_pose(hb)?;
+        eprintln!(
+            "actual utility boxes {name}: faces={face:?} cross={cross_gap:.12} before A={before_a:?} B={before_b:?} after A={after_a:?} B={after_b:?} correction={:?}",
+            after_b.position_dvec3() - before_b.position_dvec3()
+        );
+        world.destroy_body(ha)?;
+        world.destroy_body(hb)?;
+        assert!(world.live_handle_counts().is_empty());
+        results.push((name, face, cross_gap, before_a, before_b, after_a, after_b));
+    }
+    let (_, face, _, _, _, _, _) = results[0];
+    assert!((face[2] - 0.2).abs() < 1e-6);
+    let (_, face, cross_gap, _, _, _, _) = results[1];
+    assert!(face.iter().all(|v| *v < 0.0));
+    assert!((cross_gap - 0.473837530939).abs() < 1e-6);
+    for (name, _, _, a, b, aa, bb) in &results {
+        assert_eq!(a, aa, "static utility pose {name}");
+        assert_eq!(bb.linear_velocity, [0.; 3]);
+        assert_eq!(bb.rotation, b.rotation);
+        if *name == "aligned-positive" {
+            assert_eq!(
+                bb.position_dvec3() - b.position_dvec3(),
+                DVec3::new(0., 0., 0.125)
+            );
+            assert_eq!(bb.grounded, 0);
+        } else if *name == "aligned-touch" || *name == "sensor-positive" {
+            assert_eq!(b, bb, "existing positive/touch control {name}");
+        }
+    }
+    // Both separated fixtures must have no correction, velocity or grounded
+    // change, despite overlapping enclosing world bounds.
+    for (name, _, _, _, b, _, bb) in &results[..2] {
+        assert_eq!(
+            b, bb,
+            "separated oriented utility boxes must not contact: {name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn oriented_utility_box_overlap_preserves_linear_mass_response() -> EngineResult<()> {
+    use pp_base::DQuat;
+    let q = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+    let [x, y, z, w] = q.normalize().to_array().map(f64::from);
+    let short = DQuat::from_xyzw(x, y, z, w).normalize() * DVec3::Z;
+    let half = Vec3::new(2., 0.5, 0.2);
+    let origin = DVec3::new(100_000., 15., -100_000.);
+    let support = f64::from(half.z) * 2.;
+    let mut actual = Vec::new();
+    for reversed in [false, true] {
+        let mut world = BuiltinPhysicsWorld::with_gravity(Vec3::ZERO)?;
+        let mut a = PhysicsBodyDesc::new(BodyKind::Static, origin, ColliderShapeDesc::cuboid(half));
+        let mut b = PhysicsBodyDesc::new(
+            BodyKind::Dynamic,
+            origin + short * 0.3,
+            ColliderShapeDesc::cuboid(half),
+        );
+        a.rotation = q.to_array();
+        b.rotation = q.to_array();
+        b.use_gravity = 0;
+        b.linear_damping = 0.;
+        let (ha, hb) = if reversed {
+            let hb = world.create_body(&b)?;
+            let ha = world.create_body(&a)?;
+            (ha, hb)
+        } else {
+            (world.create_body(&a)?, world.create_body(&b)?)
+        };
+        let before_a = world.get_body_pose(ha)?;
+        let before_b = world.get_body_pose(hb)?;
+        assert_eq!(world.step(FIXED_STEP_DT)?, 1);
+        let after_a = world.get_body_pose(ha)?;
+        let after_b = world.get_body_pose(hb)?;
+        let correction = after_b.position_dvec3() - before_b.position_dvec3();
+        assert_eq!(after_a, before_a);
+        assert_eq!(after_b.linear_velocity, [0.; 3]);
+        assert_eq!(after_b.rotation, before_b.rotation);
+        assert_eq!(after_b.grounded, 0);
+        assert!((correction - short * (support - 0.3)).length() < 1e-6);
+        eprintln!(
+            "actual rotated utility overlap reversed={reversed} correction={correction:?} norm={:.12}",
+            correction.length()
+        );
+        actual.push((after_a, after_b));
+        world.destroy_body(ha)?;
+        world.destroy_body(hb)?;
+        assert!(world.live_handle_counts().is_empty());
+    }
+    assert_eq!(actual[0], actual[1]);
+
+    // Positive moving equal-orientation boxes, different masses, existing
+    // single linear impulse and inverse-mass position correction only.
+    let mut world = BuiltinPhysicsWorld::with_gravity(Vec3::ZERO)?;
+    let mut a = PhysicsBodyDesc::new(BodyKind::Dynamic, origin, ColliderShapeDesc::cuboid(half));
+    let mut b = PhysicsBodyDesc::new(
+        BodyKind::Dynamic,
+        origin + short * 0.3,
+        ColliderShapeDesc::cuboid(half),
+    );
+    a.rotation = q.to_array();
+    b.rotation = q.to_array();
+    a.mass = 1.;
+    b.mass = 3.;
+    a.linear_velocity = (short * 0.25).as_vec3().to_array();
+    b.linear_velocity = (short * -0.5).as_vec3().to_array();
+    for desc in [&mut a, &mut b] {
+        desc.use_gravity = 0;
+        desc.linear_damping = 0.;
+        desc.friction = 0.;
+        desc.restitution = 0.;
+    }
+    let ha = world.create_body(&a)?;
+    let hb = world.create_body(&b)?;
+    let before_a = world.get_body_pose(ha)?;
+    let before_b = world.get_body_pose(hb)?;
+    let va = Vec3::from_array(before_a.linear_velocity).as_dvec3();
+    let vb = Vec3::from_array(before_b.linear_velocity).as_dvec3();
+    let dt = 1. / 60.;
+    let integrated_a = before_a.position_dvec3() + va * dt;
+    let integrated_b = before_b.position_dvec3() + vb * dt;
+    let depth = support - (integrated_b - integrated_a).dot(short);
+    assert_eq!(world.step(FIXED_STEP_DT)?, 1);
+    let aa = world.get_body_pose(ha)?;
+    let bb = world.get_body_pose(hb)?;
+    let ca = aa.position_dvec3() - integrated_a;
+    let cb = bb.position_dvec3() - integrated_b;
+    let final_a = Vec3::from_array(aa.linear_velocity).as_dvec3();
+    let final_b = Vec3::from_array(bb.linear_velocity).as_dvec3();
+    let momentum = va + vb * 3.;
+    let final_momentum = final_a + final_b * 3.;
+    assert!((ca + short * depth * 0.75).length() < 1e-6);
+    assert!((cb - short * depth * 0.25).length() < 1e-6);
+    assert!((final_momentum - momentum).length() < 1e-6);
+    assert!((final_a - final_b).length() < 1e-6);
+    assert_eq!(aa.rotation, before_a.rotation);
+    assert_eq!(bb.rotation, before_b.rotation);
+    assert_eq!(aa.grounded, 0);
+    assert_eq!(bb.grounded, 0);
+    eprintln!(
+        "actual moving utility boxes depth={depth:.12} mass-weighted correction A={ca:?} B={cb:?} shared velocities={final_a:?}/{final_b:?} momentum error={:.12}",
+        (final_momentum - momentum).length()
+    );
+    world.destroy_body(ha)?;
+    world.destroy_body(hb)?;
+    assert!(world.live_handle_counts().is_empty());
+    Ok(())
+}
+
+#[test]
+fn oriented_utility_box_repeat_and_descriptor_controls() -> EngineResult<()> {
+    let mut hashes = Vec::new();
+    for _ in 0..2 {
+        let mut world = BuiltinPhysicsWorld::with_gravity(Vec3::ZERO)?;
+        let half = Vec3::new(1.5, 0.4, 0.25);
+        let q = Quat::from_rotation_y(0.7);
+        for rotation in [[0.; 4], [f32::NAN, 0., 0., 1.]] {
+            let mut invalid = PhysicsBodyDesc::new(
+                BodyKind::Dynamic,
+                DVec3::ZERO,
+                ColliderShapeDesc::cuboid(half),
+            );
+            invalid.rotation = rotation;
+            assert!(world.create_body(&invalid).is_err());
+        }
+        for h in [
+            Vec3::new(0., 0.4, 0.25),
+            Vec3::new(-1., 0.4, 0.25),
+            Vec3::new(f32::INFINITY, 0.4, 0.25),
+        ] {
+            let invalid =
+                PhysicsBodyDesc::new(BodyKind::Dynamic, DVec3::ZERO, ColliderShapeDesc::cuboid(h));
+            assert!(world.create_body(&invalid).is_err());
+        }
+        assert!(world.live_handle_counts().is_empty());
+        let mut a = PhysicsBodyDesc::new(
+            BodyKind::Dynamic,
+            DVec3::new(0., 10., 0.),
+            ColliderShapeDesc::cuboid(half),
+        );
+        let mut b = PhysicsBodyDesc::new(
+            BodyKind::Dynamic,
+            DVec3::new(0.2, 10., 0.25),
+            ColliderShapeDesc::cuboid(half),
+        );
+        a.rotation = q.to_array();
+        b.rotation = Quat::from_rotation_y(0.9).to_array();
+        a.linear_velocity = [0.2, 0., 0.1];
+        b.linear_velocity = [-0.5, 0., -0.2];
+        a.mass = 1.5;
+        b.mass = 2.5;
+        let ha = world.create_body(&a)?;
+        let hb = world.create_body(&b)?;
+        let mut hash = 0xcbf29ce484222325_u64;
+        let mut feed = |bytes: &[u8]| {
+            for byte in bytes {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        };
+        for _ in 0..60 {
+            assert_eq!(world.step(FIXED_STEP_DT)?, 1);
+            for handle in [ha, hb] {
+                let pose = world.get_body_pose(handle)?;
+                assert!(pose.position.iter().all(|v| v.is_finite()));
+                assert!(pose.linear_velocity.iter().all(|v| v.is_finite()));
+                for v in pose.position {
+                    feed(&v.to_bits().to_le_bytes());
+                }
+                for v in pose.rotation.into_iter().chain(pose.linear_velocity) {
+                    feed(&v.to_bits().to_le_bytes());
+                }
+                feed(&[pose.grounded]);
+            }
+        }
+        hashes.push(hash);
+        world.destroy_body(ha)?;
+        world.destroy_body(hb)?;
+        assert!(world.live_handle_counts().is_empty());
+    }
+    assert_eq!(hashes[0], hashes[1]);
+    eprintln!(
+        "actual repeated oriented utility-box fixed-step raw pose FNV={:016x} (2 worlds, 60 ticks, 2 bodies; same backend/build only)",
+        hashes[0]
+    );
+    Ok(())
+}
+
+#[test]
+fn oriented_utility_fractional_aligned_boundary_uses_exact_promoted_extents() -> EngineResult<()> {
+    let ha = Vec3::new(0.1, 1., 1.);
+    let hb = Vec3::new(0.2, 1., 1.);
+    // Explicit intervals [-ha.x,+ha.x] and [d-hb.x,d+hb.x].
+    // The authored values are f32; their exact f64 promotion is the reference.
+    let exact = f64::from(ha.x) + f64::from(hb.x);
+    let rounded = f64::from(ha.x + hb.x);
+    assert!(rounded > exact);
+    let mut rows = Vec::new();
+    for (name, d) in [
+        ("fractional-gap", 0.300000008_f64),
+        ("fractional-touch", exact),
+        ("fractional-positive", exact - 2_f64.powi(-28)),
+        ("rounded-far-gap", rounded + 2_f64.powi(-28)),
+    ] {
+        let mut world = BuiltinPhysicsWorld::with_gravity(Vec3::ZERO)?;
+        let a = PhysicsBodyDesc::new(
+            BodyKind::Static,
+            DVec3::new(0., 10., 0.),
+            ColliderShapeDesc::cuboid(ha),
+        );
+        let mut b = PhysicsBodyDesc::new(
+            BodyKind::Dynamic,
+            DVec3::new(d, 10., 0.),
+            ColliderShapeDesc::cuboid(hb),
+        );
+        b.use_gravity = 0;
+        b.linear_damping = 0.;
+        let ha = world.create_body(&a)?;
+        let hb = world.create_body(&b)?;
+        let before_a = world.get_body_pose(ha)?;
+        let before_b = world.get_body_pose(hb)?;
+        assert_eq!(world.step(FIXED_STEP_DT)?, 1);
+        let after_a = world.get_body_pose(ha)?;
+        let after_b = world.get_body_pose(hb)?;
+        let gap = (d - f64::from(0.2_f32)) - f64::from(0.1_f32);
+        eprintln!(
+            "actual fractional aligned {name}: exact_sum={exact:.17} rounded_sum={rounded:.17} interval_gap={gap:.17} old_rounded_depth={:.17} before={before_b:?} after={after_b:?} correction={:.17}",
+            rounded - d,
+            after_b.position[0] - before_b.position[0]
+        );
+        assert_eq!(before_a, after_a);
+        assert_eq!(before_b.rotation, after_b.rotation);
+        assert_eq!(before_b.linear_velocity, after_b.linear_velocity);
+        assert_eq!(before_b.grounded, after_b.grounded);
+        rows.push((name, gap, before_b, after_b));
+        world.destroy_body(ha)?;
+        world.destroy_body(hb)?;
+        assert!(world.live_handle_counts().is_empty());
+    }
+    assert!(rows[0].1 > 0. && rows[0].1 < rounded - exact);
+    assert_eq!(rows[1].1, 0.);
+    assert!(rows[2].1 < 0.);
+    for (name, gap, before, after) in rows {
+        if gap >= 0. {
+            assert_eq!(
+                before, after,
+                "exact aligned interval has no penetration: {name}"
+            );
+        } else {
+            let expected = f64::from((-gap) as f32);
+            assert_eq!(after.position[0], before.position[0] + expected);
+            assert_eq!(after.position[1..], before.position[1..]);
+        }
+    }
+    Ok(())
+}
