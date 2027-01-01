@@ -41,7 +41,7 @@ fn upload_clipmap_batch(
     renderer: &mut pp_render::GpuSceneRenderer,
     assets: &world_builder::AshenWorldAssets,
 ) -> pp_base::EngineResult<()> {
-    if state.clipmap.grass_cover() != (state.open_world_vista_mode && state.vista_grass_cover) {
+    if state.clipmap.grass_cover() != state.vista_grass_cover {
         state.refresh_clipmap([state.camera_world_pos.x, state.camera_world_pos.z], true)?;
     }
     let mut replacements = Vec::with_capacity(state.dirty_clipmap_rings.len());
@@ -1624,6 +1624,166 @@ mod native_runner {
 
     #[cfg(test)]
     #[test]
+    fn grass_transition_native_four_way() -> EngineResult<()> {
+        let (width, height) = (320, 180);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.open_world_vista_mode = true;
+        state.hide_player_mesh = true;
+        state.vista_grass_selection.reference = true;
+        let h = state.sample_world_height_f64(-120., 0.);
+        let target_h = state.sample_world_height_f64(-130., 0.);
+        let eye = pp_base::DVec3::new(-120., h + 2.0, 0.);
+        let target = pp_base::DVec3::new(-130., target_h - 1.0, 0.);
+        state.camera_world_pos = eye;
+        state.camera_world_target = target;
+        state.camera_pos = (eye - state.render_origin).as_vec3();
+        state.camera_target = (target - state.render_origin).as_vec3();
+        state.refresh_clipmap([eye.x, eye.z], true)?;
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        super::configure_vista_rendering(&mut renderer, &state)?;
+        eprintln!(
+            "actual transition native eye={eye:?} target={target:?} origin={:?}",
+            state.render_origin
+        );
+        let mut images = Vec::new();
+        for (blades, cover) in [(false, false), (true, false), (false, true), (true, true)] {
+            state.vista_grass_blades = blades;
+            state.vista_grass_cover = cover;
+            super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+            let upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, true);
+            let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
+            let input = SceneFrameInput {
+                camera: built.camera,
+                lighting: built.lighting,
+                draw_items: &built.draw_items,
+                skinned_draws: &built.skinned_draws,
+                bone_matrices: &built.bone_matrices,
+                ribbon_vertices: &built.ribbon_vertices,
+                point_lights: &built.point_lights,
+                particles: &built.particles,
+                foliage_mesh: super::foliage_mesh(&state, &assets),
+                debug_lines: built.debug_lines.as_ref(),
+            };
+            let image = renderer.render_frame_to_rgba8(&input)?;
+            let receipt = renderer.foliage_frame_receipt();
+            eprintln!(
+                "actual transition native blades={blades} cover={cover} rows={} upload={upload} {receipt:?}",
+                state.vista_grass.rows().len()
+            );
+            if let Some(dir) = std::env::var_os("PLAYPILOT_GRASS_TRANSITION_IMAGES") {
+                let path =
+                    std::path::PathBuf::from(dir).join(format!("transition-{blades}-{cover}.png"));
+                GpuSceneRenderer::save_rgba8_png(&path, width, height, &image)?;
+            }
+            images.push(image);
+        }
+        let changed = |i: usize, j: usize| {
+            images[i]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(images[j].as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count()
+        };
+        eprintln!(
+            "actual transition native pixels total={} blades={} cover={} both={} blades-with-cover={}",
+            width * height,
+            changed(0, 1),
+            changed(0, 2),
+            changed(0, 3),
+            changed(2, 3)
+        );
+        assert!(changed(0, 1) > 0 && changed(0, 2) > 0 && changed(0, 3) > 0 && changed(2, 3) > 0);
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn grass_transition_actual_foot_axial_and_diagonal() -> EngineResult<()> {
+        use pp_base::DVec3;
+        for (label, poses) in [
+            ("axial", [(119.9, 0.), (120.1, 0.), (119.9, 0.)]),
+            ("diagonal", [(119.9, 119.9), (120.1, 120.1), (119.9, 119.9)]),
+        ] {
+            let terrain = build_ashen_terrain()?;
+            let mut state = AshenGameState::new(terrain, Vec::new(), false, 0)?;
+            for ((x, z), expected) in poses.into_iter().zip([false, true, false]) {
+                let ground = state.sample_world_height_f64(x, z);
+                let pos = DVec3::new(x, ground + 0.02, z);
+                state.player_world_pos = pos;
+                state.player_pos = pos.as_vec3();
+                state.player_grounded = true;
+                state.player_vy = 0.;
+                if let Some(ch) = state.player_character {
+                    state
+                        .physics
+                        .set_character_position(ch, pos + DVec3::new(0., 0.9, 0.))?;
+                }
+                // Place identical Foot fixtures on each side and let the real
+                // live frame select mode and refresh material (not a mode setter).
+                state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+                eprintln!(
+                    "actual Foot grass {label} requested_pos={pos:?} actual_pos={:?} camera={:?} target={:?} vista={} requested={} committed={} origin={:?} revision={}",
+                    state.player_world_pos,
+                    state.camera_world_pos,
+                    state.camera_world_target,
+                    state.open_world_vista_mode,
+                    state.vista_grass_cover,
+                    state.clipmap.grass_cover(),
+                    state.render_origin,
+                    state.clipmap.surface_revision()
+                );
+                assert_eq!(state.open_world_vista_mode, expected);
+                assert!(state.vista_grass_cover && state.clipmap.grass_cover());
+            }
+            state.vista_grass_cover = false;
+            state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+            assert!(!state.clipmap.grass_cover());
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn grass_transition_cover_flag_survives_live_vista_switch() -> EngineResult<()> {
+        let terrain = build_ashen_terrain()?;
+        let mut state = AshenGameState::new(terrain, Vec::new(), false, 0)?;
+        let mut observed = Vec::new();
+        for (mode, x) in [(false, 119.9), (true, 120.1), (false, 119.9)] {
+            state.open_world_vista_mode = mode;
+            state.refresh_clipmap([x, 0.], true)?;
+            observed.push(state.clipmap.grass_cover());
+            eprintln!(
+                "actual sample committed material cover at x={x}, vista={mode}, requested={}, cover={}, revision={}",
+                state.vista_grass_cover,
+                state.clipmap.grass_cover(),
+                state.clipmap.surface_revision()
+            );
+        }
+        state.vista_grass_cover = false;
+        state.refresh_clipmap([120.1, 0.], true)?;
+        assert!(
+            !state.clipmap.grass_cover(),
+            "explicit cover off remains supported"
+        );
+        assert_eq!(
+            observed,
+            [true, true, true],
+            "enabled material cover must not switch at locomotion boundary"
+        );
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
     fn vista_grass_four_way_readback_and_sanctuary_restore() -> EngineResult<()> {
         let (width, height) = (960, 540);
         let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
@@ -1781,9 +1941,22 @@ mod native_runner {
                 assert!(blade_pixels > 0 && changed(&images[2], &images[3]) > 0);
             }
         }
+        // A mode flip at the distant test camera is not a physical sanctuary return.
         state.open_world_vista_mode = false;
         super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
-        assert!(!state.clipmap.grass_cover());
+        assert!(state.clipmap.grass_cover());
+        // Move to the authored sanctuary before checking the original mesh and pool.
+        let eye = pp_base::DVec3::new(0., state.sample_world_height_f64(0., 8.) + 2., 8.);
+        let target = pp_base::DVec3::new(0., state.sample_world_height_f64(0., 0.) + 0.5, 0.);
+        state.render_origin = pp_base::DVec3::ZERO;
+        state.camera_world_pos = eye;
+        state.camera_world_target = target;
+        state.camera_pos = eye.as_vec3();
+        state.camera_target = target.as_vec3();
+        state.refresh_clipmap([eye.x, eye.z], true)?;
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        super::configure_vista_rendering(&mut renderer, &state)?;
+        assert!(state.clipmap.grass_cover());
         assert_eq!(
             super::refresh_vista_grass(&mut state, &mut renderer, &assets, false),
             assets.sanctuary_grass.len() * 48
@@ -1817,6 +1990,17 @@ mod native_runner {
         renderer.update_foliage_instances(&assets.sanctuary_grass);
         assert_eq!(renderer.render_frame_to_rgba8(&input)?, restored);
         eprintln!("sanctuary exact restored rows={:?}", receipt);
+        state.vista_grass_cover = false;
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        assert!(!state.clipmap.grass_cover());
+        assert_eq!(
+            super::refresh_vista_grass(&mut state, &mut renderer, &assets, false),
+            0
+        );
+        assert_eq!(
+            super::foliage_mesh(&state, &assets),
+            Some(assets.grass_mesh)
+        );
         Ok(())
     }
 
