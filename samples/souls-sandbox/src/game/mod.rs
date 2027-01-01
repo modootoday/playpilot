@@ -1747,6 +1747,251 @@ mod native_runner {
         );
         Ok(())
     }
+    #[test]
+    fn ordinary_forest_stand_material_actual_red() -> EngineResult<()> {
+        use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+        use pp_base::DVec3;
+        use pp_render::{SceneDrawItem, TreeProxyDetail, build_spectral_tree_proxy_mesh};
+        let (width, height) = (640, 360);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.hide_player_mesh = true;
+        let spectral = build_spectral_tree_proxy_mesh(
+            14.,
+            [0.24, 0.18, 0.10, 1.],
+            [0.72, 0.50, 0.18],
+            TreeProxyDetail::Medium,
+        );
+        let mut ordinary = spectral.clone();
+        let mut semantic_counts = [0; 2];
+        for v in &mut ordinary.vertices {
+            if v.uv_rough_metal[2].to_bits() == 0.62_f32.to_bits() {
+                semantic_counts[0] += 1;
+                v.color = [0.19, 0.29, 0.10, 1.];
+            } else {
+                assert_eq!(v.uv_rough_metal[2].to_bits(), 0.78_f32.to_bits());
+                semantic_counts[1] += 1;
+                v.color = [0.15, 0.105, 0.065, 1.];
+            }
+            v.emissive = [0.; 3];
+        }
+        assert!(semantic_counts.iter().all(|n| *n > 0));
+        assert_eq!(spectral.indices, ordinary.indices);
+        assert_eq!(spectral.indices.len() / 3, 204);
+        for (a, b) in spectral.vertices.iter().zip(&ordinary.vertices) {
+            assert_eq!(a.pos.map(f32::to_bits), b.pos.map(f32::to_bits));
+            assert_eq!(a.normal.map(f32::to_bits), b.normal.map(f32::to_bits));
+            assert_eq!(
+                a.uv_rough_metal.map(f32::to_bits),
+                b.uv_rough_metal.map(f32::to_bits)
+            );
+            assert_eq!(a.ao.to_bits(), b.ao.to_bits());
+            assert_eq!(a.color[3].to_bits(), b.color[3].to_bits());
+        }
+        assert!(spectral.vertices.iter().any(|v| v.emissive != [0.; 3]));
+        assert!(ordinary.vertices.iter().all(|v| v.emissive == [0.; 3]));
+        let usage0 = renderer.resource_usage();
+        let texture_mesh = renderer.upload_mesh(&spectral)?;
+        let palette_mesh = renderer.upload_mesh(&ordinary)?;
+        let both_mesh = renderer.upload_mesh(&ordinary)?;
+        let neutral = TextureAssetChunk {
+            width: 1,
+            height: 1,
+            format: TexturePixelFormat::Rgba8UnormSrgb,
+            mips: vec![vec![255; 4]],
+        };
+        let authored = renderer.upload_texture_set(&pp_render::MaterialTextures {
+            base_color: &neutral,
+            normal: None,
+            occlusion_roughness_metallic: None,
+            emissive: None,
+            coverage: pp_render::SurfaceCoverage::Solid,
+        })?;
+        renderer.set_mesh_textures(texture_mesh, Some(authored))?;
+        renderer.set_mesh_textures(both_mesh, Some(authored))?;
+        let usage1 = renderer.resource_usage();
+        assert_eq!(usage1.meshes, usage0.meshes + 3);
+        assert_eq!(usage1.texture_sets, usage0.texture_sets + 1);
+        eprintln!(
+            "ordinary stand diagnostic resources {usage0:?} -> {usage1:?}; semantic crown/bark vertices={semantic_counts:?}, indices={}",
+            spectral.indices.len()
+        );
+        let mut shared_old_material = false;
+        let mut populations = Vec::new();
+        for (label, center) in [
+            ("C", [384., -384.]),
+            ("A", [8576., -1664.]),
+            ("B", [8448., 1920.]),
+        ] {
+            let [x, z] = center;
+            let pos = DVec3::new(x, state.sample_world_height_f64(x, z) + 0.02, z);
+            state.render_origin = crate::open_world::snap_render_origin(pos).unwrap();
+            state.player_world_pos = pos;
+            state.player_pos = (pos - state.render_origin).as_vec3();
+            state.player_grounded = true;
+            state.player_vy = 0.;
+            if let Some(ch) = state.player_character {
+                state
+                    .physics
+                    .set_character_position(ch, pos + DVec3::Y * 0.9)?;
+            }
+            state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+            for _ in 0..8 {
+                state.update_frame(
+                    1. / 60.,
+                    &LiveFrameInput {
+                        move_z: 1.,
+                        ..Default::default()
+                    },
+                    16.67,
+                );
+            }
+            state.refresh_clipmap(center, true)?;
+            let eye = DVec3::new(x, state.clipmap.surface_height_at(x, z).unwrap() + 1.6, z);
+            let target = eye + DVec3::Z * 20.;
+            state.camera_world_pos = eye;
+            state.camera_world_target = target;
+            state.camera_pos = (eye - state.render_origin).as_vec3();
+            state.camera_target = (target - state.render_origin).as_vec3();
+            let local = |x: f32, z: f32| state.terrain.height_at(x, z);
+            state.prop_streamer.update(x, z, Some(&local));
+            super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+            super::configure_vista_rendering(&mut renderer, &state)?;
+            super::refresh_world_grass(&mut state, &mut renderer, &assets, true)?;
+            state.refresh_distant_forest(true);
+            let scene = build_scene_frame(&state, &assets, width as f32 / height as f32);
+            let range = scene.stand_draw_range.clone();
+            assert_eq!(range.len(), state.forest_stand.roots().len());
+            populations.push(range.len());
+            let stand = &scene.draw_items[range.clone()];
+            assert!(stand.iter().all(|row| !row.casts_shadow));
+            let actual_shared = stand.iter().all(|row| {
+                row.mesh == assets.forest_medium_mesh
+                    && row.material_id == pp_render::MaterialAtlasId::WeatheredStone as u32
+            });
+            shared_old_material |= label == "A" && actual_shared;
+            let render = |renderer: &mut GpuSceneRenderer, items: &[SceneDrawItem]| {
+                renderer.render_frame_to_rgba8_with_foliage_batches(
+                    &SceneFrameInput {
+                        camera: scene.camera,
+                        lighting: scene.lighting,
+                        draw_items: items,
+                        skinned_draws: &scene.skinned_draws,
+                        bone_matrices: &scene.bone_matrices,
+                        ribbon_vertices: &scene.ribbon_vertices,
+                        point_lights: &scene.point_lights,
+                        particles: &scene.particles,
+                        foliage_mesh: super::foliage_mesh(&state, &assets),
+                        debug_lines: scene.debug_lines.as_ref(),
+                    },
+                    super::foliage_batch(&state, &assets).as_slice(),
+                )
+            };
+            let mut off = scene.draw_items[..range.start].to_vec();
+            off.extend_from_slice(&scene.draw_items[range.end..]);
+            let old_off = render(&mut renderer, &off)?;
+            let mut images = Vec::new();
+            for (name, mesh) in [
+                ("old", None),
+                ("texture", Some(texture_mesh)),
+                ("palette", Some(palette_mesh)),
+                ("both", Some(both_mesh)),
+            ] {
+                let mut items = scene.draw_items.clone();
+                if let Some(mesh) = mesh {
+                    for item in &mut items[range.clone()] {
+                        item.mesh = mesh;
+                    }
+                }
+                assert_eq!(&items[..range.start], &scene.draw_items[..range.start]);
+                assert_eq!(&items[range.end..], &scene.draw_items[range.end..]);
+                for (actual, expected) in items[range.clone()].iter().zip(stand) {
+                    assert_eq!(
+                        SceneDrawItem {
+                            mesh: expected.mesh,
+                            ..*actual
+                        },
+                        *expected
+                    );
+                }
+                let image = render(&mut renderer, &items)?;
+                eprintln!(
+                    "ordinary stand {label}-{name} roots={} scene={:?} preparation={:?}",
+                    range.len(),
+                    renderer.static_frame_receipt(),
+                    renderer.static_preparation_receipt()
+                );
+                if let Some(dir) = std::env::var_os("PLAYPILOT_ORDINARY_FOREST_RED_DIR") {
+                    GpuSceneRenderer::save_rgba8_png(
+                        std::path::PathBuf::from(dir).join(format!("{label}-{name}.png")),
+                        width,
+                        height,
+                        &image,
+                    )?;
+                }
+                images.push(image);
+            }
+            assert_eq!(render(&mut renderer, &off)?, old_off);
+            let changed = |a: &[u8], b: &[u8]| {
+                a.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(b.as_chunks::<4>().0)
+                    .filter(|(a, b)| a != b)
+                    .count()
+            };
+            let n = [
+                changed(&images[0], &old_off),
+                changed(&images[0], &images[1]),
+                changed(&images[0], &images[2]),
+                changed(&images[0], &images[3]),
+            ];
+            eprintln!(
+                "ordinary stand {label} exact root count={}, old shared={actual_shared}, eye={eye:?}, changed old/off, texture, palette, both={n:?}",
+                range.len()
+            );
+            if label == "A" || label == "C" {
+                assert!(
+                    n.iter().all(|v| *v > 0),
+                    "positive actual material variant control"
+                );
+            }
+            if label == "B" {
+                assert_eq!(n, [0; 4], "wet-center control exact");
+            }
+            if let Some(dir) = std::env::var_os("PLAYPILOT_ORDINARY_FOREST_RED_DIR") {
+                GpuSceneRenderer::save_rgba8_png(
+                    std::path::PathBuf::from(dir).join(format!("{label}-off.png")),
+                    width,
+                    height,
+                    &old_off,
+                )?;
+            }
+        }
+        assert_eq!(populations, [22, 266, 116]);
+        renderer.set_mesh_textures(texture_mesh, None)?;
+        renderer.set_mesh_textures(both_mesh, None)?;
+        for mesh in [texture_mesh, palette_mesh, both_mesh] {
+            renderer.release_mesh(mesh)?;
+        }
+        renderer.release_texture_set(authored)?;
+        assert_eq!(renderer.resource_usage(), usage0);
+        assert!(
+            !shared_old_material,
+            "actual ordinary stand must not use the existing spectral proxy with masonry atlas: isolated original material diagnostics rendered above"
+        );
+        Ok(())
+    }
+
     #[cfg(test)]
     #[test]
     fn world_vista_distant_forest_changes_far_pixels_with_bounded_draws() -> EngineResult<()> {
