@@ -267,6 +267,33 @@ pub struct FoliageInstanceGpu {
     pub tip_boost: f32,
 }
 
+/// Renderer-owned generational row storage, independent of mesh ownership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GpuFoliageBatchId(pub(super) u32, pub(super) Handle<super::FoliageBatch>);
+
+/// Explicit supplemental foliage draw; no descriptor means no submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoliageBatchDraw {
+    pub batch: GpuFoliageBatchId,
+    pub mesh: GpuMeshId,
+    pub casts_shadows: bool,
+}
+
+/// Actual per-update row and buffer accounting, not total GPU memory.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FoliageBatchUpdateReceipt {
+    pub rows: usize,
+    pub written_bytes: usize,
+    pub capacity_bytes: usize,
+}
+
+/// Current supplemental row-store accounting (excludes legacy slot zero).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FoliageBatchUsage {
+    pub slots: usize,
+    pub rows: usize,
+    pub capacity_bytes: usize,
+}
 /// Actual foliage commands and submitted instances in the last encoded frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct FoliageFrameReceipt {

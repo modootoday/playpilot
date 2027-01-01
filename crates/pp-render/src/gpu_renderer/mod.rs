@@ -48,7 +48,8 @@ use types::{MAX_MATERIALS, material_index};
 pub use cooked::{GpuCookedMesh, GpuCookedPart, GpuCookedScene};
 pub use pak_cache::GpuPakCache;
 pub use types::{
-    FoliageCullView, FoliageFrameReceipt, FoliageInstanceGpu, GpuMeshId, GpuResourceUsage,
+    FoliageBatchDraw, FoliageBatchUpdateReceipt, FoliageBatchUsage, FoliageCullView,
+    FoliageFrameReceipt, FoliageInstanceGpu, GpuFoliageBatchId, GpuMeshId, GpuResourceUsage,
     GpuSkinnedMeshId, GpuTextureSetId, MaterialTextures, ParticleGpu, PbrMaterial, PointLightGpu,
     RenderCamera, RenderSettings, RibbonVertex, SceneDepthMode, SceneDrawItem, SceneFrameInput,
     SceneLightingParams, SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt,
@@ -60,6 +61,10 @@ const SHADOW_UNIFORM_FLOATS: usize = 36;
 const POST_UNIFORM_FLOATS: usize = 8;
 const DRAW_INSTANCE_FLOATS: usize = 28;
 const FOLIAGE_INSTANCE_FLOATS: usize = 12;
+const MAX_SUPPLEMENTAL_FOLIAGE_BATCHES: usize = 4;
+const MAX_SUPPLEMENTAL_FOLIAGE_ROWS: usize = 16_384;
+const MAX_SUPPLEMENTAL_FOLIAGE_CAPACITY: usize = 1 << 20;
+static NEXT_FOLIAGE_OWNER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 const PARTICLE_INSTANCE_FLOATS: usize = 12;
 const RIBBON_VERTEX_FLOATS: usize = 9;
 const DEBUG_LINE_FLOATS: usize = 7;
@@ -163,6 +168,33 @@ impl DynamicVertexBuffer {
     }
 }
 
+#[derive(Default)]
+struct FoliageBatch {
+    buffer: Option<DynamicVertexBuffer>,
+    raw: Vec<f32>,
+}
+
+fn pack_foliage_rows(instances: &[FoliageInstanceGpu]) -> Vec<f32> {
+    let mut raw = Vec::with_capacity(instances.len() * FOLIAGE_INSTANCE_FLOATS);
+    for inst in instances {
+        raw.extend_from_slice(&[
+            inst.position.x,
+            inst.position.y,
+            inst.position.z,
+            inst.scale.max(0.05),
+            inst.yaw,
+            inst.height_mul.max(0.1),
+            inst.phase,
+            1.0,
+            inst.color[0],
+            inst.color[1],
+            inst.color[2],
+            inst.tip_boost,
+        ]);
+    }
+    raw
+}
+
 /// Hardware-accelerated `wgpu` forward PBR scene renderer.
 pub struct GpuSceneRenderer {
     device: wgpu::Device,
@@ -227,6 +259,8 @@ pub struct GpuSceneRenderer {
     foliage_casts_shadows: bool,
     foliage_receipt: std::cell::Cell<FoliageFrameReceipt>,
     foliage_instances: DynamicVertexBuffer,
+    foliage_batches: SlotMap<FoliageBatch>,
+    foliage_owner: Option<u32>,
     draw_instances: DynamicVertexBuffer,
     static_batching: bool,
     static_preparation_optimized: bool,
@@ -612,6 +646,8 @@ impl GpuSceneRenderer {
             meshes: SlotMap::new(),
             skinned_meshes: SlotMap::new(),
             foliage_instance_count: 0,
+            foliage_batches: SlotMap::new(),
+            foliage_owner: None,
             foliage_casts_shadows: true,
             foliage_receipt: std::cell::Cell::new(FoliageFrameReceipt::default()),
         })
@@ -1077,7 +1113,17 @@ impl GpuSceneRenderer {
     /// projection and mesh. Shadow-casting or reloaded foliage shaders are
     /// deliberately unfiltered, as their visibility/deformation is unknown.
     pub fn foliage_cull_view(&self, mesh: GpuMeshId, camera: RenderCamera) -> FoliageCullView {
-        if self.foliage_casts_shadows
+        self.foliage_batch_cull_view(mesh, camera, self.foliage_casts_shadows)
+    }
+
+    /// Cull a batch with its actual shadow policy; casting and unknown shaders fail open.
+    pub fn foliage_batch_cull_view(
+        &self,
+        mesh: GpuMeshId,
+        camera: RenderCamera,
+        casts_shadows: bool,
+    ) -> FoliageCullView {
+        if casts_shadows
             || !self.shader_sources.is_builtin(SceneShader::Foliage)
             || self.width == 0
             || self.height == 0
@@ -1121,27 +1167,182 @@ impl GpuSceneRenderer {
     /// Uploads or replaces the persistent GPU-instanced foliage array.
     pub fn update_foliage_instances(&mut self, instances: &[FoliageInstanceGpu]) {
         self.foliage_instance_count = u32::try_from(instances.len()).unwrap_or(u32::MAX);
-        let mut raw = Vec::with_capacity(instances.len() * FOLIAGE_INSTANCE_FLOATS);
-        for inst in instances {
-            raw.extend_from_slice(&[
-                inst.position.x,
-                inst.position.y,
-                inst.position.z,
-                inst.scale.max(0.05),
-                inst.yaw,
-                inst.height_mul.max(0.1),
-                inst.phase,
-                1.0,
-                inst.color[0],
-                inst.color[1],
-                inst.color[2],
-                inst.tip_boost,
-            ]);
-        }
+        let raw = pack_foliage_rows(instances);
         self.foliage_instances
             .upload(&self.device, &self.queue, &raw);
     }
 
+    /// Creates an empty supplemental row slot, at most four per renderer.
+    /// GPU allocation is lazy, and mesh ownership always remains with the caller.
+    pub fn create_foliage_batch(&mut self) -> EngineResult<GpuFoliageBatchId> {
+        if self.foliage_batches.len() >= MAX_SUPPLEMENTAL_FOLIAGE_BATCHES {
+            return Err(EngineError::OutOfCapacity(
+                "supplemental foliage slot limit".into(),
+            ));
+        }
+        let owner = match self.foliage_owner {
+            Some(owner) => owner,
+            None => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let mut current = NEXT_FOLIAGE_OWNER.load(Relaxed);
+                let owner = loop {
+                    let next = current.checked_add(1).ok_or_else(|| {
+                        EngineError::OutOfCapacity("foliage renderer identities exhausted".into())
+                    })?;
+                    match NEXT_FOLIAGE_OWNER.compare_exchange_weak(current, next, Relaxed, Relaxed)
+                    {
+                        Ok(id) => break id,
+                        Err(actual) => current = actual,
+                    }
+                };
+                self.foliage_owner = Some(owner);
+                owner
+            }
+        };
+        self.foliage_batches
+            .insert(FoliageBatch::default())
+            .map(|id| GpuFoliageBatchId(owner, id))
+    }
+
+    fn foliage_batch(&self, id: GpuFoliageBatchId) -> Option<&FoliageBatch> {
+        if self.foliage_owner != Some(id.0) {
+            return None;
+        }
+        self.foliage_batches.get(id.1)
+    }
+
+    /// Replaces only this batch. Empty clears rows, retaining allocated capacity;
+    /// release frees that capacity. Repeated bit-identical packed rows write nothing.
+    /// The checked maximum is 16,384 rows and 1 MiB capacity per slot (4 MiB total).
+    pub fn update_foliage_batch(
+        &mut self,
+        id: GpuFoliageBatchId,
+        instances: &[FoliageInstanceGpu],
+    ) -> EngineResult<FoliageBatchUpdateReceipt> {
+        let old = self.foliage_batch(id).ok_or_else(|| unknown(id))?;
+        if instances.len() > MAX_SUPPLEMENTAL_FOLIAGE_ROWS {
+            return Err(EngineError::OutOfCapacity(
+                "supplemental foliage row limit".into(),
+            ));
+        }
+        if instances.iter().any(|i| {
+            !i.position.is_finite()
+                || !i.scale.is_finite()
+                || !i.height_mul.is_finite()
+                || !i.yaw.is_finite()
+                || !i.phase.is_finite()
+                || !i.tip_boost.is_finite()
+                || i.color.iter().any(|v| !v.is_finite())
+        }) {
+            return Err(EngineError::InvalidArgument(
+                "nonfinite supplemental foliage row".into(),
+            ));
+        }
+        let bytes = instances
+            .len()
+            .checked_mul(FOLIAGE_INSTANCE_FLOATS * core::mem::size_of::<f32>())
+            .ok_or_else(|| EngineError::OutOfCapacity("foliage byte overflow".into()))?;
+        let capacity = old.buffer.as_ref().map_or(0, |b| b.capacity_bytes);
+        let needed = if bytes == 0 {
+            0
+        } else {
+            bytes
+                .checked_next_power_of_two()
+                .ok_or_else(|| EngineError::OutOfCapacity("foliage capacity overflow".into()))?
+        };
+        if needed > MAX_SUPPLEMENTAL_FOLIAGE_CAPACITY
+            || needed as u64 > self.device.limits().max_buffer_size
+        {
+            return Err(EngineError::OutOfCapacity(
+                "supplemental foliage buffer limit".into(),
+            ));
+        }
+        let raw = pack_foliage_rows(instances);
+        let same =
+            bytemuck::cast_slice::<f32, u8>(&old.raw) == bytemuck::cast_slice::<f32, u8>(&raw);
+        if same {
+            return Ok(FoliageBatchUpdateReceipt {
+                rows: instances.len(),
+                written_bytes: 0,
+                capacity_bytes: capacity,
+            });
+        }
+        let batch = self
+            .foliage_batches
+            .get_mut(id.1)
+            .ok_or_else(|| unknown(id))?;
+        if needed > capacity {
+            let mut next = DynamicVertexBuffer::new(
+                &self.device,
+                "pp-supplemental-foliage",
+                needed / core::mem::size_of::<f32>(),
+            );
+            next.upload(&self.device, &self.queue, &raw);
+            if let Some(old) = batch.buffer.replace(next) {
+                old.buffer.destroy();
+            }
+        } else if let Some(buffer) = batch.buffer.as_mut() {
+            buffer.upload(&self.device, &self.queue, &raw);
+        }
+        batch.raw = raw;
+        Ok(FoliageBatchUpdateReceipt {
+            rows: instances.len(),
+            written_bytes: bytes,
+            capacity_bytes: capacity.max(needed),
+        })
+    }
+
+    /// Releases the row slot only; the separately uploaded mesh is not owned here.
+    pub fn release_foliage_batch(&mut self, id: GpuFoliageBatchId) -> EngineResult<()> {
+        if self.foliage_batch(id).is_none() {
+            return Err(unknown(id));
+        }
+        let batch = self
+            .foliage_batches
+            .remove(id.1)
+            .ok_or_else(|| unknown(id))?;
+        if let Some(buffer) = batch.buffer {
+            buffer.buffer.destroy();
+        }
+        Ok(())
+    }
+
+    pub fn foliage_batch_usage(&self) -> FoliageBatchUsage {
+        let mut usage = FoliageBatchUsage {
+            slots: self.foliage_batches.len(),
+            ..Default::default()
+        };
+        for (_, batch) in self.foliage_batches.iter() {
+            usage.rows += batch.raw.len() / FOLIAGE_INSTANCE_FLOATS;
+            usage.capacity_bytes += batch.buffer.as_ref().map_or(0, |b| b.capacity_bytes);
+        }
+        usage
+    }
+
+    fn validate_foliage_batches(&self, draws: &[FoliageBatchDraw]) -> EngineResult<()> {
+        if draws.len() > MAX_SUPPLEMENTAL_FOLIAGE_BATCHES {
+            return Err(EngineError::OutOfCapacity(
+                "supplemental foliage descriptor limit".into(),
+            ));
+        }
+        for (i, draw) in draws.iter().enumerate() {
+            if self.foliage_batch(draw.batch).is_none() {
+                return Err(unknown(draw.batch));
+            }
+            if self.meshes.get(draw.mesh.0).is_none() {
+                return Err(unknown(draw.mesh));
+            }
+            if draws[..i]
+                .iter()
+                .any(|previous| previous.batch == draw.batch)
+            {
+                return Err(EngineError::InvalidArgument(
+                    "duplicate supplemental foliage slot".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
     /// Replaces one WGSL program and rebuilds the pipelines that use it.
     ///
     /// Compilation runs inside a validation scope. If the source or any pipeline using it is
@@ -1222,6 +1423,17 @@ impl GpuSceneRenderer {
     /// Renders a frame to the offscreen target and reads back packed RGBA8 pixels.
     #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
     pub fn render_frame_to_rgba8(&mut self, input: &SceneFrameInput<'_>) -> EngineResult<Vec<u8>> {
+        self.render_frame_to_rgba8_with_foliage_batches(input, &[])
+    }
+
+    /// Headless render with explicit supplemental foliage draws.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    pub fn render_frame_to_rgba8_with_foliage_batches(
+        &mut self,
+        input: &SceneFrameInput<'_>,
+        batches: &[FoliageBatchDraw],
+    ) -> EngineResult<Vec<u8>> {
+        self.validate_foliage_batches(batches)?;
         let offscreen = self.offscreen_texture()?;
         let output_view = offscreen.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1230,7 +1442,7 @@ impl GpuSceneRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pp-headless-frame-encoder"),
             });
-        self.encode_frame(&mut encoder, input, &output_view)?;
+        self.encode_frame(&mut encoder, input, &output_view, batches)?;
 
         let bytes_per_pixel = 4_u32;
         let unpadded_row = self.width * bytes_per_pixel;
@@ -1306,6 +1518,20 @@ impl GpuSceneRenderer {
     where
         F: FnOnce(&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder, &wgpu::TextureView),
     {
+        self.render_frame_to_surface_with_foliage_batches(input, &[], overlay_cb)
+    }
+
+    /// Surface render with explicit supplemental foliage draws.
+    pub fn render_frame_to_surface_with_foliage_batches<F>(
+        &mut self,
+        input: &SceneFrameInput<'_>,
+        batches: &[FoliageBatchDraw],
+        overlay_cb: F,
+    ) -> EngineResult<()>
+    where
+        F: FnOnce(&wgpu::Device, &wgpu::Queue, &mut wgpu::CommandEncoder, &wgpu::TextureView),
+    {
+        self.validate_foliage_batches(batches)?;
         let surface_tex = {
             let ctx = self.surface_ctx.as_ref().ok_or_else(|| {
                 EngineError::InvalidArgument(
@@ -1338,7 +1564,7 @@ impl GpuSceneRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("pp-surface-frame-encoder"),
             });
-        self.encode_frame(&mut encoder, input, &view)?;
+        self.encode_frame(&mut encoder, input, &view, batches)?;
         overlay_cb(&self.device, &self.queue, &mut encoder, &view);
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(surface_tex);

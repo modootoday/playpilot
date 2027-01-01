@@ -2415,3 +2415,380 @@ fn static_index_width_actual_buffers_and_mixed_draws() -> pp_base::EngineResult<
     );
     Ok(())
 }
+
+#[test]
+fn distinct_foliage_batches_keep_both_live_layers() -> pp_base::EngineResult<()> {
+    let (width, height) = (320, 180);
+    let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+    let blade = renderer.upload_mesh(&build_grass_blade_mesh())?;
+    let tuft = renderer.upload_mesh(&pp_render::build_grass_tuft_mesh())?;
+    let floor = upload_white_box(&mut renderer, Vec3::new(12., 0.3, 12.));
+    let ground = [SceneDrawItem::new(
+        floor,
+        Mat4::from_translation(Vec3::new(0., -0.15, 0.)),
+    )];
+    let rows = |x, z: f32, color| FoliageInstanceGpu {
+        position: Vec3::new(x, 0.05, z),
+        scale: 2.0,
+        height_mul: 1.3,
+        yaw: 0.3,
+        phase: 0.0,
+        color,
+        tip_boost: 0.15,
+    };
+    let left = [
+        rows(-2.5, 0.0, [0.3, 1.0, 0.25]),
+        rows(-2.0, -0.8, [0.3, 1.0, 0.25]),
+    ];
+    let right = [
+        rows(2.0, 0.0, [0.9, 0.35, 0.12]),
+        rows(2.5, -0.8, [0.9, 0.35, 0.12]),
+        rows(3.0, -0.3, [0.9, 0.35, 0.12]),
+    ];
+    let camera = RenderCamera {
+        position: Vec3::new(0., 3.0, 10.),
+        target: Vec3::new(0., 1.0, 0.),
+        ..Default::default()
+    };
+    let shoot = |renderer: &mut GpuSceneRenderer, foliage_mesh| -> pp_base::EngineResult<_> {
+        let image = renderer.render_frame_to_rgba8(&SceneFrameInput {
+            camera,
+            lighting: sunlit(0.9),
+            draw_items: &ground,
+            foliage_mesh,
+            ..Default::default()
+        })?;
+        Ok((image, renderer.foliage_frame_receipt()))
+    };
+    let (none, _) = shoot(&mut renderer, None)?;
+    renderer.set_foliage_shadows(true);
+    renderer.update_foliage_instances(&left);
+    let (left_only, left_receipt) = shoot(&mut renderer, Some(blade))?;
+    renderer.set_foliage_shadows(false);
+    renderer.update_foliage_instances(&right);
+    let (right_only, right_receipt) = shoot(&mut renderer, Some(tuft))?;
+    // Retain the old one-slot overwrite control exactly.
+    let (legacy_overwrite, _) = shoot(&mut renderer, Some(tuft))?;
+    assert_eq!(legacy_overwrite, right_only);
+    let (old_mesh_after_second, old_mesh_receipt) = shoot(&mut renderer, Some(blade))?;
+    let id = renderer.create_foliage_batch()?;
+    assert_eq!(renderer.foliage_batch_usage().capacity_bytes, 0);
+    let update = renderer.update_foliage_batch(id, &right)?;
+    assert_eq!(
+        (update.rows, update.written_bytes, update.capacity_bytes),
+        (3, 144, 256)
+    );
+    assert_eq!(renderer.update_foliage_batch(id, &right)?.written_bytes, 0);
+    renderer.set_foliage_shadows(true);
+    renderer.update_foliage_instances(&left);
+    let draw = pp_render::FoliageBatchDraw {
+        batch: id,
+        mesh: tuft,
+        casts_shadows: false,
+    };
+    let input = SceneFrameInput {
+        camera,
+        lighting: sunlit(0.9),
+        draw_items: &ground,
+        foliage_mesh: Some(blade),
+        ..Default::default()
+    };
+    let attempted_both = renderer.render_frame_to_rgba8_with_foliage_batches(&input, &[draw])?;
+    let both_receipt = renderer.foliage_frame_receipt();
+    assert_eq!(renderer.render_frame_to_rgba8(&input)?, left_only);
+    assert_eq!(
+        renderer.render_frame_to_rgba8_with_foliage_batches(&input, &[draw])?,
+        attempted_both
+    );
+    assert_eq!(both_receipt.shadow_instances, left_receipt.shadow_instances);
+    let split_mask = |image: &[u8]| {
+        let mut count = [0usize; 2];
+        for (i, (a, b)) in image
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(none.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if a != b {
+                count[usize::from(i % width as usize >= width as usize / 2)] += 1;
+            }
+        }
+        count
+    };
+    let l = split_mask(&left_only);
+    let r = split_mask(&right_only);
+    let both = split_mask(&attempted_both);
+    assert!(l[0] > 0 && r[1] > 0, "independent visible controls");
+    assert_eq!(left_receipt.scene_instances, left.len());
+    assert_eq!(left_receipt.shadow_draws, 2);
+    assert_eq!(right_receipt.scene_instances, right.len());
+    assert_eq!(right_receipt.shadow_draws, 0);
+    eprintln!(
+        "actual independent foliage left={left_receipt:?} mask={l:?}, right={right_receipt:?} mask={r:?}, attempted both={both_receipt:?} mask={both:?}, previous blade with overwritten rows={old_mesh_receipt:?} mask={:?}, buffer={}B, right-only replay exact={}",
+        split_mask(&old_mesh_after_second),
+        renderer.foliage_buffer_capacity_bytes(),
+        legacy_overwrite == right_only
+    );
+    if let Some(dir) = std::env::var_os("PLAYPILOT_FOLIAGE_COEXISTENCE_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        for (name, pixels) in [
+            ("none", &none),
+            ("left", &left_only),
+            ("right", &right_only),
+            ("attempted-both", &legacy_overwrite),
+            ("both", &attempted_both),
+            ("old-mesh-overwritten", &old_mesh_after_second),
+        ] {
+            GpuSceneRenderer::save_rgba8_png(
+                dir.join(format!("{name}.png")),
+                width,
+                height,
+                pixels,
+            )?;
+        }
+    }
+    assert!(
+        both_receipt.scene_draws == 2
+            && both_receipt.scene_instances == left.len() + right.len()
+            && both_receipt.shadow_draws == left_receipt.shadow_draws
+            && both[0] > 0
+            && both[1] > 0,
+        "two distinct live foliage batches must retain their visible rows and individual shadow policies; observed {both_receipt:?} masks={both:?}"
+    );
+    // Independent nonoverlapping masks provide an exact full-frame oracle.
+    for (i, (a, b)) in attempted_both
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(
+            left_only
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(right_only.as_chunks::<4>().0),
+        )
+        .enumerate()
+    {
+        assert_eq!(
+            a,
+            if (i % width as usize) < width as usize / 2 {
+                b.0
+            } else {
+                b.1
+            }
+        );
+    }
+    let original_usage = renderer.foliage_batch_usage();
+    let original_receipt = renderer.foliage_frame_receipt();
+    assert!(
+        renderer
+            .render_frame_to_rgba8_with_foliage_batches(&input, &[draw, draw])
+            .is_err()
+    );
+    assert_eq!(renderer.foliage_frame_receipt(), original_receipt);
+    let invalid = FoliageInstanceGpu {
+        yaw: f32::NAN,
+        ..right[0]
+    };
+    assert!(renderer.update_foliage_batch(id, &[invalid]).is_err());
+    assert!(
+        renderer
+            .update_foliage_batch(id, &vec![right[0]; 16385])
+            .is_err()
+    );
+    assert_eq!(renderer.foliage_batch_usage(), original_usage);
+    assert_eq!(
+        renderer.render_frame_to_rgba8_with_foliage_batches(&input, &[draw])?,
+        attempted_both
+    );
+
+    // Two independent supplemental stores (including shared mesh ownership).
+    let second = renderer.create_foliage_batch()?;
+    let third = renderer.create_foliage_batch()?;
+    let fourth = renderer.create_foliage_batch()?;
+    assert!(renderer.create_foliage_batch().is_err());
+    let second_update = renderer.update_foliage_batch(second, &left)?;
+    assert_eq!(
+        (
+            second_update.rows,
+            second_update.written_bytes,
+            second_update.capacity_bytes
+        ),
+        (2, 96, 128)
+    );
+    let second_draw = pp_render::FoliageBatchDraw {
+        batch: second,
+        mesh: blade,
+        casts_shadows: true,
+    };
+    let supplemental_input = SceneFrameInput {
+        foliage_mesh: None,
+        ..input.clone()
+    };
+    assert_eq!(
+        renderer.render_frame_to_rgba8_with_foliage_batches(
+            &supplemental_input,
+            &[second_draw, draw]
+        )?,
+        attempted_both
+    );
+    assert_eq!(renderer.foliage_frame_receipt(), both_receipt);
+    assert_eq!(renderer.render_frame_to_rgba8(&supplemental_input)?, none);
+    let full = renderer.update_foliage_batch(third, &vec![right[0]; 16384])?;
+    assert_eq!(
+        (full.rows, full.written_bytes, full.capacity_bytes),
+        (16384, 786432, 1048576)
+    );
+    let clear = renderer.update_foliage_batch(third, &[])?;
+    assert_eq!(
+        (clear.rows, clear.written_bytes, clear.capacity_bytes),
+        (0, 0, 1048576)
+    );
+    let empty = pp_render::FoliageBatchDraw {
+        batch: third,
+        mesh: tuft,
+        casts_shadows: false,
+    };
+    assert_eq!(
+        renderer.render_frame_to_rgba8_with_foliage_batches(
+            &supplemental_input,
+            &[second_draw, draw, empty]
+        )?,
+        attempted_both
+    );
+    assert_eq!(renderer.foliage_frame_receipt(), both_receipt);
+    renderer.release_foliage_batch(id)?;
+    assert!(renderer.update_foliage_batch(id, &right).is_err());
+    assert!(
+        renderer
+            .render_frame_to_rgba8_with_foliage_batches(&supplemental_input, &[draw])
+            .is_err()
+    );
+    let replacement = renderer.create_foliage_batch()?;
+    assert_ne!(replacement, id);
+    assert_eq!(
+        renderer
+            .update_foliage_batch(replacement, &right)?
+            .written_bytes,
+        144
+    );
+    let replacement_draw = pp_render::FoliageBatchDraw {
+        batch: replacement,
+        ..draw
+    };
+    assert_eq!(
+        renderer.render_frame_to_rgba8_with_foliage_batches(
+            &supplemental_input,
+            &[second_draw, replacement_draw]
+        )?,
+        attempted_both
+    );
+    assert!(
+        renderer
+            .render_frame_to_rgba8_with_foliage_batches(
+                &supplemental_input,
+                &[second_draw, replacement_draw, empty, empty, empty]
+            )
+            .is_err()
+    );
+    // Same actual triangle corners with a U32-referenced tuft; independent
+    // supplemental buffers must retain each mesh's actual index type.
+    let mut wide = pp_render::build_grass_tuft_mesh();
+    wide.vertices.resize(65_537, wide.vertices[0]);
+    for index in &mut wide.indices {
+        if *index == 0 {
+            *index = 65_536;
+        }
+    }
+    let wide_tuft = renderer.upload_mesh(&wide)?;
+    let wide_draw = pp_render::FoliageBatchDraw {
+        mesh: wide_tuft,
+        ..replacement_draw
+    };
+    assert_eq!(
+        renderer.render_frame_to_rgba8_with_foliage_batches(
+            &supplemental_input,
+            &[second_draw, wide_draw]
+        )?,
+        attempted_both
+    );
+    renderer.set_depth_mode(SceneDepthMode::ReverseInfinite);
+    let reverse_legacy =
+        renderer.render_frame_to_rgba8_with_foliage_batches(&input, &[replacement_draw])?;
+    assert_eq!(
+        renderer.render_frame_to_rgba8_with_foliage_batches(
+            &supplemental_input,
+            &[second_draw, wide_draw]
+        )?,
+        reverse_legacy
+    );
+    assert_eq!(renderer.foliage_frame_receipt(), both_receipt);
+    renderer.set_depth_mode(SceneDepthMode::ForwardFinite);
+    let far = FoliageInstanceGpu {
+        position: Vec3::new(10000., 0., 0.),
+        ..right[0]
+    };
+    assert!(
+        renderer
+            .foliage_batch_cull_view(tuft, camera, true)
+            .may_be_visible(&far)
+    );
+    assert!(
+        !renderer
+            .foliage_batch_cull_view(tuft, camera, false)
+            .may_be_visible(&far)
+    );
+    renderer.release_mesh(wide_tuft)?;
+    let mut foreign = GpuSceneRenderer::new_headless(16, 16)?;
+    let foreign_id = foreign.create_foliage_batch()?;
+    assert!(renderer.update_foliage_batch(foreign_id, &right).is_err());
+    assert!(foreign.update_foliage_batch(replacement, &right).is_err());
+    foreign.release_foliage_batch(foreign_id)?;
+    assert_eq!(foreign.foliage_batch_usage(), Default::default()); // Same-mesh independent descriptors must not collapse into one row slot.
+    let same_mesh = pp_render::FoliageBatchDraw {
+        mesh: tuft,
+        ..second_draw
+    };
+    let _ = renderer.render_frame_to_rgba8_with_foliage_batches(
+        &supplemental_input,
+        &[same_mesh, replacement_draw],
+    )?;
+    assert_eq!(renderer.foliage_frame_receipt(), both_receipt);
+    for slot in [second, third, fourth, replacement] {
+        assert_eq!(
+            renderer
+                .update_foliage_batch(slot, &vec![right[0]; 16384])?
+                .capacity_bytes,
+            1048576
+        );
+    }
+    assert_eq!(
+        renderer.foliage_batch_usage(),
+        pp_render::FoliageBatchUsage {
+            slots: 4,
+            rows: 65536,
+            capacity_bytes: 4194304
+        }
+    );
+    eprintln!(
+        "actual supplemental total max 4 slots/65536 rows/4194304B allocated; no over-cap submission"
+    );
+    renderer.release_mesh(tuft)?;
+    assert!(
+        renderer
+            .render_frame_to_rgba8_with_foliage_batches(&supplemental_input, &[replacement_draw])
+            .is_err()
+    );
+    for id in [second, third, fourth, replacement] {
+        renderer.release_foliage_batch(id)?;
+    }
+    assert_eq!(renderer.foliage_batch_usage(), Default::default());
+    renderer.release_mesh(blade)?;
+    renderer.release_mesh(floor)?;
+    assert_eq!(renderer.resource_usage().meshes, 0);
+    eprintln!(
+        "actual supplemental foliage both exact independent masks, two live stores; updates=96/144B, capacities128/256B, steady0, max786432/1048576B, empty/release/stale/duplicate/invalid/cap/same-mesh and mesh ownership controls passed, released row usage zero"
+    );
+    Ok(())
+}

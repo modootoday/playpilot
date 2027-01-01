@@ -8,11 +8,12 @@ use pp_base::{EngineResult, Mat4, Vec3, Vec4};
 use super::pipelines::{BlendedPipelines, SurfacePipelines, bind_group};
 use super::types::unpack_material_id;
 use super::{
-    CASCADE_COUNT, DEBUG_LINE_FLOATS, DRAW_INSTANCE_FLOATS, FRAME_UNIFORM_FLOATS, GpuMesh,
-    GpuMeshId, GpuSceneRenderer, INITIAL_BONE_CAPACITY, MAX_INTERACTORS, MAX_POINT_LIGHTS,
-    PARTICLE_INSTANCE_FLOATS, POST_UNIFORM_FLOATS, ParticleGpu, RIBBON_VERTEX_FLOATS, RibbonVertex,
-    SHADOW_MAP_SIZE, SHADOW_UNIFORM_FLOATS, SceneDepthMode, SceneDrawItem, SceneFrameInput,
-    SceneShader, SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt, StaticPreparationReceipt,
+    CASCADE_COUNT, DEBUG_LINE_FLOATS, DRAW_INSTANCE_FLOATS, FOLIAGE_INSTANCE_FLOATS,
+    FRAME_UNIFORM_FLOATS, FoliageBatchDraw, GpuMesh, GpuMeshId, GpuSceneRenderer,
+    INITIAL_BONE_CAPACITY, MAX_INTERACTORS, MAX_POINT_LIGHTS, PARTICLE_INSTANCE_FLOATS,
+    POST_UNIFORM_FLOATS, ParticleGpu, RIBBON_VERTEX_FLOATS, RibbonVertex, SHADOW_MAP_SIZE,
+    SHADOW_UNIFORM_FLOATS, SceneDepthMode, SceneDrawItem, SceneFrameInput, SceneShader,
+    SkinnedDrawItem, StaticFrameReceipt, StaticPassReceipt, StaticPreparationReceipt,
     StaticSurfaceMode, create_bone_buffer,
 };
 use crate::cooked::SurfaceCoverage;
@@ -276,6 +277,7 @@ fn fullscreen_pass(
 
 /// What the effects pass draws this frame.
 struct EffectCounts<'a> {
+    foliage_batches: &'a [FoliageBatchDraw],
     static_visibility: StaticVisibility<'a>,
     god_rays: bool,
     alpha_particles: u32,
@@ -435,6 +437,7 @@ impl GpuSceneRenderer {
         encoder: &mut wgpu::CommandEncoder,
         input: &SceneFrameInput<'_>,
         output: &wgpu::TextureView,
+        foliage_batches: &[FoliageBatchDraw],
     ) -> EngineResult<()> {
         let frame = FrameView::new(
             input,
@@ -484,6 +487,7 @@ impl GpuSceneRenderer {
             bloom: lighting.bloom_intensity > 0.0,
         };
         let counts = EffectCounts {
+            foliage_batches,
             static_visibility: StaticVisibility {
                 masks: if optimized { &packed.masks } else { &[] },
                 draw_affine_tests: Cell::new(0),
@@ -549,6 +553,7 @@ impl GpuSceneRenderer {
                     frame,
                     index,
                     &counts.static_visibility,
+                    counts.foliage_batches,
                 ));
             }
             FramePass::DepthPrepass => {
@@ -588,7 +593,13 @@ impl GpuSceneRenderer {
                 &[&self.frame_bind_group, &targets.clouds_bind_group],
             ),
             FramePass::Scene => {
-                return Some(self.encode_scene(encoder, input, frame, &counts.static_visibility));
+                return Some(self.encode_scene(
+                    encoder,
+                    input,
+                    frame,
+                    &counts.static_visibility,
+                    counts.foliage_batches,
+                ));
             }
             FramePass::Effects => self.encode_effects(encoder, counts),
             FramePass::BloomPrefilter => fullscreen_pass(
@@ -646,6 +657,7 @@ impl GpuSceneRenderer {
         frame: &FrameView,
         index: usize,
         visibility: &StaticVisibility<'_>,
+        foliage_batches: &[FoliageBatchDraw],
     ) -> StaticPassReceipt {
         let cascade = &frame.cascades[index];
         let volume = CullVolume::new(&(cascade.light_proj * cascade.light_view));
@@ -672,8 +684,14 @@ impl GpuSceneRenderer {
         };
         let solid = self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Solid);
         let cutout = self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Cutout);
-        if self.foliage_casts_shadows && index < FOLIAGE_CASCADES {
-            self.draw_foliage(&mut pass, input, &self.pipelines.shadow_foliage, true);
+        if index < FOLIAGE_CASCADES {
+            self.draw_foliage(
+                &mut pass,
+                input,
+                foliage_batches,
+                &self.pipelines.shadow_foliage,
+                true,
+            );
         }
         pass_receipt(solid, cutout)
     }
@@ -717,6 +735,7 @@ impl GpuSceneRenderer {
         input: &SceneFrameInput<'_>,
         frame: &FrameView,
         visibility: &StaticVisibility<'_>,
+        foliage_batches: &[FoliageBatchDraw],
     ) -> StaticPassReceipt {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("pp-hdr-scene-pass"),
@@ -744,7 +763,13 @@ impl GpuSceneRenderer {
             shaded: true,
         };
         let solid = self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Solid);
-        self.draw_foliage(&mut pass, input, &self.pipelines.foliage, false);
+        self.draw_foliage(
+            &mut pass,
+            input,
+            foliage_batches,
+            &self.pipelines.foliage,
+            false,
+        );
         // Soft edges blend over everything solid behind them.
         let cutout = self.draw_meshes(&mut pass, &meshes, SurfaceCoverage::Cutout);
         self.draw_blended(&mut pass, &meshes);
@@ -973,30 +998,69 @@ impl GpuSceneRenderer {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         input: &SceneFrameInput<'_>,
+        batches: &[FoliageBatchDraw],
         pipeline: &wgpu::RenderPipeline,
         shadow: bool,
     ) {
-        if self.foliage_instance_count > 0
+        if (!shadow || self.foliage_casts_shadows)
             && let Some(mesh) = input.foliage_mesh.and_then(|id| self.meshes.get(id.0))
-            && mesh.index_count > 0
         {
-            pass.set_pipeline(pipeline);
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-            pass.set_vertex_buffer(1, self.foliage_instances.buffer.slice(..));
-            pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..self.foliage_instance_count);
-            let mut receipt = self.foliage_receipt.get();
-            if shadow {
-                receipt.shadow_draws += 1;
-                receipt.shadow_instances += self.foliage_instance_count as usize;
-            } else {
-                receipt.scene_draws += 1;
-                receipt.scene_instances += self.foliage_instance_count as usize;
+            self.draw_foliage_rows(
+                pass,
+                mesh,
+                &self.foliage_instances.buffer,
+                self.foliage_instance_count,
+                pipeline,
+                shadow,
+            );
+        }
+        for draw in batches {
+            if shadow && !draw.casts_shadows {
+                continue;
             }
-            self.foliage_receipt.set(receipt);
+            if let (Some(mesh), Some(batch)) =
+                (self.meshes.get(draw.mesh.0), self.foliage_batch(draw.batch))
+                && let Some(buffer) = batch.buffer.as_ref()
+            {
+                self.draw_foliage_rows(
+                    pass,
+                    mesh,
+                    &buffer.buffer,
+                    (batch.raw.len() / FOLIAGE_INSTANCE_FLOATS) as u32,
+                    pipeline,
+                    shadow,
+                );
+            }
         }
     }
 
+    fn draw_foliage_rows(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        mesh: &GpuMesh,
+        buffer: &wgpu::Buffer,
+        instances: u32,
+        pipeline: &wgpu::RenderPipeline,
+        shadow: bool,
+    ) {
+        if instances == 0 || mesh.index_count == 0 {
+            return;
+        }
+        pass.set_pipeline(pipeline);
+        pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        pass.set_vertex_buffer(1, buffer.slice(..));
+        pass.set_index_buffer(mesh.index_buffer.slice(..), mesh.index_format);
+        pass.draw_indexed(0..mesh.index_count, 0, 0..instances);
+        let mut receipt = self.foliage_receipt.get();
+        if shadow {
+            receipt.shadow_draws += 1;
+            receipt.shadow_instances += instances as usize;
+        } else {
+            receipt.scene_draws += 1;
+            receipt.scene_instances += instances as usize;
+        }
+        self.foliage_receipt.set(receipt);
+    }
     fn upload_uniforms(&self, input: &SceneFrameInput<'_>, frame: &FrameView) {
         let lighting = &input.lighting;
         let atm = &lighting.atmosphere;
