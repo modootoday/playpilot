@@ -2664,3 +2664,524 @@ fn authored_corridor_surface_audit_cli_axis_diagonal_controls() -> EngineResult<
     assert_eq!(fs::read(&planar).unwrap(), plane_bytes);
     Ok(())
 }
+
+#[test]
+fn authored_corridor_face_repair_cli_fixed_and_collateral_controls() -> EngineResult<()> {
+    let bin = env!("CARGO_BIN_EXE_playpilot");
+    let temp = TempDirGuard::new("face_repair")?;
+    let input = temp.path.join("isolated.ppfh");
+    let output = temp.path.join("repaired.ppfh");
+    let heights = [0., 0., -0.0, 4., 0., 0., 0., 0., 0.];
+    let original = encode_heightfield(3, 3, &heights)?;
+    fs::write(&input, &original).map_err(|e| EngineError::Io(e.to_string()))?;
+    let face_slope = |h: &[f32], face: [usize; 3]| {
+        let p =
+            |id: usize| DVec3::new((id % 3) as f64 * 2., f64::from(h[id]), (id / 3) as f64 * 2.);
+        let n = (p(face[1]) - p(face[0])).cross(p(face[2]) - p(face[0]));
+        n.x.hypot(n.z) / n.y.abs()
+    };
+    assert_eq!(face_slope(&heights, [0, 3, 4]), 8.0_f64.sqrt());
+    let repair = |source: &std::path::Path,
+                  dest: &std::path::Path,
+                  max_cut: &str,
+                  mutable: usize|
+     -> EngineResult<std::process::Output> {
+        Command::new(bin)
+            .arg("repair-corridor-faces")
+            .arg(source)
+            .arg("--output")
+            .arg(dest)
+            .args([
+                "--corner",
+                "0,0",
+                "--spacing",
+                "2",
+                "--sample-id",
+                "0",
+                "--sample-id",
+                "4",
+                "--max-face-grade",
+                "1",
+                "--max-cut",
+                max_cut,
+                "--max-fill",
+                "4",
+                "--max-samples",
+                "9",
+                "--max-segments",
+                "8",
+                "--max-faces",
+                "16",
+                "--max-work",
+                "128",
+            ])
+            .arg("--mutable-sample-id")
+            .arg(mutable.to_string())
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))
+    };
+    let before = Command::new(bin)
+        .arg("audit-corridor-surface")
+        .arg(&input)
+        .args([
+            "--corner",
+            "0,0",
+            "--spacing",
+            "2",
+            "--sample-id",
+            "0",
+            "--sample-id",
+            "4",
+            "--max-face-grade",
+            "1",
+            "--max-samples",
+            "9",
+            "--max-segments",
+            "8",
+            "--max-faces",
+            "16",
+        ])
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(before.status.success());
+    let audit: serde_json::Value = serde_json::from_slice(&before.stdout).unwrap();
+    assert_eq!(audit["passed"], false);
+    assert_eq!(audit["max_edge_grade"], 0.);
+    assert_eq!(audit["violating_faces"], 1);
+    println!("actual isolated original raw audit: {audit}; independent diagonal face sqrt(8)");
+    let result = repair(&input, &output, "4", 3)?;
+    println!(
+        "actual explicit repair exit={:?} stdout={} stderr={}",
+        result.status.code(),
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        result.status.success(),
+        "explicit constrained repair capability: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let bytes = fs::read(&output).unwrap();
+    let decoded = pp_assets::decode_heightfield(&bytes)?;
+    assert!(
+        decoded.heights[3] > 14142.0_f32 / 10000.0
+            && f64::from(decoded.heights[3]) <= 2.0_f64.sqrt()
+    );
+    assert!(face_slope(&decoded.heights, [0, 3, 4]) <= 1.);
+    let mut next_up = decoded.heights.clone();
+    next_up[3] = f32::from_bits(next_up[3].to_bits() + 1);
+    assert!(face_slope(&next_up, [0, 3, 4]) > 1.);
+    assert_eq!(face_slope(&decoded.heights, [0, 4, 1]), 0.);
+    for (id, original_height) in heights.iter().enumerate() {
+        if id != 3 {
+            assert_eq!(decoded.heights[id].to_bits(), original_height.to_bits());
+        }
+    }
+    for z in 0..2 {
+        for x in 0..2 {
+            let a = z * 3 + x;
+            for face in [[a, a + 3, a + 4], [a, a + 4, a + 1]] {
+                if face.contains(&3) {
+                    assert!(
+                        face_slope(&decoded.heights, face) <= face_slope(&heights, face).max(1.)
+                    );
+                }
+            }
+        }
+    }
+    let repeat = temp.path.join("repeat.ppfh");
+    assert!(repair(&input, &repeat, "4", 3)?.status.success());
+    assert_eq!(fs::read(&repeat).unwrap(), bytes);
+    for (name, cut, mutable) in [
+        ("limited", "1", 3),
+        ("fixed", "4", 2),
+        ("centerline", "4", 0),
+    ] {
+        let rejected = temp.path.join(format!("{name}.ppfh"));
+        let r = repair(&input, &rejected, cut, mutable)?;
+        assert!(!r.status.success() && !rejected.exists());
+    }
+    let collateral = temp.path.join("collateral.ppfh");
+    let mut high_neighbor = heights;
+    high_neighbor[6] = 8.;
+    let collateral_bytes = encode_heightfield(3, 3, &high_neighbor)?;
+    fs::write(&collateral, &collateral_bytes).unwrap();
+    let mut local_candidate = high_neighbor;
+    local_candidate[3] = decoded.heights[3];
+    let old = face_slope(&high_neighbor, [3, 6, 7]);
+    let new = face_slope(&local_candidate, [3, 6, 7]);
+    assert!(new > old && old > 1.);
+    println!("independent nonincident face collateral grade {old} -> {new}");
+    let rejected = temp.path.join("collateral_rejected.ppfh");
+    assert!(!repair(&collateral, &rejected, "4", 3)?.status.success() && !rejected.exists());
+    assert_eq!(fs::read(&collateral).unwrap(), collateral_bytes);
+    assert!(!repair(&input, &output, "4", 3)?.status.success());
+    assert_eq!(fs::read(&output).unwrap(), bytes);
+    let cooker = PathBuf::from(bin).with_file_name(if cfg!(windows) {
+        "pp-cook.exe"
+    } else {
+        "pp-cook"
+    });
+    if cooker.is_file() {
+        let mut packs = Vec::new();
+        for (name, raw, h) in [
+            ("before", &original, heights[3]),
+            ("after", &bytes, decoded.heights[3]),
+        ] {
+            let dir = temp.path.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("terrain.ppfh"), raw).unwrap();
+            let world = serde_json::json!({"version":1,"cell_size":4.0,"chunks":[{"coord":[0,0],"terrain":{"heightfield":"terrain.ppfh","sample_spacing":2.0},"visual_assets":[],"active_assets":[]}]});
+            fs::write(
+                dir.join("repair.world-chunks.json"),
+                serde_json::to_vec(&world).unwrap(),
+            )
+            .unwrap();
+            let probe = format!(
+                r#"
+function on_tick(_dt)
+  local function check(name,x,z,y)
+    local hit=host.raycast(x,20,z,0,-1,0,40)
+    if hit~=nil and hit.entity_raw==0 and math.abs(hit.py-y)<0.02 then host.set_flag(name,true) end
+  end
+  check("centerline",1,1,0)
+  check("changed",0,2,{h})
+  check("interior",0.5,1.5,{})
+  check("outside",4,4,0)
+end
+"#,
+                h * 0.5
+            );
+            fs::write(dir.join("probe.luau"), probe).unwrap();
+            let pack = temp.path.join(format!("{name}.pppak"));
+            let cook = Command::new(&cooker)
+                .args(["cook", "--input"])
+                .arg(&dir)
+                .arg("--output")
+                .arg(&pack)
+                .arg("--validate-refs")
+                .output()
+                .unwrap();
+            assert!(
+                cook.status.success(),
+                "{}",
+                String::from_utf8_lossy(&cook.stderr)
+            );
+            let verify = Command::new(&cooker)
+                .args(["verify", "--input"])
+                .arg(&pack)
+                .output()
+                .unwrap();
+            assert!(verify.status.success());
+            let runtime = Command::new(bin)
+                .arg("run")
+                .arg(&pack)
+                .args(["--camera", "2,2,2", "--ticks", "2"])
+                .output()
+                .unwrap();
+            assert!(
+                runtime.status.success(),
+                "{}",
+                String::from_utf8_lossy(&runtime.stderr)
+            );
+            let report: serde_json::Value = serde_json::from_slice(&runtime.stdout).unwrap();
+            assert_eq!(report["world_flags_set"], 4);
+            assert_eq!(report["quarantined_scripts"], 0);
+            println!(
+                "actual repaired terrain {name} cook/verify {} physics rays vertex {h} and midpoint {}, {report}",
+                String::from_utf8_lossy(&verify.stdout),
+                h * 0.5
+            );
+            packs.push(pack);
+        }
+        let route = Command::new(bin)
+            .arg("terrain-route")
+            .arg(&packs[1])
+            .args([
+                "--camera",
+                "2,2,2",
+                "--start",
+                "0,0,0",
+                "--goal",
+                "2,0,2",
+                "--max-snap",
+                "0.05",
+                "--max-slope",
+                "45",
+                "--max-triangles",
+                "64",
+                "--max-waypoints",
+                "64",
+            ])
+            .output()
+            .unwrap();
+        assert!(route.status.success());
+        let route_json: serde_json::Value = serde_json::from_slice(&route.stdout).unwrap();
+        assert_eq!(route_json["walkable_polygons"], 8);
+        assert_eq!(
+            route_json["waypoints"],
+            serde_json::json!([[0., 0., 0.], [2., 0., 2.]])
+        );
+        println!(
+            "separate actual repaired route exit {:?}: {} {}",
+            route.status.code(),
+            String::from_utf8_lossy(&route.stdout),
+            String::from_utf8_lossy(&route.stderr)
+        );
+        #[cfg(feature = "native-player")]
+        {
+            use pp_editor::{
+                TerrainPreviewLimits, WindowMode, render_project_screenshot_with_terrain,
+            };
+            let cfg = ProjectRunConfig {
+                camera_position: [2., 7., 9.],
+                ..ProjectRunConfig::default()
+            };
+            let mut shots = Vec::new();
+            for (name, pack) in ["before", "after"].into_iter().zip(&packs) {
+                let png = temp.path.join(format!("{name}.png"));
+                let (render, terrain) = render_project_screenshot_with_terrain(
+                    pack,
+                    &cfg,
+                    WindowMode::Play,
+                    &png,
+                    320,
+                    180,
+                    TerrainPreviewLimits::default(),
+                )?;
+                assert_eq!(
+                    (
+                        terrain.coordinates,
+                        terrain.unique_grids,
+                        terrain.unique_vertices,
+                        terrain.submitted_triangles,
+                        terrain.mesh_bytes
+                    ),
+                    (1, 1, 9, 8, 744)
+                );
+                assert_eq!(render.gpu_leaks_bytes, 0);
+                if let Some(dir) = std::env::var_os("PLAYPILOT_CORRIDOR_REPAIR_EVIDENCE_DIR") {
+                    let dir = PathBuf::from(dir);
+                    fs::create_dir_all(&dir).unwrap();
+                    fs::copy(&png, dir.join(format!("{name}.png"))).unwrap();
+                }
+                shots.push(fs::read(png).unwrap());
+            }
+            assert_ne!(shots[0], shots[1]);
+            println!(
+                "actual native same-camera before/after neutral terrain PNG differs, 9 vertices/8 tris/744B each, teardown zero"
+            );
+        }
+    } else {
+        println!(
+            "external cooker unavailable; raw repair executed, cooked/native controls skipped"
+        );
+    }
+    assert_eq!(fs::read(&input).unwrap(), original);
+    Ok(())
+}
+
+#[test]
+fn authored_corridor_face_repair_ridge_independent_oracle() -> EngineResult<()> {
+    let bin = env!("CARGO_BIN_EXE_playpilot");
+    let temp = TempDirGuard::new("face_repair_ridge")?;
+    let input = temp.path.join("ridge.ppfh");
+    let graded = temp.path.join("graded.ppfh");
+    let mut raw = [0.0_f32; 25];
+    for id in [2, 7, 12, 17] {
+        raw[id] = 12.;
+    }
+    let original = encode_heightfield(5, 5, &raw)?;
+    fs::write(&input, &original).unwrap();
+    let plan = Command::new(bin)
+        .arg("plan-corridor")
+        .arg(&input)
+        .args([
+            "--corner",
+            "0,0",
+            "--spacing",
+            "4",
+            "--start-grid",
+            "0,2",
+            "--goal-grid",
+            "4,2",
+            "--max-grade",
+            "0.25",
+            "--grade-weight",
+            "2",
+            "--max-samples",
+            "25",
+            "--max-work",
+            "150",
+            "--max-points",
+            "25",
+        ])
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(plan.status.success());
+    let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    let ids: Vec<usize> = serde_json::from_value(plan["sample_ids"].clone()).unwrap();
+    let points: Vec<[f64; 3]> = serde_json::from_value(plan["points"].clone()).unwrap();
+    assert_eq!(ids, [10, 16, 22, 23, 18, 13, 14]);
+    let mut grade = Command::new(bin);
+    grade
+        .arg("grade-corridor")
+        .arg(&input)
+        .arg("--output")
+        .arg(&graded)
+        .args([
+            "--corner",
+            "0,0",
+            "--spacing",
+            "4",
+            "--core-half-width",
+            "1",
+            "--outer-half-width",
+            "6",
+            "--max-samples",
+            "25",
+            "--max-segments",
+            "24",
+            "--max-work",
+            "600",
+        ]);
+    for [x, y, z] in points {
+        grade.arg("--point").arg(format!("{x},{y},{z}"));
+    }
+    let result = grade.output().map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(result.status.success());
+    let bytes = fs::read(&graded).unwrap();
+    let original_grid = pp_assets::decode_heightfield(&bytes)?.heights;
+    assert_eq!(original_grid[12].to_bits(), 8.19072_f32.to_bits());
+    assert_eq!(original_grid[17].to_bits(), 3.12016_f32.to_bits());
+    let slope = |h: &[f32], f: [usize; 3]| {
+        let p =
+            |id: usize| DVec3::new((id % 5) as f64 * 4., f64::from(h[id]), (id / 5) as f64 * 4.);
+        let n = (p(f[1]) - p(f[0])).cross(p(f[2]) - p(f[0]));
+        n.x.hypot(n.z) / n.y.abs()
+    };
+    // Since all route heights are zero, use independent unit-height
+    // plane slopes to compute symmetric admitted intervals directly.
+    let mut faces = BTreeMap::new();
+    let mut bounds = BTreeMap::<usize, f64>::new();
+    let mut incident = Vec::new();
+    for z in 0..4 {
+        for x in 0..4 {
+            let a = z * 5 + x;
+            for (k, f) in [[a, a + 5, a + 6], [a, a + 6, a + 1]]
+                .into_iter()
+                .enumerate()
+            {
+                let id = 2 * (z * 4 + x) + k;
+                faces.insert(id, f);
+                if !ids
+                    .windows(2)
+                    .any(|e| f.contains(&e[0]) && f.contains(&e[1]))
+                {
+                    continue;
+                }
+                incident.push(id);
+                let free: Vec<_> = f.into_iter().filter(|j| !ids.contains(j)).collect();
+                assert!(free.len() <= 1);
+                if let Some(&j) = free.first() {
+                    let mut unit = [0.; 25];
+                    unit[j] = 1.;
+                    let bound = 1. / slope(&unit, f);
+                    bounds
+                        .entry(j)
+                        .and_modify(|b| *b = b.min(bound))
+                        .or_insert(bound);
+                    println!(
+                        "ridge incident {id} third {j} interval [{},{}], before {}",
+                        -bound,
+                        bound,
+                        slope(&original_grid, f)
+                    );
+                } else {
+                    assert!(slope(&original_grid, f) <= 1.);
+                }
+            }
+        }
+    }
+    assert_eq!(incident, [14, 16, 17, 21, 22, 23, 26, 27, 28, 29, 30]);
+    assert_eq!(bounds[&12], 4.);
+    assert!((bounds[&17] - 8.0_f64.sqrt()).abs() < 1e-12);
+    let mut proposed = original_grid.clone();
+    for j in [12, 17] {
+        let upper = bounds[&j];
+        let mut candidate = upper as f32;
+        if f64::from(candidate) > upper {
+            candidate = f32::from_bits(candidate.to_bits() - 1);
+        }
+        assert!(f64::from(original_grid[j] - candidate) < 5.);
+        proposed[j] = candidate;
+        assert!(f64::from(f32::from_bits(candidate.to_bits() + 1)) > upper);
+    }
+    let mut touched = Vec::new();
+    let mut violations = Vec::new();
+    for (&id, &f) in &faces {
+        let a = slope(&original_grid, f);
+        let b = slope(&proposed, f);
+        if incident.contains(&id) {
+            assert!(b <= 1.);
+        } else if f.contains(&12) || f.contains(&17) {
+            touched.push(id);
+            if b > a.max(1.) {
+                violations.push(id);
+            }
+            println!("ridge collateral face {id}, {a} -> {b}");
+        }
+    }
+    assert_eq!(touched, [10, 11, 12, 18, 19, 20]);
+    assert_eq!(violations, [11]);
+    println!(
+        "actual ridge independent nearest candidates 12={} 17={}, collateral violation face11; this local candidate rejected, not global infeasibility",
+        proposed[12], proposed[17]
+    );
+    let rejected = temp.path.join("ridge-repair.ppfh");
+    let mut repair = Command::new(bin);
+    repair
+        .arg("repair-corridor-faces")
+        .arg(&graded)
+        .arg("--output")
+        .arg(&rejected)
+        .args([
+            "--corner",
+            "0,0",
+            "--spacing",
+            "4",
+            "--mutable-sample-id",
+            "12",
+            "--mutable-sample-id",
+            "17",
+            "--max-face-grade",
+            "1",
+            "--max-cut",
+            "5",
+            "--max-fill",
+            "0",
+            "--max-samples",
+            "25",
+            "--max-segments",
+            "24",
+            "--max-faces",
+            "48",
+            "--max-work",
+            "600",
+        ]);
+    for id in ids {
+        repair.arg("--sample-id").arg(id.to_string());
+    }
+    let out = repair
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(!out.status.success() && out.stdout.is_empty() && !rejected.exists());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("collateral face 11 rejected"));
+    println!(
+        "actual ridge rejection: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(&input).unwrap(), original);
+    assert_eq!(fs::read(&graded).unwrap(), bytes);
+    Ok(())
+}
