@@ -1179,3 +1179,364 @@ end
     println!("actual authored rectangular terrain footprint rejected: {error}");
     Ok(())
 }
+
+#[test]
+fn authored_active_terrain_route_cli_e2e() -> EngineResult<()> {
+    let bin = env!("CARGO_BIN_EXE_playpilot");
+    let cooker = std::path::Path::new(bin)
+        .parent()
+        .unwrap()
+        .join(if cfg!(windows) {
+            "pp-cook.exe"
+        } else {
+            "pp-cook"
+        });
+    if !cooker.is_file() {
+        println!("external cooker not built; build pp-cook for authored terrain route E2E");
+        return Ok(());
+    }
+    let temp = TempDirGuard::new("active_terrain_route")?;
+    let proj = temp.path.join("project");
+    let pak = temp.path.join("terrain.pppak");
+    let mut project = StudioProject::scaffold(&proj, "terrain-route", "Terrain route fixture")?;
+    let script = r#"
+local function check(label,x,z,y)
+    local h=host.raycast(x,40,z,0,-1,0,80)
+    if h ~= nil and h.entity_raw==0 and math.abs(h.py-y)<0.01 and math.abs(h.px-x)<0.001 and math.abs(h.pz-z)<0.001 then
+        host.set_flag(label,true)
+        host.play_audio(label,0.5,1.0)
+    end
+end
+function on_init()
+    if host.raycast(16,40,24,0,-1,0,80)==nil then host.set_flag("init_clear",true) end
+end
+function on_tick(_dt)
+    check("start_ground",16,24,2.75)
+    check("goal_ground",112,24,8.0)
+end
+"#;
+    project.execute_batch_and_save(&AiStudioCommandBatch::new(
+        "terrain_probe",
+        vec![AiStudioCommand::AttachScript {
+            entity_id: 1,
+            script: StudioScriptAttachment {
+                script_id: "scripts/route_probe.luau".into(),
+                source: script.into(),
+                enabled: true,
+            },
+        }],
+    ))?;
+    let terrain = proj.join("assets/terrain");
+    let worlds = proj.join("worlds");
+    fs::create_dir_all(&terrain).map_err(|e| EngineError::Io(e.to_string()))?;
+    fs::create_dir_all(&worlds).map_err(|e| EngineError::Io(e.to_string()))?;
+    // Two nonplanar authored grids with the same exact shared border.
+    let grids = [
+        [0., 2., 4., 1., 5., 5., 2., 3., 6.],
+        [4., 6., 8., 5., 8., 9., 6., 7., 10.],
+    ];
+    for (name, heights) in ["a", "b"].into_iter().zip(grids) {
+        let grid = serde_json::json!({"schema":"heightfield","schema_version":1,"width":3,"depth":3,"cell_size_meters":32.0,"heights":heights});
+        fs::write(
+            terrain.join(format!("{name}.heightfield.json")),
+            serde_json::to_vec(&grid).unwrap(),
+        )
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    }
+    let world = serde_json::json!({"version":1,"cell_size":64.0,"chunks":[
+        {"coord":[0,0],"terrain":{"heightfield":"assets/terrain/a.heightfield.json","sample_spacing":32.0},"visual_assets":[],"active_assets":[]},
+        {"coord":[1,0],"terrain":{"heightfield":"assets/terrain/b.heightfield.json","sample_spacing":32.0},"visual_assets":[],"active_assets":[]}
+    ]});
+    fs::write(
+        worlds.join("route.world-chunks.json"),
+        serde_json::to_vec(&world).unwrap(),
+    )
+    .map_err(|e| EngineError::Io(e.to_string()))?;
+    let cooked = Command::new(bin)
+        .arg("cook")
+        .arg(&proj)
+        .arg("--output")
+        .arg(&pak)
+        .arg("--cooker")
+        .arg(&cooker)
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(
+        cooked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cooked.stderr)
+    );
+    let verified = Command::new(&cooker)
+        .args(["verify", "--input"])
+        .arg(&pak)
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    println!(
+        "external route authored cook+verify {}",
+        String::from_utf8_lossy(&verified.stdout)
+    );
+    let physical = Command::new(bin)
+        .arg("run")
+        .arg(&pak)
+        .args(["--camera", "64,2,32", "--ticks", "2"])
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(
+        physical.status.success(),
+        "{}",
+        String::from_utf8_lossy(&physical.stderr)
+    );
+    let physical: serde_json::Value = serde_json::from_slice(&physical.stdout).unwrap();
+    assert_eq!(physical["world_flags_set"], 3);
+    assert_eq!(physical["audio_cues_played"], 4);
+    assert_eq!(physical["quarantined_scripts"], 0);
+    println!(
+        "existing native ground oracle both authored nonplanar endpoints and init miss: {physical}"
+    );
+    let bytes_before = fs::read(&pak).map_err(|e| EngineError::Io(e.to_string()))?;
+    let route = Command::new(bin)
+        .arg("terrain-route")
+        .arg(&pak)
+        .args([
+            "--camera",
+            "64,2,32",
+            "--start",
+            "16,2.75,24",
+            "--goal",
+            "112,8,24",
+            "--max-snap",
+            "0.05",
+            "--max-slope",
+            "45",
+            "--max-triangles",
+            "64",
+            "--max-waypoints",
+            "32",
+        ])
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    println!(
+        "explicit terrain-route exit={:?} stdout={} stderr={}",
+        route.status.code(),
+        String::from_utf8_lossy(&route.stdout),
+        String::from_utf8_lossy(&route.stderr)
+    );
+    assert!(
+        route.status.success(),
+        "explicit bounded external terrain route capability: {}",
+        String::from_utf8_lossy(&route.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&route.stdout).unwrap();
+    let points = result["waypoints"].as_array().unwrap();
+    assert!(points.len() >= 3 && points.len() <= 32);
+    assert!(
+        points
+            .iter()
+            .any(|p| (p[0].as_f64().unwrap() - 64.0).abs() < 0.001)
+    );
+    let start = points.first().unwrap();
+    let goal = points.last().unwrap();
+    for (point, expected) in [(start, [16., 2.75, 24.]), (goal, [112., 8., 24.])] {
+        for i in 0..3 {
+            assert!((point[i].as_f64().unwrap() - expected[i]).abs() < 0.05);
+        }
+    }
+    assert_eq!(
+        fs::read(&pak).map_err(|e| EngineError::Io(e.to_string()))?,
+        bytes_before
+    );
+    // Independently evaluate each segment on the original two triangle planes,
+    // not bilinear interpolation or the pathfinding implementation.
+    let ground = |x: f64, z: f64| {
+        let tile = usize::from(x >= 64.0);
+        let fx = (x - tile as f64 * 64.0) / 32.0;
+        let fz = z / 32.0;
+        let ix = (fx.floor() as usize).min(1);
+        let iz = (fz.floor() as usize).min(1);
+        let (u, v) = (fx - ix as f64, fz - iz as f64);
+        let h = |dx, dz| grids[tile][(iz + dz) * 3 + ix + dx];
+        if u <= v {
+            h(0, 0) * (1. - v) + h(0, 1) * (v - u) + h(1, 1) * u
+        } else {
+            h(0, 0) * (1. - u) + h(1, 1) * v + h(1, 0) * (u - v)
+        }
+    };
+    let path: Vec<DVec3> = points
+        .iter()
+        .map(|p| {
+            DVec3::new(
+                p[0].as_f64().unwrap(),
+                p[1].as_f64().unwrap(),
+                p[2].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    let mut maximum = 0.0_f64;
+    for segment in path.windows(2) {
+        for step in 0..=16 {
+            let p = segment[0].lerp(segment[1], f64::from(step) / 16.0);
+            assert!((0.0..=128.0).contains(&p.x) && (0.0..=64.0).contains(&p.z));
+            maximum = maximum.max((p.y - ground(p.x, p.z)).abs());
+        }
+    }
+    assert!(maximum < 0.001, "independent surface deviation {maximum}");
+    // This first quad is deliberately nonplanar: bilinear h2.5 would
+    // disagree with the actual diagonal height2.75 at the start.
+    assert_eq!(ground(16., 24.), 2.75);
+
+    use pp_editor::{LiveProjectSession, OrbitCamera, TerrainRouteRequest};
+    use pp_world::{ChunkCoord, ChunkState};
+    let request = TerrainRouteRequest {
+        start: [16., 2.75, 24.],
+        goal: [112., 8., 24.],
+        max_snap: 0.05,
+        max_slope_deg: 45.,
+        max_triangles: 64,
+        max_waypoints: 32,
+    };
+    let config = ProjectRunConfig {
+        camera_position: [64., 2., 32.],
+        ..ProjectRunConfig::default()
+    };
+    let mut directory = LiveProjectSession::open_project_dir(&proj, &config)?;
+    directory.step_fixed_tick()?;
+    assert!(
+        directory
+            .query_active_terrain_route(&request)
+            .unwrap_err()
+            .to_string()
+            .contains("no baked world")
+    );
+    let mut session = LiveProjectSession::open_pak_file(&pak, &config)?;
+    assert!(session.query_active_terrain_route(&request).is_err());
+    session.step_fixed_tick()?;
+    let stamp = (
+        session.ticks_executed(),
+        session.raycasts_served(),
+        session.script_status_summary(),
+    );
+    let live = session.query_active_terrain_route(&request)?;
+    assert_eq!(serde_json::to_value(&live).unwrap(), result);
+    assert_eq!(session.query_active_terrain_route(&request)?, live);
+    assert_eq!(
+        (
+            session.ticks_executed(),
+            session.raycasts_served(),
+            session.script_status_summary()
+        ),
+        stamp
+    );
+    *session.camera_mut() =
+        OrbitCamera::from_eye_and_target([180., 2., 32.], DVec3::new(180., 0., 36.));
+    let error = session.query_active_terrain_route(&request).unwrap_err();
+    assert!(error.to_string().contains("camera moved"));
+    session.step_fixed_tick()?;
+    let loader = session.world_loader().unwrap();
+    assert_eq!(loader.state_of(ChunkCoord::new(0, 0)), ChunkState::Visual);
+    assert!(
+        loader
+            .resolver()
+            .asset(AssetId::from_path("assets/terrain/a.ppfh"))
+            .is_some()
+    );
+    assert!(session.query_active_terrain_route(&request).is_err());
+    *session.camera_mut() =
+        OrbitCamera::from_eye_and_target([64., 2., 32.], DVec3::new(64., 0., 36.));
+    assert!(session.query_active_terrain_route(&request).is_err());
+    session.step_fixed_tick()?;
+    assert_eq!(session.query_active_terrain_route(&request)?, live);
+    let cli_args = [
+        "--camera",
+        "64,2,32",
+        "--start",
+        "16,2.75,24",
+        "--goal",
+        "112,8,24",
+        "--max-snap",
+        "0.05",
+        "--max-slope",
+        "45",
+        "--max-triangles",
+        "64",
+        "--max-waypoints",
+        "32",
+    ];
+    let repeat = Command::new(bin)
+        .arg("terrain-route")
+        .arg(&pak)
+        .args(cli_args)
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(repeat.status.success());
+    assert_eq!(repeat.stdout, route.stdout);
+    for (index, value) in [
+        (3, "16,20,24"),
+        (7, "NaN"),
+        (9, "0"),
+        (11, "15"),
+        (13, "7"),
+        (11, "65537"),
+    ] {
+        let mut args = cli_args;
+        args[index] = value;
+        let denied = Command::new(bin)
+            .arg("terrain-route")
+            .arg(&pak)
+            .args(args)
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))?;
+        assert!(
+            !denied.status.success() && denied.stdout.is_empty(),
+            "unexpected route success for {args:?}"
+        );
+    }
+    // An extra invalid UTF-8 script is intentionally unreadable by the
+    // existing live runtime; the standalone route query must not read/execute
+    // unrelated scripts. Copy only this synthetic fixture's typed entries.
+    let source = pp_assets::PakReader::open_file(&pak)?;
+    let mut writer = PakWriter::new();
+    for entry in source.list_entries() {
+        writer.add_entry(
+            entry.id,
+            entry.kind,
+            &entry.name,
+            source.read_bytes(entry.id)?.to_vec(),
+        )?;
+    }
+    let name = "scripts/not_utf8.luau";
+    writer.add_entry(
+        AssetId::from_path(name),
+        AssetKind::Script,
+        name,
+        vec![0xff, 0xfe],
+    )?;
+    let unreadable = temp.path.join("unrelated-script.pppak");
+    fs::write(&unreadable, writer.finish()?).map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(LiveProjectSession::open_pak_file(&unreadable, &config).is_err());
+    let standalone = Command::new(bin)
+        .arg("terrain-route")
+        .arg(&unreadable)
+        .args(cli_args)
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(
+        standalone.status.success(),
+        "{}",
+        String::from_utf8_lossy(&standalone.stderr)
+    );
+    assert_eq!(standalone.stdout, route.stdout);
+    assert_eq!(
+        fs::read(&pak).map_err(|e| EngineError::Io(e.to_string()))?,
+        bytes_before
+    );
+    println!(
+        "actual authored external CLI/live exact route, independent {} segment samples max surface error={maximum}, two immutable repeated queries/no tick or query effects, moved/Visual and cap/slope/snap rejection, unrelated invalid UTF8 script runtime fails but standalone exact, unchanged pack",
+        path.len().saturating_sub(1) * 17
+    );
+    Ok(())
+}

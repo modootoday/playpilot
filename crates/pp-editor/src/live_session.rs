@@ -1252,6 +1252,29 @@ impl LiveProjectSession {
             .map_err(|_| EngineError::Internal("physics mutex poisoned".into()))?
             .raycast(origin, Vec3::NEG_Y, 80.0)
     }
+    /// Query only committed Active authored terrain after successful terrain
+    /// reconciliation. A new XZ camera or dirty snapshot requires a successful
+    /// fixed tick first. No scripts, physics or ownership changes occur here.
+    pub fn query_active_terrain_route(
+        &self,
+        request: &crate::TerrainRouteRequest,
+    ) -> EngineResult<crate::TerrainRoute> {
+        let loader = self
+            .world_loader
+            .as_ref()
+            .ok_or_else(|| EngineError::NotFound("session has no baked world".into()))?;
+        let prev = self
+            .last_stream_xz
+            .ok_or_else(|| EngineError::NotFound("no reconciled Active terrain snapshot".into()))?;
+        let eye = self.camera.eye_position();
+        if !eye.is_finite() || (prev[0] - eye.x).abs() > 1e-6 || (prev[1] - eye.z).abs() > 1e-6 {
+            return Err(EngineError::InvalidArgument(
+                "camera moved; reconcile Active terrain before route query".into(),
+            ));
+        }
+        crate::terrain_navigation::query_active_terrain_route(loader, request)
+    }
+
     /// Returns the optional `.ppworld` streaming loader.
     pub fn world_loader(&self) -> Option<&BakedWorldLoader> {
         self.world_loader.as_ref()
@@ -1808,6 +1831,21 @@ mod active_terrain_tests {
             ChunkState::Unloaded
         );
         assert!(session.last_stream_xz.is_none());
+        let request = crate::TerrainRouteRequest {
+            start: [320024., 17., -383960.],
+            goal: [320028., 16.5, -383960.],
+            max_snap: 0.1,
+            max_slope_deg: 45.,
+            max_triangles: 1024,
+            max_waypoints: 64,
+        };
+        assert!(
+            session
+                .query_active_terrain_route(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("no reconciled Active terrain snapshot")
+        );
         // Exact same camera retry sees committed Active coordinates even if
         // loader reports no new transitions.
         let retry = session.step_fixed_tick()?;
@@ -1902,6 +1940,13 @@ mod active_terrain_tests {
         );
         assert!(bounded.terrain_test_ray(a)?.is_some());
         assert!(bounded.terrain_test_ray(b)?.is_none());
+        assert!(
+            bounded
+                .query_active_terrain_route(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("camera moved")
+        );
         println!(
             "active terrain actual distinct handles, stationary/y-only unchanged; copies 72→2312B across shared sources, injected second-add rollback retains old handles/no tick/query; same-eye and return-to-old-eye recovery, f64 distant ray h≈{}, explicit clear heightfields0, 1024B resolver denial retains old terrain/body state",
             hit.point[1]
