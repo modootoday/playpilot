@@ -605,15 +605,18 @@ pub fn build_scene_frame(
 
     let camera = scene_camera(state);
 
+    let aerial_weight = state.aerial_blend_weight();
     let lighting = SceneLightingParams {
         atmosphere: state.current_atm,
         color_grading: state.active_grading,
         bloom_threshold: 0.82,
         bloom_intensity: state.bloom_intensity,
-        height_fog_falloff: if state.open_world_vista_mode {
+        height_fog_falloff: if aerial_weight >= 1.0 {
             0.0038
-        } else {
+        } else if aerial_weight <= 0.0 {
             0.062
+        } else {
+            0.062 + (0.0038 - 0.062) * aerial_weight
         },
         time_sec: time,
         interactors,

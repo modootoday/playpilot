@@ -16,10 +16,12 @@ fn configure_vista_rendering(
     state: &combat_live::AshenGameState,
 ) -> pp_base::EngineResult<()> {
     renderer.set_procedural_material_origin(state.render_origin)?;
-    let aerial = if state.open_world_vista_mode {
-        Some(pp_render::AerialPerspective::earth_like(
-            state.camera_world_pos.y,
-        )?)
+    let weight = state.aerial_blend_weight();
+    let aerial = if weight > 0.0 {
+        Some(
+            pp_render::AerialPerspective::earth_like(state.camera_world_pos.y)?
+                .with_blend_weight(weight)?,
+        )
     } else {
         None
     };
@@ -1186,6 +1188,254 @@ mod native_runner {
         Ok(())
     }
 
+    #[cfg(test)]
+    #[test]
+    fn live_foot_boundary_preserves_ground_atmospheric_contrast() -> EngineResult<()> {
+        use pp_base::{DVec3, Mat4, Quat, Vec3};
+        use pp_render::{MeshData, PbrVertex, RenderCamera, SceneDrawItem, SceneLightingParams};
+        let (width, height) = (97, 65);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        renderer.set_settings(pp_render::RenderSettings {
+            cloud_coverage: 0.,
+            antialiasing: false,
+            ..renderer.settings()
+        });
+        let terrain = build_ashen_terrain()?;
+        let mut state = AshenGameState::new(terrain, Vec::new(), false, 0)?;
+        let vertex = |x, y| {
+            PbrVertex::new(
+                [x, y, 0.],
+                [0., 0., 1.],
+                [0., 0., 0., 1.],
+                [0., 0., 1., 0.],
+                [0.; 3],
+                1.,
+            )
+        };
+        let mut plane = MeshData::new();
+        plane.push_quad(
+            vertex(-1., -1.),
+            vertex(1., -1.),
+            vertex(1., 1.),
+            vertex(-1., 1.),
+        );
+        let mesh = renderer.upload_mesh(&plane)?;
+        let mut contrasts = Vec::new();
+        let mut images = Vec::new();
+        let mut fixed_eye_y = None;
+        for x in [119.9_f64, 120.1, 119.9] {
+            let ground = state.sample_world_height_f64(x, 0.);
+            let pos = DVec3::new(x, ground + 0.02, 0.);
+            state.player_world_pos = pos;
+            state.player_pos = pos.as_vec3();
+            state.player_grounded = true;
+            state.player_vy = 0.;
+            if let Some(ch) = state.player_character {
+                state
+                    .physics
+                    .set_character_position(ch, pos + DVec3::new(0., 0.9, 0.))?;
+            }
+            // Exercise actual live frame branch, not a direct mode setter.
+            // Zero elapsed time isolates the instantaneous transition from
+            // later intentional mood interpolation, motion and camera shake.
+            state.update_frame(0., &LiveFrameInput::default(), 0.);
+            assert_eq!(state.open_world_vista_mode, x >= 120.);
+            let actual_eye = state.camera_world_pos;
+            let y = *fixed_eye_y.get_or_insert(actual_eye.y);
+            eprintln!(
+                "actual live Foot x={x} player={:?}, ground={ground}, eye={actual_eye:?}, target={:?}, vista={}, fog density={} start={} end={}, origin={:?}",
+                state.player_world_pos,
+                state.camera_world_target,
+                state.open_world_vista_mode,
+                state.current_atm.fog_density,
+                state.current_atm.fog_start,
+                state.current_atm.fog_end,
+                state.render_origin
+            );
+            // Same translated camera/geometry/light fixture at every
+            // boundary pose; only real configure_vista_rendering is invoked.
+            // Constant falloff intentionally isolates the binary fog model.
+            state.camera_world_pos = DVec3::new(x, y, 0.);
+            state.camera_world_target = DVec3::new(x, y, -1.);
+            super::configure_vista_rendering(&mut renderer, &state)?;
+            eprintln!(
+                "actual configured aerial={:?}, depth={:?}, fixed diagnostic eye height={y}",
+                renderer.aerial_perspective(),
+                renderer.depth_mode()
+            );
+            let camera = RenderCamera {
+                position: state.to_render_space(state.camera_world_pos),
+                target: state.to_render_space(state.camera_world_target),
+                near: 0.25,
+                far: 18_500.,
+                ..Default::default()
+            };
+            let mut lighting = SceneLightingParams {
+                atmosphere: state.current_atm,
+                color_grading: pp_render::ColorGradingPreset::Neutral,
+                bloom_intensity: 0.,
+                enable_ssao: false,
+                enable_god_rays: false,
+                height_fog_falloff: 0.062,
+                ..Default::default()
+            };
+            lighting.atmosphere.sun_intensity = 0.;
+            lighting.atmosphere.ambient_intensity = 0.;
+            let distance = 160_f32;
+            let item = |side: f32, e: f32| {
+                let mut d = SceneDrawItem::new(
+                    mesh,
+                    Mat4::from_scale_rotation_translation(
+                        Vec3::new(distance * 0.08, distance * 0.20, 1.),
+                        Quat::IDENTITY,
+                        camera.position + Vec3::new(side * distance * 0.08, 0., -distance),
+                    ),
+                );
+                d.emissive_override = Some([e; 3]);
+                d.casts_shadow = false;
+                d
+            };
+            let items = [item(-1., 0.), item(1., 1.)];
+            let image = renderer.render_frame_to_rgba8(&SceneFrameInput {
+                camera,
+                lighting,
+                draw_items: &items,
+                ..Default::default()
+            })?;
+            let pixel = |x: u32, y: u32| {
+                let i = ((y * width + x) * 4) as usize;
+                [image[i], image[i + 1], image[i + 2]]
+            };
+            // Interior of both equal-distance emissive quads, excluding
+            // silhouette edges; contrast isolates actual atmospheric transfer.
+            let left = pixel(44, 32);
+            let right = pixel(52, 32);
+            let contrast = (0..3)
+                .map(|c| i32::from(right[c]) - i32::from(left[c]))
+                .sum::<i32>() as f64
+                / 3.;
+            contrasts.push(contrast);
+            eprintln!(
+                "actual controlled native RGB8 at {distance}m: left={left:?} right={right:?} mean contrast={contrast}"
+            );
+            images.push(image);
+        }
+        if let Some(dir) = std::env::var_os("PLAYPILOT_FOG_BOUNDARY_EVIDENCE_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).map_err(|e| EngineError::Io(e.to_string()))?;
+            for (name, image) in ["inside", "outside", "return"].into_iter().zip(&images) {
+                GpuSceneRenderer::save_rgba8_png(
+                    dir.join(format!("{name}.png")),
+                    width,
+                    height,
+                    image,
+                )?;
+            }
+        }
+        assert!(
+            contrasts[0] > 5. && contrasts[1] > 5.,
+            "positive emissive fixture {contrasts:?}"
+        );
+        assert!(
+            (contrasts[0] - contrasts[2]).abs() <= 1.,
+            "return contrast {contrasts:?}"
+        );
+        assert!(
+            (contrasts[0] - contrasts[1]).abs() <= 2.,
+            "ground fog discontinuity across 0.2m Foot boundary {contrasts:?}"
+        );
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn ground_atmosphere_live_mood_and_canonical_clearance_controls() -> EngineResult<()> {
+        use crate::open_world::TravelMode;
+        use pp_base::DVec3;
+        let terrain = build_ashen_terrain()?;
+        let mut state = AshenGameState::new(terrain, Vec::new(), false, 0)?;
+        let original = state.current_atm;
+        for (mode, x) in [
+            (TravelMode::Foot, 700.),
+            (TravelMode::SpectralSteed, 710.),
+            (TravelMode::Foot, 119.9),
+        ] {
+            state.travel_mode = mode;
+            let ground = state.sample_world_height_f64(x, 0.);
+            let pos = DVec3::new(x, ground + 0.02, 0.);
+            state.player_world_pos = pos;
+            state.player_pos = pos.as_vec3();
+            state.player_grounded = true;
+            state.player_vy = 0.;
+            if let Some(ch) = state.player_character {
+                state
+                    .physics
+                    .set_character_position(ch, pos + DVec3::new(0., 0.9, 0.))?;
+            }
+            state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+            let weight = state.aerial_blend_weight();
+            let eye = state.camera_world_pos;
+            let agl = eye.y - state.sample_world_height_f64(eye.x, eye.z);
+            assert_eq!(weight, 0.);
+            assert_eq!(state.current_atm.fog_density, original.fog_density);
+            assert_eq!(state.current_atm.fog_start, original.fog_start);
+            assert_eq!(state.current_atm.fog_end, original.fog_end);
+            eprintln!(
+                "actual live {mode:?} dt>0 x={x} eye={eye:?} AGL={agl}, weight={weight} origin={:?}, fog={}/{}/{}",
+                state.render_origin,
+                state.current_atm.fog_density,
+                state.current_atm.fog_start,
+                state.current_atm.fog_end
+            );
+            if x > 600.0 {
+                let prev = state.player_world_pos;
+                state.update_frame(
+                    1.0 / 60.0,
+                    &LiveFrameInput {
+                        move_z: 1.0,
+                        ..Default::default()
+                    },
+                    16.67,
+                );
+                let delta = state.player_world_pos - prev;
+                assert!(delta.x.hypot(delta.z) > 0.01);
+                assert_eq!(state.aerial_blend_weight(), 0.);
+                assert_eq!(state.current_atm.fog_density, original.fog_density);
+                assert_eq!(state.current_atm.fog_start, original.fog_start);
+                assert_eq!(state.current_atm.fog_end, original.fog_end);
+                eprintln!(
+                    "actual live moving {mode:?}, horizontal displacement={}, low mood unchanged",
+                    delta.x.hypot(delta.z)
+                );
+            }
+        }
+        for (x, z) in [(120., 0.), (700., -900.), (-1250., 4100.)] {
+            let ground = state.sample_world_height_f64(x, z);
+            let mut last = 0.;
+            for (height, expected) in [
+                (0., 0.),
+                (20., 0.),
+                (45., 106.0 / 1024.0),
+                (70., 0.5),
+                (95., 918.0 / 1024.0),
+                (120., 1.),
+                (140., 1.),
+            ] {
+                state.camera_world_pos = DVec3::new(x, ground + height, z);
+                let w = state.aerial_blend_weight();
+                assert!((w - expected).abs() < 1e-6 && w >= last);
+                state.render_origin = DVec3::new(512., 0., -512.);
+                assert_eq!(state.aerial_blend_weight(), w);
+                last = w;
+            }
+        }
+        state.setup_world_vista_shot();
+        let eye = state.camera_world_pos;
+        let agl = eye.y - state.sample_world_height_f64(eye.x, eye.z);
+        assert!(agl >= 140.);
+        assert_eq!(state.aerial_blend_weight(), 1.);
+        eprintln!("actual named vista eye={eye:?}, AGL={agl}, physical endpoint weight1");
+        Ok(())
+    }
     #[cfg(test)]
     #[test]
     fn world_vista_river_uses_animated_opaque_water_without_geometry_changes() -> EngineResult<()> {

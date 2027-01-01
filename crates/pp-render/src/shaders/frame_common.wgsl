@@ -77,7 +77,7 @@ fn sun_radiance() -> vec3<f32> {
 }
 
 fn aerial_enabled() -> bool {
-    return frame.aerial_params.w > 0.5;
+    return frame.aerial_params.w > 0.0;
 }
 
 fn reverse_depth() -> bool {

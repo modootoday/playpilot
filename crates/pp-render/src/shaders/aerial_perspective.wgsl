@@ -71,3 +71,13 @@ fn apply_aerial(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
     let transfer = aerial_transfer(world_pos);
     return color * transfer.transmittance + transfer.inscatter;
 }
+
+// Effects previously received no artistic transfer. Blend physical
+// transmittance against identity and physical airlight against zero.
+fn weighted_aerial_transfer(world_pos: vec3<f32>) -> AerialTransfer {
+    let transfer = aerial_transfer(world_pos);
+    let weight = frame.aerial_params.w;
+    if (weight <= 0.0 || weight >= 1.0) { return transfer; }
+    return AerialTransfer(mix(vec3<f32>(1.0), transfer.transmittance, weight),
+                          transfer.inscatter * weight);
+}

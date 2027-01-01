@@ -1074,7 +1074,12 @@ impl GpuSceneRenderer {
         ]);
         let aerial = self.aerial_perspective.map_or([0.0; 4], |settings| {
             let [rayleigh, aerosol] = settings.density_scales();
-            [rayleigh, aerosol, settings.camera_altitude_m() as f32, 1.0]
+            [
+                rayleigh,
+                aerosol,
+                settings.camera_altitude_m() as f32,
+                settings.blend_weight(),
+            ]
         });
         w.push(&aerial);
         w.vec(self.procedural_material_origin, 0.0);
@@ -2395,6 +2400,185 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    #[test]
+    fn aerial_blend_real_hdr_matches_endpoint_interpolation() -> EngineResult<()> {
+        use super::super::{RenderCamera, RenderSettings, SceneLightingParams};
+        use crate::{AerialPerspective, MeshData, PbrVertex};
+        let mut renderer = GpuSceneRenderer::new_headless(97, 65)?;
+        renderer.set_settings(RenderSettings {
+            cloud_coverage: 0.,
+            antialiasing: false,
+            ..Default::default()
+        });
+        let camera = RenderCamera {
+            position: Vec3::ZERO,
+            target: -Vec3::Z,
+            near: 0.2,
+            far: 18_500.,
+            ..Default::default()
+        };
+        let mut lighting = SceneLightingParams {
+            bloom_intensity: 0.,
+            enable_ssao: false,
+            enable_god_rays: false,
+            ..Default::default()
+        };
+        lighting.atmosphere.fog_density = 0.0085;
+        lighting.atmosphere.fog_start = 18.;
+        lighting.atmosphere.sun_intensity = 0.;
+        lighting.atmosphere.ambient_intensity = 0.;
+        let vertex = |x, y| {
+            PbrVertex::new(
+                [x, y, 0.],
+                [0., 0., 1.],
+                [0., 0., 0., 1.],
+                [0., 0., 1., 0.],
+                [0.; 3],
+                1.,
+            )
+        };
+        let mut plane = MeshData::new();
+        plane.push_quad(
+            vertex(-1., -1.),
+            vertex(1., -1.),
+            vertex(1., 1.),
+            vertex(-1., 1.),
+        );
+        let mesh = renderer.upload_mesh(&plane)?;
+        let d = 1000.;
+        let item = |side, e| {
+            let mut draw = SceneDrawItem::new(
+                mesh,
+                Mat4::from_scale_rotation_translation(
+                    Vec3::new(d * 0.08, d * 0.2, 1.),
+                    pp_base::Quat::IDENTITY,
+                    Vec3::new(side * d * 0.08, 0., -d),
+                ),
+            );
+            draw.emissive_override = Some([e; 3]);
+            draw.casts_shadow = false;
+            draw
+        };
+        let items = [item(-1., 0.), item(1., 1.)];
+        let base = SceneFrameInput {
+            camera,
+            lighting,
+            draw_items: &items,
+            ..Default::default()
+        };
+        let settings = AerialPerspective::earth_like(0.)?;
+        assert_eq!(settings.blend_weight(), 1.);
+        for bad in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+            assert!(settings.with_blend_weight(bad).is_err());
+        }
+        let mut max_error = 0.0_f32;
+        // Actual surface HDR and each existing effect compositing branch.
+        // No use of tonemapped RGB to infer linear interpolation.
+        let mut cases = Vec::new();
+        cases.push(("surface", base.clone()));
+        let additive = [ParticleGpu {
+            position: Vec3::new(0., 0., -18000.),
+            size: 2700.,
+            color: [1.; 4],
+            additive: true,
+            softness: 1.,
+            rotation: 0.,
+        }];
+        let alpha = [ParticleGpu {
+            additive: false,
+            ..additive[0]
+        }];
+        let ribbon_vertex = |x: f32, y: f32, v: f32| RibbonVertex {
+            pos: [x * 1800., y * 1800., -18000.],
+            uv: [0.5, v],
+            color: [1.; 4],
+        };
+        let a = ribbon_vertex(-1., -1., 0.68);
+        let b = ribbon_vertex(1., -1., 0.68);
+        let c = ribbon_vertex(1., 1., 1.);
+        let e = ribbon_vertex(-1., 1., 1.);
+        let ribbon = [a, b, c, a, c, e];
+        let empty = SceneFrameInput {
+            draw_items: &[],
+            ..base.clone()
+        };
+        cases.push((
+            "additive",
+            SceneFrameInput {
+                particles: &additive,
+                ..empty.clone()
+            },
+        ));
+        cases.push((
+            "alpha",
+            SceneFrameInput {
+                particles: &alpha,
+                ..empty.clone()
+            },
+        ));
+        cases.push((
+            "ribbon",
+            SceneFrameInput {
+                ribbon_vertices: &ribbon,
+                ..empty
+            },
+        ));
+        let mut shaft_lighting = lighting;
+        shaft_lighting.atmosphere.sun_direction = Vec3::new(0., 0.1, -1.).normalize();
+        shaft_lighting.atmosphere.sun_intensity = 0.75;
+        shaft_lighting.atmosphere.fog_density = 0.0085;
+        shaft_lighting.enable_god_rays = true;
+        shaft_lighting.god_ray_intensity = 0.3;
+        cases.push((
+            "godrays",
+            SceneFrameInput {
+                lighting: shaft_lighting,
+                draw_items: &[],
+                ..base.clone()
+            },
+        ));
+        for (label, input) in cases {
+            renderer.set_aerial_perspective(None);
+            let off = renderer.render_frame_to_rgba8(&input)?;
+            let raw_off = read_aerial_diagnostic(&renderer)?;
+            renderer.set_aerial_perspective(Some(settings.with_blend_weight(0.)?));
+            assert_eq!(renderer.render_frame_to_rgba8(&input)?, off);
+            renderer.set_aerial_perspective(Some(settings));
+            renderer.render_frame_to_rgba8(&input)?;
+            let raw_on = read_aerial_diagnostic(&renderer)?;
+            renderer.set_aerial_perspective(Some(settings.with_blend_weight(0.5)?));
+            renderer.render_frame_to_rgba8(&input)?;
+            let raw_mid = read_aerial_diagnostic(&renderer)?;
+            let pixels = if label == "surface" { 18..20 } else { 20..21 };
+            let mut endpoint_delta = 0.0_f32;
+            for i in pixels {
+                for ch in 0..3 {
+                    let expected = (raw_off[i][ch] + raw_on[i][ch]) * 0.5;
+                    let error = (raw_mid[i][ch] - expected).abs();
+                    endpoint_delta = endpoint_delta.max((raw_off[i][ch] - raw_on[i][ch]).abs());
+                    max_error = max_error.max(error);
+                    assert!(
+                        error < 0.006,
+                        "{label} HDR midpoint {i}/{ch}: off={} mid={} on={} expected={expected}",
+                        raw_off[i][ch],
+                        raw_mid[i][ch],
+                        raw_on[i][ch]
+                    );
+                }
+            }
+            assert!(endpoint_delta > 0.01, "non-discriminating {label} fixture");
+            eprintln!(
+                "actual HDR blend {label}: off={:?}, mid={:?}, on={:?}, endpoint_delta={endpoint_delta}",
+                &raw_off[18..],
+                &raw_mid[18..],
+                &raw_on[18..]
+            );
+        }
+        renderer.release_mesh(mesh)?;
+        eprintln!("actual linear HDR midpoint max absolute error {max_error}");
+        Ok(())
+    }
     // Sample the actual scene depth attachment with the production WGSL depth
     // helpers. No extra usage/copy flag is needed on the production texture.
     #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]

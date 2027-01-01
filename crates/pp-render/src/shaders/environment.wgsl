@@ -37,7 +37,8 @@ fn environment_diffuse(n: vec3<f32>) -> vec3<f32> {
 
 // Exponential height fog integrated analytically along the view ray.
 fn apply_fog(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
-    if (aerial_enabled()) {
+    let weight = frame.aerial_params.w;
+    if (weight >= 1.0) {
         return apply_aerial(color, world_pos);
     }
     let cam = frame.camera_pos_time.xyz;
@@ -53,5 +54,7 @@ fn apply_fog(color: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
     let amount = min(1.0 - exp(-optical_depth), 0.94);
     let forward = henyey_greenstein(dot(dir, sun_direction()), 0.68);
     let inscatter = frame.fog_color_falloff.xyz + sun_radiance() * forward * 0.10;
-    return mix(color, inscatter, amount);
+    let artistic = mix(color, inscatter, amount);
+    if (weight <= 0.0) { return artistic; }
+    return mix(artistic, apply_aerial(color, world_pos), weight);
 }

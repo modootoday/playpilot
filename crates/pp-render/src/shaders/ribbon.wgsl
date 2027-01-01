@@ -17,7 +17,7 @@ fn vs_main(in: VsIn) -> VsOut {
     out.clip_pos = frame.view_proj * vec4<f32>(in.pos, 1.0);
     out.uv = in.uv;
     out.color = in.color;
-    out.transmittance = aerial_transfer(in.pos).transmittance;
+    out.transmittance = weighted_aerial_transfer(in.pos).transmittance;
     return out;
 }
 

@@ -58,8 +58,10 @@ fn fs_main(in: FullscreenOut) -> @location(0) vec4<f32> {
     // The physical view transfer already includes atmospheric in-scattering.
     // Retain the explicit artistic screen-space shafts, not the legacy fog volume.
     var volumetric = vec3<f32>(0.0);
-    if (!aerial_enabled()) {
+    let weight = frame.aerial_params.w;
+    if (weight < 1.0) {
         volumetric = sun_radiance() * volumetric_scatter(in.uv, depth, jitter) * 1.1;
+        if (weight > 0.0) { volumetric = volumetric * (1.0 - weight); }
     }
     let tint = mix(frame.horizon_fog_start.xyz, frame.sun_color_ambient.xyz, 0.78);
     let shafts = tint * screen_shafts(in.uv, jitter) * 0.42;
