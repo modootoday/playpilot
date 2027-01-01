@@ -1751,7 +1751,10 @@ mod native_runner {
     fn ordinary_forest_stand_material_actual_red() -> EngineResult<()> {
         use pp_assets::{TextureAssetChunk, TexturePixelFormat};
         use pp_base::DVec3;
-        use pp_render::{SceneDrawItem, TreeProxyDetail, build_spectral_tree_proxy_mesh};
+        use pp_render::{
+            SceneDrawItem, TreeProxyDetail, build_ordinary_tree_proxy_mesh,
+            build_spectral_tree_proxy_mesh,
+        };
         let (width, height) = (640, 360);
         let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
         let terrain = build_ashen_terrain()?;
@@ -1799,7 +1802,49 @@ mod native_runner {
         }
         assert!(spectral.vertices.iter().any(|v| v.emissive != [0.; 3]));
         assert!(ordinary.vertices.iter().all(|v| v.emissive == [0.; 3]));
+        let actual_data = build_ordinary_tree_proxy_mesh(
+            14.,
+            [0.15, 0.105, 0.065, 1.],
+            [0.19, 0.29, 0.10, 1.],
+            [0.19, 0.29, 0.10, 1.],
+            TreeProxyDetail::Medium,
+        );
+        assert_eq!(actual_data.indices, ordinary.indices);
+        assert_eq!(actual_data.vertices, ordinary.vertices);
         let usage0 = renderer.resource_usage();
+        assert_eq!(usage0.meshes, 55);
+        assert_eq!(usage0.texture_sets, 1);
+        assert_eq!(usage0.mesh_bytes, 24_461_328);
+        assert_eq!(usage0.texture_bytes, 16);
+        let invalid_map = TextureAssetChunk {
+            width: 1,
+            height: 1,
+            format: TexturePixelFormat::Rgba8UnormSrgb,
+            mips: vec![vec![255; 3]],
+        };
+        assert!(
+            super::world_builder::upload_ordinary_forest_material(
+                &mut renderer,
+                &actual_data,
+                &invalid_map
+            )
+            .is_err()
+        );
+        assert_eq!(renderer.resource_usage(), usage0);
+        let mut invalid_mesh = actual_data.clone();
+        invalid_mesh.indices[0] = u32::MAX;
+        assert!(
+            super::world_builder::upload_ordinary_forest_material(
+                &mut renderer,
+                &invalid_mesh,
+                &invalid_map
+            )
+            .is_err()
+        );
+        assert_eq!(renderer.resource_usage(), usage0);
+        eprintln!(
+            "ordinary stand production singleton {usage0:?}, actual invalid texture after mesh rollback and invalid mesh no allocations exact"
+        );
         let texture_mesh = renderer.upload_mesh(&spectral)?;
         let palette_mesh = renderer.upload_mesh(&ordinary)?;
         let both_mesh = renderer.upload_mesh(&ordinary)?;
@@ -1825,7 +1870,7 @@ mod native_runner {
             "ordinary stand diagnostic resources {usage0:?} -> {usage1:?}; semantic crown/bark vertices={semantic_counts:?}, indices={}",
             spectral.indices.len()
         );
-        let mut shared_old_material = false;
+        let mut verified_actual_material = false;
         let mut populations = Vec::new();
         for (label, center) in [
             ("C", [384., -384.]),
@@ -1874,11 +1919,22 @@ mod native_runner {
             populations.push(range.len());
             let stand = &scene.draw_items[range.clone()];
             assert!(stand.iter().all(|row| !row.casts_shadow));
-            let actual_shared = stand.iter().all(|row| {
-                row.mesh == assets.forest_medium_mesh
+            let actual_distinct = stand.iter().all(|row| {
+                row.mesh == assets.ordinary_forest_mesh
                     && row.material_id == pp_render::MaterialAtlasId::WeatheredStone as u32
             });
-            shared_old_material |= label == "A" && actual_shared;
+            assert_ne!(assets.ordinary_forest_mesh, assets.forest_medium_mesh);
+            assert_ne!(assets.ordinary_forest_mesh, assets.forest_far_mesh);
+            assert_ne!(assets.ordinary_forest_mesh, assets.prop_tree_mesh);
+            assert_ne!(assets.ordinary_forest_mesh, assets.macro_world_tree_mesh);
+            assert!(actual_distinct);
+            verified_actual_material |= label == "A" && actual_distinct;
+            assert!(
+                scene.draw_items[..range.start]
+                    .iter()
+                    .chain(&scene.draw_items[range.end..])
+                    .all(|row| row.mesh != assets.ordinary_forest_mesh)
+            );
             let render = |renderer: &mut GpuSceneRenderer, items: &[SceneDrawItem]| {
                 renderer.render_frame_to_rgba8_with_foliage_batches(
                     &SceneFrameInput {
@@ -1899,9 +1955,25 @@ mod native_runner {
             let mut off = scene.draw_items[..range.start].to_vec();
             off.extend_from_slice(&scene.draw_items[range.end..]);
             let old_off = render(&mut renderer, &off)?;
+            let production = render(&mut renderer, &scene.draw_items)?;
+            let production_receipt = renderer.static_frame_receipt();
+            renderer.set_static_batching(true);
+            renderer.set_static_preparation_optimized(true);
+            assert_eq!(render(&mut renderer, &scene.draw_items)?, production);
+            assert_eq!(render(&mut renderer, &scene.draw_items)?, production);
+            assert_eq!(renderer.static_preparation_receipt().written_bytes, 0);
+            renderer.set_static_batching(false);
+            if let Some(dir) = std::env::var_os("PLAYPILOT_ORDINARY_FOREST_RED_DIR") {
+                GpuSceneRenderer::save_rgba8_png(
+                    std::path::PathBuf::from(dir).join(format!("{label}-production.png")),
+                    width,
+                    height,
+                    &production,
+                )?;
+            }
             let mut images = Vec::new();
             for (name, mesh) in [
-                ("old", None),
+                ("old", Some(assets.forest_medium_mesh)),
                 ("texture", Some(texture_mesh)),
                 ("palette", Some(palette_mesh)),
                 ("both", Some(both_mesh)),
@@ -1924,6 +1996,22 @@ mod native_runner {
                     );
                 }
                 let image = render(&mut renderer, &items)?;
+                assert_eq!(
+                    renderer.static_frame_receipt().depth,
+                    production_receipt.depth
+                );
+                assert_eq!(
+                    renderer.static_frame_receipt().scene,
+                    production_receipt.scene
+                );
+                assert_eq!(
+                    renderer.static_frame_receipt().shadows,
+                    production_receipt.shadows
+                );
+                assert_eq!(
+                    renderer.static_frame_receipt().uploaded_bytes,
+                    production_receipt.uploaded_bytes
+                );
                 eprintln!(
                     "ordinary stand {label}-{name} roots={} scene={:?} preparation={:?}",
                     range.len(),
@@ -1940,7 +2028,23 @@ mod native_runner {
                 }
                 images.push(image);
             }
+            assert_eq!(
+                production, images[3],
+                "production must match the independent combined palette+texture reference"
+            );
             assert_eq!(render(&mut renderer, &off)?, old_off);
+            let original_roots = state.forest_stand.roots().to_vec();
+            state.forest_stand_enabled = false;
+            let disabled = build_scene_frame(&state, &assets, width as f32 / height as f32);
+            assert!(disabled.stand_draw_range.is_empty());
+            assert_eq!(disabled.draw_items, off);
+            assert_eq!(renderer.resource_usage(), usage1);
+            state.forest_stand_enabled = true;
+            assert_eq!(state.forest_stand.roots(), original_roots);
+            assert_eq!(
+                build_scene_frame(&state, &assets, width as f32 / height as f32).draw_items,
+                scene.draw_items
+            );
             let changed = |a: &[u8], b: &[u8]| {
                 a.as_chunks::<4>()
                     .0
@@ -1956,7 +2060,7 @@ mod native_runner {
                 changed(&images[0], &images[3]),
             ];
             eprintln!(
-                "ordinary stand {label} exact root count={}, old shared={actual_shared}, eye={eye:?}, changed old/off, texture, palette, both={n:?}",
+                "ordinary stand {label} exact root count={}, distinct production={actual_distinct}, eye={eye:?}, changed old/off, texture, palette, both={n:?}",
                 range.len()
             );
             if label == "A" || label == "C" {
@@ -1985,9 +2089,17 @@ mod native_runner {
         }
         renderer.release_texture_set(authored)?;
         assert_eq!(renderer.resource_usage(), usage0);
-        assert!(
-            !shared_old_material,
-            "actual ordinary stand must not use the existing spectral proxy with masonry atlas: isolated original material diagnostics rendered above"
+        assert!(verified_actual_material);
+        renderer.release_mesh(assets.ordinary_forest_mesh)?;
+        renderer.release_texture_set(assets.ordinary_forest_textures)?;
+        let final_usage = renderer.resource_usage();
+        assert_eq!(final_usage.meshes, usage0.meshes - 1);
+        assert_eq!(final_usage.mesh_bytes, usage0.mesh_bytes - 32_688);
+        assert_eq!(final_usage.texture_sets, usage0.texture_sets - 1);
+        assert_eq!(final_usage.texture_bytes, usage0.texture_bytes - 16);
+        assert_eq!(final_usage.skinned_meshes, usage0.skinned_meshes);
+        eprintln!(
+            "ordinary stand actual material release exact {usage0:?} -> {final_usage:?}; optimized repeat zero-write; opt-out retains singleton"
         );
         Ok(())
     }

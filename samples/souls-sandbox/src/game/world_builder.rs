@@ -3,14 +3,16 @@
 
 use core::f32::consts::{PI, TAU};
 
+use pp_assets::{TextureAssetChunk, TexturePixelFormat};
 use pp_base::{EngineError, EngineResult, Mat4, Quat, Vec3};
 use pp_render::{
-    FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, HUMANOID_BONE_COUNT,
-    HumanoidMeshConfig, MaterialAtlasId, MeshData, PbrVertex, SceneDrawItem, TreeProxyDetail,
-    build_box_mesh, build_cylinder_mesh, build_gothic_pillar_mesh, build_grass_blade_mesh,
-    build_grass_tuft_mesh, build_heater_shield_mesh, build_ruin_arch_mesh,
-    build_skinned_humanoid_mesh, build_spectral_tree_mesh, build_spectral_tree_proxy_mesh,
-    build_sphere_mesh, build_tapered_blade_mesh, build_terrain_mesh,
+    FoliageInstanceGpu, GpuMeshId, GpuSceneRenderer, GpuSkinnedMeshId, GpuTextureSetId,
+    HUMANOID_BONE_COUNT, HumanoidMeshConfig, MaterialAtlasId, MeshData, PbrVertex, SceneDrawItem,
+    TreeProxyDetail, build_box_mesh, build_cylinder_mesh, build_gothic_pillar_mesh,
+    build_grass_blade_mesh, build_grass_tuft_mesh, build_heater_shield_mesh,
+    build_ordinary_tree_proxy_mesh, build_ruin_arch_mesh, build_skinned_humanoid_mesh,
+    build_spectral_tree_mesh, build_spectral_tree_proxy_mesh, build_sphere_mesh,
+    build_tapered_blade_mesh, build_terrain_mesh,
 };
 use pp_world::{FoliageSystem, HeightmapTerrain, ScatterConfig};
 
@@ -420,6 +422,9 @@ pub struct AshenWorldAssets {
     pub prop_tree_mesh: GpuMeshId,
     pub forest_medium_mesh: GpuMeshId,
     pub forest_far_mesh: GpuMeshId,
+    pub ordinary_forest_mesh: GpuMeshId,
+    #[cfg(test)]
+    pub ordinary_forest_textures: GpuTextureSetId,
     pub forest_medium_triangles: usize,
     pub forest_far_triangles: usize,
     pub prop_pillar_mesh: GpuMeshId,
@@ -965,6 +970,24 @@ pub fn build_and_upload_world_with_grass(
     let forest_far_triangles = forest_far_data.indices.len() / 3;
     let forest_medium_mesh = renderer.upload_mesh(&forest_medium_data)?;
     let forest_far_mesh = renderer.upload_mesh(&forest_far_data)?;
+    // The independent stand uses an ordinary authored material instead of the
+    // shared spectral mesh and procedural masonry atlas. The renderer owns the
+    // single mesh and texture set for the lifetime of these world assets.
+    let ordinary_data = build_ordinary_tree_proxy_mesh(
+        14.0,
+        [0.15, 0.105, 0.065, 1.0],
+        [0.19, 0.29, 0.10, 1.0],
+        [0.19, 0.29, 0.10, 1.0],
+        TreeProxyDetail::Medium,
+    );
+    let ordinary_map = TextureAssetChunk {
+        width: 1,
+        height: 1,
+        format: TexturePixelFormat::Rgba8UnormSrgb,
+        mips: vec![vec![255; 4]],
+    };
+    let (ordinary_forest_mesh, _ordinary_forest_textures) =
+        upload_ordinary_forest_material(renderer, &ordinary_data, &ordinary_map)?;
 
     Ok(AshenWorldAssets {
         terrain_mesh,
@@ -1009,6 +1032,9 @@ pub fn build_and_upload_world_with_grass(
         prop_tree_mesh,
         forest_medium_mesh,
         forest_far_mesh,
+        ordinary_forest_mesh,
+        #[cfg(test)]
+        ordinary_forest_textures: _ordinary_forest_textures,
         forest_medium_triangles,
         forest_far_triangles,
         prop_pillar_mesh: pillar_tall,
@@ -1016,6 +1042,34 @@ pub fn build_and_upload_world_with_grass(
         prop_basalt_mesh: monolith,
         prop_brazier_mesh: brazier_stand,
     })
+}
+
+// Publish the pair only once both resources exist and the mesh binding succeeds.
+pub(super) fn upload_ordinary_forest_material(
+    renderer: &mut GpuSceneRenderer,
+    mesh: &MeshData,
+    color_map: &TextureAssetChunk,
+) -> EngineResult<(GpuMeshId, GpuTextureSetId)> {
+    let mesh_id = renderer.upload_mesh(mesh)?;
+    let textures = match renderer.upload_texture_set(&pp_render::MaterialTextures {
+        base_color: color_map,
+        normal: None,
+        occlusion_roughness_metallic: None,
+        emissive: None,
+        coverage: pp_render::SurfaceCoverage::Solid,
+    }) {
+        Ok(id) => id,
+        Err(error) => {
+            renderer.release_mesh(mesh_id)?;
+            return Err(error);
+        }
+    };
+    if let Err(error) = renderer.set_mesh_textures(mesh_id, Some(textures)) {
+        renderer.release_mesh(mesh_id)?;
+        renderer.release_texture_set(textures)?;
+        return Err(error);
+    }
+    Ok((mesh_id, textures))
 }
 
 fn upload_player_knight_meshes(renderer: &mut GpuSceneRenderer) -> EngineResult<CharacterMeshSet> {

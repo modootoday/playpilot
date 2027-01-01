@@ -64,13 +64,43 @@ pub fn build_spectral_tree_proxy_mesh(
     glow_color: [f32; 3],
     detail: TreeProxyDetail,
 ) -> MeshData {
-    let h = height.abs().max(4.0);
     let leaf = |bark: [f32; 3], glow: [f32; 3], limit: [f32; 3]| {
         let channel = |i: usize| (trunk_color[i] * bark[i] + glow_color[i] * glow[i]).min(limit[i]);
         [channel(0), channel(1), channel(2), 1.0]
     };
     let inner = leaf([0.55, 0.48, 0.32], [0.52, 0.42, 0.16], [0.96, 0.84, 0.42]);
     let outer = leaf([0.72, 0.50, 0.24], [0.24, 0.18, 0.08], [0.82, 0.58, 0.24]);
+    let emission = [
+        glow_color[0] * 0.16,
+        glow_color[1] * 0.12,
+        glow_color[2] * 0.045,
+    ];
+    build_tree_proxy_with_palette(height, trunk_color, inner, outer, emission, detail)
+}
+
+/// Builds an opaque rooted tree proxy with an ordinary, non-emissive palette.
+///
+/// Colors are authored independently for bark, crown center, and outer crown.
+/// Geometry and surface factors are identical to the corresponding spectral proxy.
+pub fn build_ordinary_tree_proxy_mesh(
+    height: f32,
+    bark: [f32; 4],
+    inner_leaf: [f32; 4],
+    outer_leaf: [f32; 4],
+    detail: TreeProxyDetail,
+) -> MeshData {
+    build_tree_proxy_with_palette(height, bark, inner_leaf, outer_leaf, [0.0; 3], detail)
+}
+
+fn build_tree_proxy_with_palette(
+    height: f32,
+    trunk_color: [f32; 4],
+    inner: [f32; 4],
+    outer: [f32; 4],
+    emission: [f32; 3],
+    detail: TreeProxyDetail,
+) -> MeshData {
+    let h = height.abs().max(4.0);
     let mut mesh = MeshData::new();
     let trunk = build_cylinder_mesh(
         h * 0.043,
@@ -111,11 +141,6 @@ pub fn build_spectral_tree_proxy_mesh(
     };
     for (index, (center, radii)) in lobes.iter().enumerate() {
         let tint = if index == 0 { inner } else { outer };
-        let emission = [
-            glow_color[0] * 0.16,
-            glow_color[1] * 0.12,
-            glow_color[2] * 0.045,
-        ];
         let crown = if detail == TreeProxyDetail::Far {
             build_faceted_canopy(tint, emission)
         } else {

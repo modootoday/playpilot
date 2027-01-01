@@ -206,7 +206,7 @@ pub fn build_scene_frame(
     }
     let forest_draw_range = forest_start..draw_items.len();
     // The new bounded stand is independent of the old vista-mode catalogue.
-    // Existing canopy proxy geometry is shared; no new GPU mesh allocation.
+    // Identical proxy geometry, with one shared ordinary authored material mesh.
     #[cfg(test)]
     let stand_start = draw_items.len();
     let stand_roots = if state.forest_stand_enabled && state.dirty_clipmap_rings.is_empty() {
@@ -216,7 +216,7 @@ pub fn build_scene_frame(
     };
     for root in stand_roots {
         draw_items.push(SceneDrawItem {
-            mesh: assets.forest_medium_mesh,
+            mesh: assets.ordinary_forest_mesh,
             model: Mat4::from_scale_rotation_translation(
                 Vec3::splat(root.scale),
                 Quat::from_rotation_y(root.yaw_rad),
