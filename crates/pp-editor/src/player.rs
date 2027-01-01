@@ -106,8 +106,317 @@ pub struct GpuStaticLodRenderReceipt {
     pub coarse_submitted_triangles: usize,
 }
 
+/// Bounded native authored terrain screenshot preview, independent of the
+/// resolver budget. Limits count unique full grids and their actual tracked
+/// static GPU buffer bytes, including simultaneously staged replacements.
+#[derive(Debug, Clone, Copy)]
+pub struct TerrainPreviewLimits {
+    pub max_coords: usize,
+    pub max_vertices: usize,
+    pub max_mesh_bytes: u64,
+}
+impl Default for TerrainPreviewLimits {
+    fn default() -> Self {
+        Self {
+            max_coords: 64,
+            max_vertices: 262_144,
+            max_mesh_bytes: 32 * 1024 * 1024,
+        }
+    }
+}
+
+/// Submitted terrain geometry, not rasterized triangles or total driver VRAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerrainPreviewReceipt {
+    pub coordinates: usize,
+    pub unique_grids: usize,
+    pub unique_vertices: usize,
+    pub submitted_triangles: usize,
+    pub mesh_bytes: u64,
+}
+
+type TerrainKey = (AssetId, u32);
+type TerrainPlacement = (TerrainKey, [f64; 2]);
+struct TerrainGeometry {
+    mesh: GpuMeshId,
+    vertices: usize,
+    triangles: usize,
+    bytes: u64,
+}
+struct TerrainPreview {
+    limits: TerrainPreviewLimits,
+    ready: bool,
+    coords: BTreeMap<pp_world::ChunkCoord, TerrainPlacement>,
+    geometry: BTreeMap<TerrainKey, TerrainGeometry>,
+}
+fn terrain_counts(
+    t: pp_world::baked_world::ResidentTerrain<'_>,
+) -> EngineResult<(usize, usize, u64)> {
+    let invalid = || EngineError::InvalidArgument("invalid native terrain grid".into());
+    let capacity = || EngineError::OutOfCapacity("native terrain preview grid limit".into());
+    if t.width < 2 || t.depth < 2 || !t.sample_spacing.is_finite() || t.sample_spacing <= 0.0 {
+        return Err(invalid());
+    }
+    let v = (t.width as usize)
+        .checked_mul(t.depth as usize)
+        .ok_or_else(capacity)?;
+    let tris = (t.width as usize - 1)
+        .checked_mul(t.depth as usize - 1)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(capacity)?;
+    if v > 262_144 || tris > 524_288 {
+        return Err(capacity());
+    }
+    if t.heights.len() != v {
+        return Err(invalid());
+    }
+    // Every grid vertex is referenced. Triangle-list width is therefore
+    // determined by v-1; both winding buffers are included.
+    let bytes = v as u64 * 72 + tris as u64 * 6 * if v <= 65_536 { 2 } else { 4 };
+    Ok((v, tris, bytes))
+}
+
+fn neutral_terrain_mesh(
+    t: pp_world::baked_world::ResidentTerrain<'_>,
+) -> EngineResult<pp_render::MeshData> {
+    let (v, tris, _) = terrain_counts(t)?;
+    let invalid = || EngineError::InvalidArgument("unrepresentable native terrain geometry".into());
+    let mut mesh = pp_render::MeshData::new();
+    mesh.vertices
+        .try_reserve_exact(v)
+        .map_err(|_| EngineError::OutOfCapacity("terrain vertices".into()))?;
+    mesh.indices
+        .try_reserve_exact(tris * 3)
+        .map_err(|_| EngineError::OutOfCapacity("terrain indices".into()))?;
+    for z in 0..t.depth {
+        for x in 0..t.width {
+            let local = |i: u32, n: u32| {
+                (f64::from(i) - f64::from(n - 1) * 0.5) * f64::from(t.sample_spacing)
+            };
+            let xx = local(x, t.width);
+            let zz = local(z, t.depth);
+            let y = t.heights[(z * t.width + x) as usize];
+            let pos = [xx as f32, y, zz as f32];
+            if !pos.iter().all(|x| x.is_finite())
+                || (f64::from(pos[0]) - xx).abs() > 0.001
+                || (f64::from(pos[2]) - zz).abs() > 0.001
+            {
+                return Err(invalid());
+            }
+            mesh.vertices.push(pp_render::PbrVertex::new(
+                pos,
+                [0.; 3],
+                [1.; 4],
+                [0., 0., 0.92, 0.04],
+                [0.; 3],
+                1.,
+            ));
+        }
+    }
+    for z in 0..t.depth - 1 {
+        for x in 0..t.width - 1 {
+            let a = z * t.width + x;
+            let b = a + 1;
+            let c = a + t.width;
+            let d = c + 1;
+            // Same fixed diagonal and upward winding as the builtin heightfield.
+            mesh.indices.extend_from_slice(&[a, c, d, a, d, b]);
+        }
+    }
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+        let pos = |i: usize| Vec3::from_array(mesh.vertices[i].pos);
+        let n = (pos(b) - pos(a)).cross(pos(c) - pos(a));
+        if !n.is_finite() || n.y <= 0.0 {
+            return Err(invalid());
+        }
+        for i in [a, b, c] {
+            mesh.vertices[i].normal = (Vec3::from_array(mesh.vertices[i].normal) + n).to_array();
+        }
+    }
+    for vertex in &mut mesh.vertices {
+        vertex.normal = Vec3::from_array(vertex.normal)
+            .try_normalize()
+            .ok_or_else(invalid)?
+            .to_array();
+    }
+    Ok(mesh)
+}
+
+impl TerrainPreview {
+    fn new(limits: TerrainPreviewLimits) -> EngineResult<Self> {
+        let hard = TerrainPreviewLimits::default();
+        if limits.max_coords == 0
+            || limits.max_coords > hard.max_coords
+            || limits.max_vertices == 0
+            || limits.max_vertices > hard.max_vertices
+            || limits.max_mesh_bytes == 0
+            || limits.max_mesh_bytes > hard.max_mesh_bytes
+        {
+            return Err(EngineError::InvalidArgument(
+                "invalid native terrain preview limits".into(),
+            ));
+        }
+        Ok(Self {
+            limits,
+            ready: false,
+            coords: BTreeMap::new(),
+            geometry: BTreeMap::new(),
+        })
+    }
+    fn placements(
+        session: &LiveProjectSession,
+        limit: usize,
+    ) -> EngineResult<BTreeMap<pp_world::ChunkCoord, TerrainPlacement>> {
+        let loader = session.world_loader().ok_or_else(|| {
+            EngineError::InvalidArgument("terrain preview requires an authored cooked world".into())
+        })?;
+        let mut coords = BTreeMap::new();
+        for (coord, _) in loader.resident_chunks() {
+            if let Some(t) = loader.resident_terrain(coord)? {
+                if coords.len() == limit {
+                    return Err(EngineError::OutOfCapacity(
+                        "terrain preview coordinates".into(),
+                    ));
+                }
+                coords.insert(
+                    coord,
+                    ((t.heightfield, t.sample_spacing.to_bits()), t.center_world),
+                );
+            }
+        }
+        Ok(coords)
+    }
+    fn sync(
+        &mut self,
+        renderer: &mut GpuSceneRenderer,
+        session: &LiveProjectSession,
+    ) -> EngineResult<()> {
+        self.ready = false;
+        let coords = Self::placements(session, self.limits.max_coords)?;
+        let loader = session.world_loader().expect("checked world");
+        let desired: BTreeSet<_> = coords.values().map(|(key, _)| *key).collect();
+        let mut pending = BTreeMap::new();
+        let mut peak_v: usize = self.geometry.values().map(|g| g.vertices).sum();
+        let mut peak_b: u64 = self.geometry.values().map(|g| g.bytes).sum();
+        for (&coord, &(key, _)) in &coords {
+            if self.geometry.contains_key(&key) || pending.contains_key(&key) {
+                continue;
+            }
+            let source = loader
+                .resident_terrain(coord)?
+                .ok_or_else(|| EngineError::InvalidArgument("missing preview terrain".into()))?;
+            let (v, tris, bytes) = terrain_counts(source)?;
+            peak_v = peak_v
+                .checked_add(v)
+                .ok_or_else(|| EngineError::OutOfCapacity("terrain preview vertices".into()))?;
+            peak_b = peak_b
+                .checked_add(bytes)
+                .ok_or_else(|| EngineError::OutOfCapacity("terrain preview bytes".into()))?;
+            if peak_v > self.limits.max_vertices || peak_b > self.limits.max_mesh_bytes {
+                return Err(EngineError::OutOfCapacity(
+                    "native terrain preview staged peak".into(),
+                ));
+            }
+            pending.insert(key, (source, v, tris, bytes));
+        }
+        let mut staged = BTreeMap::new();
+        for (key, (source, v, tris, bytes)) in pending {
+            let result = neutral_terrain_mesh(source).and_then(|mesh| {
+                if pp_render::static_mesh_buffer_bytes(mesh.vertices.len(), &mesh.indices) != bytes
+                {
+                    return Err(EngineError::InvalidArgument(
+                        "terrain preview buffer estimate mismatch".into(),
+                    ));
+                }
+                renderer.upload_mesh(&mesh)
+            });
+            match result {
+                Ok(mesh) => {
+                    staged.insert(
+                        key,
+                        TerrainGeometry {
+                            mesh,
+                            vertices: v,
+                            triangles: tris,
+                            bytes,
+                        },
+                    );
+                }
+                Err(e) => {
+                    for g in staged.into_values() {
+                        renderer.release_mesh(g.mesh)?;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        // Publish only after every desired grid is ready; release last owners.
+        self.geometry.append(&mut staged);
+        let obsolete: Vec<_> = self
+            .geometry
+            .keys()
+            .filter(|key| !desired.contains(key))
+            .copied()
+            .collect();
+        for key in obsolete {
+            renderer.release_mesh(self.geometry[&key].mesh)?;
+            self.geometry.remove(&key);
+        }
+        self.coords = coords;
+        self.ready = true;
+        Ok(())
+    }
+    fn append_draws(
+        &self,
+        session: &LiveProjectSession,
+        draws: &mut Vec<SceneDrawItem>,
+    ) -> EngineResult<()> {
+        if !self.ready || Self::placements(session, self.limits.max_coords)? != self.coords {
+            return Err(EngineError::InvalidArgument(
+                "terrain preview snapshot not synchronized".into(),
+            ));
+        }
+        let eye = session.camera().eye_position();
+        for &(key, center) in self.coords.values() {
+            let rel = DVec3::new(center[0], 0., center[1]) - eye;
+            let local = rel.as_vec3();
+            if !local.is_finite() || (local.as_dvec3() - rel).abs().max_element() > 0.001 {
+                return Err(EngineError::InvalidArgument(
+                    "terrain preview camera-relative placement precision".into(),
+                ));
+            }
+            draws.push(
+                SceneDrawItem::new(self.geometry[&key].mesh, Mat4::from_translation(local))
+                    .with_pbr_material(0),
+            );
+        }
+        Ok(())
+    }
+    fn receipt(&self) -> TerrainPreviewReceipt {
+        TerrainPreviewReceipt {
+            coordinates: self.coords.len(),
+            unique_grids: self.geometry.len(),
+            unique_vertices: self.geometry.values().map(|g| g.vertices).sum(),
+            submitted_triangles: self
+                .coords
+                .values()
+                .map(|(key, _)| self.geometry[key].triangles)
+                .sum(),
+            mesh_bytes: self.geometry.values().map(|g| g.bytes).sum(),
+        }
+    }
+    fn release(self, renderer: &mut GpuSceneRenderer) -> EngineResult<()> {
+        let mut result = Ok(());
+        for g in self.geometry.into_values() {
+            result = result.and(renderer.release_mesh(g.mesh));
+        }
+        result
+    }
+}
 /// GPU-side resources owned for a live [`LiveProjectSession`].
 struct GpuProjectScene {
+    terrain: Option<TerrainPreview>,
     ground_mesh: GpuMeshId,
     entity_box_mesh: GpuMeshId,
     cooked_scenes: Vec<GpuCookedScene>,
@@ -150,6 +459,7 @@ impl GpuProjectScene {
             }
         }
         Ok(Self {
+            terrain: None,
             ground_mesh,
             entity_box_mesh,
             cooked_scenes,
@@ -166,6 +476,9 @@ impl GpuProjectScene {
         session: &LiveProjectSession,
         report: Option<&ResolverReport>,
     ) -> EngineResult<()> {
+        if let Some(terrain) = &mut self.terrain {
+            terrain.sync(renderer, session)?;
+        }
         let Some(loader) = session.world_loader() else {
             return Ok(());
         };
@@ -288,11 +601,15 @@ impl GpuProjectScene {
         let mut tickets = Vec::new();
 
         // Ground slab anchored at world (0, -0.1, 0) in camera-relative coordinates.
-        let ground_rel = cam.to_relative(DVec3::new(0.0, -0.1, 0.0));
-        draws.push(
-            SceneDrawItem::new(self.ground_mesh, Mat4::from_translation(ground_rel))
-                .with_pbr_material(0),
-        );
+        if let Some(terrain) = &self.terrain {
+            terrain.append_draws(session, &mut draws)?;
+        } else {
+            let ground_rel = cam.to_relative(DVec3::new(0.0, -0.1, 0.0));
+            draws.push(
+                SceneDrawItem::new(self.ground_mesh, Mat4::from_translation(ground_rel))
+                    .with_pbr_material(0),
+            );
+        }
 
         let selected = session.selected_entity_id();
         for (id, _, transform) in session.blueprint_entities_world() {
@@ -440,6 +757,9 @@ impl GpuProjectScene {
 
     fn release(mut self, renderer: &mut GpuSceneRenderer) -> EngineResult<GpuResourceUsage> {
         let mut result = renderer.release_mesh(self.ground_mesh);
+        if let Some(terrain) = self.terrain {
+            result = result.and(terrain.release(renderer));
+        }
         result = result.and(renderer.release_mesh(self.entity_box_mesh));
         for scene in self.cooked_scenes {
             result = result.and(renderer.release_cooked_scene(scene));
@@ -579,8 +899,9 @@ pub fn render_project_screenshot(
     height: u32,
 ) -> EngineResult<GpuRenderReceipt> {
     Ok(render_project_screenshot_internal(
-        target, config, mode, out_png, width, height, None, false,
+        target, config, mode, out_png, width, height, None, false, None,
     )?
+    .0
     .render)
 }
 
@@ -605,7 +926,9 @@ pub fn render_project_screenshot_with_lod(
         height,
         Some(policy),
         false,
+        None,
     )
+    .map(|r| r.0)
 }
 
 /// Capture a native cooked world with explicit warm selected-only LOD pins.
@@ -628,9 +951,36 @@ pub fn render_project_screenshot_selected_lods(
         height,
         Some(policy),
         true,
+        None,
     )
+    .map(|r| r.0)
 }
 
+/// Capture actual resident authored terrain rather than the decorative slab.
+/// Explicit native screenshot opt-in. Full grids, no CDLOD or seam repair.
+/// A capacity/precision failure returns an error rather than a partial image.
+pub fn render_project_screenshot_with_terrain(
+    target: impl AsRef<Path>,
+    config: &ProjectRunConfig,
+    mode: WindowMode,
+    out_png: impl AsRef<Path>,
+    width: u32,
+    height: u32,
+    limits: TerrainPreviewLimits,
+) -> EngineResult<(GpuRenderReceipt, TerrainPreviewReceipt)> {
+    let (render, terrain) = render_project_screenshot_internal(
+        target,
+        config,
+        mode,
+        out_png,
+        width,
+        height,
+        None,
+        false,
+        Some(limits),
+    )?;
+    Ok((render.render, terrain.expect("explicit terrain preview")))
+}
 #[expect(
     clippy::too_many_arguments,
     reason = "private entry preserves existing public call shapes"
@@ -644,7 +994,8 @@ fn render_project_screenshot_internal(
     height: u32,
     policy: Option<StaticLodDistance>,
     selected_only: bool,
-) -> EngineResult<GpuStaticLodRenderReceipt> {
+    terrain_limits: Option<TerrainPreviewLimits>,
+) -> EngineResult<(GpuStaticLodRenderReceipt, Option<TerrainPreviewReceipt>)> {
     config.validate()?;
     if !(MIN_SCREENSHOT_DIM..=MAX_SCREENSHOT_DIM).contains(&width)
         || !(MIN_SCREENSHOT_DIM..=MAX_SCREENSHOT_DIM).contains(&height)
@@ -680,6 +1031,7 @@ fn render_project_screenshot_internal(
     let backend = renderer.backend_name().to_owned();
 
     let mut gpu_scene = GpuProjectScene::new(&mut renderer, &session)?;
+    gpu_scene.terrain = terrain_limits.map(TerrainPreview::new).transpose()?;
     let cooked_scenes_uploaded = gpu_scene.cooked_scenes.len();
     let budget_denied = gpu_scene.sync_streamed_with_lod(
         &mut renderer,
@@ -745,30 +1097,34 @@ fn render_project_screenshot_internal(
     let out_path = out_png.as_ref();
     GpuSceneRenderer::save_rgba8_png(out_path, width, height, &rgba)?;
 
+    let terrain_receipt = gpu_scene.terrain.as_ref().map(TerrainPreview::receipt);
     let leaks = gpu_scene.release(&mut renderer)?;
 
-    Ok(GpuStaticLodRenderReceipt {
-        budget_denied,
-        coarse_draw_items,
-        coarse_submitted_triangles,
-        render: GpuRenderReceipt {
-            project_id: session.project_id().to_owned(),
-            source_kind: session.source_kind().to_owned(),
-            mode: mode.as_str().to_owned(),
-            adapter,
-            backend,
-            width,
-            height,
-            ticks_executed: config.ticks,
-            draw_calls,
-            cooked_scenes_uploaded,
-            streamed_chunks_loaded: streamed_chunks,
-            gpu_leaks_meshes: leaks.meshes + leaks.skinned_meshes,
-            gpu_leaks_textures: leaks.texture_sets,
-            gpu_leaks_bytes: leaks.mesh_bytes + leaks.texture_bytes,
-            output_png: out_path.to_string_lossy().into_owned(),
+    Ok((
+        GpuStaticLodRenderReceipt {
+            budget_denied,
+            coarse_draw_items,
+            coarse_submitted_triangles,
+            render: GpuRenderReceipt {
+                project_id: session.project_id().to_owned(),
+                source_kind: session.source_kind().to_owned(),
+                mode: mode.as_str().to_owned(),
+                adapter,
+                backend,
+                width,
+                height,
+                ticks_executed: config.ticks,
+                draw_calls,
+                cooked_scenes_uploaded,
+                streamed_chunks_loaded: streamed_chunks,
+                gpu_leaks_meshes: leaks.meshes + leaks.skinned_meshes,
+                gpu_leaks_textures: leaks.texture_sets,
+                gpu_leaks_bytes: leaks.mesh_bytes + leaks.texture_bytes,
+                output_png: out_path.to_string_lossy().into_owned(),
+            },
         },
-    })
+        terrain_receipt,
+    ))
 }
 
 /// Launches the interactive windowed GPU player (`WindowMode::Play`) or standalone
@@ -1752,6 +2108,396 @@ mod streamed_static_tests {
         })
     }
 
+    struct AuthoredPreviewFixture {
+        dir: PathBuf,
+        pack: PathBuf,
+    }
+    impl Drop for AuthoredPreviewFixture {
+        fn drop(&mut self) {
+            // Delete only the explicitly named synthetic fixture files.
+            for name in [
+                "ground.heightfield.json",
+                "other.heightfield.json",
+                "preview.world-chunks.json",
+                "preview.pppak",
+            ] {
+                let _ = std::fs::remove_file(self.dir.join(name));
+            }
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+    fn authored_preview_fixture() -> EngineResult<Option<AuthoredPreviewFixture>> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let exe = std::env::current_exe().map_err(|e| EngineError::Io(e.to_string()))?;
+        let cooker = exe
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(if cfg!(windows) {
+                "pp-cook.exe"
+            } else {
+                "pp-cook"
+            });
+        if !cooker.is_file() {
+            println!("external cooker absent; build pp-cook for actual authored terrain preview");
+            return Ok(None);
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| EngineError::Internal(e.to_string()))?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pp-preview-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&dir).map_err(|e| EngineError::Io(e.to_string()))?;
+        let pack = dir.join("preview.pppak");
+        let fixture = AuthoredPreviewFixture { dir, pack };
+        for (name, heights) in [
+            ("ground", [-6., -3., -2., -4., -7., -1., -4., -1., 2.]),
+            ("other", [2., 6., 3., 4., 8., 5., -1., 3., 1.]),
+        ] {
+            let json = serde_json::json!({"schema":"heightfield","schema_version":1,"width":3,"depth":3,"cell_size_meters":32.0,"heights":heights});
+            std::fs::write(
+                fixture.dir.join(format!("{name}.heightfield.json")),
+                serde_json::to_vec(&json).unwrap(),
+            )
+            .map_err(|e| EngineError::Io(e.to_string()))?;
+        }
+        let json = serde_json::json!({"version":1,"cell_size":64.0,"chunks":[
+            {"coord":[0,0],"terrain":{"heightfield":"ground.heightfield.json","sample_spacing":32.0},"visual_assets":[],"active_assets":[]},
+            {"coord":[1,0],"terrain":{"heightfield":"ground.heightfield.json","sample_spacing":32.0},"visual_assets":[],"active_assets":[]},
+            {"coord":[10,0],"terrain":{"heightfield":"other.heightfield.json","sample_spacing":32.0},"visual_assets":[],"active_assets":[]}
+        ]});
+        std::fs::write(
+            fixture.dir.join("preview.world-chunks.json"),
+            serde_json::to_vec(&json).unwrap(),
+        )
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+        // The generated output is absent from the input tree during this one cook.
+        let cooked = std::process::Command::new(&cooker)
+            .args(["cook", "--input"])
+            .arg(&fixture.dir)
+            .arg("--output")
+            .arg(&fixture.pack)
+            .arg("--validate-refs")
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))?;
+        assert!(
+            cooked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cooked.stderr)
+        );
+        let verified = std::process::Command::new(&cooker)
+            .args(["verify", "--input"])
+            .arg(&fixture.pack)
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))?;
+        assert!(
+            verified.status.success(),
+            "{}",
+            String::from_utf8_lossy(&verified.stderr)
+        );
+        println!(
+            "actual authored terrain preview cook+verify {}",
+            String::from_utf8_lossy(&verified.stdout)
+        );
+        Ok(Some(fixture))
+    }
+
+    #[test]
+    fn neutral_terrain_preview_grid_validates_and_matches_planar_normal() -> EngineResult<()> {
+        let h = [0., 2., 4., 1., 3., 5.];
+        let source = pp_world::baked_world::ResidentTerrain {
+            heightfield: AssetId::from_path("fixture.ppfh"),
+            center_world: [-10000., 20000.],
+            corner_world: [-10002., 19999.],
+            width: 3,
+            depth: 2,
+            sample_spacing: 2.,
+            heights: &h,
+        };
+        let mesh = neutral_terrain_mesh(source)?;
+        assert_eq!(mesh.indices, [0, 3, 4, 0, 4, 1, 1, 4, 5, 1, 5, 2]);
+        let normal = Vec3::new(-1., 1., -0.5).normalize();
+        for v in &mesh.vertices {
+            assert!((Vec3::from_array(v.normal) - normal).length() < 1e-6);
+        }
+        assert!(
+            neutral_terrain_mesh(pp_world::baked_world::ResidentTerrain { width: 1, ..source })
+                .is_err()
+        );
+        assert!(
+            neutral_terrain_mesh(pp_world::baked_world::ResidentTerrain {
+                heights: &h[..5],
+                ..source
+            })
+            .is_err()
+        );
+        assert!(
+            neutral_terrain_mesh(pp_world::baked_world::ResidentTerrain {
+                sample_spacing: f32::NAN,
+                ..source
+            })
+            .is_err()
+        );
+        assert!(
+            neutral_terrain_mesh(pp_world::baked_world::ResidentTerrain {
+                heights: &[0., 0., 0., 0., 0., f32::NAN],
+                ..source
+            })
+            .is_err()
+        );
+        assert!(
+            neutral_terrain_mesh(pp_world::baked_world::ResidentTerrain {
+                width: u32::MAX,
+                depth: u32::MAX,
+                ..source
+            })
+            .is_err()
+        );
+        assert!(
+            TerrainPreview::new(TerrainPreviewLimits {
+                max_coords: 0,
+                ..TerrainPreviewLimits::default()
+            })
+            .is_err()
+        );
+        Ok(())
+    }
+    #[test]
+    fn external_authored_terrain_preview_draws_actual_nonplanar_grid() -> EngineResult<()> {
+        let Some(fixture) = authored_preview_fixture()? else {
+            return Ok(());
+        };
+        let mut session =
+            LiveProjectSession::open_pak_file(&fixture.pack, &ProjectRunConfig::default())?;
+        *session.camera_mut() =
+            crate::OrbitCamera::from_eye_and_target([32., 35., 55.], DVec3::new(45., -3., 25.));
+        let report = session.step_fixed_tick()?.resolver_report.unwrap();
+        let loader = session.world_loader().unwrap();
+        let coords: Vec<_> = loader
+            .resident_chunks()
+            .filter(|(coord, _)| loader.resident_terrain(*coord).unwrap().is_some())
+            .collect();
+        assert_eq!(coords.len(), 2);
+        let a = loader.resident_terrain(coords[0].0)?.unwrap();
+        let b = loader.resident_terrain(coords[1].0)?.unwrap();
+        assert_eq!(a.heightfield, b.heightfield);
+        let hit = session
+            .terrain_test_ray(DVec3::new(16., 40., 24.))?
+            .unwrap();
+        assert_eq!(hit.body, pp_physics::PhysicsRawHandle::INVALID);
+        // h = 1/4 * -6 + 1/4 * -4 + 1/2 * -7 = -6 at this nonplanar point.
+        assert!((hit.point[1] + 6.).abs() < 0.01);
+        let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
+        let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        let (default_draws, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(default_draws.len(), 1);
+        assert_eq!(default_draws[0].mesh, gpu.ground_mesh);
+        let default_frame = readback(&mut renderer, &session, &default_draws)?;
+        gpu.terrain = Some(TerrainPreview::new(TerrainPreviewLimits::default())?);
+        gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+        let (draws, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        let frame = readback(&mut renderer, &session, &draws)?;
+        let actual = renderer.static_frame_receipt();
+        let empty = readback(&mut renderer, &session, &[])?;
+        let changed = frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(empty.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        // An independent literal reference draws the same authored positions
+        // and triangles; flat reference normals are enough to establish
+        // visible geometry (this is not the production normal-quality oracle).
+        let mut mesh = pp_render::MeshData::new();
+        for z in 0..3 {
+            for x in 0..3 {
+                mesh.vertices.push(pp_render::PbrVertex::new(
+                    [
+                        (x as f32 - 1.) * 32.,
+                        a.heights[z * 3 + x],
+                        (z as f32 - 1.) * 32.,
+                    ],
+                    [0., 1., 0.],
+                    [1.; 4],
+                    [0., 0., 0.92, 0.04],
+                    [0.; 3],
+                    1.,
+                ));
+            }
+        }
+        mesh.indices = vec![
+            0, 3, 4, 0, 4, 1, 1, 4, 5, 1, 5, 2, 3, 6, 7, 3, 7, 4, 4, 7, 8, 4, 8, 5,
+        ];
+        let actual_mesh = neutral_terrain_mesh(a)?;
+        assert_eq!(actual_mesh.indices, mesh.indices);
+        for (actual, expected) in actual_mesh.vertices.iter().zip(&mesh.vertices) {
+            assert_eq!(actual.pos.map(f32::to_bits), expected.pos.map(f32::to_bits));
+            let normal = Vec3::from_array(actual.normal);
+            assert!(normal.is_finite() && normal.y > 0. && (normal.length() - 1.).abs() < 1e-6);
+        }
+        let reference = renderer.upload_mesh(&mesh)?;
+        let eye = session.camera().eye_position();
+        let reference_draws = [a, b].map(|t| {
+            SceneDrawItem::new(
+                reference,
+                Mat4::from_translation(
+                    (DVec3::new(t.center_world[0], 0., t.center_world[1]) - eye).as_vec3(),
+                ),
+            )
+            .with_pbr_material(0)
+        });
+        let reference_frame = readback(&mut renderer, &session, &reference_draws)?;
+        let reference_visible = reference_frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(empty.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(reference_visible > 0);
+        let terrain_draws = draws.iter().filter(|d| d.mesh != gpu.ground_mesh).count();
+        let usage = renderer.resource_usage();
+        println!(
+            "actual native authored terrain capability: resident={coords:?}, shared source, ground ray={:?}, submitted={} terrain_draws={terrain_draws}, actual terrain visible pixels={changed}, independent literal terrain visible pixels={reference_visible}, tracked={usage:?}, actual scene pass={:?}",
+            hit.point,
+            draws.len(),
+            actual.scene
+        );
+        renderer.release_mesh(reference)?;
+        let receipt = gpu.terrain.as_ref().unwrap().receipt();
+        assert_eq!(
+            receipt,
+            TerrainPreviewReceipt {
+                coordinates: 2,
+                unique_grids: 1,
+                unique_vertices: 9,
+                submitted_triangles: 16,
+                mesh_bytes: 744
+            }
+        );
+        assert_eq!(draws[0].mesh, draws[1].mesh);
+        assert_ne!(default_frame, frame);
+        if let Some(dir) = std::env::var_os("PLAYPILOT_TERRAIN_PREVIEW_EVIDENCE_DIR") {
+            let dir = PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).map_err(|e| EngineError::Io(e.to_string()))?;
+            GpuSceneRenderer::save_rgba8_png(dir.join("slab.png"), 320, 180, &default_frame)?;
+            GpuSceneRenderer::save_rgba8_png(dir.join("terrain.png"), 320, 180, &frame)?;
+        }
+        let old_handle = draws[0].mesh;
+        // Same committed snapshot, no incremental report: no replacement.
+        gpu.sync_streamed(&mut renderer, &session, None)?;
+        assert_eq!(
+            gpu.terrain
+                .as_ref()
+                .unwrap()
+                .geometry
+                .values()
+                .next()
+                .unwrap()
+                .mesh,
+            old_handle
+        );
+        let original_camera = *session.camera();
+        *session.camera_mut() =
+            crate::OrbitCamera::from_eye_and_target([180., 35., 32.], DVec3::new(120., -3., 32.));
+        let visual = session.step_fixed_tick()?.resolver_report;
+        assert!(
+            gpu.build_draws_and_materials(&mut renderer, &session, false)
+                .is_ok()
+        ); // ownership unchanged despite Active→Visual
+        gpu.sync_streamed(&mut renderer, &session, visual.as_ref())?;
+        let visual_coords: Vec<_> = session.world_loader().unwrap().resident_chunks().collect();
+        assert!(
+            visual_coords
+                .iter()
+                .any(|(_, state)| *state == pp_world::ChunkState::Visual)
+        );
+        assert_eq!(gpu.terrain.as_ref().unwrap().receipt(), receipt);
+        assert_eq!(
+            gpu.terrain
+                .as_ref()
+                .unwrap()
+                .geometry
+                .values()
+                .next()
+                .unwrap()
+                .mesh,
+            old_handle
+        );
+
+        *session.camera_mut() =
+            crate::OrbitCamera::from_eye_and_target([672., 35., 55.], DVec3::new(672., 3., 25.));
+        let moved = session.step_fixed_tick()?.resolver_report;
+        assert!(
+            gpu.build_draws_and_materials(&mut renderer, &session, false)
+                .is_err()
+        );
+        let before = renderer.resource_usage();
+        // New grid alone fits 744 bytes; peak old+new does not.
+        gpu.terrain.as_mut().unwrap().limits.max_mesh_bytes = 744;
+        assert!(
+            gpu.sync_streamed(&mut renderer, &session, moved.as_ref())
+                .is_err()
+        );
+        assert_eq!(renderer.resource_usage(), before);
+        assert!(
+            gpu.build_draws_and_materials(&mut renderer, &session, false)
+                .is_err()
+        );
+        gpu.terrain.as_mut().unwrap().limits.max_mesh_bytes =
+            TerrainPreviewLimits::default().max_mesh_bytes;
+        gpu.sync_streamed(&mut renderer, &session, moved.as_ref())?;
+        let (other_draws, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(other_draws.len(), 1);
+        assert_ne!(other_draws[0].mesh, old_handle);
+        assert_eq!(gpu.terrain.as_ref().unwrap().receipt().coordinates, 1);
+        assert_eq!(renderer.resource_usage(), before);
+        let other = readback(&mut renderer, &session, &other_draws)?;
+        assert_ne!(other, empty);
+        *session.camera_mut() = original_camera;
+        let returned = session.step_fixed_tick()?.resolver_report;
+        gpu.sync_streamed(&mut renderer, &session, returned.as_ref())?;
+        let (return_draws, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+        assert_eq!(gpu.terrain.as_ref().unwrap().receipt(), receipt);
+        assert_eq!(readback(&mut renderer, &session, &return_draws)?, frame);
+        println!(
+            "terrain preview lifecycle: {receipt:?}, visual={visual_coords:?}, other coords=1, return exact, actual peak refusal retains GPU buffers; selected draws={:?}",
+            actual.scene
+        );
+        assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+        assert_eq!(
+            terrain_draws, 2,
+            "actual two coordinate terrain preview draws required, not decorative slab"
+        );
+        assert_eq!(draws.len(), 2);
+        // Actual public screenshot path; fixture owns only this named output.
+        let output = fixture.dir.join("native-preview.png");
+        let cfg = ProjectRunConfig {
+            camera_position: [32., 35., 55.],
+            ..ProjectRunConfig::default()
+        };
+        let result = render_project_screenshot_with_terrain(
+            &fixture.pack,
+            &cfg,
+            WindowMode::Play,
+            &output,
+            320,
+            180,
+            TerrainPreviewLimits::default(),
+        );
+        let exists = output.is_file();
+        if exists {
+            std::fs::remove_file(&output).map_err(|e| EngineError::Io(e.to_string()))?;
+        }
+        let (shot, terrain) = result?;
+        assert!(exists);
+        assert_eq!(terrain, receipt);
+        assert_eq!((shot.gpu_leaks_meshes, shot.gpu_leaks_bytes), (0, 0));
+        Ok(())
+    }
     #[test]
     fn external_static_visual_roots_follow_residency_and_hydrate_late_gpu() -> EngineResult<()> {
         let fixture = fixture()?;
@@ -2953,7 +3699,22 @@ mod streamed_static_tests {
             assert!((session.terrain_test_ray(ray_a)?.unwrap().point[1] - 4.).abs() < 0.05);
             let mut renderer = GpuSceneRenderer::new_headless(320, 180)?;
             let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+            gpu.terrain = Some(TerrainPreview::new(TerrainPreviewLimits::default())?);
             gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+            let terrain_receipt = gpu.terrain.as_ref().unwrap().receipt();
+            assert_eq!(
+                (terrain_receipt.coordinates, terrain_receipt.unique_grids),
+                (2, 1)
+            );
+            let terrain_handle = gpu
+                .terrain
+                .as_ref()
+                .unwrap()
+                .geometry
+                .values()
+                .next()
+                .unwrap()
+                .mesh;
             let near_used = session.world_loader().unwrap().resolver().used_bytes();
             *session.camera_mut() =
                 crate::OrbitCamera::from_eye_and_target([0., 30., 6.], DVec3::new(0., 0.5, 0.));
@@ -3011,6 +3772,18 @@ mod streamed_static_tests {
             assert!(session.terrain_test_ray(ray_a)?.is_none());
             assert!(session.query_active_terrain_route(&request).is_err());
             assert!((session.terrain_test_ray(ray_shared)?.unwrap().point[1] - 4.).abs() < 0.05);
+            assert_eq!(gpu.terrain.as_ref().unwrap().receipt(), terrain_receipt);
+            assert_eq!(
+                gpu.terrain
+                    .as_ref()
+                    .unwrap()
+                    .geometry
+                    .values()
+                    .next()
+                    .unwrap()
+                    .mesh,
+                terrain_handle
+            );
             assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
             println!(
                 "actual native terrain mode {mode}: terrain hard refs2, independent LOD selection/pressure, Active→Visual removes ray while shared Active stays; GPU release leaks0"
