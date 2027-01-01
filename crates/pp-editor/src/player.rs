@@ -2931,6 +2931,15 @@ mod streamed_static_tests {
             };
             let report = session.step_fixed_tick()?.resolver_report.unwrap();
             let initial = session.active_terrain_snapshot();
+            let request = crate::TerrainRouteRequest {
+                start: [4., 3., 4.],
+                goal: [12., 5., 12.],
+                max_snap: 0.05,
+                max_slope_deg: 45.,
+                max_triangles: 64,
+                max_waypoints: 32,
+            };
+            let initial_route = session.query_active_terrain_route(&request)?;
             assert_eq!(initial.len(), 1); // default eye just beyond the second active radius
             assert!(initial.contains_key(&a));
             assert_eq!(
@@ -2973,6 +2982,7 @@ mod streamed_static_tests {
                 let _ = session.set_selected_lod_budget(cfg.stream_budget_bytes)?;
             }
             assert_eq!(session.active_terrain_snapshot(), initial);
+            assert_eq!(session.query_active_terrain_route(&request)?, initial_route);
             assert_eq!(
                 session
                     .world_loader()
@@ -2999,6 +3009,7 @@ mod streamed_static_tests {
                 vec![shared]
             );
             assert!(session.terrain_test_ray(ray_a)?.is_none());
+            assert!(session.query_active_terrain_route(&request).is_err());
             assert!((session.terrain_test_ray(ray_shared)?.unwrap().point[1] - 4.).abs() < 0.05);
             assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
             println!(

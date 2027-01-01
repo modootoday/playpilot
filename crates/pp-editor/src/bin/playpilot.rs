@@ -16,7 +16,8 @@ mod cli {
     use pp_editor::{
         AI_STUDIO_COMMAND_JSON_SCHEMA, AiStudioCommandBatch, PROJECT_MANIFEST_JSON_SCHEMA,
         ProjectRunConfig, ProjectRuntime, StudioBridgeRequest, StudioPlaytestConfig, StudioProject,
-        dispatch_bridge_request, request_mutates_document,
+        TerrainRouteRequest, dispatch_bridge_request, query_pak_terrain_route,
+        request_mutates_document,
     };
     use serde_json::json;
 
@@ -30,6 +31,7 @@ Usage:
   playpilot stage <dir> --output <staging-dir>
   playpilot cook <dir> --output <out.pppak> [--cooker <pp-cook-bin>]
   playpilot run <dir-or-pppak> [--ticks <u32>] [--stream-budget-mb <u64>] [--render-frames <u32>] [--camera <x,y,z>] [--windowed] [--render-screenshot <out.png>] [--width <u32>] [--height <u32>]
+  playpilot terrain-route <pppak> --camera <x,y,z> --start <x,y,z> --goal <x,y,z> --max-snap <meters> --max-slope <degrees> --max-triangles <count> --max-waypoints <count> [--stream-budget-mb <u64>]
   playpilot edit <project-dir> [--camera <x,y,z>] [--render-screenshot <out.png>] [--width <u32>] [--height <u32>]
   playpilot playtest <dir> [--seed <u64>] [--ticks <u32>] [--target-fps <f64>]
   playpilot studio-stdio <dir>
@@ -65,6 +67,7 @@ Usage:
             "stage" => cmd_stage(&args[1..]),
             "cook" => cmd_cook(&args[1..]),
             "run" => cmd_run(&args[1..]),
+            "terrain-route" => cmd_terrain_route(&args[1..]),
             "edit" => cmd_edit(&args[1..]),
             "playtest" => cmd_playtest(&args[1..]),
             "studio-stdio" => cmd_studio_stdio(&args[1..]),
@@ -300,20 +303,24 @@ Usage:
     }
 
     fn parse_camera_xyz(raw: &str) -> EngineResult<[f64; 3]> {
+        parse_xyz(raw, "--camera")
+    }
+
+    fn parse_xyz(raw: &str, flag: &str) -> EngineResult<[f64; 3]> {
         let parts: Vec<&str> = raw.split(',').collect();
         if parts.len() != 3 {
             return Err(EngineError::InvalidArgument(format!(
-                "invalid --camera '{raw}': expected <x,y,z>"
+                "invalid {flag} '{raw}': expected <x,y,z>"
             )));
         }
         let mut out = [0.0; 3];
         for (slot, part) in out.iter_mut().zip(parts) {
             let val = part.trim().parse::<f64>().map_err(|err| {
-                EngineError::InvalidArgument(format!("invalid --camera value '{part}': {err}"))
+                EngineError::InvalidArgument(format!("invalid {flag} value '{part}': {err}"))
             })?;
             if !val.is_finite() {
                 return Err(EngineError::InvalidArgument(format!(
-                    "non-finite --camera value '{part}'"
+                    "non-finite {flag} value '{part}'"
                 )));
             }
             *slot = val;
@@ -321,6 +328,71 @@ Usage:
         Ok(out)
     }
 
+    fn cmd_terrain_route(args: &[String]) -> EngineResult<()> {
+        let invalid = |message: String| EngineError::InvalidArgument(message);
+        let Some(path) = args.first() else {
+            return Err(invalid("terrain-route requires a cooked pack".into()));
+        };
+        let mut options = std::collections::BTreeMap::<&str, &str>::new();
+        for pair in args[1..].chunks(2) {
+            let flag = pair[0].as_str();
+            if !matches!(
+                flag,
+                "--camera"
+                    | "--start"
+                    | "--goal"
+                    | "--max-snap"
+                    | "--max-slope"
+                    | "--max-triangles"
+                    | "--max-waypoints"
+                    | "--stream-budget-mb"
+            ) {
+                return Err(invalid(format!("unknown terrain-route argument {flag}")));
+            }
+            let value = pair
+                .get(1)
+                .ok_or_else(|| invalid(format!("missing value for {flag}")))?;
+            if options.insert(flag, value).is_some() {
+                return Err(invalid(format!("duplicate {flag}")));
+            }
+        }
+        let get = |flag: &str| {
+            options
+                .get(flag)
+                .copied()
+                .ok_or_else(|| invalid(format!("missing required {flag}")))
+        };
+        let camera = parse_xyz(get("--camera")?, "--camera")?;
+        let request = TerrainRouteRequest {
+            start: parse_xyz(get("--start")?, "--start")?,
+            goal: parse_xyz(get("--goal")?, "--goal")?,
+            max_snap: get("--max-snap")?
+                .parse()
+                .map_err(|_| invalid("invalid --max-snap".into()))?,
+            max_slope_deg: get("--max-slope")?
+                .parse()
+                .map_err(|_| invalid("invalid --max-slope".into()))?,
+            max_triangles: get("--max-triangles")?
+                .parse()
+                .map_err(|_| invalid("invalid --max-triangles".into()))?,
+            max_waypoints: get("--max-waypoints")?
+                .parse()
+                .map_err(|_| invalid("invalid --max-waypoints".into()))?,
+        };
+        let budget = if let Some(raw) = options.get("--stream-budget-mb") {
+            raw.parse::<u64>()
+                .ok()
+                .and_then(|v| v.checked_mul(1024 * 1024))
+                .ok_or_else(|| invalid("invalid --stream-budget-mb".into()))?
+        } else {
+            ProjectRunConfig::default().stream_budget_bytes
+        };
+        let result = query_pak_terrain_route(path, camera, budget, &request)?;
+        let json = serde_json::to_string(&result).map_err(|e| {
+            EngineError::Internal(format!("failed to serialize terrain route: {e}"))
+        })?;
+        print_stdout(&format!("{json}\n"))
+    }
     fn cmd_run(args: &[String]) -> EngineResult<()> {
         let Some(target) = args.first() else {
             return Err(EngineError::InvalidArgument(

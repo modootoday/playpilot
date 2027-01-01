@@ -24,6 +24,8 @@ pub mod project;
 pub mod runtime;
 pub mod scene;
 pub mod studio;
+#[cfg(not(target_arch = "wasm32"))]
+mod terrain_navigation;
 
 pub use bridge::{
     STUDIO_BRIDGE_VERSION, StudioBridgeRequest, StudioBridgeResponse, dispatch_bridge_json,
@@ -72,3 +74,5 @@ pub use studio::{
     StudioLightingSpec, StudioMaterialSpec, StudioPlaytestConfig, StudioPlaytestReport,
     StudioScriptAttachment, StudioTransactionHistory,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use terrain_navigation::{TerrainRoute, TerrainRouteRequest, query_pak_terrain_route};

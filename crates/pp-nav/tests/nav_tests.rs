@@ -852,3 +852,55 @@ fn crowd_replays_1024_agents_on_two_decks() -> EngineResult<()> {
     assert_eq!(replay()?, replay()?);
     Ok(())
 }
+
+#[test]
+fn bounded_surface_path_uses_existing_corridor_without_changing_default_snap() -> EngineResult<()> {
+    let mesh = build_flat_grid(3, 1, 2., 0., NavBuildConfig::default())?;
+    let start = Vec3::new(0.5, 0., 0.5);
+    let goal = Vec3::new(5.5, 0., 1.5);
+    let distant = Vec3::new(-100., 3., 1.);
+    let legacy = mesh.find_path(distant, goal)?;
+    assert!(
+        mesh.find_surface_path_bounded(distant, goal, 0.1, 32)
+            .is_err()
+    );
+    assert_eq!(mesh.find_path(distant, goal)?, legacy);
+    let bounded = mesh.find_surface_path_bounded(start, goal, 0., 32)?;
+    assert_eq!(bounded.first(), Some(&start));
+    assert_eq!(bounded.last(), Some(&goal));
+    assert!(bounded.len() > 2);
+    assert!(
+        bounded
+            .iter()
+            .all(|p| p.y == 0. && p.x >= 0. && p.x <= 6. && p.z >= 0. && p.z <= 2.)
+    );
+    assert_eq!(
+        mesh.find_surface_path_bounded(start, goal, 0., 32)?,
+        bounded
+    );
+    assert!(matches!(
+        mesh.find_surface_path_bounded(start, goal, 0., bounded.len() - 1),
+        Err(EngineError::OutOfCapacity(_))
+    ));
+    assert_eq!(
+        mesh.find_surface_path_bounded(start, start, 0., 1)?,
+        vec![start]
+    );
+    assert!(
+        mesh.find_surface_path_bounded(start, goal, f32::INFINITY, 32)
+            .is_err()
+    );
+    assert!(
+        mesh.find_surface_path_bounded(start, goal, -0.1, 32)
+            .is_err()
+    );
+    assert!(mesh.find_surface_path_bounded(start, goal, 0., 0).is_err());
+    let tiny = start + Vec3::Y * 1e-30;
+    assert!(mesh.find_nearest_poly(tiny, 0.).is_some()); // old f32 squared underflow
+    assert!(mesh.find_surface_path_bounded(tiny, goal, 0., 32).is_err());
+    println!(
+        "actual old infinity snap retained; bounded rejection and deterministic {}-point portal route, output cap/zero snap/invalid checks",
+        bounded.len()
+    );
+    Ok(())
+}

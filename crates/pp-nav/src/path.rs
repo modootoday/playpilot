@@ -109,6 +109,79 @@ impl NavBackend for NavMesh3D {
     }
 }
 
+impl NavMesh3D {
+    /// Bounded endpoint projection and unsmoothed surface route through the
+    /// existing A* polygon corridor. Each crossed shared edge contributes its
+    /// midpoint; successive segments lie in a corridor triangle, subject to
+    /// the mesh's welding and f32 accuracy. Not a globally shortest route or
+    /// a clearance/locomotion guarantee. Existing trait/funnel is unchanged.
+    pub fn find_surface_path_bounded(
+        &self,
+        start: Vec3,
+        goal: Vec3,
+        max_snap: f32,
+        max_waypoints: usize,
+    ) -> EngineResult<Vec<Vec3>> {
+        if !start.is_finite()
+            || !goal.is_finite()
+            || !max_snap.is_finite()
+            || max_snap < 0.0
+            || !(max_snap * max_snap).is_finite()
+            || max_waypoints == 0
+        {
+            return Err(EngineError::InvalidArgument(
+                "finite bounded surface path arguments required".into(),
+            ));
+        }
+        let (start_poly, start_pos) = self.find_nearest_poly(start, max_snap).ok_or_else(|| {
+            EngineError::NotFound("no walkable polygon within start snap limit".into())
+        })?;
+        let (goal_poly, goal_pos) = self.find_nearest_poly(goal, max_snap).ok_or_else(|| {
+            EngineError::NotFound("no walkable polygon within goal snap limit".into())
+        })?;
+        // The existing f32 nearest comparison can round squared distance
+        // down (including underflow for a zero snap). Check the selected
+        // endpoints again in f64 without changing the old trait behavior.
+        if start.as_dvec3().distance(start_pos.as_dvec3()) > f64::from(max_snap)
+            || goal.as_dvec3().distance(goal_pos.as_dvec3()) > f64::from(max_snap)
+        {
+            return Err(EngineError::NotFound(
+                "projected surface endpoints exceed snap limit".into(),
+            ));
+        }
+        if start_poly == goal_poly && start_pos == goal_pos {
+            return Ok(vec![goal_pos]);
+        }
+        let corridor = if start_poly == goal_poly {
+            Vec::new()
+        } else {
+            find_polygon_corridor_astar(self, start_poly, goal_poly)?.ok_or_else(|| {
+                EngineError::NotFound("no navigable path between start and goal".into())
+            })?
+        };
+        let count = corridor.len().checked_add(2).ok_or_else(|| {
+            EngineError::OutOfCapacity("surface path waypoint count overflow".into())
+        })?;
+        if count > max_waypoints {
+            return Err(EngineError::OutOfCapacity(
+                "surface path exceeds waypoint limit".into(),
+            ));
+        }
+        let mut path = scratch(count)?;
+        path.push(start_pos);
+        for portal in corridor {
+            let point = portal.left * 0.5 + portal.right * 0.5;
+            if !point.is_finite() {
+                return Err(EngineError::InvalidArgument(
+                    "surface portal midpoint is not finite".into(),
+                ));
+            }
+            path.push(point);
+        }
+        path.push(goal_pos);
+        Ok(path)
+    }
+}
 #[derive(Debug, Clone, Copy)]
 struct OpenEntry {
     f_score: f32,
