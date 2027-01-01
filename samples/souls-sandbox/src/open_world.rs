@@ -1008,6 +1008,10 @@ impl SeoulScaleWorldField {
 // Shared vista vegetation density: the same continuous exclusions and biome
 // weights drive individual roots and approximate distant ground material.
 // No extra terrain evaluations are required when called from the ring cache.
+// Keep the authored sanctuary core intact; both material and root admission share this boundary.
+const GRASS_CORE_RADIUS_M: f64 = SANCTUARY_CORE_RADIUS_M;
+const GRASS_FULL_DENSITY_RADIUS_M: f64 = 160.0;
+
 fn grass_cover_density(
     x: f64,
     z: f64,
@@ -1020,7 +1024,7 @@ fn grass_cover_density(
         || !normal.is_finite()
         || !road.is_finite()
         || weights.iter().any(|w| !w.is_finite())
-        || x.hypot(z) <= SANCTUARY_BLEND_RADIUS_M
+        || x.hypot(z) <= GRASS_CORE_RADIUS_M
         || height <= RIVER_WATER_LEVEL_M + 2.5
     {
         return 0.0;
@@ -1030,7 +1034,8 @@ fn grass_cover_density(
     let rock = 1.0 - smootherstep_edges(0.13, 0.28, slope);
     let snow = 1.0 - smootherstep_edges(280.0, 470.0, height);
     let road = 1.0 - smootherstep_edges(0.05, 0.25, road);
-    let sanctuary = smootherstep_edges(SANCTUARY_BLEND_RADIUS_M, 320.0, x.hypot(z));
+    let sanctuary =
+        smootherstep_edges(GRASS_CORE_RADIUS_M, GRASS_FULL_DENSITY_RADIUS_M, x.hypot(z));
     let biome: f64 = weights
         .iter()
         .zip([0.65, 0.55, 0.70, 0.85, 0.30, 0.25, 0.08])
@@ -1813,7 +1818,7 @@ impl VistaGrass {
                     * GRASS_CELL_M;
                 if x.abs() > WORLD_HALF_SPAN_M
                     || z.abs() > WORLD_HALF_SPAN_M
-                    || x.hypot(z) <= SANCTUARY_BLEND_RADIUS_M
+                    || x.hypot(z) <= GRASS_CORE_RADIUS_M
                 {
                     continue;
                 }
@@ -2808,6 +2813,19 @@ mod tests {
                 hash = hash.wrapping_mul(0x100000001b3);
             }
         };
+        let vector_path = std::env::var_os("PLAYPILOT_GRASS_FIELD_VECTOR");
+        let mut vector = String::from(
+            "x,z,closure,road,tributary,height,meta_road,w0,w1,w2,w3,w4,w5,w6,surface_height,nx,ny,nz,r,g,b,roughness,ao,region,grass_density\n",
+        );
+        let mut non_grass_hash = 0xcbf29ce484222325_u64;
+        let mut grass_hash = 0xcbf29ce484222325_u64;
+        let hash_word = |hash: &mut u64, v: u64| {
+            for b in v.to_le_bytes() {
+                *hash ^= u64::from(b);
+                *hash = hash.wrapping_mul(0x100000001b3);
+            }
+        };
+        let mut vector_rows = 0usize;
         let mut roads = 0usize;
         let mut tributaries = 0usize;
         for &[x, z] in &points {
@@ -2817,7 +2835,10 @@ mod tests {
             tributaries += usize::from(t > 0.0);
             mix(r.to_bits());
             mix(t.to_bits());
-            for local in [None, Some(&sanctuary as &dyn Fn(f32, f32) -> f32)] {
+            for (closure_index, local) in [None, Some(&sanctuary as &dyn Fn(f32, f32) -> f32)]
+                .into_iter()
+                .enumerate()
+            {
                 let (h, weights, road) = SeoulScaleWorldField::sample_height_and_meta(x, z, local);
                 let s = SeoulScaleWorldField::sample_surface(x, z, 2.5, local);
                 mix(h.to_bits());
@@ -2835,9 +2856,48 @@ mod tests {
                 mix(u64::from(s.roughness.to_bits()));
                 mix(u64::from(s.ao.to_bits()));
                 mix(s.region.index() as u64);
-                mix(grass_cover_density(x, z, h, s.normal, weights, road).to_bits());
+                let density = grass_cover_density(x, z, h, s.normal, weights, road).to_bits();
+                mix(density);
+                let mut lanes = vec![
+                    x.to_bits(),
+                    z.to_bits(),
+                    closure_index as u64,
+                    r.to_bits(),
+                    t.to_bits(),
+                    h.to_bits(),
+                    road.to_bits(),
+                ];
+                lanes.extend(weights.map(f64::to_bits));
+                lanes.push(s.height.to_bits());
+                lanes.extend(s.normal.to_array().map(|n| u64::from(n.to_bits())));
+                lanes.extend(s.albedo.map(|c| u64::from(c.to_bits())));
+                lanes.extend([
+                    u64::from(s.roughness.to_bits()),
+                    u64::from(s.ao.to_bits()),
+                    s.region.index() as u64,
+                ]);
+                assert_eq!(lanes.len(), 24);
+                for &lane in &lanes {
+                    hash_word(&mut non_grass_hash, lane);
+                }
+                hash_word(&mut grass_hash, density);
+                vector_rows += 1;
+                if vector_path.is_some() {
+                    use std::fmt::Write;
+                    for lane in lanes {
+                        write!(&mut vector, "{lane:016x},").unwrap();
+                    }
+                    writeln!(&mut vector, "{density:016x}").unwrap();
+                }
             }
         }
+        assert_eq!(vector_rows, 9058);
+        if let Some(path) = vector_path {
+            std::fs::write(path, &vector).expect("write exact test-only field vector");
+        }
+        println!(
+            "field separate lane digests rows={vector_rows} non_grass=0x{non_grass_hash:016x} grass_density=0x{grass_hash:016x}"
+        );
         let mut durations = Vec::new();
         let mut value = 0.0;
         for _ in 0..5 {
@@ -3723,6 +3783,229 @@ mod tests {
         Ok(())
     }
 
+    /// Compare the approved envelope with captured pre-change field inputs.
+    #[test]
+    fn grass_transition_approved_capture_oracle() {
+        let Some(path) = std::env::var_os("PLAYPILOT_GRASS_OLD_VECTOR") else {
+            return;
+        };
+        let input = std::fs::read_to_string(path).unwrap();
+        let mut composite = 0xcbf29ce484222325_u64;
+        let mut non_grass = composite;
+        let mut density = composite;
+        let mix = |hash: &mut u64, word: u64| {
+            for b in word.to_le_bytes() {
+                *hash ^= u64::from(b);
+                *hash = hash.wrapping_mul(0x100000001b3);
+            }
+        };
+        let mut changes = 0;
+        let mut count = 0;
+        for line in input.lines().skip(1) {
+            let lanes: Vec<_> = line
+                .split(',')
+                .map(|x| u64::from_str_radix(x, 16).unwrap())
+                .collect();
+            assert_eq!(lanes.len(), 25);
+            let [x, z] = [f64::from_bits(lanes[0]), f64::from_bits(lanes[1])];
+            let h = f64::from_bits(lanes[5]);
+            let n = Vec3::new(
+                f32::from_bits(lanes[15] as u32),
+                f32::from_bits(lanes[16] as u32),
+                f32::from_bits(lanes[17] as u32),
+            );
+            let weights = std::array::from_fn(|i| f64::from_bits(lanes[7 + i]));
+            let road = f64::from_bits(lanes[6]);
+            let r = x.hypot(z);
+            let proposed = if r <= 92.0 || h <= RIVER_WATER_LEVEL_M + 2.5 {
+                0.0
+            } else {
+                let wet =
+                    smootherstep_edges(RIVER_WATER_LEVEL_M + 2.5, RIVER_WATER_LEVEL_M + 9.0, h);
+                let rock =
+                    1.0 - smootherstep_edges(0.13, 0.28, f64::from(1.0 - n.y.clamp(0.0, 1.0)));
+                let snow = 1.0 - smootherstep_edges(280.0, 470.0, h);
+                let road = 1.0 - smootherstep_edges(0.05, 0.25, road);
+                let regional = smootherstep_edges(92.0, 160.0, r);
+                let biome: f64 = weights
+                    .iter()
+                    .zip([0.65, 0.55, 0.70, 0.85, 0.30, 0.25, 0.08])
+                    .map(|(w, v)| w * v)
+                    .sum();
+                let patch = 0.30 + 0.70 * value_noise_2d(x / 27.0, z / 27.0);
+                (wet * rock * snow * road * regional * biome * patch).clamp(0.0, 1.0)
+            };
+            assert_eq!(
+                grass_cover_density(x, z, h, n, weights, road).to_bits(),
+                proposed.to_bits()
+            );
+            if proposed.to_bits() != lanes[24] {
+                assert!(r > 92.0 && r < 320.0);
+                changes += 1;
+                eprintln!(
+                    "PROPOSED changed x={x} z={z} closure={} r={r} old={:016x} proposed={:016x} ({proposed})",
+                    lanes[2],
+                    lanes[24],
+                    proposed.to_bits()
+                );
+            }
+            if lanes[2] == 0 {
+                mix(&mut composite, lanes[3]);
+                mix(&mut composite, lanes[4]);
+            }
+            for &word in &lanes[5..24] {
+                mix(&mut composite, word);
+            }
+            mix(&mut composite, proposed.to_bits());
+            for &word in &lanes[..24] {
+                mix(&mut non_grass, word);
+            }
+            mix(&mut density, proposed.to_bits());
+            count += 1;
+        }
+        assert_eq!(count, 9058);
+        assert_eq!(non_grass, 0xef387c6c66158d48);
+        assert_eq!(changes, 2);
+        assert_eq!(composite, 0x318f96ae046527e1);
+        assert_eq!(density, 0x64bb5ada4817faad);
+        eprintln!(
+            "PROPOSED ONLY rows={count} changed={changes} composite={composite:016x} density={density:016x} non_grass={non_grass:016x}"
+        );
+    }
+    #[test]
+    fn grass_transition_eligible_ground_and_bounded_roots() -> EngineResult<()> {
+        let weights = [1.0 / 7.0; RegionId::COUNT];
+        let synthetic = |x, z| grass_cover_density(x, z, 50., Vec3::Y, weights, 0.);
+        let radii = [64., 92., 102., 120., 180., 240., 320.];
+        let mut synthetic_min = Vec::new();
+        for r in radii {
+            let values: Vec<_> = (0..16)
+                .map(|i| {
+                    let a = f64::from(i) * TAU / 16.;
+                    synthetic(r * a.cos(), r * a.sin())
+                })
+                .collect();
+            let minimum = values.iter().copied().fold(f64::INFINITY, f64::min);
+            let maximum = values.iter().copied().fold(0.0_f64, f64::max);
+            eprintln!(
+                "actual eligible synthetic grass radius={r}: min={minimum} max={maximum} positive={}/16",
+                values.iter().filter(|&&v| v > 0.).count()
+            );
+            synthetic_min.push(minimum);
+        }
+        #[cfg(feature = "native-demo")]
+        let terrain = crate::game::world_builder::build_ashen_terrain()?;
+        #[cfg(feature = "native-demo")]
+        let local = |x: f32, z: f32| terrain.height_at(x, z);
+        #[cfg(feature = "native-demo")]
+        let sanctuary = Some(&local as &dyn Fn(f32, f32) -> f32);
+        #[cfg(not(feature = "native-demo"))]
+        let sanctuary = None;
+        let mut eligible_positive = Vec::new();
+        for r in [102., 120., 180., 240., 320.] {
+            let (mut eligible, mut positive) = (0, 0);
+            for i in 0..32 {
+                let a = f64::from(i) * TAU / 32.;
+                let (x, z) = (r * a.cos(), r * a.sin());
+                let (h, w, road) = SeoulScaleWorldField::sample_height_and_meta(x, z, sanctuary);
+                let surface = SeoulScaleWorldField::sample_surface(x, z, 1., sanctuary);
+                // Independently require dry, low-slope and nonroad samples;
+                // all remaining biome/noise factors are strictly positive.
+                if h > RIVER_WATER_LEVEL_M + 9.
+                    && h < 280.
+                    && surface.normal.y >= 0.87
+                    && road < 0.05
+                    && w.iter().sum::<f64>() > 0.
+                {
+                    eligible += 1;
+                    let d = grass_cover_density(x, z, h, surface.normal, w, road);
+                    positive += usize::from(d > 0.);
+                    eprintln!(
+                        "actual eligible r={r} angle={i}/32 x={x:.5} z={z:.5} h={h:.5} ny={:.5} road={road:.8} density={d:.12}",
+                        surface.normal.y
+                    );
+                }
+            }
+            eprintln!(
+                "actual eligible grass radius {r}: positive {positive}/{eligible}, sampled32 azimuths"
+            );
+            assert!(
+                eligible > 0,
+                "actual fixture must have eligible dry nonroad ground"
+            );
+            eligible_positive.push((eligible, positive));
+        }
+        let camera = [120., 0.];
+        let mut clipmap = SampleClipmap::new()?;
+        clipmap.refresh_with_cover(camera, 3, true, sanctuary, true)?;
+        let origin = DVec3::ZERO;
+        let mut grass = VistaGrass::default();
+        grass.update(camera, origin, &clipmap, sanctuary, false);
+        let first = grass.receipt();
+        assert_eq!(first.filled_cells, 8);
+        while grass.receipt().cells < 81 {
+            grass.update(camera, origin, &clipmap, sanctuary, false);
+            assert!(
+                grass.receipt().filled_cells <= 8
+                    && grass.receipt().field_evaluations <= 8 * 128 * 5
+            );
+        }
+        let rows = grass.rows().to_vec();
+        assert!(rows.len() <= 81 * 128);
+        for row in &rows {
+            let p = row.position.as_dvec3() + origin;
+            assert!(p.x.hypot(p.z) > 92.);
+            assert!((clipmap.surface_height_at(p.x, p.z).unwrap() - p.y).abs() < 0.003);
+        }
+        let mut other = VistaGrass::default();
+        other.update(camera, origin, &clipmap, sanctuary, true);
+        assert_eq!(other.rows(), rows);
+        assert!(!grass.update(camera, origin, &clipmap, sanctuary, false));
+        assert_eq!(grass.receipt().field_evaluations, 0);
+        eprintln!(
+            "actual transition grass camera120 first={first:?}, settled rows={} cells={}, independent repeat exact, stationary probes0",
+            rows.len(),
+            grass.receipt().cells
+        );
+        // Revisit the axial and diagonal windows with the same seed after movement.
+        for camera in [[0., 120.], [84.8528137423857, 84.8528137423857], [120., 0.]] {
+            clipmap.refresh_with_cover(camera, 3, true, sanctuary, true)?;
+            grass.update(camera, origin, &clipmap, sanctuary, true);
+            assert_eq!(grass.receipt().cells, 81);
+            assert!(!grass.rows().is_empty() && grass.rows().len() <= 81 * 128);
+            assert!(grass.rows().iter().all(|row| {
+                let p = row.position.as_dvec3() + origin;
+                p.x.hypot(p.z) > 92.
+                    && (clipmap.surface_height_at(p.x, p.z).unwrap() - p.y).abs() < 0.003
+            }));
+            eprintln!(
+                "actual transition revisit camera={camera:?} rows={}",
+                grass.rows().len()
+            );
+        }
+        assert_eq!(grass.rows(), rows);
+        assert_eq!(synthetic_min[0], 0.);
+        assert_eq!(synthetic_min[1], 0.);
+        for (x, z) in [(92., 0.), (-92., 0.), (0., 92.), (0., -92.)] {
+            assert_eq!(synthetic(x, z), 0.);
+        }
+        for (x, z, h, n, road) in [
+            (120., 0., RIVER_WATER_LEVEL_M, Vec3::Y, 0.),
+            (120., 0., 50., Vec3::X, 0.),
+            (120., 0., 500., Vec3::Y, 0.),
+            (120., 0., 50., Vec3::Y, 0.3),
+        ] {
+            assert_eq!(grass_cover_density(x, z, h, n, weights, road), 0.);
+        }
+        assert!(
+            synthetic_min[2..].iter().all(|&v| v > 0.)
+                && eligible_positive.iter().all(|&(n, p)| n == p)
+                && !rows.is_empty(),
+            "eligible transition should populate outside protected authored core: synthetic={synthetic_min:?}, real={eligible_positive:?}, rows={}",
+            rows.len()
+        );
+        Ok(())
+    }
     #[test]
     fn vista_grass_is_bounded_grounded_and_deterministic() -> EngineResult<()> {
         let mut clipmap = SampleClipmap::new()?;

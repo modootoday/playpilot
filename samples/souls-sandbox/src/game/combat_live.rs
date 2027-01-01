@@ -1145,7 +1145,7 @@ impl AshenGameState {
             CLIPMAP_MAX_REBUILDS_PER_FRAME,
             force,
             Some(&local_fn),
-            self.open_world_vista_mode && self.vista_grass_cover,
+            self.vista_grass_cover,
         ) {
             Ok(changed) => {
                 self.clipmap_force_refresh = false;
