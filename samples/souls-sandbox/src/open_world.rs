@@ -1710,6 +1710,7 @@ const GRASS_SLOTS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct GrassRoot {
+    slot: usize,
     xz: [f64; 2],
     scale: f32,
     height: f32,
@@ -1746,6 +1747,152 @@ pub struct VistaGrass {
     projected_revision: Option<u64>,
     origin: Option<DVec3>,
     receipt: GrassUpdateReceipt,
+    medium: MediumGrass,
+    projected_cells: std::collections::BTreeMap<[i32; 2], std::ops::Range<usize>>,
+}
+fn canonical_grass_candidate(
+    cell: [i32; 2],
+    slot: usize,
+    sanctuary: Option<&dyn Fn(f32, f32) -> f32>,
+    field_evaluations: &mut usize,
+) -> Option<GrassRoot> {
+    // 8 x 8 strata, two independent candidates per stratum.
+    let key = splitmix64(
+        (cell[0] as u64).wrapping_mul(0x9e3779b97f4a7c15)
+            ^ (cell[1] as u64).wrapping_mul(0xd6e8feb86659fd93)
+            ^ (slot as u64).wrapping_mul(0xa0761d6478bd642f),
+    );
+    let rand = |i| (splitmix64(key ^ i) >> 11) as f64 / ((1_u64 << 53) as f64);
+    let x = (f64::from(cell[0]) + (f64::from((slot % 8) as u32) + rand(1)) / 8.0) * GRASS_CELL_M;
+    let z =
+        (f64::from(cell[1]) + (f64::from(((slot / 8) % 8) as u32) + rand(2)) / 8.0) * GRASS_CELL_M;
+    if x.abs() > WORLD_HALF_SPAN_M
+        || z.abs() > WORLD_HALF_SPAN_M
+        || x.hypot(z) <= GRASS_CORE_RADIUS_M
+    {
+        return None;
+    }
+    let (h, w, road) = SeoulScaleWorldField::sample_height_and_meta(x, z, sanctuary);
+    *field_evaluations += 1;
+    // Flat terrain supplies an upper bound on the final density:
+    // the slope factor can only reduce it. Reject improbable roots
+    // before four additional analytical height evaluations.
+    let threshold = rand(3);
+    if !h.is_finite()
+        || !road.is_finite()
+        || threshold >= grass_cover_density(x, z, h, Vec3::Y, w, road)
+    {
+        return None;
+    }
+    let hl = SeoulScaleWorldField::sample_height(x - 1.0, z, sanctuary);
+    let hr = SeoulScaleWorldField::sample_height(x + 1.0, z, sanctuary);
+    let hd = SeoulScaleWorldField::sample_height(x, z - 1.0, sanctuary);
+    let hu = SeoulScaleWorldField::sample_height(x, z + 1.0, sanctuary);
+    *field_evaluations += 4;
+    let n = Vec3::new((hl - hr) as f32, 2.0, (hd - hu) as f32).normalize();
+    let density = grass_cover_density(x, z, h, n, w, road);
+    if !n.is_finite() || !density.is_finite() || threshold >= density {
+        return None;
+    }
+    let c = grass_palette(w);
+    Some(GrassRoot {
+        slot,
+        xz: [x, z],
+        scale: (0.7 + 0.5 * rand(4)) as f32,
+        height: (0.45 + 0.4 * rand(5)) as f32,
+        yaw: (TAU * rand(6)) as f32,
+        phase: (TAU * rand(7)) as f32,
+        color: c.map(|v| (v * 2.5).clamp(0.0, 1.0)),
+    })
+}
+
+const MEDIUM_GRASS_RADIUS: i32 = 12;
+const MEDIUM_GRASS_CELL_LIMIT: usize = 625;
+const MEDIUM_GRASS_BUDGET: usize = 8;
+const MEDIUM_GRASS_ROOTS: usize = 2;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MediumGrassReceipt {
+    pub cells: usize,
+    pub filled_cells: usize,
+    pub field_evaluations: usize,
+    pub derived_cells: usize,
+    pub projected_roots: usize,
+    pub parent_cells: usize,
+    pub near_ready_cells: usize,
+    pub fallback_cells: usize,
+    pub rows: usize,
+}
+
+#[derive(Debug, Default)]
+struct MediumGrass {
+    cells: std::collections::BTreeMap<[i32; 2], Vec<GrassRoot>>,
+    rows: Vec<VistaGrassRow>,
+    near_rows: Vec<VistaGrassRow>,
+    revision: Option<u64>,
+    origin: Option<DVec3>,
+    center: Option<[i32; 2]>,
+    receipt: MediumGrassReceipt,
+}
+
+fn grass_cell_in(cell: [i32; 2], center: [i32; 2], radius: i32) -> bool {
+    cell.iter()
+        .zip(center)
+        .all(|(v, c)| (*v - c).abs() <= radius)
+}
+
+fn medium_rank(cell: [i32; 2], slot: usize) -> (u64, usize) {
+    (
+        splitmix64(
+            (cell[0] as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                ^ (cell[1] as u64).wrapping_mul(0xd6e8feb86659fd93)
+                ^ (slot as u64).wrapping_mul(0xa0761d6478bd642f)
+                ^ 0x8cb92baa3f3d8dd7,
+        ),
+        slot,
+    )
+}
+
+fn medium_from_near(cell: [i32; 2], roots: &[GrassRoot]) -> Vec<GrassRoot> {
+    let mut selected = roots.to_vec();
+    selected.sort_unstable_by_key(|r| medium_rank(cell, r.slot));
+    selected.truncate(MEDIUM_GRASS_ROOTS);
+    selected
+}
+
+// A missing committed surface is not a confirmed empty cell. Reject the
+// complete projection; below-water accepted roots simply emit no rows.
+fn project_grass_cell(
+    roots: &[GrassRoot],
+    clipmap: &SampleClipmap,
+    origin: DVec3,
+    projected_roots: &mut usize,
+) -> Option<Vec<VistaGrassRow>> {
+    let mut result = Vec::with_capacity(roots.len());
+    for root in roots {
+        *projected_roots += 1;
+        let y = clipmap.surface_height_at(root.xz[0], root.xz[1])?;
+        if !y.is_finite() {
+            return None;
+        }
+        if y <= RIVER_WATER_LEVEL_M + 2.5 {
+            continue;
+        }
+        let position = (DVec3::new(root.xz[0], y, root.xz[1]) - origin).as_vec3();
+        if !position.is_finite() {
+            return None;
+        }
+        result.push(VistaGrassRow {
+            position,
+            scale: root.scale,
+            height_mul: root.height,
+            yaw: root.yaw,
+            phase: root.phase,
+            color: root.color,
+            tip_boost: 0.35,
+        });
+    }
+    Some(result)
 }
 impl VistaGrass {
     pub fn invalidate(&mut self) {
@@ -1759,6 +1906,133 @@ impl VistaGrass {
         self.receipt
     }
 
+    pub fn medium_rows(&self) -> &[VistaGrassRow] {
+        &self.medium.rows
+    }
+    pub fn owned_near_rows(&self) -> &[VistaGrassRow] {
+        &self.medium.near_rows
+    }
+    pub fn medium_receipt(&self) -> MediumGrassReceipt {
+        self.medium.receipt
+    }
+
+    /// Two explicit geometry tiers, one owner per cell. A caller publishes
+    /// both batches only after the committed terrain upload succeeds.
+    pub fn update_with_medium(
+        &mut self,
+        camera: [f64; 2],
+        origin: DVec3,
+        clipmap: &SampleClipmap,
+        sanctuary: Option<&dyn Fn(f32, f32) -> f32>,
+        settle: bool,
+    ) -> bool {
+        if !origin.is_finite()
+            || camera
+                .iter()
+                .any(|v| !v.is_finite() || v.abs() > WORLD_HALF_SPAN_M)
+        {
+            let changed = !self.medium.rows.is_empty() || !self.medium.near_rows.is_empty();
+            self.invalidate();
+            return changed;
+        }
+        let center = camera.map(|v| (v / GRASS_CELL_M).floor() as i32);
+        let medium = &mut self.medium;
+        let mut receipt = MediumGrassReceipt::default();
+        let old_count = medium.cells.len();
+        medium
+            .cells
+            .retain(|cell, _| grass_cell_in(*cell, center, MEDIUM_GRASS_RADIUS));
+        let mut dirty = old_count != medium.cells.len() || medium.center != Some(center);
+        // Derive outgoing parents before the old near window is evicted.
+        for (&cell, roots) in &self.cells {
+            if !grass_cell_in(cell, center, GRASS_CELL_RADIUS)
+                && grass_cell_in(cell, center, MEDIUM_GRASS_RADIUS)
+                && !medium.cells.contains_key(&cell)
+            {
+                medium.cells.insert(cell, medium_from_near(cell, roots));
+                receipt.derived_cells += 1;
+                dirty = true;
+            }
+        }
+        let near_changed = self.update(camera, origin, clipmap, sanctuary, settle);
+        let medium = &mut self.medium;
+        let mut missing = Vec::with_capacity(MEDIUM_GRASS_CELL_LIMIT);
+        for z in -MEDIUM_GRASS_RADIUS..=MEDIUM_GRASS_RADIUS {
+            for x in -MEDIUM_GRASS_RADIUS..=MEDIUM_GRASS_RADIUS {
+                let cell = [center[0] + x, center[1] + z];
+                if !grass_cell_in(cell, center, GRASS_CELL_RADIUS)
+                    && !medium.cells.contains_key(&cell)
+                {
+                    missing.push((x * x + z * z, cell));
+                }
+            }
+        }
+        missing.sort_unstable();
+        for (_, cell) in missing.into_iter().take(if settle {
+            MEDIUM_GRASS_CELL_LIMIT
+        } else {
+            MEDIUM_GRASS_BUDGET
+        }) {
+            let mut slots: [usize; GRASS_SLOTS] = std::array::from_fn(|i| i);
+            slots.sort_unstable_by_key(|&slot| medium_rank(cell, slot));
+            let selected = slots
+                .into_iter()
+                .filter_map(|slot| {
+                    canonical_grass_candidate(cell, slot, sanctuary, &mut receipt.field_evaluations)
+                })
+                .take(MEDIUM_GRASS_ROOTS)
+                .collect();
+            medium.cells.insert(cell, selected);
+            receipt.filled_cells += 1;
+            dirty = true;
+        }
+        dirty |= near_changed
+            || self.receipt.filled_cells != 0
+            || medium.revision != Some(clipmap.surface_revision())
+            || medium.origin != Some(origin);
+        let changed = if dirty {
+            let mut near_rows = Vec::new();
+            let mut rows = Vec::new();
+            for range in self.projected_cells.values() {
+                near_rows.extend_from_slice(&self.rows[range.clone()]);
+            }
+            for (&cell, roots) in &medium.cells {
+                if self.projected_cells.contains_key(&cell) {
+                    continue;
+                }
+                if let Some(projected) =
+                    project_grass_cell(roots, clipmap, origin, &mut receipt.projected_roots)
+                {
+                    receipt.parent_cells += 1;
+                    if grass_cell_in(cell, center, GRASS_CELL_RADIUS) {
+                        receipt.fallback_cells += 1;
+                    }
+                    rows.extend(projected);
+                }
+            }
+            receipt.near_ready_cells = self.projected_cells.len();
+            let changed = medium.rows != rows || medium.near_rows != near_rows;
+            medium.rows = rows;
+            medium.near_rows = near_rows;
+            medium.revision = Some(clipmap.surface_revision());
+            medium.origin = Some(origin);
+            medium.center = Some(center);
+            changed
+        } else {
+            receipt.parent_cells = medium.receipt.parent_cells;
+            receipt.near_ready_cells = medium.receipt.near_ready_cells;
+            receipt.fallback_cells = medium.receipt.fallback_cells;
+            false
+        };
+        receipt.cells = medium.cells.len();
+        receipt.rows = medium.rows.len();
+        debug_assert!(
+            receipt.cells <= MEDIUM_GRASS_CELL_LIMIT
+                && receipt.rows <= MEDIUM_GRASS_CELL_LIMIT * MEDIUM_GRASS_ROOTS
+        );
+        medium.receipt = receipt;
+        changed
+    }
     /// Returns whether the uploaded rows must change. The normal path evaluates
     /// no more than eight new cells; explicit settle finishes only this window.
     /// Stationary committed geometry does not reprobe the field or upload rows.
@@ -1805,54 +2079,14 @@ impl VistaGrass {
         }) {
             let mut roots = Vec::new();
             for slot in 0..GRASS_SLOTS {
-                // 8 x 8 strata, two independent candidates per stratum.
-                let key = splitmix64(
-                    (cell[0] as u64).wrapping_mul(0x9e3779b97f4a7c15)
-                        ^ (cell[1] as u64).wrapping_mul(0xd6e8feb86659fd93)
-                        ^ (slot as u64).wrapping_mul(0xa0761d6478bd642f),
-                );
-                let rand = |i| (splitmix64(key ^ i) >> 11) as f64 / ((1_u64 << 53) as f64);
-                let x = (f64::from(cell[0]) + (f64::from((slot % 8) as u32) + rand(1)) / 8.0)
-                    * GRASS_CELL_M;
-                let z = (f64::from(cell[1]) + (f64::from(((slot / 8) % 8) as u32) + rand(2)) / 8.0)
-                    * GRASS_CELL_M;
-                if x.abs() > WORLD_HALF_SPAN_M
-                    || z.abs() > WORLD_HALF_SPAN_M
-                    || x.hypot(z) <= GRASS_CORE_RADIUS_M
-                {
-                    continue;
+                if let Some(root) = canonical_grass_candidate(
+                    cell,
+                    slot,
+                    sanctuary,
+                    &mut self.receipt.field_evaluations,
+                ) {
+                    roots.push(root);
                 }
-                let (h, w, road) = SeoulScaleWorldField::sample_height_and_meta(x, z, sanctuary);
-                self.receipt.field_evaluations += 1;
-                // Flat terrain supplies an upper bound on the final density:
-                // the slope factor can only reduce it. Reject improbable roots
-                // before four additional analytical height evaluations.
-                let threshold = rand(3);
-                if !h.is_finite()
-                    || !road.is_finite()
-                    || threshold >= grass_cover_density(x, z, h, Vec3::Y, w, road)
-                {
-                    continue;
-                }
-                let hl = SeoulScaleWorldField::sample_height(x - 1.0, z, sanctuary);
-                let hr = SeoulScaleWorldField::sample_height(x + 1.0, z, sanctuary);
-                let hd = SeoulScaleWorldField::sample_height(x, z - 1.0, sanctuary);
-                let hu = SeoulScaleWorldField::sample_height(x, z + 1.0, sanctuary);
-                self.receipt.field_evaluations += 4;
-                let n = Vec3::new((hl - hr) as f32, 2.0, (hd - hu) as f32).normalize();
-                let density = grass_cover_density(x, z, h, n, w, road);
-                if !n.is_finite() || !density.is_finite() || threshold >= density {
-                    continue;
-                }
-                let c = grass_palette(w);
-                roots.push(GrassRoot {
-                    xz: [x, z],
-                    scale: (0.7 + 0.5 * rand(4)) as f32,
-                    height: (0.45 + 0.4 * rand(5)) as f32,
-                    yaw: (TAU * rand(6)) as f32,
-                    phase: (TAU * rand(7)) as f32,
-                    color: c.map(|v| (v * 2.5).clamp(0.0, 1.0)),
-                });
             }
             changed = true;
             self.cells.insert(cell, roots);
@@ -1863,24 +2097,38 @@ impl VistaGrass {
             || self.origin != Some(origin)
         {
             let mut rows = Vec::new();
-            for root in self.cells.values().flatten() {
-                self.receipt.projected_roots += 1;
-                if let Some(y) = clipmap.surface_height_at(root.xz[0], root.xz[1])
-                    && y > RIVER_WATER_LEVEL_M + 2.5
-                {
-                    let position = (DVec3::new(root.xz[0], y, root.xz[1]) - origin).as_vec3();
-                    if !position.is_finite() {
+            self.projected_cells.clear();
+            for (&cell, roots) in &self.cells {
+                let start = rows.len();
+                let mut ready = true;
+                for root in roots {
+                    self.receipt.projected_roots += 1;
+                    let Some(y) = clipmap.surface_height_at(root.xz[0], root.xz[1]) else {
+                        ready = false;
                         continue;
+                    };
+                    if !y.is_finite() {
+                        ready = false;
                     }
-                    rows.push(VistaGrassRow {
-                        position,
-                        scale: root.scale,
-                        height_mul: root.height,
-                        yaw: root.yaw,
-                        phase: root.phase,
-                        color: root.color,
-                        tip_boost: 0.35,
-                    });
+                    if y > RIVER_WATER_LEVEL_M + 2.5 {
+                        let position = (DVec3::new(root.xz[0], y, root.xz[1]) - origin).as_vec3();
+                        if !position.is_finite() {
+                            ready = false;
+                            continue;
+                        }
+                        rows.push(VistaGrassRow {
+                            position,
+                            scale: root.scale,
+                            height_mul: root.height,
+                            yaw: root.yaw,
+                            phase: root.phase,
+                            color: root.color,
+                            tip_boost: 0.35,
+                        });
+                    }
+                }
+                if ready {
+                    self.projected_cells.insert(cell, start..rows.len());
                 }
             }
             self.projected_revision = Some(clipmap.surface_revision());
@@ -4087,6 +4335,199 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn medium_grass_ranked_cell_handoff_and_surface_readiness() -> EngineResult<()> {
+        let mut clipmap = SampleClipmap::new()?;
+        let mut grass = VistaGrass::default();
+        let mut old_near = VistaGrass::default();
+        let camera = [-120., 0.];
+        let origin = DVec3::ZERO;
+        clipmap.refresh_with_cover(camera, 3, true, None, true)?;
+        let check = |grass: &VistaGrass, clipmap: &SampleClipmap, origin: DVec3| {
+            let r = grass.medium_receipt();
+            assert!(r.cells <= 625 && r.rows <= 1250);
+            let mut near = Vec::new();
+            let mut parents = Vec::new();
+            for range in grass.projected_cells.values() {
+                near.extend_from_slice(&grass.rows[range.clone()]);
+            }
+            let mut probes = 0;
+            for (&cell, roots) in &grass.medium.cells {
+                assert!(roots.len() <= 2);
+                if !grass.projected_cells.contains_key(&cell)
+                    && let Some(rows) = project_grass_cell(roots, clipmap, origin, &mut probes)
+                {
+                    parents.extend(rows);
+                }
+            }
+            assert_eq!(near, grass.owned_near_rows());
+            assert_eq!(parents, grass.medium_rows());
+            let key = |r: &VistaGrassRow| (r.position.x.to_bits(), r.position.z.to_bits());
+            let near: std::collections::BTreeSet<_> = near.iter().map(key).collect();
+            assert!(parents.iter().all(|r| !near.contains(&key(r))));
+            for row in grass.medium_rows() {
+                let p = row.position.as_dvec3() + origin;
+                assert!(p.x.hypot(p.z) > 92. && p.y > RIVER_WATER_LEVEL_M + 2.5);
+                assert!((clipmap.surface_height_at(p.x, p.z).unwrap() - p.y).abs() < 0.003);
+            }
+        };
+        grass.update_with_medium(camera, origin, &clipmap, None, false);
+        old_near.update(camera, origin, &clipmap, None, false);
+        assert_eq!(grass.receipt(), old_near.receipt());
+        assert_eq!(grass.rows(), old_near.rows());
+        assert_eq!(grass.medium_receipt().filled_cells, 8);
+        eprintln!(
+            "medium cold near={:?} medium={:?}",
+            grass.receipt(),
+            grass.medium_receipt()
+        );
+        grass.update_with_medium(camera, origin, &clipmap, None, true);
+        old_near.update(camera, origin, &clipmap, None, true);
+        assert_eq!(grass.receipt(), old_near.receipt());
+        assert_eq!(grass.rows(), old_near.rows());
+        assert_eq!(grass.rows(), grass.owned_near_rows());
+        assert_eq!(grass.medium_receipt().cells, 544);
+        assert_eq!(grass.medium_receipt().near_ready_cells, 81);
+        assert_eq!(grass.medium_receipt().fallback_cells, 0);
+        check(&grass, &clipmap, origin);
+        // Independent full acceptance enumeration and ordered top-two rank.
+        for (&cell, roots) in &grass.medium.cells {
+            let mut probes = 0;
+            let mut all: Vec<_> = (0..128)
+                .filter_map(|slot| canonical_grass_candidate(cell, slot, None, &mut probes))
+                .collect();
+            all.sort_by_key(|r| medium_rank(cell, r.slot));
+            assert_eq!(roots, &all[..all.len().min(2)]);
+        }
+        eprintln!(
+            "medium settled near={:?} medium={:?}",
+            grass.receipt(),
+            grass.medium_receipt()
+        );
+        let mut previous = camera;
+        for moved in [[-136., 0.], [-152., 16.], [-136., 0.], camera] {
+            let old = grass.cells.clone();
+            clipmap.refresh_with_cover(moved, 3, false, None, true)?;
+            grass.update_with_medium(moved, origin, &clipmap, None, false);
+            old_near.update(moved, origin, &clipmap, None, false);
+            assert_eq!(grass.receipt(), old_near.receipt());
+            assert_eq!(grass.rows(), old_near.rows());
+            let r = grass.medium_receipt();
+            let c = moved.map(|v| (v / 16.).floor() as i32);
+            assert!(r.filled_cells <= 8 && r.field_evaluations <= 8 * 128 * 5);
+            assert!(r.derived_cells > 0 || previous != camera);
+            assert!(r.fallback_cells > 0);
+            for (&cell, roots) in &old {
+                if !grass_cell_in(cell, c, 4) && grass_cell_in(cell, c, 12) {
+                    assert_eq!(grass.medium.cells[&cell], medium_from_near(cell, roots));
+                }
+            }
+            check(&grass, &clipmap, origin);
+            eprintln!(
+                "medium movement {previous:?}->{moved:?} near={:?} medium={r:?}",
+                grass.receipt()
+            );
+            previous = moved;
+        }
+        grass.update_with_medium(camera, origin, &clipmap, None, true);
+        assert!(!grass.update_with_medium(camera, origin, &clipmap, None, false));
+        assert_eq!(grass.medium_receipt().field_evaluations, 0);
+        assert_eq!(grass.medium_receipt().projected_roots, 0);
+        let shifted = DVec3::new(512., 0., -512.);
+        let before = grass.medium_rows().to_vec();
+        assert!(grass.update_with_medium(camera, shifted, &clipmap, None, false));
+        assert_eq!(grass.medium_receipt().field_evaluations, 0);
+        for (a, b) in before.iter().zip(grass.medium_rows()) {
+            assert!((a.position - (b.position + shifted.as_vec3())).length() < 0.0002);
+            assert_eq!(a.scale.to_bits(), b.scale.to_bits());
+        }
+        check(&grass, &clipmap, shifted);
+        // Actual one-ring committed fixture: its edge crosses several
+        // canonical cells. Existing near partial rows remain in raw receipt,
+        // but an unavailable whole cell cannot replace its prepared parent.
+        let mut partial = SampleClipmap::new()?;
+        partial.geometry = GeoClipmap::new(GeoClipmapConfig {
+            ring_count: 1,
+            ..Default::default()
+        })?;
+        grass.update_with_medium([-248., 0.], origin, &clipmap, None, true);
+        // Choose a real committed edge that contains a ranked parent but
+        // excludes another accepted child, independently before projection.
+        let mut near_oracle = VistaGrass::default();
+        near_oracle.update(camera, origin, &clipmap, None, true);
+        let mut fixture = None;
+        'find: for dx in -8..=8 {
+            for dz in -8..=8 {
+                let anchor = [
+                    camera[0] + f64::from(dx) * 4.,
+                    camera[1] + f64::from(dz) * 4.,
+                ];
+                partial
+                    .geometry
+                    .update(&|_: f64, _: f64| 50., anchor, 1, true)?;
+                for (&cell, roots) in &near_oracle.cells {
+                    let valid = |root: &GrassRoot| {
+                        partial.surface_height_at(root.xz[0], root.xz[1]).is_some()
+                    };
+                    if let Some(parent) = grass.medium.cells.get(&cell)
+                        && !parent.is_empty()
+                        && parent.iter().all(valid)
+                        && roots.iter().any(valid)
+                        && roots.iter().any(|r| !valid(r))
+                    {
+                        fixture = Some((anchor, cell));
+                        break 'find;
+                    }
+                }
+            }
+        }
+        let fixture = fixture.expect("actual partial edge with prepared parent");
+        eprintln!("medium partial fixture {fixture:?}");
+        partial.surface_revision = clipmap.surface_revision().wrapping_add(1);
+        grass.update_with_medium(camera, origin, &partial, None, true);
+        let mut partial_cells = 0;
+        let mut parent_ready = 0;
+        let mut empty_cells = 0;
+        for (&cell, roots) in &grass.cells {
+            let valid = roots
+                .iter()
+                .filter(|r| partial.surface_height_at(r.xz[0], r.xz[1]).is_some())
+                .count();
+            if roots.is_empty() {
+                empty_cells += 1;
+                assert!(grass.projected_cells.contains_key(&cell));
+            } else if valid > 0 && valid < roots.len() {
+                partial_cells += 1;
+                assert!(!grass.projected_cells.contains_key(&cell));
+                let mut probes = 0;
+                if let Some(parent) = grass.medium.cells.get(&cell)
+                    && let Some(rows) = project_grass_cell(parent, &partial, origin, &mut probes)
+                    && !rows.is_empty()
+                {
+                    parent_ready += 1;
+                    assert!(rows.iter().all(|r| grass.medium_rows().contains(r)));
+                }
+            }
+        }
+        eprintln!(
+            "medium actual partial cells={partial_cells} ready parent={parent_ready} empty={empty_cells} near={:?} medium={:?}",
+            grass.receipt(),
+            grass.medium_receipt()
+        );
+        assert!(partial_cells > 0 && parent_ready > 0 && empty_cells > 0);
+        check(&grass, &partial, origin);
+        // Real terrain revision changes projection without changing canonical
+        // accepted identities; invalidation releases both logical caches.
+        grass.update_with_medium(camera, origin, &clipmap, None, false);
+        assert_eq!(grass.rows(), grass.owned_near_rows());
+        grass.invalidate();
+        assert!(grass.rows().is_empty() && grass.medium_rows().is_empty());
+        grass.update_with_medium([4000., 4000.], origin, &clipmap, None, false);
+        assert_eq!(grass.medium_receipt().filled_cells, 8);
+        grass.update_with_medium([f64::NAN, 0.], origin, &clipmap, None, false);
+        assert!(grass.cells.is_empty() && grass.medium.cells.is_empty());
+        Ok(())
+    }
     #[test]
     fn prop_streamer_stays_bounded_and_skips_sanctuary() {
         let mut s = CellPropStreamer::new();
