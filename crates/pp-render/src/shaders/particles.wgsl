@@ -57,7 +57,7 @@ fn vs_main(in: VsIn) -> VsOut {
     let additive = in.params.x > 0.5;
     var color = in.color.rgb * select(received, vec3<f32>(1.0), additive);
     if (aerial_enabled()) {
-        let transfer = aerial_transfer(in.pos_size.xyz);
+        let transfer = weighted_aerial_transfer(in.pos_size.xyz);
         // Additive contributions are emitted light only. Alpha smoke receives
         // the surface-like airlight before premultiplied alpha compositing.
         color = color * transfer.transmittance + select(transfer.inscatter, vec3<f32>(0.0), additive);

@@ -161,6 +161,7 @@ pub struct AerialPerspective {
     camera_altitude_m: f64,
     rayleigh_density: f32,
     aerosol_density: f32,
+    blend_weight: f32,
 }
 
 impl AerialPerspective {
@@ -187,6 +188,7 @@ impl AerialPerspective {
             camera_altitude_m,
             rayleigh_density,
             aerosol_density,
+            blend_weight: 1.0,
         })
     }
 
@@ -195,6 +197,22 @@ impl AerialPerspective {
         Self::new(camera_altitude_m, 1.0, 1.0)
     }
 
+    /// Blend complete artistic and physical view-transfer outputs in linear
+    /// HDR. Existing constructors retain exactly the full physical endpoint.
+    /// Zero retains the artistic endpoint; nonfinite/out-of-range values fail.
+    pub fn with_blend_weight(mut self, weight: f32) -> EngineResult<Self> {
+        if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
+            return Err(EngineError::InvalidArgument(
+                "invalid aerial blend weight".into(),
+            ));
+        }
+        self.blend_weight = weight;
+        Ok(self)
+    }
+
+    pub const fn blend_weight(self) -> f32 {
+        self.blend_weight
+    }
     /// Absolute camera altitude in meters, independent of the renderer's local origin.
     pub const fn camera_altitude_m(self) -> f64 {
         self.camera_altitude_m

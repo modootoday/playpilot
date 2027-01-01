@@ -1099,6 +1099,22 @@ impl AshenGameState {
         SeoulScaleWorldField::sample_height(wx, wz, Some(&local_fn))
     }
 
+    /// View transfer is controlled by canonical camera clearance, not the
+    /// locomotion/streaming mode or distance from spawn. Between 20 and
+    /// 120 metres above the analytical terrain, transition smoothly from
+    /// authored near-ground mood fog to the existing physical vista.
+    pub fn aerial_blend_weight(&self) -> f32 {
+        let eye = self.camera_world_pos;
+        if !eye.is_finite() {
+            return 0.0;
+        }
+        let clearance = eye.y - self.sample_world_height_f64(eye.x, eye.z);
+        if !clearance.is_finite() {
+            return 0.0;
+        }
+        let t = ((clearance - 20.0) / 100.0).clamp(0.0, 1.0);
+        (t * t * t * (t * (t * 6.0 - 15.0) + 10.0)) as f32
+    }
     /// Refresh engine geometry and sample materials, retaining pending GPU
     /// dependencies until the renderer acknowledges the entire batch.
     /// Rendering-only distant forest cache; no new colliders/gameplay state.
@@ -2573,10 +2589,15 @@ impl AshenGameState {
         } else {
             self.active_grading = target_grading;
         }
-        if self.open_world_vista_mode {
+        let aerial_weight = self.aerial_blend_weight();
+        if aerial_weight >= 1.0 {
             desired.fog_start = 420.0;
             desired.fog_end = 18_500.0;
             desired.fog_density = 0.00010;
+        } else if aerial_weight > 0.0 {
+            desired.fog_start += (420.0 - desired.fog_start) * aerial_weight;
+            desired.fog_end += (18_500.0 - desired.fog_end) * aerial_weight;
+            desired.fog_density += (0.00010 - desired.fog_density) * aerial_weight;
         }
         self.current_atm =
             interpolate_mood(&self.current_atm, &desired, (dt * 2.2).clamp(0.0, 1.0));
