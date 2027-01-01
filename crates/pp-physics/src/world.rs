@@ -4,7 +4,7 @@
 //! ascending-slot iteration order so two worlds given identical inputs produce
 //! bit-identical trajectories and query results.
 
-use pp_base::{DVec3, EngineError, EngineResult, Quat, SlotMap, Vec3};
+use pp_base::{DQuat, DVec3, EngineError, EngineResult, Quat, SlotMap, Vec3};
 
 use crate::abi::{
     BodyKind, CharacterMoveDesc, CharacterMoveResult, ColliderShapeDesc, ColliderShapeKind,
@@ -1456,17 +1456,14 @@ fn compute_body_contact(a: &BodyEntry, b: &BodyEntry) -> Option<(Vec3, f32)> {
             );
             sphere_vs_obb(c_b, r_b, a.position, a.rotation, half).map(|(n, pen)| (-n, pen))
         }
-        (ColliderShapeKind::Box, ColliderShapeKind::Box) => {
-            let ha = rotated_box_world_half_extents(
-                Vec3::new(a.shape.params[0], a.shape.params[1], a.shape.params[2]),
-                a.rotation,
-            );
-            let hb = rotated_box_world_half_extents(
-                Vec3::new(b.shape.params[0], b.shape.params[1], b.shape.params[2]),
-                b.rotation,
-            );
-            aabb_vs_aabb(a.position, ha, b.position, hb)
-        }
+        (ColliderShapeKind::Box, ColliderShapeKind::Box) => obb_vs_obb(
+            a.position,
+            a.rotation,
+            Vec3::new(a.shape.params[0], a.shape.params[1], a.shape.params[2]),
+            b.position,
+            b.rotation,
+            Vec3::new(b.shape.params[0], b.shape.params[1], b.shape.params[2]),
+        ),
         _ => None,
     }
 }
@@ -1541,24 +1538,73 @@ fn sphere_vs_obb(
     }
 }
 
-fn aabb_vs_aabb(pa: DVec3, ha: Vec3, pb: DVec3, hb: Vec3) -> Option<(Vec3, f32)> {
-    let diff = pb - pa;
-    let ox = (ha.x + hb.x) as f64 - diff.x.abs();
-    let oy = (ha.y + hb.y) as f64 - diff.y.abs();
-    let oz = (ha.z + hb.z) as f64 - diff.z.abs();
-    if ox <= 0.0 || oy <= 0.0 || oz <= 0.0 {
+/// Single linear contact from the 15 separating axes of oriented boxes.
+/// All support distances use relative f64 coordinates. This is not a contact
+/// manifold or angular solver; the caller retains its existing response.
+fn obb_vs_obb(pa: DVec3, qa: Quat, ha: Vec3, pb: DVec3, qb: Quat, hb: Vec3) -> Option<(Vec3, f32)> {
+    let delta = pb - pa;
+    if !delta.is_finite()
+        || !ha.is_finite()
+        || !hb.is_finite()
+        || ha.min_element() <= 0.0
+        || hb.min_element() <= 0.0
+    {
         return None;
     }
-    if ox <= oy && ox <= oz {
-        let sign = if diff.x >= 0.0 { 1.0 } else { -1.0 };
-        Some((Vec3::new(sign, 0.0, 0.0), ox as f32))
-    } else if oy <= oz {
-        let sign = if diff.y >= 0.0 { 1.0 } else { -1.0 };
-        Some((Vec3::new(0.0, sign, 0.0), oy as f32))
-    } else {
-        let sign = if diff.z >= 0.0 { 1.0 } else { -1.0 };
-        Some((Vec3::new(0.0, 0.0, sign), oz as f32))
+    let basis = |q: Quat| {
+        let [x, y, z, w] = q.to_array().map(f64::from);
+        let q = DQuat::from_xyzw(x, y, z, w);
+        if !q.is_finite() || q.length_squared() == 0.0 {
+            return None;
+        }
+        let q = q.normalize();
+        Some([q * DVec3::X, q * DVec3::Y, q * DVec3::Z])
+    };
+    let aa = basis(qa)?;
+    let bb = basis(qb)?;
+    let ha = ha.as_dvec3();
+    let hb = hb.as_dvec3();
+    let mut best_depth = f64::INFINITY;
+    let mut best_normal = DVec3::ZERO;
+    let mut test_axis = |axis: DVec3| {
+        // Scale before normalization so nonzero almost-parallel cross
+        // products are not dropped by a length-squared cutoff.
+        let max = axis.abs().max_element();
+        if max == 0.0 {
+            return Some(());
+        }
+        let scaled = axis / max;
+        let n = scaled / scaled.length();
+        let radius = |basis: [DVec3; 3], half: DVec3| {
+            half.x * basis[0].dot(n).abs()
+                + half.y * basis[1].dot(n).abs()
+                + half.z * basis[2].dot(n).abs()
+        };
+        let signed = delta.dot(n);
+        let depth = radius(aa, ha) + radius(bb, hb) - signed.abs();
+        if !depth.is_finite() || depth <= 0.0 {
+            return None;
+        }
+        // Fixed axis order and strict comparison preserve deterministic ties.
+        if depth < best_depth {
+            best_depth = depth;
+            best_normal = if signed < 0.0 { -n } else { n };
+        }
+        Some(())
+    };
+    for axis in aa.into_iter().chain(bb) {
+        test_axis(axis)?;
     }
+    for a in aa {
+        for b in bb {
+            test_axis(a.cross(b))?;
+        }
+    }
+    let normal = best_normal.as_vec3();
+    let depth = best_depth as f32;
+    // The existing contact seam is f32. Unrepresentable positive depths
+    // cannot be safely passed to its positional correction.
+    (normal.is_finite() && depth.is_finite() && depth > 0.0).then_some((normal, depth))
 }
 
 fn capsule_vs_body(
@@ -1879,4 +1925,265 @@ fn ray_vs_heightfield(
     }
 
     None
+}
+
+#[cfg(test)]
+mod obb_contact_tests {
+    use super::*;
+
+    // Independent corner-interval construction. Derive the rotation matrix
+    // directly from normalized quaternion components; interval translation
+    // depth handles containment rather than just overlapping interval length.
+    fn corner_oracle(qa: Quat, ha: Vec3, qb: Quat, hb: Vec3, delta: DVec3) -> (f64, DVec3) {
+        let basis = |q: Quat| {
+            let [x, y, z, w] = q.to_array().map(f64::from);
+            let k = 2. / (x * x + y * y + z * z + w * w);
+            [
+                DVec3::new(
+                    1. - k * (y * y + z * z),
+                    k * (x * y + w * z),
+                    k * (x * z - w * y),
+                ),
+                DVec3::new(
+                    k * (x * y - w * z),
+                    1. - k * (x * x + z * z),
+                    k * (y * z + w * x),
+                ),
+                DVec3::new(
+                    k * (x * z + w * y),
+                    k * (y * z - w * x),
+                    1. - k * (x * x + y * y),
+                ),
+            ]
+        };
+        let aa = basis(qa);
+        let bb = basis(qb);
+        let corners = |basis: [DVec3; 3], half: Vec3, center: DVec3| -> [DVec3; 8] {
+            std::array::from_fn(|i| {
+                let d = |axis: usize, extent: f32| {
+                    f64::from(extent)
+                        * if i & (1_usize << axis) == 0_usize {
+                            -1.
+                        } else {
+                            1.
+                        }
+                };
+                center + basis[0] * d(0, half.x) + basis[1] * d(1, half.y) + basis[2] * d(2, half.z)
+            })
+        };
+        let a = corners(aa, ha, DVec3::ZERO);
+        let b = corners(bb, hb, delta);
+        let mut axes = Vec::from(aa);
+        axes.extend(bb);
+        for u in aa {
+            for v in bb {
+                axes.push(u.cross(v));
+            }
+        }
+        let mut shallow = (f64::INFINITY, DVec3::ZERO);
+        for axis in axes {
+            if axis == DVec3::ZERO {
+                continue;
+            }
+            let n = axis.normalize();
+            let interval = |corners: &[DVec3; 8]| {
+                corners
+                    .iter()
+                    .map(|p| p.dot(n))
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                        (lo.min(v), hi.max(v))
+                    })
+            };
+            let (al, ah) = interval(&a);
+            let (bl, bh) = interval(&b);
+            let plus = ah - bl;
+            let minus = bh - al;
+            let depth = plus.min(minus);
+            if depth < shallow.0 {
+                shallow = (depth, if plus <= minus { n } else { -n });
+            }
+        }
+        shallow
+    }
+
+    #[test]
+    fn obb_sat_corner_oracle_and_precision() {
+        let mut seed = 0x71b678cfa3d2b401_u64;
+        let mut rand = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) / 16_777_216.
+        };
+        let mut separated = 0;
+        let mut contacts = 0;
+        let mut worst = 0_f64;
+        let mut worst_unit = 0_f32;
+        for _ in 0..4096 {
+            let mut rot = || {
+                Quat::from_rotation_z((rand() - 0.5) * 6.)
+                    * Quat::from_rotation_y((rand() - 0.5) * 6.)
+                    * Quat::from_rotation_x((rand() - 0.5) * 6.)
+            };
+            let qa = rot().normalize();
+            let qb = rot().normalize();
+            let ha = Vec3::new(0.05 + rand() * 2., 0.05 + rand() * 2., 0.05 + rand() * 2.);
+            let hb = Vec3::new(0.05 + rand() * 2., 0.05 + rand() * 2., 0.05 + rand() * 2.);
+            let delta = DVec3::new(
+                (f64::from(rand()) - 0.5) * 9.,
+                (f64::from(rand()) - 0.5) * 9.,
+                (f64::from(rand()) - 0.5) * 9.,
+            );
+            let oracle = corner_oracle(qa, ha, qb, hb, delta);
+            let actual = obb_vs_obb(DVec3::ZERO, qa, ha, delta, qb, hb);
+            if oracle.0 <= 0. {
+                separated += 1;
+                assert!(
+                    actual.is_none(),
+                    "separated corner oracle {oracle:?} actual {actual:?}"
+                );
+            } else {
+                contacts += 1;
+                let (normal, depth) = actual.expect("positive corner overlap");
+                let depth_err = (f64::from(depth) - oracle.0).abs();
+                worst = worst.max(depth_err);
+                worst_unit = worst_unit.max((normal.length() - 1.).abs());
+                assert!(depth_err < 1e-6);
+                assert!(
+                    normal.dot(oracle.1.as_vec3()) > 1. - 2e-6,
+                    "normal oracle mismatch"
+                );
+                let (swapped, reverse_depth) =
+                    obb_vs_obb(delta, qb, hb, DVec3::ZERO, qa, ha).unwrap();
+                assert!((depth - reverse_depth).abs() < 1e-6 && swapped.dot(normal) < -1. + 2e-6);
+                let neg = |q: Quat| {
+                    let [x, y, z, w] = q.to_array();
+                    Quat::from_xyzw(-x, -y, -z, -w)
+                };
+                assert_eq!(
+                    obb_vs_obb(DVec3::ZERO, neg(qa), ha, delta, neg(qb), hb),
+                    actual
+                );
+            }
+        }
+        assert!(separated > 0 && contacts > 0);
+        let half = Vec3::new(2., 0.5, 0.25);
+        for angle in [0., 1e-7, 1e-5, 0.7] {
+            let q = Quat::from_rotation_y(angle);
+            for d in [0.375, 0.75] {
+                let delta = DVec3::new(0., 0., d);
+                let oracle = corner_oracle(Quat::IDENTITY, half, q, half, delta);
+                let actual = obb_vs_obb(DVec3::ZERO, Quat::IDENTITY, half, delta, q, half);
+                assert_eq!(actual.is_some(), oracle.0 > 0.);
+                if let Some((n, p)) = actual {
+                    assert!((f64::from(p) - oracle.0).abs() < 1e-6);
+                    assert!(n.dot(oracle.1.as_vec3()) > 1. - 2e-6);
+                }
+            }
+        }
+        for delta in [
+            DVec3::new(0., 0., 0.5),
+            DVec3::new(4., 1., 0.),
+            DVec3::new(4., 1., 0.5),
+            DVec3::new(0., 0., 0.5009765625),
+        ] {
+            assert!(
+                obb_vs_obb(
+                    DVec3::ZERO,
+                    Quat::IDENTITY,
+                    half,
+                    delta,
+                    Quat::IDENTITY,
+                    half
+                )
+                .is_none()
+            );
+        }
+        let contained = obb_vs_obb(
+            DVec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::splat(2.),
+            DVec3::new(0., 0., 0.25),
+            Quat::IDENTITY,
+            Vec3::splat(0.5),
+        )
+        .unwrap();
+        assert_eq!(contained, (Vec3::Z, 2.25));
+        let coincident = obb_vs_obb(
+            DVec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::ONE,
+            DVec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::ONE,
+        );
+        assert_eq!(coincident, Some((Vec3::X, 2.)));
+        assert_eq!(
+            coincident,
+            obb_vs_obb(
+                DVec3::ZERO,
+                Quat::IDENTITY,
+                Vec3::ONE,
+                DVec3::ZERO,
+                Quat::IDENTITY,
+                Vec3::ONE
+            )
+        );
+        let q = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        let delta = DVec3::new(0.2, 0., 0.2);
+        let actual = obb_vs_obb(DVec3::ZERO, q, half, delta, q, half).unwrap();
+        let shift = DVec3::new(100_000., -10_000., -100_000.);
+        let shifted = obb_vs_obb(shift, q, half, shift + delta, q, half).unwrap();
+        assert!((actual.1 - shifted.1).abs() < 1e-6 && actual.0.dot(shifted.0) > 1. - 2e-6);
+        let thin = Vec3::new(1., 0.5, 1e-5);
+        assert!(
+            obb_vs_obb(
+                DVec3::ZERO,
+                Quat::IDENTITY,
+                thin,
+                DVec3::new(0., 0., 1e-5),
+                Quat::IDENTITY,
+                thin
+            )
+            .unwrap()
+            .1 > 0.
+        );
+        assert!(
+            obb_vs_obb(
+                DVec3::ZERO,
+                Quat::IDENTITY,
+                thin,
+                DVec3::new(0., 0., 3e-5),
+                Quat::IDENTITY,
+                thin
+            )
+            .is_none()
+        );
+        assert!(
+            obb_vs_obb(
+                DVec3::splat(1e308),
+                Quat::IDENTITY,
+                half,
+                DVec3::splat(-1e308),
+                Quat::IDENTITY,
+                half
+            )
+            .is_none()
+        );
+        assert!(
+            obb_vs_obb(
+                DVec3::ZERO,
+                Quat::IDENTITY,
+                Vec3::splat(f32::MAX),
+                DVec3::ZERO,
+                Quat::IDENTITY,
+                Vec3::splat(f32::MAX)
+            )
+            .is_none()
+        );
+        eprintln!(
+            "OBB corner oracle cases=4096 separated={separated} contacts={contacts} max_depth_error={worst:.12} max_unit_error={worst_unit:.12}; containment depth={} and large-origin/near-parallel/thin/touch controls",
+            contained.1
+        );
+    }
 }
