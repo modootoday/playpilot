@@ -540,6 +540,9 @@ pub struct AshenGameState {
     pub vista_grass_blades: bool,
     pub vista_grass_uploaded: bool,
     pub(super) vista_grass_batch: Option<pp_render::GpuFoliageBatchId>,
+    pub(super) medium_grass_batch: Option<pp_render::GpuFoliageBatchId>,
+    pub(super) medium_grass_selection: super::GrassSelection,
+    pub(super) medium_grass_dirty: bool,
     pub(super) sanctuary_grass_origin: DVec3,
     pub(super) sanctuary_grass_visible: bool,
     pub vista_grass_upload_dirty: bool,
@@ -1055,6 +1058,9 @@ impl AshenGameState {
             vista_grass_blades: true,
             vista_grass_uploaded: false,
             vista_grass_batch: None,
+            medium_grass_batch: None,
+            medium_grass_selection: super::GrassSelection::default(),
+            medium_grass_dirty: true,
             sanctuary_grass_origin: DVec3::ZERO,
             sanctuary_grass_visible: true,
             vista_grass_upload_dirty: false,
@@ -1143,6 +1149,7 @@ impl AshenGameState {
             self.distant_forest.invalidate();
             self.vista_grass.invalidate();
             self.vista_grass_upload_dirty = true;
+            self.medium_grass_dirty = true;
         }
         let local_fn = |x: f32, z: f32| self.terrain.height_at(x, z);
         let force = force || self.clipmap_force_refresh;
