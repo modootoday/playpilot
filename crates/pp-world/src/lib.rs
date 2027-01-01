@@ -8,6 +8,7 @@ pub mod baked_world;
 pub mod biome;
 pub mod cdlod;
 pub mod cell_grid;
+pub mod corridor_grade;
 pub mod coverage;
 pub mod foliage;
 pub mod geo_clipmap;
@@ -24,6 +25,7 @@ pub use baked_world::{
 };
 pub use biome::normalize_squared_weights;
 pub use cell_grid::{BoundedCellWriter, CellGridStreamer, CellWindow, FiniteCellGrid};
+pub use corridor_grade::{CorridorGradeRequest, CorridorGradeResult, grade_heightfield_corridor};
 pub use coverage::{CoverageReadiness, CoverageTier};
 pub use foliage::{FoliageInstance, FoliageSystem, PaintPatchConfig, ScatterConfig};
 pub use geo_clipmap::{
