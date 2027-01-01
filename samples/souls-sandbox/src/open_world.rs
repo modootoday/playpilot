@@ -1944,6 +1944,43 @@ impl VistaGrass {
     pub fn medium_rows(&self) -> &[VistaGrassRow] {
         &self.medium.rows
     }
+    #[cfg(all(test, not(target_arch = "wasm32"), feature = "native-demo"))]
+    pub(crate) fn test_patch_old_clearance(
+        &self,
+        x: f64,
+        z: f64,
+        clearance: f64,
+        revision: u64,
+    ) -> Option<bool> {
+        if self.projected_revision != Some(revision) {
+            return None;
+        }
+        let min = [
+            ((x - clearance) / GRASS_CELL_M).floor() as i32,
+            ((z - clearance) / GRASS_CELL_M).floor() as i32,
+        ];
+        let max = [
+            ((x + clearance) / GRASS_CELL_M).floor() as i32,
+            ((z + clearance) / GRASS_CELL_M).floor() as i32,
+        ];
+        for iz in min[1]..=max[1] {
+            for ix in min[0]..=max[0] {
+                let cell = [ix, iz];
+                if !self.projected_cells.contains_key(&cell) {
+                    return None;
+                }
+                let roots = self.cells.get(&cell)?;
+                if roots
+                    .iter()
+                    .any(|root| (root.xz[0] - x).hypot(root.xz[1] - z) < clearance)
+                {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    }
+
     pub fn owned_near_rows(&self) -> &[VistaGrassRow] {
         &self.medium.near_rows
     }
