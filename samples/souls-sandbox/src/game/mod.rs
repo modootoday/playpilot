@@ -1771,11 +1771,11 @@ mod native_runner {
         Ok(())
     }
     #[test]
-    fn ordinary_forest_irregular_crown_shape_diagnostic() -> EngineResult<()> {
+    fn ordinary_forest_irregular_crown_shape_redistribution_diagnostic() -> EngineResult<()> {
         use pp_base::{DVec3, Mat4, Quat, Vec3};
         use pp_render::{
             MeshData, PbrVertex, SceneDrawItem, TreeProxyDetail, build_cylinder_mesh,
-            build_ordinary_tree_proxy_mesh, build_spectral_tree_proxy_mesh,
+            build_ordinary_tree_proxy_mesh,
         };
         use std::f32::consts::TAU;
         let (width, height) = (640, 360);
@@ -1796,112 +1796,135 @@ mod native_runner {
         let diagnostic_mesh =
             build_ordinary_tree_proxy_mesh(14., bark, foliage, foliage, TreeProxyDetail::Medium);
         let h = 14.;
-        let mut candidate = MeshData::new();
-        let trunk = build_cylinder_mesh(
-            h * 0.043,
-            h * 0.016,
-            h * 0.62,
-            6,
-            bark,
-            [0.78, 0.04],
-            [0.; 3],
-        );
-        candidate.append_transformed(
-            &trunk,
-            Mat4::from_translation(Vec3::Y * h * 0.29),
-            None,
-            None,
-        );
-        let trunk_triangles = candidate.indices.len() / 3;
-        // Two actual connected tapered woody branches start within the trunk
-        // and end within the deliberately asymmetric upper clumps.
-        for (start, end) in [
-            (Vec3::new(0., 0.43, 0.), Vec3::new(-0.20, 0.71, -0.04)),
-            (Vec3::new(0., 0.38, 0.), Vec3::new(0.20, 0.64, 0.07)),
-        ] {
-            let a = start * h;
-            let b = end * h;
-            let axis = b - a;
-            let branch = build_cylinder_mesh(
-                h * 0.022,
-                h * 0.008,
-                axis.length(),
-                4,
+        let build_candidate = |redistribute: bool| {
+            let mut candidate = MeshData::new();
+            let trunk = build_cylinder_mesh(
+                h * 0.043,
+                h * 0.016,
+                h * 0.62,
+                6,
                 bark,
                 [0.78, 0.04],
                 [0.; 3],
             );
             candidate.append_transformed(
-                &branch,
-                Mat4::from_rotation_translation(
-                    Quat::from_rotation_arc(Vec3::Y, axis.normalize()),
-                    (a + b) * 0.5,
-                ),
+                &trunk,
+                Mat4::from_translation(Vec3::Y * h * 0.29),
                 None,
                 None,
             );
-        }
-        let woody_triangles = candidate.indices.len() / 3;
-        // Deliberately unequal clump heights, offsets, ring phases and radii.
-        // Fixed deterministic profile, no per-root shape data.
-        let clumps = [
-            (Vec3::new(-0.04, 0.79, 0.03), Vec3::new(0.22, 0.17, 0.19)),
-            (Vec3::new(-0.20, 0.71, -0.04), Vec3::new(0.17, 0.15, 0.16)),
-            (Vec3::new(0.20, 0.64, 0.07), Vec3::new(0.17, 0.14, 0.17)),
-            (Vec3::new(0.05, 0.67, 0.19), Vec3::new(0.16, 0.13, 0.16)),
-            (Vec3::new(-0.03, 0.74, -0.18), Vec3::new(0.17, 0.15, 0.17)),
-            (Vec3::new(0.14, 0.86, -0.09), Vec3::new(0.13, 0.11, 0.12)),
-        ];
-        for (k, (center, radii)) in clumps.into_iter().enumerate() {
-            let center = center * h;
-            let radii = radii * h;
-            let base = candidate.vertices.len() as u32;
-            let vertex = |q: Vec3, uv: [f32; 2]| {
-                let position = center + q * radii;
-                let normal = (q / radii).normalize();
-                PbrVertex::new(
-                    position.to_array(),
-                    normal.to_array(),
-                    foliage,
-                    [uv[0], uv[1], 0.62, 0.],
+            let trunk_triangles = candidate.indices.len() / 3;
+            // Two actual connected tapered woody branches start within the trunk
+            // and end within the deliberately asymmetric upper clumps.
+            for (start, end) in [
+                (Vec3::new(0., 0.43, 0.), Vec3::new(-0.20, 0.71, -0.04)),
+                (Vec3::new(0., 0.38, 0.), Vec3::new(0.20, 0.64, 0.07)),
+            ] {
+                let a = start * h;
+                let b = end * h;
+                let axis = b - a;
+                let branch = build_cylinder_mesh(
+                    h * 0.022,
+                    h * 0.008,
+                    axis.length(),
+                    4,
+                    bark,
+                    [0.78, 0.04],
                     [0.; 3],
-                    1.,
-                )
+                );
+                candidate.append_transformed(
+                    &branch,
+                    Mat4::from_rotation_translation(
+                        Quat::from_rotation_arc(Vec3::Y, axis.normalize()),
+                        (a + b) * 0.5,
+                    ),
+                    None,
+                    None,
+                );
+            }
+            let woody_triangles = candidate.indices.len() / 3;
+            // Deliberately unequal clump heights, offsets, ring phases and radii.
+            // Fixed deterministic profile, no per-root shape data.
+            let clumps = if redistribute {
+                [
+                    (Vec3::new(-0.02, 0.79, 0.015), Vec3::new(0.23, 0.20, 0.225)),
+                    (
+                        Vec3::new(-0.20, 0.63, 0.035),
+                        Vec3::new(0.185, 0.165, 0.185),
+                    ),
+                    (Vec3::new(0.20, 0.66, -0.025), Vec3::new(0.185, 0.18, 0.18)),
+                    (Vec3::new(0.025, 0.63, 0.205), Vec3::new(0.18, 0.16, 0.15)),
+                    (Vec3::new(-0.065, 0.68, -0.20), Vec3::new(0.18, 0.17, 0.155)),
+                    (Vec3::new(0.13, 0.81, -0.08), Vec3::new(0.15, 0.16, 0.14)),
+                ]
+            } else {
+                [
+                    (Vec3::new(-0.04, 0.79, 0.03), Vec3::new(0.22, 0.17, 0.19)),
+                    (Vec3::new(-0.20, 0.71, -0.04), Vec3::new(0.17, 0.15, 0.16)),
+                    (Vec3::new(0.20, 0.64, 0.07), Vec3::new(0.17, 0.14, 0.17)),
+                    (Vec3::new(0.05, 0.67, 0.19), Vec3::new(0.16, 0.13, 0.16)),
+                    (Vec3::new(-0.03, 0.74, -0.18), Vec3::new(0.17, 0.15, 0.17)),
+                    (Vec3::new(0.14, 0.86, -0.09), Vec3::new(0.13, 0.11, 0.12)),
+                ]
             };
-            candidate.vertices.push(vertex(Vec3::NEG_Y, [0.5, 0.]));
-            for ring in 0..2 {
-                let y = if ring == 0 { -0.36 } else { 0.42 };
-                for j in 0..=6 {
-                    let j0 = j % 6;
-                    let angle = j0 as f32 * TAU / 6. + k as f32 * 0.37 + ring as f32 * 0.21;
-                    let radial = [0.94, 0.79, 0.96, 0.86, 1., 0.82][(j0 + k + ring * 2) % 6];
-                    let q = Vec3::new(angle.cos() * radial, y, angle.sin() * radial);
-                    candidate
-                        .vertices
-                        .push(vertex(q, [j as f32 / 6., (y + 1.) / 2.]));
+            for (k, (center, radii)) in clumps.into_iter().enumerate() {
+                let center = center * h;
+                let radii = radii * h;
+                let base = candidate.vertices.len() as u32;
+                let vertex = |q: Vec3, uv: [f32; 2]| {
+                    let position = center + q * radii;
+                    let normal = (q / radii).normalize();
+                    PbrVertex::new(
+                        position.to_array(),
+                        normal.to_array(),
+                        foliage,
+                        [uv[0], uv[1], 0.62, 0.],
+                        [0.; 3],
+                        1.,
+                    )
+                };
+                candidate.vertices.push(vertex(Vec3::NEG_Y, [0.5, 0.]));
+                for ring in 0..2 {
+                    let y = if ring == 0 { -0.36 } else { 0.42 };
+                    for j in 0..=6 {
+                        let j0 = j % 6;
+                        let angle = j0 as f32 * TAU / 6. + k as f32 * 0.37 + ring as f32 * 0.21;
+                        let radial = if redistribute {
+                            [0.99, 0.90, 0.98, 0.93, 1., 0.89]
+                        } else {
+                            [0.94, 0.79, 0.96, 0.86, 1., 0.82]
+                        }[(j0 + k + ring * 2) % 6];
+                        let q = Vec3::new(angle.cos() * radial, y, angle.sin() * radial);
+                        candidate
+                            .vertices
+                            .push(vertex(q, [j as f32 / 6., (y + 1.) / 2.]));
+                    }
+                }
+                candidate.vertices.push(vertex(Vec3::Y, [0.5, 1.]));
+                let mut face = |i: u32, j: u32, k: u32| {
+                    let mut idx = [base + i, base + j, base + k];
+                    let v = idx.map(|i| Vec3::from_array(candidate.vertices[i as usize].pos));
+                    let n = (v[1] - v[0]).cross(v[2] - v[0]);
+                    assert!(n.length_squared() > 1e-8);
+                    if n.dot((v[0] + v[1] + v[2]) / 3. - center) < 0. {
+                        idx.swap(1, 2);
+                    }
+                    candidate.indices.extend(idx);
+                };
+                for j in 0..6u32 {
+                    face(0, 1 + j, 2 + j);
+                    face(1 + j, 8 + j, 2 + j);
+                    face(2 + j, 8 + j, 9 + j);
+                    face(15, 9 + j, 8 + j);
                 }
             }
-            candidate.vertices.push(vertex(Vec3::Y, [0.5, 1.]));
-            let mut face = |i: u32, j: u32, k: u32| {
-                let mut idx = [base + i, base + j, base + k];
-                let v = idx.map(|i| Vec3::from_array(candidate.vertices[i as usize].pos));
-                let n = (v[1] - v[0]).cross(v[2] - v[0]);
-                assert!(n.length_squared() > 1e-8);
-                if n.dot((v[0] + v[1] + v[2]) / 3. - center) < 0. {
-                    idx.swap(1, 2);
-                }
-                candidate.indices.extend(idx);
-            };
-            for j in 0..6u32 {
-                face(0, 1 + j, 2 + j);
-                face(1 + j, 8 + j, 2 + j);
-                face(2 + j, 8 + j, 9 + j);
-                face(15, 9 + j, 8 + j);
-            }
-        }
-        assert_eq!(trunk_triangles, 24);
-        assert_eq!(woody_triangles, 56);
-        assert_eq!(candidate.indices.len() / 3, 200);
+            assert_eq!(trunk_triangles, 24);
+            assert_eq!(woody_triangles, 56);
+            assert_eq!(candidate.indices.len() / 3, 200);
+            (candidate, woody_triangles)
+        };
+        let (v1, _) = build_candidate(false);
+        let (candidate, woody_triangles) = build_candidate(true);
         let all_bounds = |mesh: &MeshData| {
             mesh.vertices.iter().fold(
                 (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
@@ -1913,6 +1936,11 @@ mod native_runner {
         };
         let old_bounds = all_bounds(&diagnostic_mesh);
         let new_bounds = all_bounds(&candidate);
+        // Candidate may redistribute inside the old measured envelope, not grow it.
+        assert!(new_bounds.0.cmpge(old_bounds.0 - Vec3::splat(1e-5)).all());
+        assert!(new_bounds.1.cmple(old_bounds.1 + Vec3::splat(1e-5)).all());
+        assert_eq!(v1.vertices.len(), candidate.vertices.len());
+        assert_eq!(v1.indices.len(), candidate.indices.len());
         for v in &candidate.vertices {
             let n = Vec3::from_array(v.normal);
             assert!(
@@ -1971,6 +1999,7 @@ mod native_runner {
             crowns(&diagnostic_mesh),
             crowns(&far_mesh),
             crowns(&candidate),
+            crowns(&v1),
         ];
         assert!(crown_sets.iter().all(|c| !c.is_empty()));
         // Crown triangle rasterization at two independent world-grid resolutions.
@@ -2119,21 +2148,27 @@ mod native_runner {
         let dry = [-192., -128., -64., 64., 128., 192.]
             .into_iter()
             .map(|dx| [bx + dx, bz])
-            .find(|[x, z]| state.sample_world_height_f64(*x, *z) > -15.5);
-        eprintln!("crown shape dry-edge preflight {dry:?}");
+            .collect::<Vec<_>>();
         let mut views = vec![
             ("C", [384., -384.]),
             ("A", [8576., -1664.]),
             ("B", [8448., 1920.]),
         ];
-        if let Some(center) = dry {
-            views.push(("D", center));
-        }
+        views.extend(dry.into_iter().map(|center| ("D", center)));
+        let mut dry_selected = false;
         let mut populations = Vec::new();
         for (label, center) in views {
+            if label == "D" && dry_selected {
+                break;
+            }
             let x = center[0];
             let z = center[1];
-            let pos = DVec3::new(x, state.sample_world_height_f64(x, z) + 0.02, z);
+            let h = state.sample_world_height_f64(x, z);
+            if label == "D" && h <= -15.5 {
+                eprintln!("dry preflight {center:?} analytic height={h} reject wet");
+                continue;
+            }
+            let pos = DVec3::new(x, h + 0.02, z);
             state.render_origin = crate::open_world::snap_render_origin(pos).unwrap();
             state.player_world_pos = pos;
             state.player_pos = (pos - state.render_origin).as_vec3();
@@ -2174,6 +2209,72 @@ mod native_runner {
             super::configure_vista_rendering(&mut renderer, &state)?;
             super::refresh_world_grass(&mut state, &mut renderer, &assets, true)?;
             state.refresh_distant_forest(true);
+            // Predeclared dry offsets and cardinal headings; choose first
+            // visible old stand contribution before rendering any candidate.
+            if label == "D" {
+                if !ground.is_finite() || ground <= -15.5 {
+                    eprintln!("dry preflight {center:?} committed height={ground} reject wet");
+                    continue;
+                }
+                let mut chosen = None;
+                for (yaw, dir) in [
+                    ("N", DVec3::Z),
+                    ("E", DVec3::X),
+                    ("S", DVec3::NEG_Z),
+                    ("W", DVec3::NEG_X),
+                ] {
+                    state.camera_world_target = eye + dir * 20.;
+                    state.camera_target =
+                        (state.camera_world_target - state.render_origin).as_vec3();
+                    super::configure_vista_rendering(&mut renderer, &state)?;
+                    super::refresh_world_grass(&mut state, &mut renderer, &assets, true)?;
+                    let probe = build_scene_frame(&state, &assets, width as f32 / height as f32);
+                    let pr = probe.stand_draw_range.clone();
+                    let mut off = probe.draw_items[..pr.start].to_vec();
+                    off.extend_from_slice(&probe.draw_items[pr.end..]);
+                    let capture = |renderer: &mut GpuSceneRenderer, draws: &[SceneDrawItem]| {
+                        renderer.render_frame_to_rgba8_with_foliage_batches(
+                            &SceneFrameInput {
+                                camera: probe.camera,
+                                lighting: probe.lighting,
+                                draw_items: draws,
+                                skinned_draws: &probe.skinned_draws,
+                                bone_matrices: &probe.bone_matrices,
+                                ribbon_vertices: &probe.ribbon_vertices,
+                                point_lights: &probe.point_lights,
+                                particles: &probe.particles,
+                                foliage_mesh: super::foliage_mesh(&state, &assets),
+                                debug_lines: probe.debug_lines.as_ref(),
+                            },
+                            super::foliage_batch(&state, &assets).as_slice(),
+                        )
+                    };
+                    let old = capture(&mut renderer, &probe.draw_items)?;
+                    let off = capture(&mut renderer, &off)?;
+                    let delta = old
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(off.as_chunks::<4>().0)
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    eprintln!(
+                        "dry preflight {center:?} yaw={yaw} committed={ground} actual roots={} old/off pixels={delta}",
+                        pr.len()
+                    );
+                    if delta > 0 && !pr.is_empty() {
+                        chosen = Some(yaw);
+                        break;
+                    }
+                }
+                if chosen.is_none() {
+                    continue;
+                }
+                dry_selected = true;
+                eprintln!(
+                    "dry selected first qualifying {center:?} yaw={chosen:?} before candidate capture"
+                );
+            }
             let scene = build_scene_frame(&state, &assets, width as f32 / height as f32);
             let lo = [x - 128., z - 128.];
             let hi = [x + 256., z + 256.];
@@ -2256,6 +2357,45 @@ mod native_runner {
                 eye_closure(&geometry_new, local_eye, 16, 64),
                 eye_closure(&geometry_new, local_eye, 32, 128),
             ];
+            let v1_halo: Vec<_> = geometry_new
+                .iter()
+                .map(|(m, k)| (*m, if *k == 3 { 4 } else { *k }))
+                .collect();
+            let v1_cover = [
+                raster(&v1_halo, state.render_origin, lo, 1.),
+                raster(&v1_halo, state.render_origin, lo, 0.5),
+            ];
+            let v1_eye = [
+                eye_closure(&v1_halo, local_eye, 16, 64),
+                eye_closure(&v1_halo, local_eye, 32, 128),
+            ];
+            let mut full_old = geometry_old.clone();
+            let mut full_new = geometry_new.clone();
+            let mut full_v1 = v1_halo.clone();
+            for item in &scene.draw_items[range.clone()] {
+                let p = item.model.transform_point3(Vec3::ZERO).as_dvec3() + state.render_origin;
+                if !(p.x >= lo[0] - 40.
+                    && p.x < hi[0] + 40.
+                    && p.z >= lo[1] - 40.
+                    && p.z < hi[1] + 40.)
+                {
+                    full_old.push((item.model, 1));
+                    full_new.push((item.model, 3));
+                    full_v1.push((item.model, 4));
+                }
+            }
+            let full_eye = |g: &[(Mat4, usize)]| {
+                [
+                    eye_closure(g, local_eye, 16, 64),
+                    eye_closure(g, local_eye, 32, 128),
+                ]
+            };
+            eprintln!(
+                "crown shape {label} same-halo V1 ground={v1_cover:?} eye={v1_eye:?}; historical full-root eye old={:?} V1={:?} V2={:?}",
+                full_eye(&full_old),
+                full_eye(&full_v1),
+                full_eye(&full_new)
+            );
             let mut items = scene.draw_items.clone();
             for item in &mut items[range.clone()] {
                 item.mesh = candidate_handle;
@@ -2332,6 +2472,7 @@ mod native_runner {
             }
         }
         assert_eq!(&populations[..3], &[("C", 22), ("A", 266), ("B", 116)]);
+        eprintln!("crown shape dry qualifying view selected={dry_selected}");
         renderer.release_mesh(candidate_handle)?;
         assert_eq!(renderer.resource_usage(), usage);
         Ok(())
