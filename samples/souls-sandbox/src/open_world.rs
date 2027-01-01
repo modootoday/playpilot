@@ -3967,6 +3967,222 @@ mod tests {
     }
 
     #[test]
+    fn authored_road_topology_independent_capability_preflight() {
+        // Diagnostic only: independent bounded Floyd-Warshall oracle over the
+        // actual authored coordinates. Production PolylineField is not a graph.
+        type Point = [f64; 2];
+        type Graph = (
+            Vec<Point>,
+            Vec<(usize, usize)>,
+            Vec<Vec<f64>>,
+            Vec<Vec<Option<usize>>>,
+        );
+        let canonical = |p: Point| p.map(|v| if v == 0. { 0. } else { v });
+        let graph = |chains: &[&[Point]], cap: usize| -> Option<Graph> {
+            let count = chains
+                .iter()
+                .try_fold(0usize, |n, c| n.checked_add(c.len()))?;
+            if count > cap || count > 128 || chains.iter().any(|c| c.len() < 2) {
+                return None;
+            }
+            let mut nodes: Vec<_> = chains
+                .iter()
+                .flat_map(|c| c.iter().copied())
+                .map(canonical)
+                .collect();
+            if nodes.iter().flatten().any(|v| !v.is_finite()) {
+                return None;
+            }
+            nodes.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+            nodes.dedup();
+            let id = |p: Point| nodes.iter().position(|&q| q == canonical(p)).unwrap();
+            let mut edges = Vec::new();
+            for chain in chains {
+                for seg in chain.windows(2) {
+                    let a = id(seg[0]);
+                    let b = id(seg[1]);
+                    let d = (seg[0][0] - seg[1][0]).hypot(seg[0][1] - seg[1][1]);
+                    if a == b || !d.is_finite() || d <= 0. {
+                        return None;
+                    }
+                    edges.push((a.min(b), a.max(b)));
+                }
+            }
+            edges.sort_unstable();
+            edges.dedup();
+            let n = nodes.len();
+            let mut d = vec![vec![f64::INFINITY; n]; n];
+            let mut next = vec![vec![None; n]; n];
+            for i in 0..n {
+                d[i][i] = 0.;
+                next[i][i] = Some(i);
+            }
+            for &(i, j) in &edges {
+                let w = (nodes[i][0] - nodes[j][0]).hypot(nodes[i][1] - nodes[j][1]);
+                d[i][j] = w;
+                d[j][i] = w;
+                next[i][j] = Some(j);
+                next[j][i] = Some(i);
+            }
+            for k in 0..n {
+                for i in 0..n {
+                    for j in 0..n {
+                        let alt = d[i][k] + d[k][j];
+                        if alt < d[i][j] {
+                            d[i][j] = alt;
+                            next[i][j] = next[i][k];
+                        }
+                    }
+                }
+            }
+            Some((nodes, edges, d, next))
+        };
+        let route =
+            |(nodes, edges, d, next): &Graph, a: Point, b: Point| -> Option<(Vec<Point>, f64)> {
+                let mut i = nodes.iter().position(|&p| p == canonical(a))?;
+                let j = nodes.iter().position(|&p| p == canonical(b))?;
+                let cost = d[i][j];
+                if !cost.is_finite() {
+                    return None;
+                }
+                let mut path = vec![nodes[i]];
+                while i != j {
+                    let k = next[i][j]?;
+                    assert!(edges.contains(&(i.min(k), i.max(k))));
+                    i = k;
+                    path.push(nodes[i]);
+                    if path.len() > nodes.len() {
+                        return None;
+                    }
+                }
+                Some((path, cost))
+            };
+        let chains: Vec<_> = ROAD_CHAINS.iter().map(|(points, _)| *points).collect();
+        let occurrences: usize = chains.iter().map(|c| c.len()).sum();
+        let g = graph(&chains, 26).unwrap();
+        let (nodes, edges, d, _) = &g;
+        let comps = (0..nodes.len())
+            .filter(|&i| (0..i).all(|j| !d[i][j].is_finite()))
+            .count();
+        let degree = |p: Point| {
+            let id = nodes.iter().position(|&q| q == p).unwrap();
+            edges.iter().filter(|&&(a, b)| a == id || b == id).count()
+        };
+        assert_eq!(
+            (
+                occurrences,
+                nodes.len(),
+                edges.len(),
+                comps,
+                edges.len() + comps - nodes.len()
+            ),
+            (26, 19, 20, 1, 2)
+        );
+        assert_eq!(
+            (
+                degree([0., 21.8]),
+                degree([7200., -1600.]),
+                degree([-8100., 680.])
+            ),
+            (4, 3, 1)
+        );
+        assert!(GRACE_WAYPOINTS.iter().all(|w| nodes.contains(&w.xz)));
+        let start = [-640., -7420.];
+        let end = [6200., 6600.];
+        let (points, length) = route(&g, start, end).unwrap();
+        assert_eq!(
+            points,
+            vec![
+                start,
+                [2050., -7900.],
+                [4800., -8200.],
+                [6250., -4800.],
+                [7200., -1600.],
+                [4600., 2950.],
+                end
+            ]
+        );
+        assert!((length - 21758.878179275078).abs() < 1e-9);
+        let reverse = route(&g, end, start).unwrap();
+        assert_eq!(reverse.0, points.iter().copied().rev().collect::<Vec<_>>());
+        assert_eq!(route(&g, start, start).unwrap(), (vec![start], 0.));
+        assert!(route(&g, start, [123., 456.]).is_none());
+        let reverse_chains: Vec<Vec<Point>> = chains
+            .iter()
+            .rev()
+            .map(|c| c.iter().copied().rev().collect())
+            .collect();
+        let refs: Vec<_> = reverse_chains.iter().map(Vec::as_slice).collect();
+        assert_eq!(graph(&refs, 26).unwrap(), g);
+        assert!(graph(&chains, 25).is_none());
+        eprintln!(
+            "actual authored ROAD_CHAINS: occurrences={occurrences}, nodes={}, edges={}, components={comps}, cycles=2, Grace={}, degree 4/3/1, independent planar route={points:?}, length={length:.12}, reverse={:.12}",
+            nodes.len(),
+            edges.len(),
+            GRACE_WAYPOINTS.len(),
+            reverse.1
+        );
+        let main = [[-4., 0.], [4., 0.]];
+        let split = [[-4., 0.], [0., 0.], [4., 0.]];
+        let branch = [[0., -3.], [0., 0.]];
+        let cross = [[0., -3.], [0., 3.]];
+        let cross_split = [[0., -3.], [-0., 0.], [0., 3.]];
+        let t0 = graph(&[&main, &branch], 8).unwrap();
+        let t1 = graph(&[&split, &branch], 8).unwrap();
+        let x0 = graph(&[&main, &cross], 8).unwrap();
+        let x1 = graph(&[&split, &cross_split], 8).unwrap();
+        assert!(route(&t0, branch[0], main[0]).is_none());
+        assert_eq!(route(&t1, branch[0], main[0]).unwrap().1, 7.);
+        assert!(route(&x0, main[0], cross[1]).is_none());
+        assert_eq!(route(&x1, main[0], cross[1]).unwrap().1, 7.);
+        // The actual existing geometric query gives zero distance for each
+        // touching/crossing chain in both topologies, without a route contract.
+        for c in [
+            &main[..],
+            &split[..],
+            &branch[..],
+            &cross[..],
+            &cross_split[..],
+        ] {
+            assert_eq!(
+                PolylineField::new(c)
+                    .unwrap()
+                    .distance_squared_capped(0., 0., 1.),
+                0.
+            );
+        }
+        let rev = [[4., 0.], [-4., 0.]];
+        let duplicate = graph(&[&main, &rev], 4).unwrap();
+        assert_eq!((duplicate.0.len(), duplicate.1.len()), (2, 1));
+        assert!(graph(&[&main, &rev], 3).is_none());
+        let seam0 = [[-1., -1.], [-0., 0.]];
+        let seam1 = [[0., -0.], [1., 1.]];
+        assert!(route(&graph(&[&seam0, &seam1], 4).unwrap(), seam0[0], seam1[1]).is_some());
+        let seam_offset = [[f64::from_bits(1), 0.], [1., 1.]];
+        assert!(
+            route(
+                &graph(&[&seam0, &seam_offset], 4).unwrap(),
+                seam0[0],
+                seam_offset[1]
+            )
+            .is_none()
+        );
+        let collapsed = [[0., 0.], [-0., 0.]];
+        assert!(graph(&[&collapsed], 2).is_none());
+        assert!(
+            PolylineField::new(&collapsed).is_some(),
+            "existing degenerate geometry contract unchanged"
+        );
+        let invalid = [[0., 0.], [f64::NAN, 1.]];
+        let overflow = [[-f64::MAX, 0.], [f64::MAX, 0.]];
+        assert!(graph(&[&invalid], 2).is_none());
+        assert!(graph(&[&overflow], 2).is_none());
+        eprintln!(
+            "actual PolylineField crossing zero distance for five chains; independent diagnostic T/X unsplit disconnected, split planar7; oriented duplicate dedup, one-bit seam nonweld, signed zero connects, invalid/cap/degenerate diagnostic rejects. Existing production capability remains geometry-only; no actual authored network route consumer established."
+        );
+    }
+
+    #[test]
     fn roads_and_tributaries_connect_regions_continuously() {
         for wp in &GRACE_WAYPOINTS {
             if wp.id != "grace_ashen_gate" {
