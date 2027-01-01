@@ -1210,7 +1210,15 @@ impl GpuSceneRenderer {
                     && self.texture_set(mesh, item.material_id).is_none()
                     && self.shader_sources.is_builtin(SceneShader::PbrScene)
             });
-            raw.extend_from_slice(&[layer, flag(water), 0.0, flags]);
+            let biome_ground = mesh.is_some_and(|mesh| {
+                mesh.biome_ground
+                    && mesh.biome_profile_valid
+                    && item.tint[3] == 1.0
+                    && item.material_id == crate::MaterialAtlasId::MossEarth as u32
+                    && self.texture_set(mesh, item.material_id).is_none()
+                    && self.shader_sources.is_builtin(SceneShader::PbrScene)
+            });
+            raw.extend_from_slice(&[layer, flag(water), flag(biome_ground), flags]);
         }
         let bytes: &[u8] = bytemuck::cast_slice(&raw);
         let grow = bytes.len() > self.draw_instances.capacity_bytes;
@@ -3389,6 +3397,236 @@ mod tests {
     }
 
     #[cfg(all(not(target_arch = "wasm32"), feature = "gpu-renderer"))]
+    #[test]
+    fn biome_ground_mode_lifecycle_and_canonical_phase() -> EngineResult<()> {
+        use crate::{
+            MaterialAtlasId, MaterialTextures, MeshData, PbrVertex, RenderCamera, RenderSettings,
+            SceneLightingParams, SurfaceLobe,
+        };
+        use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+        use pp_base::DVec3;
+        let (w, h) = (127, 95);
+        let mut r = GpuSceneRenderer::new_headless(w, h)?;
+        r.set_settings(RenderSettings {
+            cloud_coverage: 0.0,
+            antialiasing: false,
+            ..Default::default()
+        });
+        r.set_depth_mode(SceneDepthMode::ReverseInfinite);
+        r.set_static_batching(true);
+        let make = |cover, dry| {
+            let v = |x, z| {
+                PbrVertex::new(
+                    [x, 0., z],
+                    [0., 1., 0.],
+                    [0.45, 0.40, 0.31, 1.],
+                    [cover, dry, 0.78, 0.0],
+                    [0.; 3],
+                    1.,
+                )
+            };
+            let mut m = MeshData::new();
+            m.push_quad(v(-4., -6.), v(-4., 6.), v(4., 6.), v(4., -6.));
+            m
+        };
+        let zero = make(0.0, 0.0);
+        let meadow = make(0.85, 0.15);
+        let litter = make(0.55, 0.7);
+        let id = r.upload_mesh(&zero)?;
+        let another = r.upload_mesh(&zero)?;
+        let usage = r.resource_usage();
+        let center = DVec3::new(18., 0., -34.);
+        let origin = DVec3::ZERO;
+        let mut lighting = SceneLightingParams {
+            enable_ssao: false,
+            enable_god_rays: false,
+            bloom_intensity: 0.,
+            time_sec: 1.25,
+            ..Default::default()
+        };
+        lighting.atmosphere.sun_intensity = 0.;
+        lighting.atmosphere.fog_density = 0.;
+        let render = |r: &mut GpuSceneRenderer,
+                      center: DVec3,
+                      origin: DVec3,
+                      id,
+                      mat: u32,
+                      alpha: f32|
+         -> EngineResult<Vec<[f32; 4]>> {
+            r.set_procedural_material_origin(origin)?;
+            let camera = RenderCamera {
+                position: (center + DVec3::new(0., 4., 6.) - origin).as_vec3(),
+                target: (center - origin).as_vec3(),
+                ..Default::default()
+            };
+            let mut draw =
+                SceneDrawItem::new(id, Mat4::from_translation((center - origin).as_vec3()));
+            draw.material_id = mat;
+            draw.casts_shadow = false;
+            draw.tint[3] = alpha;
+            r.render_frame_to_rgba8(&SceneFrameInput {
+                camera,
+                lighting,
+                draw_items: &[draw],
+                ..Default::default()
+            })?;
+            read_water_color_depth(r)
+        };
+        let moss = MaterialAtlasId::MossEarth as u32;
+        let baseline = render(&mut r, center, origin, id, moss, 1.)?;
+        let counts = r.static_frame_receipt();
+        r.set_static_biome_ground(id, true)?;
+        assert_eq!(render(&mut r, center, origin, id, moss, 1.)?, baseline);
+        assert_eq!(r.static_frame_receipt(), counts);
+        assert_eq!(r.static_preparation_receipt().written_bytes, 112);
+        assert_eq!(r.resource_usage(), usage);
+        assert_eq!(render(&mut r, center, origin, id, moss, 1.)?, baseline);
+        assert_eq!(r.static_preparation_receipt().written_bytes, 0);
+        r.replace_mesh(id, &meadow)?;
+        let actual = render(&mut r, center, origin, id, moss, 1.)?;
+        let mask: Vec<_> = actual.iter().map(|p| p[3] > 0.).collect();
+        let count = mask.iter().filter(|&&m| m).count();
+        assert!(count > 1000);
+        let changed = actual
+            .iter()
+            .zip(&baseline)
+            .filter(|(a, b)| a[..3] != b[..3])
+            .count();
+        assert!(changed > 1000);
+        assert!(
+            actual
+                .iter()
+                .zip(&baseline)
+                .all(|(a, b)| a[3] == b[3] && a.iter().all(|v| v.is_finite()))
+        );
+        assert_eq!(r.resource_usage(), usage);
+        let shift = DVec3::new(512., 0., -512.);
+        let rebased = render(&mut r, center, shift, id, moss, 1.)?;
+        let mean = actual
+            .iter()
+            .zip(&rebased)
+            .zip(&mask)
+            .filter(|(_, m)| **m)
+            .map(|((a, b), _)| (0..3).map(|i| f64::from((a[i] - b[i]).abs())).sum::<f64>())
+            .sum::<f64>()
+            / (count * 3) as f64;
+        let moved = render(
+            &mut r,
+            center + DVec3::new(21.5, 0., 12.),
+            origin,
+            id,
+            moss,
+            1.,
+        )?;
+        let different = actual
+            .iter()
+            .zip(&moved)
+            .zip(&mask)
+            .filter(|(_, m)| **m)
+            .map(|((a, b), _)| (0..3).map(|i| f64::from((a[i] - b[i]).abs())).sum::<f64>())
+            .sum::<f64>()
+            / (count * 3) as f64;
+        eprintln!(
+            "biome ground HDR material fixture common={count} changed={changed} origin rebase mean={mean:.9} different absolute position mean={different:.9}"
+        );
+        assert!(mean < 0.001 && different > 0.001);
+        r.replace_mesh_batch(&[(id, &litter)])?;
+        let dry = render(&mut r, center, origin, id, moss, 1.)?;
+        assert!(
+            dry.iter()
+                .zip(&actual)
+                .filter(|(a, b)| a[..3] != b[..3])
+                .count()
+                > 1000
+        );
+        assert!(dry.iter().zip(&actual).all(|(a, b)| a[3] == b[3]));
+        r.replace_mesh_batch(&[(id, &meadow)])?;
+        assert_eq!(render(&mut r, center, origin, id, moss, 1.)?, actual);
+        let mut invalid = meadow.clone();
+        invalid.vertices[0].uv_rough_metal[0] = 1.1;
+        assert!(r.replace_mesh(id, &invalid).is_err());
+        assert!(
+            r.replace_mesh_batch(&[(another, &litter), (id, &invalid)])
+                .is_err()
+        );
+        assert_eq!(r.resource_usage(), usage);
+        assert_eq!(render(&mut r, center, origin, id, moss, 1.)?, actual);
+        let mut translucent = meadow.clone();
+        translucent.vertices[0].color[3] = 0.5;
+        assert!(r.replace_mesh(id, &translucent).is_err());
+        assert!(
+            r.set_static_surface_mode(id, StaticSurfaceMode::OpaqueWater)
+                .is_err()
+        );
+        let texture = TextureAssetChunk {
+            width: 1,
+            height: 1,
+            format: TexturePixelFormat::Rgba8UnormSrgb,
+            mips: vec![vec![255; 4]],
+        };
+        let set = r.upload_texture_set(&MaterialTextures {
+            base_color: &texture,
+            normal: None,
+            occlusion_roughness_metallic: None,
+            emissive: None,
+            coverage: SurfaceCoverage::Solid,
+        })?;
+        assert!(r.set_mesh_textures(id, Some(set)).is_err());
+        let stone = MaterialAtlasId::WeatheredStone as u32;
+        let fallback = render(&mut r, center, origin, id, stone, 1.)?;
+        let lobe_mat = SceneDrawItem::new(id, Mat4::IDENTITY)
+            .with_material(moss)
+            .with_lobe(SurfaceLobe::Clearcoat)
+            .material_id;
+        let lobe_fallback = render(&mut r, center, origin, id, lobe_mat, 1.)?;
+        let nonopaque = render(&mut r, center, origin, id, moss, 0.7)?;
+        let custom = format!(
+            "{}\n// custom diagnostic",
+            SceneShader::PbrScene.builtin_source()
+        );
+        r.reload_shader(SceneShader::PbrScene, &custom)?;
+        let custom_fallback = render(&mut r, center, origin, id, moss, 1.)?;
+        r.set_static_biome_ground(id, false)?;
+        assert_eq!(render(&mut r, center, origin, id, stone, 1.)?, fallback);
+        assert_eq!(
+            render(&mut r, center, origin, id, lobe_mat, 1.)?,
+            lobe_fallback
+        );
+        assert_eq!(render(&mut r, center, origin, id, moss, 0.7)?, nonopaque);
+        assert_eq!(
+            render(&mut r, center, origin, id, moss, 1.)?,
+            custom_fallback
+        );
+        r.reload_shader(
+            SceneShader::PbrScene,
+            SceneShader::PbrScene.builtin_source(),
+        )?;
+        assert_eq!(render(&mut r, center, origin, id, moss, 1.)?, baseline);
+        r.set_mesh_textures(id, Some(set))?;
+        assert!(r.set_static_biome_ground(id, true).is_err());
+        r.set_mesh_textures(id, None)?;
+        r.release_texture_set(set)?;
+        r.set_static_surface_mode(id, StaticSurfaceMode::OpaqueWater)?;
+        assert!(r.set_static_biome_ground(id, true).is_err());
+        r.set_static_surface_mode(id, StaticSurfaceMode::Pbr)?;
+        r.replace_mesh(id, &invalid)?;
+        assert!(r.set_static_biome_ground(id, true).is_err());
+        r.replace_mesh(id, &meadow)?;
+        r.set_static_biome_ground(id, true)?;
+        assert_eq!(render(&mut r, center, origin, id, moss, 1.)?, actual);
+        r.release_mesh(id)?;
+        assert!(r.set_static_biome_ground(id, true).is_err());
+        let replacement = r.upload_mesh(&meadow)?;
+        assert_eq!(
+            render(&mut r, center, origin, replacement, moss, 1.)?,
+            baseline
+        );
+        r.release_mesh(replacement)?;
+        r.release_mesh(another)?;
+        assert_eq!(r.resource_usage().meshes, 0);
+        Ok(())
+    }
+
     #[test]
     fn procedural_material_phase_is_stable_across_origin_rebase() -> EngineResult<()> {
         use crate::{

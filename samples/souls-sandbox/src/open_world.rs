@@ -1045,6 +1045,40 @@ fn grass_cover_density(
     (wet * rock * snow * road * sanctuary * biome * patch).clamp(0.0, 1.0)
 }
 
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "native-demo"))]
+pub(crate) fn test_grass_cover_density(
+    x: f64,
+    z: f64,
+    height: f64,
+    normal: Vec3,
+    weights: [f64; RegionId::COUNT],
+    road: f64,
+) -> f64 {
+    grass_cover_density(x, z, height, normal, weights, road)
+}
+
+/// Render-only authored area response and dry/litter profile; never used for root admission.
+fn biome_ground_profile(density: f32, weights: [f64; RegionId::COUNT]) -> [f32; 2] {
+    if density < 0.0 || !density.is_finite() || weights.iter().any(|w| !w.is_finite()) {
+        return [0.0; 2];
+    }
+    let suitability: f64 = weights
+        .iter()
+        .zip([1.0, 0.75, 0.9, 0.65, 0.5, 0.42, 0.2])
+        .map(|(a, b)| a * b)
+        .sum();
+    let dry: f64 = weights
+        .iter()
+        .zip([0.15, 0.35, 0.18, 0.65, 0.55, 0.8, 0.9])
+        .map(|(a, b)| a * b)
+        .sum();
+    let d = f64::from(density.clamp(0.0, 1.0));
+    [
+        ((1.0 - (1.0 - d) * (1.0 - d) * (1.0 - d)) * suitability).clamp(0.0, 1.0) as f32,
+        dry.clamp(0.0, 1.0) as f32,
+    ]
+}
+
 fn grass_palette(weights: [f64; RegionId::COUNT]) -> [f32; 3] {
     let palette = [
         [0.17, 0.21, 0.08],
@@ -1280,18 +1314,18 @@ fn shade_ring(
         let normal = Vec3::from_array(v.normal);
         let mut shade =
             SeoulScaleWorldField::shade_surface_from_meta(wx, wz, h, normal, avg_nb, w, road);
+        let mut ground_profile = [0.0, 0.0];
         if grass_cover {
             let density = grass_cover_density(wx, wz, h, normal, w, road) as f32;
+            ground_profile = biome_ground_profile(density, w);
             let color = grass_palette(w);
             for (value, target) in shade.albedo.iter_mut().zip(color) {
                 *value += (target - *value) * density * 0.72;
             }
             shade.roughness += (0.96 - shade.roughness) * density;
         }
-        let uv = [
-            ((wx + WORLD_HALF_SPAN_M) / WORLD_SPAN_M) as f32,
-            ((wz + WORLD_HALF_SPAN_M) / WORLD_SPAN_M) as f32,
-        ];
+        // Explicit generated-terrain profile UVs; the built-in renderer
+        // reconstructs canonical texture coordinates from world position.
         vertices.push(PbrVertex::new(
             v.position,
             v.normal,
@@ -1301,12 +1335,7 @@ fn shade_ring(
                 shade.albedo[2].clamp(0.01, 1.0),
                 1.0,
             ],
-            [
-                uv[0].clamp(0.0, 1.0),
-                uv[1].clamp(0.0, 1.0),
-                shade.roughness,
-                0.02,
-            ],
+            [ground_profile[0], ground_profile[1], shade.roughness, 0.02],
             [0.0, 0.0, 0.0],
             shade.ao,
         ));
@@ -1340,6 +1369,12 @@ fn shade_ring(
                     let b = vertices[(z + dz) * stride + x + dx].uv_rough_metal[2];
                     let roughness = &mut vertices[z * stride + x].uv_rough_metal[2];
                     *roughness += (0.5 * (a + b) - *roughness) * t;
+                    for lane in 0..2 {
+                        let a = vertices[(z - dz) * stride + x - dx].uv_rough_metal[lane];
+                        let b = vertices[(z + dz) * stride + x + dx].uv_rough_metal[lane];
+                        let value = &mut vertices[z * stride + x].uv_rough_metal[lane];
+                        *value += (0.5 * (a + b) - *value) * t;
+                    }
                 }
             }
         }
@@ -2849,6 +2884,61 @@ fn catmull_rom_3d(p0: DVec3, p1: DVec3, p2: DVec3, p3: DVec3, t: f64) -> DVec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn biome_ground_profile_actual_regions_and_hard_masks() {
+        let meadow = SeoulScaleWorldField::sample_biome_weights(-160., -24.);
+        let canopy = SeoulScaleWorldField::sample_biome_weights(7600., -1600.);
+        let arid = SeoulScaleWorldField::sample_biome_weights(6600., 6500.);
+        assert!(meadow[0] > 0.9 && canopy[3] > 0.5 && arid[5] > 0.5);
+        let m = biome_ground_profile(0.6, meadow);
+        let f = biome_ground_profile(0.6, canopy);
+        let a = biome_ground_profile(0.6, arid);
+        assert!(m[0] > f[0] && f[0] > a[0] && m[1] < f[1] && f[1] < a[1]);
+        for w in [meadow, canopy, arid] {
+            let no_cover = biome_ground_profile(0., w);
+            assert_eq!(no_cover[0], 0.0);
+            assert_eq!(no_cover[1], biome_ground_profile(0.6, w)[1]);
+            assert_eq!(biome_ground_profile(f32::NAN, w), [0.; 2]);
+            for (x, z, h, n, road) in [
+                (0., 0., 20., Vec3::Y, 0.),
+                (-160., -24., -18., Vec3::Y, 0.),
+                (-160., -24., 500., Vec3::Y, 0.),
+                (-160., -24., 20., Vec3::X, 0.),
+                (-160., -24., 20., Vec3::Y, 1.),
+            ] {
+                assert_eq!(
+                    biome_ground_profile(grass_cover_density(x, z, h, n, w, road) as f32, w),
+                    no_cover
+                );
+            }
+        }
+        // Equal-admission profiles isolate the authored response; also sample
+        // actual terrain in each region without claiming observed ecology.
+        let mut actual = Vec::new();
+        for (x, z) in [(-160., -24.), (7600., -1600.), (6600., 6500.)] {
+            let mut best = (0.0, [0.; 2], [x, z]);
+            for dx in [-128., 0., 128.] {
+                for dz in [-128., 0., 128.] {
+                    let xx = x + dx;
+                    let zz = z + dz;
+                    let s = SeoulScaleWorldField::sample_surface(xx, zz, 1., None);
+                    let (_, w, road) = SeoulScaleWorldField::sample_height_and_meta(xx, zz, None);
+                    let d = grass_cover_density(xx, zz, s.height, s.normal, w, road);
+                    if d > best.0 {
+                        best = (d, biome_ground_profile(d as f32, w), [xx, zz]);
+                    }
+                }
+            }
+            assert!(
+                best.0 > 0.0 && best.1[0] > 0.0 && best.1.iter().all(|v| (0.0..=1.0).contains(v))
+            );
+            actual.push(best);
+        }
+        eprintln!(
+            "biome ground equal-admission meadow/canopy/arid {m:?}/{f:?}/{a:?}, actual field samples {actual:?}"
+        );
+    }
 
     #[test]
     fn snapped_sample_origin_preserves_authored_world_and_relative_bits() -> EngineResult<()> {

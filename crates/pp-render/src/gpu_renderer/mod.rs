@@ -87,6 +87,8 @@ struct GpuMesh {
     /// Authored texture set replacing the procedural atlas.
     textures: Option<GpuTextureSetId>,
     surface_mode: StaticSurfaceMode,
+    biome_ground: bool,
+    biome_profile_valid: bool,
     opaque_vertices: bool,
 }
 
@@ -945,6 +947,11 @@ impl GpuSceneRenderer {
     ) -> EngineResult<()> {
         self.check_texture_set(textures)?;
         let slot = self.meshes.get_mut(mesh.0).ok_or_else(|| unknown(mesh))?;
+        if slot.biome_ground && textures.is_some() {
+            return Err(EngineError::InvalidArgument(
+                "biome ground profiles are not authored texture UVs".into(),
+            ));
+        }
         slot.textures = textures;
         Ok(())
     }
@@ -1020,12 +1027,37 @@ impl GpuSceneRenderer {
         mode: StaticSurfaceMode,
     ) -> EngineResult<()> {
         let mesh = self.meshes.get_mut(id.0).ok_or_else(|| unknown(id))?;
+        if mode == StaticSurfaceMode::OpaqueWater && mesh.biome_ground {
+            return Err(EngineError::InvalidArgument(
+                "biome ground and opaque water are mutually exclusive".into(),
+            ));
+        }
         if mode == StaticSurfaceMode::OpaqueWater && !mesh.opaque_vertices {
             return Err(EngineError::InvalidArgument(
                 "opaque water requires opaque vertices".into(),
             ));
         }
         mesh.surface_mode = mode;
+        Ok(())
+    }
+
+    /// Opts a generated static terrain mesh into the built-in biome ground material.
+    /// UV.xy explicitly carries finite unit-interval cover and dry/litter factors.
+    /// The mesh must be opaque, untextured PBR; replacements retain this contract.
+    /// Only the default solid MossEarth draw and built-in shader interpret the profile.
+    /// A caller needing authored UVs must disable this mode and supply them.
+    pub fn set_static_biome_ground(&mut self, id: GpuMeshId, enabled: bool) -> EngineResult<()> {
+        let mesh = self.meshes.get_mut(id.0).ok_or_else(|| unknown(id))?;
+        if enabled
+            && (!mesh.biome_profile_valid
+                || mesh.textures.is_some()
+                || mesh.surface_mode != StaticSurfaceMode::Pbr)
+        {
+            return Err(EngineError::InvalidArgument(
+                "biome ground requires opaque unit-interval profiles and untextured PBR".into(),
+            ));
+        }
+        mesh.biome_ground = enabled;
         Ok(())
     }
 
@@ -1057,9 +1089,15 @@ impl GpuSceneRenderer {
     /// Replaces the GPU vertex/index buffers of an existing mesh handle, keeping its textures.
     pub fn replace_mesh(&mut self, id: GpuMeshId, mesh: &MeshData) -> EngineResult<()> {
         let slot = self.meshes.get_mut(id.0).ok_or_else(|| unknown(id))?;
+        if slot.biome_ground && !valid_biome_ground_profile(mesh) {
+            return Err(EngineError::InvalidArgument(
+                "invalid biome ground replacement profile".into(),
+            ));
+        }
         let replacement = GpuMesh {
             textures: slot.textures,
             surface_mode: slot.surface_mode,
+            biome_ground: slot.biome_ground,
             ..upload_mesh_buffers(&self.device, mesh)?
         };
         std::mem::replace(slot, replacement).destroy();
@@ -1070,25 +1108,32 @@ impl GpuSceneRenderer {
     /// material bindings remain stable; recoverable upload errors leave all old buffers live.
     /// Asynchronous device loss or GPU out-of-memory is not recoverable here.
     pub fn replace_mesh_batch(&mut self, meshes: &[(GpuMeshId, &MeshData)]) -> EngineResult<()> {
-        for (index, &(id, _)) in meshes.iter().enumerate() {
+        for (index, &(id, mesh)) in meshes.iter().enumerate() {
             if meshes[..index].iter().any(|(previous, _)| *previous == id) {
                 return Err(EngineError::InvalidArgument(
                     "duplicate mesh replacement handle".into(),
                 ));
             }
-            self.meshes.get(id.0).ok_or_else(|| unknown(id))?;
+            let current = self.meshes.get(id.0).ok_or_else(|| unknown(id))?;
+            if current.biome_ground && !valid_biome_ground_profile(mesh) {
+                return Err(EngineError::InvalidArgument(
+                    "invalid biome ground replacement profile".into(),
+                ));
+            }
         }
         let mut staged: Vec<(GpuMeshId, GpuMesh)> = Vec::with_capacity(meshes.len());
         for &(id, mesh) in meshes {
             let current = self.meshes.get(id.0).ok_or_else(|| unknown(id))?;
             let textures = current.textures;
             let surface_mode = current.surface_mode;
+            let biome_ground = current.biome_ground;
             match upload_mesh_buffers(&self.device, mesh) {
                 Ok(buffers) => staged.push((
                     id,
                     GpuMesh {
                         textures,
                         surface_mode,
+                        biome_ground,
                         ..buffers
                     },
                 )),
@@ -1811,8 +1856,19 @@ fn create_mesh_buffers(
         bounds_max,
         textures: None,
         surface_mode: StaticSurfaceMode::Pbr,
+        biome_ground: false,
+        biome_profile_valid: false,
         opaque_vertices: false,
     }
+}
+
+fn valid_biome_ground_profile(mesh: &MeshData) -> bool {
+    mesh.vertices.iter().all(|v| {
+        v.color[3] == 1.0
+            && v.uv_rough_metal[..2]
+                .iter()
+                .all(|x| (0.0..=1.0).contains(x))
+    })
 }
 
 fn upload_mesh_buffers(device: &wgpu::Device, mesh: &MeshData) -> EngineResult<GpuMesh> {
@@ -1834,6 +1890,7 @@ fn upload_mesh_buffers(device: &wgpu::Device, mesh: &MeshData) -> EngineResult<G
         mesh_bounds(mesh.vertices.iter().map(|v| v.pos)),
     );
     buffers.opaque_vertices = mesh.vertices.iter().all(|vertex| vertex.color[3] == 1.0);
+    buffers.biome_profile_valid = valid_biome_ground_profile(mesh);
     Ok(buffers)
 }
 

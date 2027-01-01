@@ -119,7 +119,8 @@ fn vs_main(in: VsIn) -> VsOut {
     out.emissive = select(in.emissive_ao.xyz, in.emissive_override.xyz, in.emissive_override.w > 0.5);
     out.uv = in.uv_rm.xy;
     out.surface = resolve_surface(in.mat_params.x, in.mat_params.w, 0u);
-    out.water = select(0u, 1u, in.mat_params.y > 0.5);
+    // Static draw lanes: 1 = opaque water, 2 = explicit biome profile.
+    out.water = select(select(0u, 2u, in.mat_params.z > 0.5), 1u, in.mat_params.y > 0.5);
     return out;
 }
 
@@ -344,6 +345,39 @@ fn shade_opaque_water(in: VsOut, base_n: vec3<f32>, v: vec3<f32>,
     return vec4<f32>(max(apply_fog(color, in.world_pos), vec3<f32>(0.0)), 1.0);
 }
 
+// Irregular world-space short-leaf markings. Each cell has a different
+// jittered center, direction, width and length. Neighbor evaluation keeps
+// marks continuous across cell boundaries. This is surface detail, not
+// rooted geometry or an ecological simulation.
+fn biome_leaf_marks(world_xz: vec2<f32>, footprint: f32) -> f32 {
+    let p = world_xz * 12.0;
+    let cell = floor(p);
+    let f = fract(p);
+    let aa = clamp(footprint * 12.0, 0.015, 0.65);
+    var leaf = 0.0;
+    for (var y = -1; y <= 1; y = y + 1) {
+        for (var x = -1; x <= 1; x = x + 1) {
+            let off = vec2<f32>(f32(x), f32(y));
+            let key = cell + off;
+            let h0 = hash31(vec3<f32>(key, 13.7));
+            let h1 = hash31(vec3<f32>(key, 29.1));
+            let h2 = hash31(vec3<f32>(key, 71.3));
+            let q = f - off - (vec2<f32>(h0,h1)*0.76 + vec2<f32>(0.12));
+            let a = h2 * 6.2831853;
+            let axis = vec2<f32>(cos(a), sin(a));
+            let long = dot(q, axis);
+            let across = dot(q, vec2<f32>(-axis.y, axis.x));
+            let half_len = 0.42 + 0.28*h1;
+            let half_width = 0.075 + 0.11*h0;
+            let taper = max(0.08, 1.0 - abs(long)/half_len);
+            let distance = max(abs(long)-half_len, abs(across)-half_width*taper);
+            let mark = 1.0 - smoothstep(-aa, aa, distance);
+            leaf = max(leaf, mark * (0.64 + 0.36*h2));
+        }
+    }
+    return leaf;
+}
+
 // `ssao_weight` scales how much the screen-space occlusion buffer darkens the surface.
 fn shade_surface(in: VsOut, world_normal: vec3<f32>, ssao_weight: f32) -> vec4<f32> {
     // Derivatives are taken once in uniform control flow, then passed to textureSampleGrad.
@@ -455,6 +489,42 @@ fn shade_surface(in: VsOut, world_normal: vec3<f32>, ssao_weight: f32) -> vec4<f
             rough = clamp(mix(rough, s.orm.g, 0.60 * mask), 0.06, 1.0);
             ao = ao * mix(1.0, s.orm.r, 0.75 * mask * fade);
             n = s.normal_ws;
+        }
+    }
+
+    // Explicit generated-only cover/dry profiles. Zero cover is an exact
+    // bypass; ordinary material, texture, skin and water paths never enter.
+    if (in.water == 2u && in.uv.x > 0.0) {
+        let canonical = in.world_pos + frame.material_origin.xyz;
+        if (all(abs(canonical) <= vec3<f32>(1e7))) {
+            let cover = clamp(in.uv.x, 0.0, 1.0);
+            let dry = clamp(in.uv.y, 0.0, 1.0);
+            let footprint = max(length(dpx.xz), length(dpy.xz));
+            // Fade the fine signal to its area-average approximation when
+            // the projected leaf scale becomes subpixel; broad patch remains.
+            let fine = 1.0 - smoothstep(0.014, 0.073, footprint);
+            let patch_fade = 1.0 - smoothstep(0.45, 1.9, footprint);
+            let clump_fade = 1.0 - smoothstep(0.08, 0.34, footprint);
+            var patch_noise = 0.5;
+            var clump = 0.5;
+            if (patch_fade > 0.0) {
+                patch_noise = mix(0.5, noise3(vec3<f32>(canonical.xz*0.51, 1.7)), patch_fade);
+            }
+            if (clump_fade > 0.0) {
+                clump = mix(0.5, noise3(vec3<f32>(canonical.xz*2.9, 4.2)), clump_fade);
+            }
+            let local_cover = clamp(cover + cover*(1.0-cover)*(patch_noise-0.5)*2.0, 0.0, 1.0);
+            var leaf = 0.40;
+            if (fine > 0.0) {
+                leaf = mix(leaf, biome_leaf_marks(canonical.xz, footprint), fine);
+            }
+            let color_leaf = mix(vec3<f32>(0.105,0.225,0.043), vec3<f32>(0.245,0.173,0.071), dry);
+            let leaf_tone = (0.54 + 1.30*leaf) * (0.78 + 0.44*clump);
+            let floor_color = color_leaf * leaf_tone;
+            let coverage = local_cover * (0.68 + 0.32*leaf);
+            albedo = mix(albedo, floor_color, coverage);
+            rough = mix(rough, 0.88 + 0.08*dry, coverage);
+            n = safe_normalize(mix(n, base_n, coverage), base_n);
         }
     }
 

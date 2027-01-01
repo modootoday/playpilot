@@ -927,6 +927,7 @@ pub fn build_and_upload_world_with_grass(
             .mesh(ring_idx)
             .ok_or_else(|| EngineError::Internal("missing initial clipmap mesh".into()))?;
         *slot = renderer.upload_mesh(mesh)?;
+        renderer.set_static_biome_ground(*slot, true)?;
     }
     let river_water_mesh = renderer.upload_mesh(&build_ashen_river_mesh())?;
     renderer
