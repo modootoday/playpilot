@@ -107,116 +107,158 @@ impl GrassSelection {
     }
 }
 
-/// Publish only after the committed terrain batch has succeeded. The original
-/// sanctuary pool is restored verbatim on leaving vista mode. A returned byte
-/// count is the actual contiguous queue write for foliage rows, not capacity.
+/// The authored disk extends at most 72 m from the canonical origin.
+/// A rolling 16 m / radius-four cell window extends at most 80 m per axis.
+/// Keep the authored pool in a conservative local overlap guard: window
+/// diagonal, existing 95 m camera shadow range, and 8 m deformation margin.
+/// Distant representation and arbitrary long-range shadows are separate policies.
+fn sanctuary_grass_near(camera: pp_base::DVec3) -> bool {
+    camera.is_finite()
+        && camera.x.hypot(camera.z) <= 72.0 + 80.0 * std::f64::consts::SQRT_2 + 95.0 + 8.0
+}
+
+/// Publish only after the committed terrain GPU batch has succeeded. Slot
+/// zero retains the authored pool; the rolling vista layer owns a separate
+/// explicit supplemental row slot. The returned count measures queue writes.
 fn refresh_vista_grass(
     state: &mut combat_live::AshenGameState,
     renderer: &mut pp_render::GpuSceneRenderer,
     assets: &world_builder::AshenWorldAssets,
     settle: bool,
-) -> usize {
+) -> pp_base::EngineResult<usize> {
     debug_assert!(state.dirty_clipmap_rings.is_empty());
-    renderer.set_foliage_shadows(!state.open_world_vista_mode);
-    if state.open_world_vista_mode {
-        if !state.vista_grass_blades {
-            if state.vista_grass_uploaded {
-                renderer.update_foliage_instances(&[]);
+    if !state.render_origin.is_finite() {
+        return Err(pp_base::EngineError::InvalidArgument(
+            "nonfinite foliage origin".into(),
+        ));
+    }
+    renderer.set_foliage_shadows(true);
+    let sanctuary_visible = sanctuary_grass_near(state.camera_world_pos);
+    let sanctuary_bytes =
+        if sanctuary_visible && state.sanctuary_grass_origin != state.render_origin {
+            let mut rows = assets.sanctuary_grass.clone();
+            for row in &mut rows {
+                row.position = (row.position.as_dvec3() - state.render_origin).as_vec3();
+                if !row.position.is_finite() {
+                    return Err(pp_base::EngineError::InvalidArgument(
+                        "nonfinite authored foliage projection".into(),
+                    ));
+                }
             }
-            state.vista_grass_uploaded = true;
-            state.vista_grass_upload_dirty = true;
-            let reference = state.vista_grass_selection.reference;
-            state.vista_grass_selection = GrassSelection {
-                reference,
-                ..GrassSelection::default()
-            };
-            return 0;
-        }
-        let local = |x: f32, z: f32| state.terrain.height_at(x, z);
-        let changed = state.vista_grass.update(
-            [state.camera_world_pos.x, state.camera_world_pos.z],
-            state.render_origin,
-            &state.clipmap,
-            Some(&local),
-            settle,
-        );
-        let selection = &mut state.vista_grass_selection;
-        let view = if selection.reference {
-            pp_render::FoliageCullView::default()
+            renderer.update_foliage_instances(&rows);
+            state.sanctuary_grass_origin = state.render_origin;
+            rows.len() * 48
         } else {
-            // Vista rendering uses reverse-infinite projection. Share the exact
-            // camera constructor with the later scene frame.
-            renderer.foliage_cull_view(
-                assets.vista_grass_mesh,
-                renderer_bridge::scene_camera(state),
-            )
+            0
         };
-        let selection = &mut state.vista_grass_selection;
-        selection.considered = state.vista_grass.rows().len();
-        selection.tests = 0;
-        selection.elapsed_us = 0;
-        if changed
+    state.sanctuary_grass_visible = sanctuary_visible;
+    if !state.vista_grass_blades {
+        if let Some(id) = state.vista_grass_batch {
+            renderer.update_foliage_batch(id, &[])?;
+        }
+        state.vista_grass_uploaded = false;
+        state.vista_grass_upload_dirty = true;
+        let reference = state.vista_grass_selection.reference;
+        state.vista_grass_selection = GrassSelection {
+            reference,
+            ..Default::default()
+        };
+        return Ok(sanctuary_bytes);
+    }
+    let local = |x: f32, z: f32| state.terrain.height_at(x, z);
+    let changed = state.vista_grass.update(
+        [state.camera_world_pos.x, state.camera_world_pos.z],
+        state.render_origin,
+        &state.clipmap,
+        Some(&local),
+        settle,
+    );
+    let view = if state.vista_grass_selection.reference {
+        pp_render::FoliageCullView::default()
+    } else {
+        renderer.foliage_batch_cull_view(
+            assets.vista_grass_mesh,
+            renderer_bridge::scene_camera(state),
+            false,
+        )
+    };
+    let selection = &mut state.vista_grass_selection;
+    selection.considered = state.vista_grass.rows().len();
+    selection.tests = 0;
+    selection.elapsed_us = 0;
+    if changed
+        || !state.vista_grass_uploaded
+        || state.vista_grass_upload_dirty
+        || selection.view != Some(view)
+    {
+        let started = web_time::Instant::now();
+        let rows: Vec<_> = state
+            .vista_grass
+            .rows()
+            .iter()
+            .map(|row| pp_render::FoliageInstanceGpu {
+                position: row.position,
+                scale: row.scale,
+                height_mul: row.height_mul,
+                yaw: row.yaw,
+                phase: row.phase,
+                color: row.color,
+                tip_boost: row.tip_boost,
+            })
+            .filter(|row| view.may_be_visible(row))
+            .collect();
+        let write = !same_grass_rows(&rows, &selection.selected)
             || !state.vista_grass_uploaded
-            || state.vista_grass_upload_dirty
-            || selection.view != Some(view)
-        {
-            let started = web_time::Instant::now();
-            let rows: Vec<_> = state
-                .vista_grass
-                .rows()
-                .iter()
-                .map(|row| pp_render::FoliageInstanceGpu {
-                    position: row.position,
-                    scale: row.scale,
-                    height_mul: row.height_mul,
-                    yaw: row.yaw,
-                    phase: row.phase,
-                    color: row.color,
-                    tip_boost: row.tip_boost,
-                })
-                .filter(|row| view.may_be_visible(row))
-                .collect();
-            selection.tests = selection.considered;
-            selection.excluded = selection.considered - rows.len();
-            selection.view = Some(view);
-            selection.elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-            let write = !same_grass_rows(&rows, &selection.selected)
-                || !state.vista_grass_uploaded
-                || state.vista_grass_upload_dirty;
-            if write {
-                renderer.update_foliage_instances(&rows);
+            || state.vista_grass_upload_dirty;
+        // On a checked upload error callers skip the frame; retain dirty
+        // state so a retry re-publishes even if the field has not changed.
+        state.vista_grass_upload_dirty = true;
+        let bytes = if write {
+            if state.vista_grass_batch.is_none() && !rows.is_empty() {
+                state.vista_grass_batch = Some(renderer.create_foliage_batch()?);
             }
-            selection.selected = rows;
-            state.vista_grass_uploaded = true;
-            state.vista_grass_upload_dirty = false;
-            return if write {
-                selection.selected.len() * 48
+            if let Some(id) = state.vista_grass_batch {
+                renderer.update_foliage_batch(id, &rows)?.written_bytes
             } else {
                 0
-            };
-        }
-    } else if state.vista_grass_uploaded {
-        renderer.update_foliage_instances(&assets.sanctuary_grass);
-        state.vista_grass_uploaded = false;
+            }
+        } else {
+            0
+        };
+        selection.tests = selection.considered;
+        selection.excluded = selection.considered - rows.len();
+        selection.view = Some(view);
+        selection.elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        selection.selected = rows;
+        state.vista_grass_uploaded = true;
         state.vista_grass_upload_dirty = false;
-        state.vista_grass.invalidate();
-        state.vista_grass_selection = GrassSelection::default();
-        return assets.sanctuary_grass.len() * 48;
+        return Ok(sanctuary_bytes + bytes);
     }
-    0
+    Ok(sanctuary_bytes)
 }
 
 fn foliage_mesh(
     state: &combat_live::AshenGameState,
     assets: &world_builder::AshenWorldAssets,
 ) -> Option<pp_render::GpuMeshId> {
-    if state.open_world_vista_mode {
-        state.vista_grass_blades.then_some(assets.vista_grass_mesh)
-    } else {
-        Some(assets.grass_mesh)
-    }
+    state.sanctuary_grass_visible.then_some(assets.grass_mesh)
 }
 
+fn foliage_batch(
+    state: &combat_live::AshenGameState,
+    assets: &world_builder::AshenWorldAssets,
+) -> Option<pp_render::FoliageBatchDraw> {
+    if !state.vista_grass_blades || state.vista_grass_selection.selected.is_empty() {
+        return None;
+    }
+    state
+        .vista_grass_batch
+        .map(|batch| pp_render::FoliageBatchDraw {
+            batch,
+            mesh: assets.vista_grass_mesh,
+            casts_shadows: false,
+        })
+}
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-demo"))]
 mod native_runner {
     use std::sync::{Arc, mpsc};
@@ -323,7 +365,7 @@ mod native_runner {
         state.refresh_distant_forest(true);
         let forest_refresh_ms = forest_started.elapsed().as_secs_f64() * 1000.0;
         let grass_started = Instant::now();
-        let grass_upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, true);
+        let grass_upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, true)?;
         let grass_refresh_ms = grass_started.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
             "vista grass {:?}, upload={}B refresh={:.2}ms tuft triangles={} selection={:?}",
@@ -352,7 +394,10 @@ mod native_runner {
         };
 
         let render_start = Instant::now();
-        let scene_rgba = renderer.render_frame_to_rgba8(&scene_input)?;
+        let scene_rgba = renderer.render_frame_to_rgba8_with_foliage_batches(
+            &scene_input,
+            super::foliage_batch(&state, &assets).as_slice(),
+        )?;
         eprintln!(
             "native foliage receipt: {:?}",
             renderer.foliage_frame_receipt()
@@ -447,7 +492,7 @@ mod native_runner {
         state.refresh_distant_forest(true);
         let forest_refresh_ms = forest_started.elapsed().as_secs_f64() * 1000.0;
         let grass_started = Instant::now();
-        let grass_upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, true);
+        let grass_upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, true)?;
         let grass_refresh_ms = grass_started.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
             "vista grass {:?}, upload={}B refresh={:.2}ms tuft triangles={} selection={:?}",
@@ -477,7 +522,10 @@ mod native_runner {
         };
 
         for _ in 0..3 {
-            let scene_rgba = renderer.render_frame_to_rgba8(&scene_input)?;
+            let scene_rgba = renderer.render_frame_to_rgba8_with_foliage_batches(
+                &scene_input,
+                super::foliage_batch(&state, &assets).as_slice(),
+            )?;
             let _ = compose_egui_overlay(
                 &renderer,
                 &mut overlay,
@@ -492,7 +540,10 @@ mod native_runner {
         let mut samples_ms = Vec::with_capacity(bench_count as usize);
         for _ in 0..bench_count {
             let t0 = Instant::now();
-            let scene_rgba = renderer.render_frame_to_rgba8(&scene_input)?;
+            let scene_rgba = renderer.render_frame_to_rgba8_with_foliage_batches(
+                &scene_input,
+                super::foliage_batch(&state, &assets).as_slice(),
+            )?;
             let _ = compose_egui_overlay(
                 &renderer,
                 &mut overlay,
@@ -1660,7 +1711,7 @@ mod native_runner {
             state.vista_grass_blades = blades;
             state.vista_grass_cover = cover;
             super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
-            let upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, true);
+            let upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, true)?;
             let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
             let input = SceneFrameInput {
                 camera: built.camera,
@@ -1671,10 +1722,13 @@ mod native_runner {
                 ribbon_vertices: &built.ribbon_vertices,
                 point_lights: &built.point_lights,
                 particles: &built.particles,
-                foliage_mesh: super::foliage_mesh(&state, &assets),
+                foliage_mesh: None, // Isolate the vista layer as in the original four-way control.
                 debug_lines: built.debug_lines.as_ref(),
             };
-            let image = renderer.render_frame_to_rgba8(&input)?;
+            let image = renderer.render_frame_to_rgba8_with_foliage_batches(
+                &input,
+                super::foliage_batch(&state, &assets).as_slice(),
+            )?;
             let receipt = renderer.foliage_frame_receipt();
             eprintln!(
                 "actual transition native blades={blades} cover={cover} rows={} upload={upload} {receipt:?}",
@@ -1705,6 +1759,424 @@ mod native_runner {
             changed(2, 3)
         );
         assert!(changed(0, 1) > 0 && changed(0, 2) > 0 && changed(0, 3) > 0 && changed(2, 3) > 0);
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn grass_coexistence_actual_foot_boundary_keeps_both_layers() -> EngineResult<()> {
+        use pp_base::DVec3;
+        let (width, height) = (640, 360);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.hide_player_mesh = true;
+        state.vista_grass_selection.reference = true;
+        let eye = DVec3::new(82., state.sample_world_height_f64(82., 0.) + 45., 0.);
+        let target = DVec3::new(80., state.sample_world_height_f64(80., -12.) + 0.5, -12.);
+        assert!(
+            assets
+                .sanctuary_grass
+                .iter()
+                .all(|row| f64::from(row.position.x).hypot(f64::from(row.position.z)) <= 92.)
+        );
+        let mut results = Vec::new();
+        let mut isolated_sanctuary = None;
+        for (label, x, expected, blades) in [
+            ("inside", 119.9, false, true),
+            ("outside", 120.1, true, true),
+            ("outside-optout", 120.1, true, false),
+            ("return", 119.9, false, true),
+        ] {
+            let pos = DVec3::new(x, state.sample_world_height_f64(x, 0.) + 0.02, 0.);
+            state.player_world_pos = pos;
+            state.player_pos = pos.as_vec3();
+            state.player_grounded = true;
+            state.player_vy = 0.;
+            if let Some(ch) = state.player_character {
+                state
+                    .physics
+                    .set_character_position(ch, pos + DVec3::new(0., 0.9, 0.))?;
+            }
+            state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+            assert_eq!(state.open_world_vista_mode, expected);
+            assert!(state.clipmap.grass_cover());
+            let actual_eye = state.camera_world_pos;
+            // Freeze one diagnostic camera, looking inward across the actual
+            // overlapping exterior root window and authored sanctuary pool.
+            state.camera_world_pos = eye;
+            state.camera_world_target = target;
+            state.camera_pos = state.to_render_space(eye);
+            state.camera_target = state.to_render_space(target);
+            state.vista_grass_blades = blades;
+            state.refresh_clipmap([eye.x, eye.z], true)?;
+            super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+            super::configure_vista_rendering(&mut renderer, &state)?;
+            let upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, true)?;
+            let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
+            let input = SceneFrameInput {
+                camera: built.camera,
+                lighting: built.lighting,
+                draw_items: &built.draw_items,
+                skinned_draws: &built.skinned_draws,
+                bone_matrices: &built.bone_matrices,
+                ribbon_vertices: &built.ribbon_vertices,
+                point_lights: &built.point_lights,
+                particles: &built.particles,
+                foliage_mesh: super::foliage_mesh(&state, &assets),
+                debug_lines: built.debug_lines.as_ref(),
+            };
+            let image = renderer.render_frame_to_rgba8_with_foliage_batches(
+                &input,
+                super::foliage_batch(&state, &assets).as_slice(),
+            )?;
+            let receipt = renderer.foliage_frame_receipt();
+            let none = renderer.render_frame_to_rgba8(&SceneFrameInput {
+                foliage_mesh: None,
+                ..input.clone()
+            })?;
+            let sanctuary_image = renderer.render_frame_to_rgba8(&input)?;
+            let sanctuary_receipt = renderer.foliage_frame_receipt();
+            let vista_image = renderer.render_frame_to_rgba8_with_foliage_batches(
+                &SceneFrameInput {
+                    foliage_mesh: None,
+                    ..input.clone()
+                },
+                super::foliage_batch(&state, &assets).as_slice(),
+            )?;
+            let vista_receipt = renderer.foliage_frame_receipt();
+            let mask = |a: &[u8], b: &[u8]| {
+                a.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(b.as_chunks::<4>().0)
+                    .filter(|(a, b)| a != b)
+                    .count()
+            };
+            let sanctuary_pixels = mask(&sanctuary_image, &none);
+            let vista_pixels = mask(&vista_image, &none);
+            let layout = renderer.foliage_batch_usage();
+            eprintln!(
+                "actual isolation {label}: sanctuary={sanctuary_receipt:?} pixels={sanctuary_pixels}, vista={vista_receipt:?} pixels={vista_pixels}, combined increment vs sanctuary={} vs vista={}, supplemental={layout:?}",
+                mask(&image, &sanctuary_image),
+                mask(&image, &vista_image)
+            );
+            if label == "inside" {
+                isolated_sanctuary = Some((sanctuary_receipt, sanctuary_pixels));
+            }
+            assert!(sanctuary_pixels > 0);
+            if blades {
+                assert!(
+                    vista_pixels > 0
+                        && mask(&image, &sanctuary_image) > 0
+                        && mask(&image, &vista_image) > 0
+                );
+                assert_eq!(receipt.scene_draws, 2);
+                assert_eq!(
+                    receipt.scene_instances,
+                    assets.sanctuary_grass.len() + state.vista_grass.rows().len()
+                );
+            } else {
+                assert_eq!(image, sanctuary_image);
+                assert_eq!(vista_image, none);
+            }
+            assert_eq!(vista_receipt.shadow_draws, 0);
+            let pixels = image
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(none.as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count();
+            assert!(state.vista_grass.rows().len() <= 81 * 128);
+            assert!(state.vista_grass.rows().iter().all(|row| {
+                let p = row.position.as_dvec3() + state.render_origin;
+                p.x.hypot(p.z) > 92.
+            }));
+            eprintln!(
+                "actual sample coexistence {label}: actual player={:?}, actual eye={actual_eye:?}, diagnostic fixed eye={eye:?} target={target:?}, mode={expected}, origin={:?}, cover={}, rows={}/{}, mesh={:?}, receipt={receipt:?}, upload={upload}, pixel mask={pixels}",
+                state.player_world_pos,
+                state.render_origin,
+                state.clipmap.grass_cover(),
+                assets.sanctuary_grass.len(),
+                state.vista_grass.rows().len(),
+                input.foliage_mesh
+            );
+            if let Some(dir) = std::env::var_os("PLAYPILOT_SAMPLE_FOLIAGE_COEXISTENCE_DIR") {
+                GpuSceneRenderer::save_rgba8_png(
+                    std::path::PathBuf::from(&dir).join(format!("{label}.png")),
+                    width,
+                    height,
+                    &image,
+                )?;
+                GpuSceneRenderer::save_rgba8_png(
+                    std::path::PathBuf::from(&dir).join(format!("{label}-sanctuary.png")),
+                    width,
+                    height,
+                    &sanctuary_image,
+                )?;
+                GpuSceneRenderer::save_rgba8_png(
+                    std::path::PathBuf::from(&dir).join(format!("{label}-vista.png")),
+                    width,
+                    height,
+                    &vista_image,
+                )?;
+                GpuSceneRenderer::save_rgba8_png(
+                    std::path::PathBuf::from(dir).join(format!("{label}-none.png")),
+                    width,
+                    height,
+                    &none,
+                )?;
+            }
+            results.push((receipt, pixels));
+        }
+        let sanctuary = assets.sanctuary_grass.len();
+        assert!(
+            results[0].1 > 0 && results[1].1 > 0,
+            "actual visible old controlled layers {results:?}"
+        );
+        let (isolated, isolated_pixels) = isolated_sanctuary.expect("inside isolated sanctuary");
+        assert!(isolated_pixels > 0);
+        assert_eq!(isolated.scene_instances, sanctuary);
+        assert_eq!(isolated.shadow_instances, sanctuary * 2);
+        assert!(
+            results[1].0.scene_draws == 2
+                && results[1].0.scene_instances > sanctuary
+                && results[1].0.shadow_draws == 2
+                && results[1].0.shadow_instances == sanctuary * 2
+                && results[2].0.scene_instances == sanctuary
+                && results[2].0.shadow_instances == sanctuary * 2,
+            "actual Foot transition must keep authored sanctuary and supplemental vista layers together, with vista-only opt-out; observed {results:?}"
+        );
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn grass_coexistence_normal_budget_foot_motion_and_lifecycle() -> EngineResult<()> {
+        use pp_base::{DVec3, Vec3};
+        let (width, height) = (320, 180);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.hide_player_mesh = true;
+        let canonical = assets.sanctuary_grass.clone();
+        let x = -119.7;
+        let pos = DVec3::new(x, state.sample_world_height_f64(x, 0.) + 0.02, 0.);
+        state.player_world_pos = pos;
+        state.player_pos = pos.as_vec3();
+        state.player_grounded = true;
+        state.player_vy = 0.;
+        if let Some(ch) = state.player_character {
+            state
+                .physics
+                .set_character_position(ch, pos + DVec3::new(0., 0.9, 0.))?;
+        }
+        let publish = |state: &mut AshenGameState,
+                       renderer: &mut GpuSceneRenderer,
+                       label: &str,
+                       snapshot: bool|
+         -> EngineResult<usize> {
+            super::upload_clipmap_batch(state, renderer, &assets)?;
+            renderer.set_static_batching(state.open_world_vista_mode);
+            super::configure_vista_rendering(renderer, state)?;
+            let bytes = super::refresh_vista_grass(state, renderer, &assets, false)?;
+            let receipt = state.vista_grass.receipt();
+            assert!(
+                receipt.cells <= 81
+                    && receipt.filled_cells <= 8
+                    && receipt.field_evaluations <= 8 * 128 * 5
+            );
+            assert!(state.vista_grass.rows().iter().all(|row| {
+                let p = row.position.as_dvec3() + state.render_origin;
+                p.x.hypot(p.z) > 92.
+                    && (state.clipmap.surface_height_at(p.x, p.z).unwrap() - p.y).abs() < 0.003
+            }));
+            let count = state.vista_grass_selection.selected.len();
+            if snapshot {
+                let built = build_scene_frame(state, &assets, width as f32 / height as f32);
+                let input = SceneFrameInput {
+                    camera: built.camera,
+                    lighting: built.lighting,
+                    draw_items: &built.draw_items,
+                    skinned_draws: &built.skinned_draws,
+                    bone_matrices: &built.bone_matrices,
+                    ribbon_vertices: &built.ribbon_vertices,
+                    point_lights: &built.point_lights,
+                    particles: &built.particles,
+                    foliage_mesh: super::foliage_mesh(state, &assets),
+                    debug_lines: built.debug_lines.as_ref(),
+                };
+                let both = renderer.render_frame_to_rgba8_with_foliage_batches(
+                    &input,
+                    super::foliage_batch(state, &assets).as_slice(),
+                )?;
+                let actual = renderer.foliage_frame_receipt();
+                let authored = usize::from(input.foliage_mesh.is_some()) * canonical.len();
+                assert_eq!(actual.scene_instances, authored + count);
+                assert_eq!(actual.shadow_instances, authored * 2);
+                let none = renderer.render_frame_to_rgba8(&SceneFrameInput {
+                    foliage_mesh: None,
+                    ..input.clone()
+                })?;
+                let pixels = both
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(none.as_chunks::<4>().0)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                eprintln!(
+                    "actual normal-budget {label}: player={:?} eye={:?} origin={:?} vista={} cache={receipt:?} selected={count} bytes={bytes} render={actual:?} foliage_changed_pixels={pixels}",
+                    state.player_world_pos,
+                    state.camera_world_pos,
+                    state.render_origin,
+                    state.open_world_vista_mode
+                );
+            } else {
+                eprintln!(
+                    "actual normal-budget {label}: player={:?} eye={:?} vista={} cache={receipt:?} selected={count} bytes={bytes}",
+                    state.player_world_pos, state.camera_world_pos, state.open_world_vista_mode
+                );
+            }
+            Ok(bytes)
+        };
+        state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+        assert!(!state.open_world_vista_mode);
+        publish(&mut state, &mut renderer, "cold-first", true)?;
+        for (label, dir, target_vista) in [
+            ("out", -1., true),
+            ("back", 1., false),
+            ("out-again", -1., true),
+        ] {
+            let before = state.player_world_pos;
+            let mut crossed = false;
+            for i in 0..24 {
+                // Convert an intended signed world-X direction into the live
+                // camera-relative input convention on each side of the mode.
+                let fwd = if state.open_world_vista_mode {
+                    Vec3::new(state.camera_rig.yaw.sin(), 0., state.camera_rig.yaw.cos())
+                } else {
+                    let d = state.camera_target - state.camera_pos;
+                    Vec3::new(d.x, 0., d.z).normalize_or_zero()
+                };
+                let right = Vec3::new(-fwd.z, 0., fwd.x);
+                let wish = Vec3::new(dir, 0., 0.);
+                let input = LiveFrameInput {
+                    move_x: wish.dot(right),
+                    move_z: wish.dot(fwd),
+                    ..Default::default()
+                };
+                state.update_frame(1. / 60., &input, 16.67);
+                let hit = state.open_world_vista_mode == target_vista;
+                publish(
+                    &mut state,
+                    &mut renderer,
+                    &format!("{label}-{i}"),
+                    hit || i == 0,
+                )?;
+                assert!(state.sanctuary_grass_visible);
+                if hit {
+                    crossed = true;
+                    break;
+                }
+            }
+            assert!(
+                crossed && (state.player_world_pos.x - before.x) * f64::from(dir) > 0.01,
+                "actual movement failed {label}"
+            );
+            state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+            publish(&mut state, &mut renderer, &format!("{label}-next"), true)?;
+        }
+        for i in 0..12 {
+            state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+            publish(&mut state, &mut renderer, &format!("settle-{i}"), i == 11)?;
+        }
+        assert_eq!(state.vista_grass.receipt().cells, 81);
+        let id = state.vista_grass_batch.expect("visible vista row slot");
+        assert_eq!(state.vista_grass.receipt().field_evaluations, 0);
+        assert_eq!(
+            super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?,
+            0
+        );
+        state.update_frame(
+            1. / 60.,
+            &LiveFrameInput {
+                mouse_dx: 110.,
+                ..Default::default()
+            },
+            16.67,
+        );
+        publish(&mut state, &mut renderer, "stationary-yaw", true)?;
+        assert_eq!(state.vista_grass.receipt().field_evaluations, 0);
+        assert_eq!(state.vista_grass_batch, Some(id));
+        assert_eq!(
+            super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?,
+            0
+        );
+
+        // Forced origin translation at the same canonical camera, not a new
+        // player teleport or a claim that the entire lit frame is rebase exact.
+        let world_eye = state.camera_world_pos;
+        let world_target = state.camera_world_target;
+        let original_origin = state.render_origin;
+        let new_origin = original_origin + DVec3::new(512., 0., -512.);
+        state.render_origin = new_origin;
+        state.camera_pos = state.to_render_space(world_eye);
+        state.camera_target = state.to_render_space(world_target);
+        let bytes = publish(&mut state, &mut renderer, "forced-rebase", true)?;
+        assert!(bytes >= canonical.len() * 48);
+        assert_eq!(state.sanctuary_grass_origin, new_origin);
+        assert_eq!(state.vista_grass_batch, Some(id));
+        assert_eq!(
+            super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?,
+            0
+        );
+        state.render_origin = original_origin;
+        state.camera_pos = state.to_render_space(world_eye);
+        state.camera_target = state.to_render_space(world_target);
+        assert!(
+            publish(&mut state, &mut renderer, "forced-rebase-return", true)?
+                >= canonical.len() * 48
+        );
+        assert_eq!(state.sanctuary_grass_origin, original_origin);
+        assert!(super::same_grass_rows(&canonical, &assets.sanctuary_grass));
+        assert!(state.teleport_to_grace("grace_crownspire"));
+        state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+        publish(&mut state, &mut renderer, "far-teleport-first", true)?;
+        assert!(!state.sanctuary_grass_visible);
+        assert_eq!(state.vista_grass_batch, Some(id));
+        assert!(state.teleport_to_grace("grace_ashen_gate"));
+        state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+        publish(&mut state, &mut renderer, "sanctuary-teleport-first", true)?;
+        assert!(state.sanctuary_grass_visible);
+        assert_eq!(state.vista_grass_batch, Some(id));
+        state.vista_grass_blades = false;
+        publish(&mut state, &mut renderer, "explicit-off", true)?;
+        assert!(super::foliage_batch(&state, &assets).is_none());
+        assert_eq!(renderer.foliage_batch_usage().rows, 0);
+        assert_eq!(
+            super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?,
+            0
+        );
+        renderer.release_foliage_batch(id)?;
+        state.vista_grass_batch = None;
+        assert_eq!(renderer.foliage_batch_usage(), Default::default());
+        assert!(super::same_grass_rows(&canonical, &assets.sanctuary_grass));
         Ok(())
     }
     #[cfg(test)]
@@ -1797,16 +2269,42 @@ mod native_runner {
             assets.grass_count,
         )?;
         state.populate_editor_props(&assets.editable_templates)?;
+        let authored_hash = |rows: &[pp_render::FoliageInstanceGpu]| {
+            let mut hash = 0xcbf29ce484222325_u64;
+            for row in rows {
+                for value in [
+                    row.position.x,
+                    row.position.y,
+                    row.position.z,
+                    row.scale.max(0.05),
+                    row.yaw,
+                    row.height_mul.max(0.1),
+                    row.phase,
+                    1.0,
+                    row.color[0],
+                    row.color[1],
+                    row.color[2],
+                    row.tip_boost,
+                ] {
+                    for byte in value.to_bits().to_le_bytes() {
+                        hash ^= u64::from(byte);
+                        hash = hash.wrapping_mul(0x100000001b3);
+                    }
+                }
+            }
+            hash
+        };
+        let original_authored = authored_hash(&assets.sanctuary_grass);
         state.setup_world_vista_shot();
         state.vista_grass_selection.reference = true;
         super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
         renderer.set_static_batching(true);
         super::configure_vista_rendering(&mut renderer, &state)?;
         state.refresh_distant_forest(true);
-        let upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, true);
+        let upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, true)?;
         assert_eq!(upload, state.vista_grass.rows().len() * 48);
         assert_eq!(
-            super::refresh_vista_grass(&mut state, &mut renderer, &assets, false),
+            super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?,
             0
         );
         // Reject a duplicate handle on the forced cover toggle before any
@@ -1825,7 +2323,10 @@ mod native_runner {
             foliage_mesh: super::foliage_mesh(&state, &assets),
             debug_lines: old_built.debug_lines.as_ref(),
         };
-        let old_image = renderer.render_frame_to_rgba8(&old_input)?;
+        let old_image = renderer.render_frame_to_rgba8_with_foliage_batches(
+            &old_input,
+            super::foliage_batch(&state, &assets).as_slice(),
+        )?;
         let old_rows = state.vista_grass.rows().to_vec();
         let resources = renderer.resource_usage();
         let valid_handle = assets.clipmap_ring_meshes[1];
@@ -1835,11 +2336,17 @@ mod native_runner {
         assert_eq!(state.dirty_clipmap_rings.len(), 9);
         assert_eq!(state.vista_grass.rows(), old_rows);
         assert_eq!(renderer.resource_usage(), resources);
-        assert_eq!(renderer.render_frame_to_rgba8(&old_input)?, old_image);
+        assert_eq!(
+            renderer.render_frame_to_rgba8_with_foliage_batches(
+                &old_input,
+                super::foliage_batch(&state, &assets).as_slice()
+            )?,
+            old_image
+        );
         assets.clipmap_ring_meshes[1] = valid_handle;
         super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
         assert!(state.dirty_clipmap_rings.is_empty());
-        super::refresh_vista_grass(&mut state, &mut renderer, &assets, true);
+        super::refresh_vista_grass(&mut state, &mut renderer, &assets, true)?;
         assert_eq!(state.vista_grass.rows(), old_rows);
         eprintln!(
             "grass cover invalid batch rollback: old native pixels/rows/resources exact; retry published"
@@ -1879,10 +2386,10 @@ mod native_runner {
                 state.vista_grass_cover = cover;
                 let prep_start = Instant::now();
                 super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
-                let upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, true);
+                let upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, true)?;
                 let grass = state.vista_grass.receipt();
                 assert_eq!(
-                    super::refresh_vista_grass(&mut state, &mut renderer, &assets, false),
+                    super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?,
                     0
                 );
                 let prep_ms = prep_start.elapsed().as_secs_f64() * 1000.0;
@@ -1899,9 +2406,15 @@ mod native_runner {
                     foliage_mesh: super::foliage_mesh(&state, &assets),
                     debug_lines: built.debug_lines.as_ref(),
                 };
-                let _ = renderer.render_frame_to_rgba8(&input)?;
+                let _ = renderer.render_frame_to_rgba8_with_foliage_batches(
+                    &input,
+                    super::foliage_batch(&state, &assets).as_slice(),
+                )?;
                 let start = Instant::now();
-                let image = renderer.render_frame_to_rgba8(&input)?;
+                let image = renderer.render_frame_to_rgba8_with_foliage_batches(
+                    &input,
+                    super::foliage_batch(&state, &assets).as_slice(),
+                )?;
                 let ms = start.elapsed().as_secs_f64() * 1000.0;
                 let receipt = renderer.foliage_frame_receipt();
                 assert_eq!(receipt.shadow_draws, 0);
@@ -1958,8 +2471,8 @@ mod native_runner {
         super::configure_vista_rendering(&mut renderer, &state)?;
         assert!(state.clipmap.grass_cover());
         assert_eq!(
-            super::refresh_vista_grass(&mut state, &mut renderer, &assets, false),
-            assets.sanctuary_grass.len() * 48
+            super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?,
+            0 // Persistent authored slot: no redundant 663,792-byte restore.
         );
         assert_eq!(
             super::foliage_mesh(&state, &assets),
@@ -1967,7 +2480,7 @@ mod native_runner {
         );
         assert!(state.vista_grass.rows().is_empty());
         assert_eq!(
-            super::refresh_vista_grass(&mut state, &mut renderer, &assets, false),
+            super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?,
             0
         );
         let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
@@ -1988,18 +2501,40 @@ mod native_runner {
         assert_eq!(receipt.scene_instances, assets.sanctuary_grass.len());
         assert_eq!(receipt.shadow_draws, 2);
         renderer.update_foliage_instances(&assets.sanctuary_grass);
-        assert_eq!(renderer.render_frame_to_rgba8(&input)?, restored);
+        assert_eq!(
+            renderer.render_frame_to_rgba8_with_foliage_batches(
+                &input,
+                super::foliage_batch(&state, &assets).as_slice()
+            )?,
+            restored
+        );
+        assert_eq!(authored_hash(&assets.sanctuary_grass), original_authored);
         eprintln!("sanctuary exact restored rows={:?}", receipt);
         state.vista_grass_cover = false;
         super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
         assert!(!state.clipmap.grass_cover());
         assert_eq!(
-            super::refresh_vista_grass(&mut state, &mut renderer, &assets, false),
+            super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?,
             0
         );
         assert_eq!(
             super::foliage_mesh(&state, &assets),
             Some(assets.grass_mesh)
+        );
+        state.vista_grass_blades = false;
+        let disabled = super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?;
+        assert_eq!(disabled, 0);
+        assert_eq!(renderer.foliage_batch_usage().rows, 0);
+        assert!(super::foliage_batch(&state, &assets).is_none());
+        assert_eq!(
+            super::foliage_mesh(&state, &assets),
+            Some(assets.grass_mesh)
+        );
+        let stationary = super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?;
+        assert_eq!(stationary, 0);
+        eprintln!(
+            "historical explicit cover+vista off retained authored, clear={disabled}B stationary={stationary}B usage={:?}",
+            renderer.foliage_batch_usage()
         );
         Ok(())
     }
@@ -2024,7 +2559,7 @@ mod native_runner {
         renderer.set_static_batching(true);
         super::configure_vista_rendering(&mut renderer, &state)?;
         state.refresh_distant_forest(true);
-        super::refresh_vista_grass(&mut state, &mut renderer, &assets, true);
+        super::refresh_vista_grass(&mut state, &mut renderer, &assets, true)?;
         let root = state
             .vista_grass
             .rows()
@@ -2082,7 +2617,7 @@ mod native_runner {
                 renderer.set_depth_mode(pp_render::SceneDepthMode::ForwardFinite);
             }
             state.vista_grass_selection.reference = true;
-            let ref_upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, true);
+            let ref_upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, true)?;
             let all_rows = state.vista_grass.rows().to_vec();
             let mut built = build_scene_frame(&state, &assets, w as f32 / h as f32);
             built.lighting.time_sec = i as f32 * 13.7;
@@ -2109,19 +2644,31 @@ mod native_runner {
                 foliage_mesh: super::foliage_mesh(&state, &assets),
                 debug_lines: built.debug_lines.as_ref(),
             };
-            let _ = renderer.render_frame_to_rgba8(&input)?;
+            let _ = renderer.render_frame_to_rgba8_with_foliage_batches(
+                &input,
+                super::foliage_batch(&state, &assets).as_slice(),
+            )?;
             let start = Instant::now();
-            let reference = renderer.render_frame_to_rgba8(&input)?;
+            let reference = renderer.render_frame_to_rgba8_with_foliage_batches(
+                &input,
+                super::foliage_batch(&state, &assets).as_slice(),
+            )?;
             let ref_ms = start.elapsed().as_secs_f64() * 1000.0;
             let reference_receipt = renderer.foliage_frame_receipt();
             assert_eq!(reference_receipt.scene_instances, all_rows.len());
             state.vista_grass_selection.reference = false;
-            let upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, false);
+            let upload = super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?;
             let counts = state.vista_grass_selection.summary();
             assert_eq!(state.vista_grass.rows(), all_rows);
-            let _ = renderer.render_frame_to_rgba8(&input)?;
+            let _ = renderer.render_frame_to_rgba8_with_foliage_batches(
+                &input,
+                super::foliage_batch(&state, &assets).as_slice(),
+            )?;
             let start = Instant::now();
-            let filtered = renderer.render_frame_to_rgba8(&input)?;
+            let filtered = renderer.render_frame_to_rgba8_with_foliage_batches(
+                &input,
+                super::foliage_batch(&state, &assets).as_slice(),
+            )?;
             let filtered_ms = start.elapsed().as_secs_f64() * 1000.0;
             let receipt = renderer.foliage_frame_receipt();
             assert_eq!(
@@ -2132,7 +2679,7 @@ mod native_runner {
             assert_eq!(receipt.shadow_draws, 0);
             assert_eq!(receipt.scene_draws, usize::from(counts.1 > 0));
             assert_eq!(
-                super::refresh_vista_grass(&mut state, &mut renderer, &assets, false),
+                super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?,
                 0
             );
             assert_eq!(state.vista_grass_selection.tests, 0);
@@ -2174,7 +2721,7 @@ mod native_runner {
             pp_render::SceneShader::Foliage.builtin_source()
         );
         renderer.reload_shader(pp_render::SceneShader::Foliage, &custom)?;
-        super::refresh_vista_grass(&mut state, &mut renderer, &assets, false);
+        super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?;
         assert_eq!(
             state.vista_grass_selection.selected.len(),
             state.vista_grass.rows().len()
@@ -2183,18 +2730,18 @@ mod native_runner {
             pp_render::SceneShader::Foliage,
             pp_render::SceneShader::Foliage.builtin_source(),
         )?;
-        super::refresh_vista_grass(&mut state, &mut renderer, &assets, false);
+        super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?;
         assert!(state.vista_grass_selection.excluded > 0);
         let camera = super::renderer_bridge::scene_camera(&state);
         renderer.set_foliage_shadows(true);
         let view = renderer.foliage_cull_view(assets.vista_grass_mesh, camera);
         assert_eq!(view, pp_render::FoliageCullView::default());
         state.vista_grass_blades = false;
-        super::refresh_vista_grass(&mut state, &mut renderer, &assets, false);
+        super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?;
         assert_eq!(state.vista_grass_selection.summary(), (0, 0, 0, 0, 0));
         assert!(super::foliage_mesh(&state, &assets).is_none());
         state.vista_grass_blades = true;
-        super::refresh_vista_grass(&mut state, &mut renderer, &assets, false);
+        super::refresh_vista_grass(&mut state, &mut renderer, &assets, false)?;
         assert!(state.vista_grass_selection.excluded > 0);
         eprintln!("grass shader reload/shadow fail-open and disable/re-enable selection verified");
         Ok(())
@@ -2221,7 +2768,7 @@ mod native_runner {
         super::configure_vista_rendering(&mut renderer, &state)?;
         state.refresh_distant_forest(true);
         state.vista_grass_selection.reference = true;
-        super::refresh_vista_grass(&mut state, &mut renderer, &assets, true);
+        super::refresh_vista_grass(&mut state, &mut renderer, &assets, true)?;
         let root = state
             .vista_grass
             .rows()
@@ -2236,7 +2783,7 @@ mod native_runner {
         state.camera_target = (state.camera_world_target - state.render_origin).as_vec3();
         state.refresh_clipmap([state.camera_world_pos.x, state.camera_world_pos.z], true)?;
         super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
-        super::refresh_vista_grass(&mut state, &mut renderer, &assets, true);
+        super::refresh_vista_grass(&mut state, &mut renderer, &assets, true)?;
         let rows = state.vista_grass.rows().to_vec();
         let blade = pp_render::build_grass_blade_mesh();
         let mut old = pp_render::MeshData::new();
@@ -2273,19 +2820,27 @@ mod native_runner {
             state.camera_target = (state.camera_world_target - state.render_origin).as_vec3();
             super::configure_vista_rendering(&mut renderer, &state)?;
             let built = build_scene_frame(&state, &assets, w as f32 / h as f32);
-            let render = |renderer: &mut GpuSceneRenderer, mesh| {
-                renderer.render_frame_to_rgba8(&SceneFrameInput {
-                    camera: built.camera,
-                    lighting: built.lighting,
-                    draw_items: &built.draw_items,
-                    skinned_draws: &built.skinned_draws,
-                    bone_matrices: &built.bone_matrices,
-                    ribbon_vertices: &built.ribbon_vertices,
-                    point_lights: &built.point_lights,
-                    particles: &built.particles,
-                    foliage_mesh: mesh,
-                    debug_lines: built.debug_lines.as_ref(),
-                })
+            let render = |renderer: &mut GpuSceneRenderer, mesh: Option<pp_render::GpuMeshId>| {
+                let draw = mesh.map(|mesh| pp_render::FoliageBatchDraw {
+                    batch: state.vista_grass_batch.expect("meadow row slot"),
+                    mesh,
+                    casts_shadows: false,
+                });
+                renderer.render_frame_to_rgba8_with_foliage_batches(
+                    &SceneFrameInput {
+                        camera: built.camera,
+                        lighting: built.lighting,
+                        draw_items: &built.draw_items,
+                        skinned_draws: &built.skinned_draws,
+                        bone_matrices: &built.bone_matrices,
+                        ribbon_vertices: &built.ribbon_vertices,
+                        point_lights: &built.point_lights,
+                        particles: &built.particles,
+                        foliage_mesh: None,
+                        debug_lines: built.debug_lines.as_ref(),
+                    },
+                    draw.as_slice(),
+                )
             };
             let cover = render(&mut renderer, None)?;
             let _ = render(&mut renderer, Some(old_handle))?;
@@ -2905,7 +3460,17 @@ mod native_runner {
                         rt.window.request_redraw();
                         return;
                     }
-                    super::refresh_vista_grass(&mut rt.state, &mut rt.renderer, &rt.assets, false);
+                    if let Err(err) = super::refresh_vista_grass(
+                        &mut rt.state,
+                        &mut rt.renderer,
+                        &rt.assets,
+                        false,
+                    ) {
+                        eprintln!("foliage publication failed: {err}");
+                        rt.window.request_redraw();
+                        return;
+                    }
+                    let supplemental = super::foliage_batch(&rt.state, &rt.assets);
                     let scene_input = SceneFrameInput {
                         camera: built.camera,
                         lighting: built.lighting,
@@ -2924,8 +3489,9 @@ mod native_runner {
                     let state = &mut rt.state;
                     let hud = &built.hud;
                     let mut actions = pp_editor::StudioPanelActions::default();
-                    let render_res = rt.renderer.render_frame_to_surface(
+                    let render_res = rt.renderer.render_frame_to_surface_with_foliage_batches(
                         &scene_input,
+                        supplemental.as_slice(),
                         |device, queue, encoder, view| {
                             actions = overlay.render(
                                 device,
@@ -3449,7 +4015,17 @@ mod web_runner {
                         rt.window.request_redraw();
                         return;
                     }
-                    super::refresh_vista_grass(&mut rt.state, &mut rt.renderer, &rt.assets, false);
+                    if let Err(err) = super::refresh_vista_grass(
+                        &mut rt.state,
+                        &mut rt.renderer,
+                        &rt.assets,
+                        false,
+                    ) {
+                        eprintln!("foliage publication failed: {err}");
+                        rt.window.request_redraw();
+                        return;
+                    }
+                    let supplemental = super::foliage_batch(&rt.state, &rt.assets);
                     let scene_input = SceneFrameInput {
                         camera: built.camera,
                         lighting: built.lighting,
@@ -3468,8 +4044,9 @@ mod web_runner {
                     let state = &mut rt.state;
                     let hud = &built.hud;
                     let mut actions = pp_editor::StudioPanelActions::default();
-                    if let Err(err) = rt.renderer.render_frame_to_surface(
+                    if let Err(err) = rt.renderer.render_frame_to_surface_with_foliage_batches(
                         &scene_input,
+                        supplemental.as_slice(),
                         |device, queue, encoder, view| {
                             actions = overlay.render(
                                 device,
