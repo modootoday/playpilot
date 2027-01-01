@@ -1919,3 +1919,428 @@ end
     }
     Ok(())
 }
+
+#[test]
+fn authored_offline_centerline_planner_cli_detours_and_grades() -> EngineResult<()> {
+    let bin = env!("CARGO_BIN_EXE_playpilot");
+    let temp = TempDirGuard::new("corridor_planner")?;
+    let input = temp.path.join("ridge.ppfh");
+    // Five by five, spacing four metres. A twelve-metre ridge bars
+    // the direct centre row. The final row deliberately has a low gap.
+    let grid = [
+        0., 0., 12., 0., 0., 0., 0., 12., 0., 0., 0., 0., 12., 0., 0., 0., 0., 12., 0., 0., 0., 0.,
+        0., 0., 0.,
+    ];
+    let original = encode_heightfield(5, 5, &grid)?;
+    fs::write(&input, &original).map_err(|e| EngineError::Io(e.to_string()))?;
+    // Existing explicit grade-corridor is a positive capability control,
+    // not the proposed planner: the caller supplies this direct profile.
+    let direct = temp.path.join("direct-authored.ppfh");
+    let grade =
+        |output: &std::path::Path, points: &[[f64; 3]]| -> EngineResult<std::process::Output> {
+            let mut cmd = Command::new(bin);
+            cmd.arg("grade-corridor")
+                .arg(&input)
+                .arg("--output")
+                .arg(output)
+                .args([
+                    "--corner",
+                    "0,0",
+                    "--spacing",
+                    "4",
+                    "--core-half-width",
+                    "1",
+                    "--outer-half-width",
+                    "6",
+                    "--max-samples",
+                    "25",
+                    "--max-segments",
+                    "24",
+                    "--max-work",
+                    "600",
+                ]);
+            for p in points {
+                cmd.arg("--point")
+                    .arg(format!("{},{},{}", p[0], p[1], p[2]));
+            }
+            cmd.output().map_err(|e| EngineError::Io(e.to_string()))
+        };
+    let old = grade(&direct, &[[0., 0., 8.], [16., 0., 8.]])?;
+    assert!(
+        old.status.success(),
+        "{}",
+        String::from_utf8_lossy(&old.stderr)
+    );
+    assert_ne!(fs::read(&direct).unwrap(), original);
+    assert_eq!(fs::read(&input).unwrap(), original);
+    println!(
+        "existing explicit authored direct grade succeeds, source unchanged, direct ridge grade 12/4=3 > chosen 0.25: {}",
+        String::from_utf8_lossy(&old.stdout)
+    );
+    let plan = || -> EngineResult<std::process::Output> {
+        Command::new(bin)
+            .arg("plan-corridor")
+            .arg(&input)
+            .args([
+                "--corner",
+                "0,0",
+                "--spacing",
+                "4",
+                "--start-grid",
+                "0,2",
+                "--goal-grid",
+                "4,2",
+                "--max-grade",
+                "0.25",
+                "--grade-weight",
+                "2",
+                "--max-samples",
+                "25",
+                "--max-work",
+                "150",
+                "--max-points",
+                "25",
+            ])
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))
+    };
+    let out = plan()?;
+    println!(
+        "actual plan-corridor exit={:?} stdout={} stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "explicit bounded offline centerline planner capability: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: Vec<usize> = result["sample_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_u64().unwrap() as usize)
+        .collect();
+    let points: Vec<[f64; 3]> = serde_json::from_value(result["points"].clone()).unwrap();
+    assert_eq!(ids.first(), Some(&10));
+    assert_eq!(ids.last(), Some(&14));
+    assert!(ids.contains(&22));
+    assert_eq!(ids.len(), points.len());
+    let mut length = 0.;
+    for (&id, p) in ids.iter().zip(&points) {
+        assert_eq!(
+            *p,
+            [
+                (id % 5) as f64 * 4.,
+                f64::from(grid[id]),
+                (id / 5) as f64 * 4.
+            ]
+        );
+        assert_eq!(p[1], 0.);
+    }
+    for pair in points.windows(2) {
+        let dx = pair[1][0] - pair[0][0];
+        let dz = pair[1][2] - pair[0][2];
+        assert!(
+            (dx.abs() == 4. && dz == 0.)
+                || (dz.abs() == 4. && dx == 0.)
+                || (dx == dz && dx.abs() == 4.)
+        );
+        length += dx.hypot(dz);
+    }
+    assert!(length > 16.);
+    assert!((result["cost"].as_f64().unwrap() - length).abs() < 1e-10);
+    assert_eq!(result["max_edge_grade"].as_f64(), Some(0.));
+    assert_eq!(plan()?.stdout, out.stdout);
+    assert_eq!(fs::read(&input).unwrap(), original);
+    let output = temp.path.join("detour.ppfh");
+    let graded = grade(&output, &points)?;
+    assert!(
+        graded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&graded.stderr)
+    );
+    let decoded = pp_assets::decode_heightfield(&fs::read(&output).unwrap())?;
+    for &id in &ids {
+        assert_eq!(decoded.heights[id].to_bits(), grid[id].to_bits());
+    }
+    assert_ne!(decoded.heights, grid);
+    println!(
+        "actual planner profile consumed by existing explicit grading; length {length}, source centerline exact, shoulder changes"
+    );
+    // Independent distance-to-straight-segment oracle on every raw node.
+    let mut expected = [0.0_f32; 25];
+    let mut changed = 0;
+    let mut outside = 0;
+    for id in 0..25 {
+        let x = (id % 5) as f64 * 4.;
+        let z = (id / 5) as f64 * 4.;
+        let mut distance = f64::INFINITY;
+        for seg in points.windows(2) {
+            let dx = seg[1][0] - seg[0][0];
+            let dz = seg[1][2] - seg[0][2];
+            let t = ((x - seg[0][0]) * dx + (z - seg[0][2]) * dz) / (dx * dx + dz * dz);
+            let t = t.clamp(0., 1.);
+            distance = distance.min((x - seg[0][0] - t * dx).hypot(z - seg[0][2] - t * dz));
+        }
+        expected[id] = if distance >= 6. {
+            outside += 1;
+            grid[id]
+        } else if distance <= 1. {
+            0.
+        } else {
+            let u = (distance - 1.) / 5.;
+            (f64::from(grid[id]) * (10. * u.powi(3) - 15. * u.powi(4) + 6. * u.powi(5))) as f32
+        };
+        if distance >= 6. {
+            assert_eq!(decoded.heights[id].to_bits(), grid[id].to_bits());
+        }
+        assert!((decoded.heights[id] - expected[id]).abs() < 1e-6);
+        changed += usize::from(decoded.heights[id].to_bits() != grid[id].to_bits());
+    }
+    assert!(outside > 0 && changed > 0);
+    println!(
+        "actual planned grade independently checked all 25 samples: changed={changed} outside={outside}, values={:?}",
+        decoded.heights
+    );
+    // Actual read-only CLI blocked/no-route/cap controls, no partial stdout.
+    let reject = |extra: &[&str]| -> EngineResult<std::process::Output> {
+        let mut cmd = Command::new(bin);
+        cmd.arg("plan-corridor").arg(&input).args([
+            "--corner",
+            "0,0",
+            "--spacing",
+            "4",
+            "--start-grid",
+            "0,2",
+            "--goal-grid",
+            "4,2",
+            "--max-grade",
+            "0.25",
+            "--grade-weight",
+            "2",
+            "--max-samples",
+            "25",
+            "--max-work",
+            "150",
+            "--max-points",
+            "25",
+        ]);
+        cmd.args(extra)
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))
+    };
+    for flags in [
+        &["--blocked-sample", "22"][..],
+        &["--blocked-sample", "10"][..],
+        &["--blocked-sample", "25"][..],
+        &["--max-work", "1"][..],
+    ] {
+        let out = reject(flags)?;
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+    assert_eq!(fs::read(&input).unwrap(), original);
+
+    let cooker = PathBuf::from(bin).with_file_name(if cfg!(windows) {
+        "pp-cook.exe"
+    } else {
+        "pp-cook"
+    });
+    if !cooker.is_file() {
+        println!(
+            "external cooker absent; build pp-cook for authored planner runtime/preview handoff"
+        );
+        return Ok(());
+    }
+    let world = serde_json::json!({"version":1,"cell_size":16.0,"chunks":[{"coord":[0,0],"terrain":{"heightfield":"terrain.ppfh","sample_spacing":4.0},"visual_assets":[],"active_assets":[]}]});
+    let mut packs = Vec::new();
+    for (label, bytes, heights) in [
+        ("before", original.clone(), grid),
+        ("after", fs::read(&output).unwrap(), expected),
+    ] {
+        let dir = temp.path.join(label);
+        fs::create_dir(&dir).map_err(|e| EngineError::Io(e.to_string()))?;
+        fs::write(dir.join("terrain.ppfh"), bytes).map_err(|e| EngineError::Io(e.to_string()))?;
+        fs::write(
+            dir.join("planner.world-chunks.json"),
+            serde_json::to_vec(&world).unwrap(),
+        )
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+        // Positive downward ray controls on centreline, changed shoulder
+        // and untouched outside. Independent source/expected samples.
+        let probe = format!(
+            r#"
+local function check(label,x,z,y)
+  local h=host.raycast(x,40,z,0,-1,0,80)
+  if h~=nil and h.entity_raw==0 and math.abs(h.py-y)<0.02 then host.set_flag(label,true) end
+end
+function on_init()
+  if host.raycast(2,40,10,0,-1,0,80)==nil then host.set_flag("init_clear",true) end
+end
+function on_tick(_dt)
+  check("center",2,10,0)
+  check("shoulder",8,12,{})
+  check("outside",8,0,{})
+end
+"#,
+            heights[17], heights[2]
+        );
+        fs::write(dir.join("probe.luau"), probe).map_err(|e| EngineError::Io(e.to_string()))?;
+        let pack = temp.path.join(format!("{label}.pppak"));
+        let out = Command::new(&cooker)
+            .args(["cook", "--input"])
+            .arg(&dir)
+            .arg("--output")
+            .arg(&pack)
+            .arg("--validate-refs")
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = Command::new(&cooker)
+            .args(["verify", "--input"])
+            .arg(&pack)
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        println!(
+            "actual planner {label} cook/verify {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let out = Command::new(bin)
+            .arg("run")
+            .arg(&pack)
+            .args(["--camera", "8,2,8", "--ticks", "2"])
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["world_flags_set"], 4);
+        assert_eq!(report["quarantined_scripts"], 0);
+        println!(
+            "actual planner {label} runtime centre0 shoulder{} outside{}: {report}",
+            heights[17], heights[2]
+        );
+        packs.push(pack);
+    }
+    let route = Command::new(bin)
+        .arg("terrain-route")
+        .arg(&packs[1])
+        .args([
+            "--camera",
+            "8,2,8",
+            "--start",
+            "0,0,8",
+            "--goal",
+            "16,0,8",
+            "--max-snap",
+            "0.05",
+            "--max-slope",
+            "45",
+            "--max-triangles",
+            "64",
+            "--max-waypoints",
+            "64",
+        ])
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    // The original separate runtime query at exactly these endpoints, snap
+    // and slope policy was observed to fail: edge grade zero does not imply
+    // traversable adjacent triangles. Preserve that as a strict negative.
+    assert!(!route.status.success() && route.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&route.stderr).contains("no navigable path between start and goal")
+    );
+    println!(
+        "actual independent same-endpoint 45deg runtime route correctly rejects: {}",
+        String::from_utf8_lossy(&route.stderr)
+    );
+    let same_side = Command::new(bin)
+        .arg("terrain-route")
+        .arg(&packs[1])
+        .args([
+            "--camera",
+            "8,2,8",
+            "--start",
+            "0,0,2",
+            "--goal",
+            "3,0,10",
+            "--max-snap",
+            "0.05",
+            "--max-slope",
+            "45",
+            "--max-triangles",
+            "64",
+            "--max-waypoints",
+            "64",
+        ])
+        .output()
+        .map_err(|e| EngineError::Io(e.to_string()))?;
+    assert!(
+        same_side.status.success(),
+        "{}",
+        String::from_utf8_lossy(&same_side.stderr)
+    );
+    let same_side: serde_json::Value = serde_json::from_slice(&same_side.stdout).unwrap();
+    assert!(same_side["waypoints"].as_array().unwrap().len() >= 2);
+    println!(
+        "actual independent same-side 45deg runtime route (not planner algorithm): {same_side}"
+    );
+    #[cfg(feature = "native-player")]
+    {
+        use pp_editor::{TerrainPreviewLimits, WindowMode, render_project_screenshot_with_terrain};
+        let cfg = ProjectRunConfig {
+            camera_position: [8., 20., 25.],
+            ..ProjectRunConfig::default()
+        };
+        let mut shots = Vec::new();
+        for (label, pack) in ["before", "after"].into_iter().zip(&packs) {
+            let png = temp.path.join(format!("{label}.png"));
+            let (render, terrain) = render_project_screenshot_with_terrain(
+                pack,
+                &cfg,
+                WindowMode::Play,
+                &png,
+                320,
+                180,
+                TerrainPreviewLimits::default(),
+            )?;
+            assert_eq!(
+                (
+                    terrain.coordinates,
+                    terrain.unique_grids,
+                    terrain.unique_vertices,
+                    terrain.submitted_triangles,
+                    terrain.mesh_bytes
+                ),
+                (1, 1, 25, 32, 2184)
+            );
+            assert_eq!(render.gpu_leaks_bytes, 0);
+            if let Some(dir) = std::env::var_os("PLAYPILOT_CORRIDOR_PLANNER_EVIDENCE_DIR") {
+                let dir = PathBuf::from(dir);
+                fs::create_dir_all(&dir).map_err(|e| EngineError::Io(e.to_string()))?;
+                fs::copy(&png, dir.join(format!("{label}.png")))
+                    .map_err(|e| EngineError::Io(e.to_string()))?;
+            }
+            shots.push(fs::read(png).unwrap());
+        }
+        assert_ne!(shots[0], shots[1]);
+        println!(
+            "actual same-camera bare terrain planner before/after native PNG changes, both25 vertices/32 tris/2184B, teardown0"
+        );
+    }
+    Ok(())
+}
