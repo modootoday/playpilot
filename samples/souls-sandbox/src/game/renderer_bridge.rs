@@ -29,6 +29,8 @@ pub struct BuiltSceneFrame {
     pub lighting: SceneLightingParams,
     pub draw_items: Vec<SceneDrawItem>,
     pub forest_draw_range: std::ops::Range<usize>,
+    #[cfg(test)]
+    pub stand_draw_range: std::ops::Range<usize>,
     pub skinned_draws: Vec<SkinnedDrawItem>,
     pub bone_matrices: Vec<Mat4>,
     pub ribbon_vertices: Vec<RibbonVertex>,
@@ -203,6 +205,31 @@ pub fn build_scene_frame(
         }
     }
     let forest_draw_range = forest_start..draw_items.len();
+    // The new bounded stand is independent of the old vista-mode catalogue.
+    // Existing canopy proxy geometry is shared; no new GPU mesh allocation.
+    #[cfg(test)]
+    let stand_start = draw_items.len();
+    let stand_roots = if state.forest_stand_enabled && state.dirty_clipmap_rings.is_empty() {
+        state.forest_stand.roots()
+    } else {
+        &[]
+    };
+    for root in stand_roots {
+        draw_items.push(SceneDrawItem {
+            mesh: assets.forest_medium_mesh,
+            model: Mat4::from_scale_rotation_translation(
+                Vec3::splat(root.scale),
+                Quat::from_rotation_y(root.yaw_rad),
+                (root.world_pos - origin).as_vec3(),
+            ),
+            tint: root.tint,
+            emissive_override: None,
+            casts_shadow: false,
+            material_id: MaterialAtlasId::WeatheredStone as u32,
+        });
+    }
+    #[cfg(test)]
+    let stand_draw_range = stand_start..draw_items.len();
 
     // 2. Sanctuary static ruins, cathedral, braziers, causeway slabs, and bridge parapets.
     if near_sanctuary {
@@ -870,6 +897,8 @@ pub fn build_scene_frame(
         lighting,
         draw_items,
         forest_draw_range,
+        #[cfg(test)]
+        stand_draw_range,
         skinned_draws,
         bone_matrices,
         ribbon_vertices,

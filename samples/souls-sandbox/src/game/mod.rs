@@ -831,6 +831,924 @@ mod native_runner {
 
     #[cfg(test)]
     #[test]
+    fn forest_population_actual_foot_mode_ownership_control() -> EngineResult<()> {
+        use pp_base::{DVec3, Vec3};
+        let (width, height) = (320, 180);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.hide_player_mesh = true;
+        let x = -119.7;
+        let pos = DVec3::new(x, state.sample_world_height_f64(x, 0.) + 0.02, 0.);
+        state.player_world_pos = pos;
+        state.player_pos = pos.as_vec3();
+        state.player_grounded = true;
+        state.player_vy = 0.;
+        if let Some(ch) = state.player_character {
+            state
+                .physics
+                .set_character_position(ch, pos + DVec3::Y * 0.9)?;
+        }
+        state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+        type StandCapture = (Vec<(u64, u64)>, Vec<crate::open_world::StandRoot>);
+        let capture = |state: &mut AshenGameState,
+                       renderer: &mut GpuSceneRenderer,
+                       label: &str|
+         -> EngineResult<StandCapture> {
+            super::upload_clipmap_batch(state, renderer, &assets)?;
+            super::configure_vista_rendering(renderer, state)?;
+            super::refresh_world_grass(state, renderer, &assets, false)?;
+            state.refresh_forest_stand(label == "inside" || label == "reenabled");
+            let stand = state.forest_stand.roots().to_vec();
+            let stand_receipt = state.forest_stand.receipt();
+            renderer.set_static_batching(state.open_world_vista_mode);
+            let built = build_scene_frame(state, &assets, width as f32 / height as f32);
+            let near: Vec<_> = state
+                .prop_streamer
+                .props()
+                .iter()
+                .filter(|p| matches!(p.kind, crate::open_world::StreamPropKind::SpectralTree))
+                .map(|p| (p.world_pos.x.to_bits(), p.world_pos.z.to_bits()))
+                .collect();
+            assert_eq!(built.stand_draw_range.len(), stand.len());
+            eprintln!(
+                "forest actual Foot {label} stand rows={} receipt={stand_receipt:?}",
+                stand.len()
+            );
+            let near_rows = built
+                .draw_items
+                .iter()
+                .filter(|item| item.mesh == assets.prop_tree_mesh)
+                .count();
+            let far_rows = built.forest_draw_range.len();
+            let image = renderer.render_frame_to_rgba8_with_foliage_batches(
+                &SceneFrameInput {
+                    camera: built.camera,
+                    lighting: built.lighting,
+                    draw_items: &built.draw_items,
+                    skinned_draws: &built.skinned_draws,
+                    bone_matrices: &built.bone_matrices,
+                    ribbon_vertices: &built.ribbon_vertices,
+                    point_lights: &built.point_lights,
+                    particles: &built.particles,
+                    foliage_mesh: super::foliage_mesh(state, &assets),
+                    debug_lines: built.debug_lines.as_ref(),
+                },
+                super::foliage_batch(state, &assets).as_slice(),
+            )?;
+            eprintln!(
+                "forest actual Foot {label} player={:?} eye={:?} vista={} near_roots={} near_draw_items={near_rows} old_distant_rows={far_rows} actual static={:?} image_bytes={}",
+                state.player_world_pos,
+                state.camera_world_pos,
+                state.open_world_vista_mode,
+                near.len(),
+                renderer.static_frame_receipt(),
+                image.len()
+            );
+            assert_eq!(near_rows, near.len());
+            assert_eq!(
+                far_rows,
+                if state.open_world_vista_mode {
+                    state.distant_forest.proxies().len()
+                } else {
+                    0
+                }
+            );
+            Ok((near, stand))
+        };
+        assert!(!state.open_world_vista_mode);
+        let inside = capture(&mut state, &mut renderer, "inside")?;
+        assert!(!inside.1.is_empty());
+        for (dir, want, label) in [(-1., true, "outside"), (1., false, "return")] {
+            let before = state.player_world_pos;
+            let mut crossed = false;
+            for _ in 0..24 {
+                let fwd = if state.open_world_vista_mode {
+                    Vec3::new(state.camera_rig.yaw.sin(), 0., state.camera_rig.yaw.cos())
+                } else {
+                    let d = state.camera_target - state.camera_pos;
+                    Vec3::new(d.x, 0., d.z).normalize_or_zero()
+                };
+                let right = Vec3::new(-fwd.z, 0., fwd.x);
+                let wish = Vec3::new(dir, 0., 0.);
+                state.update_frame(
+                    1. / 60.,
+                    &LiveFrameInput {
+                        move_x: wish.dot(right),
+                        move_z: wish.dot(fwd),
+                        ..Default::default()
+                    },
+                    16.67,
+                );
+                if state.open_world_vista_mode == want {
+                    crossed = true;
+                    break;
+                }
+            }
+            assert!(crossed && (state.player_world_pos.x - before.x) * f64::from(dir) > 0.01);
+            let roots = capture(&mut state, &mut renderer, label)?;
+            assert_eq!(
+                roots.0, inside.0,
+                "same old cell membership across actual vista mode, no near root identity change"
+            );
+            let identity = |roots: &[crate::open_world::StandRoot]| {
+                roots
+                    .iter()
+                    .map(|p| {
+                        (
+                            p.key,
+                            p.world_pos.x.to_bits(),
+                            p.world_pos.z.to_bits(),
+                            p.scale.to_bits(),
+                            p.yaw_rad.to_bits(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                identity(&roots.1),
+                identity(&inside.1),
+                "same independent stand identities across actual F/T/F"
+            );
+        }
+        let saved = state.forest_stand.roots().to_vec();
+        let usage = renderer.resource_usage();
+        // Actual failed GPU publication: reject invalid pending ring, hide only
+        // projected stand rows, retain canonical cells, then ack a valid ring.
+        state.dirty_clipmap_rings.push(usize::MAX);
+        assert!(super::upload_clipmap_batch(&mut state, &mut renderer, &assets).is_err());
+        state.refresh_forest_stand(false);
+        assert!(state.forest_stand.roots().is_empty());
+        let suspended = state.forest_stand.receipt();
+        assert_eq!(suspended.cells, 625);
+        assert!(
+            build_scene_frame(&state, &assets, width as f32 / height as f32)
+                .stand_draw_range
+                .is_empty()
+        );
+        state.dirty_clipmap_rings.retain(|i| *i != usize::MAX);
+        state.dirty_clipmap_rings.push(0);
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        state.refresh_forest_stand(false);
+        assert_eq!(state.forest_stand.roots(), saved);
+        let resumed = state.forest_stand.receipt();
+        assert_eq!(resumed.filled, 0);
+        assert!(resumed.projected > 0);
+        state.forest_stand_enabled = false;
+        let disabled = capture(&mut state, &mut renderer, "disabled")?;
+        assert_eq!(disabled.0, inside.0);
+        assert!(disabled.1.is_empty());
+        assert_eq!(state.forest_stand.receipt().cells, 0);
+        state.forest_stand_enabled = true;
+        let reenabled = capture(&mut state, &mut renderer, "reenabled")?;
+        assert_eq!(reenabled.1, saved);
+        assert_eq!(renderer.resource_usage(), usage);
+        eprintln!(
+            "forest actual mode GPU failure/ack suspended={suspended:?} resumed={resumed:?}, optout clears and re-enable exact roots, shared GPU mesh usage unchanged"
+        );
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn forest_population_actual_normal_origin_and_cell_crossing() -> EngineResult<()> {
+        use pp_base::{DVec3, Vec3};
+        use std::collections::BTreeMap;
+        let (width, height) = (320, 180);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.hide_player_mesh = true;
+        let (x, z) = (8447.7, -1664.);
+        let pos = DVec3::new(x, state.sample_world_height_f64(x, z) + 0.02, z);
+        state.player_world_pos = pos;
+        state.player_pos = pos.as_vec3();
+        state.player_grounded = true;
+        state.player_vy = 0.;
+        if let Some(ch) = state.player_character {
+            state
+                .physics
+                .set_character_position(ch, pos + DVec3::Y * 0.9)?;
+        }
+        state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+        assert!(state.open_world_vista_mode);
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        state.refresh_forest_stand(true);
+        let before = state.forest_stand.roots().to_vec();
+        assert!(!before.is_empty());
+        let identity = |p: &crate::open_world::StandRoot| {
+            (
+                p.world_pos.x.to_bits(),
+                p.world_pos.z.to_bits(),
+                p.scale.to_bits(),
+                p.yaw_rad.to_bits(),
+            )
+        };
+        let before_keys: BTreeMap<_, _> = before.iter().map(|p| (p.key, identity(p))).collect();
+        let origin0 = state.render_origin;
+        let revision0 = state.clipmap.surface_revision();
+        let mut rebases = 0;
+        let mut prior_origin = origin0;
+        let mut filled_peak = 0;
+        let mut selected_min = before.len();
+        let mut field_peak = 0;
+        let mut old_peak = 0;
+        let mut projected_peak = 0;
+        let render = |state: &mut AshenGameState,
+                      renderer: &mut GpuSceneRenderer,
+                      label: &str|
+         -> EngineResult<()> {
+            super::configure_vista_rendering(renderer, state)?;
+            super::refresh_world_grass(state, renderer, &assets, false)?;
+            renderer.set_static_batching(true);
+            let built = build_scene_frame(state, &assets, width as f32 / height as f32);
+            assert_eq!(
+                built.stand_draw_range.len(),
+                state.forest_stand.roots().len()
+            );
+            for (root, item) in state
+                .forest_stand
+                .roots()
+                .iter()
+                .zip(&built.draw_items[built.stand_draw_range.clone()])
+            {
+                let actual =
+                    item.model.transform_point3(Vec3::ZERO).as_dvec3() + state.render_origin;
+                assert!(actual.distance(root.world_pos) < 0.0001);
+            }
+            let input = SceneFrameInput {
+                camera: built.camera,
+                lighting: built.lighting,
+                draw_items: &built.draw_items,
+                skinned_draws: &built.skinned_draws,
+                bone_matrices: &built.bone_matrices,
+                ribbon_vertices: &built.ribbon_vertices,
+                point_lights: &built.point_lights,
+                particles: &built.particles,
+                foliage_mesh: super::foliage_mesh(state, &assets),
+                debug_lines: built.debug_lines.as_ref(),
+            };
+            renderer.render_frame_to_rgba8_with_foliage_batches(
+                &input,
+                super::foliage_batch(state, &assets).as_slice(),
+            )?;
+            eprintln!(
+                "stand normal {label} player={:?} eye={:?} origin={:?} rev={} receipt={:?}, actual static={:?}",
+                state.player_world_pos,
+                state.camera_world_pos,
+                state.render_origin,
+                state.clipmap.surface_revision(),
+                state.forest_stand.receipt(),
+                renderer.static_frame_receipt()
+            );
+            Ok(())
+        };
+        render(&mut state, &mut renderer, "initial")?;
+        for (dir, label) in [(1., "forward"), (-1., "return")] {
+            let start = state.player_world_pos;
+            for i in 0..20 {
+                let fwd = Vec3::new(state.camera_rig.yaw.sin(), 0., state.camera_rig.yaw.cos());
+                let right = Vec3::new(-fwd.z, 0., fwd.x);
+                let wish = Vec3::new(dir, 0., 0.);
+                state.update_frame(
+                    1. / 60.,
+                    &LiveFrameInput {
+                        move_x: wish.dot(right),
+                        move_z: wish.dot(fwd),
+                        ..Default::default()
+                    },
+                    16.67,
+                );
+                super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+                state.refresh_forest_stand(false);
+                let r = state.forest_stand.receipt();
+                assert!(
+                    r.filled <= 8
+                        && r.cells <= 625
+                        && r.neighbor_proposals <= 64
+                        && r.field_probes <= 8
+                );
+                filled_peak = filled_peak.max(r.filled);
+                field_peak = field_peak.max(r.field_probes);
+                old_peak = old_peak.max(r.old_parent_probes);
+                projected_peak = projected_peak.max(r.projected);
+                selected_min = selected_min.min(r.rows);
+                assert!(
+                    r.rows > 0,
+                    "normal movement must not discard the whole eligible stand"
+                );
+                for p in state.forest_stand.roots() {
+                    if let Some(old) = before_keys.get(&p.key) {
+                        assert_eq!(identity(p), *old);
+                    }
+                }
+                let rebase = state.render_origin != prior_origin;
+                if rebase {
+                    rebases += 1;
+                    prior_origin = state.render_origin;
+                }
+                if rebase || i == 19 {
+                    render(&mut state, &mut renderer, label)?;
+                }
+            }
+            assert!((state.player_world_pos.x - start.x) * f64::from(dir) > 0.1);
+        }
+        assert!(
+            rebases >= 2
+                && state.render_origin == origin0
+                && state.clipmap.surface_revision() != revision0
+                && filled_peak > 0
+        );
+        eprintln!(
+            "stand actual normal 40 Foot frames rebases={rebases}, filled_peak={filled_peak}, field_peak={field_peak}, old_parent_peak={old_peak}, projection_peak={projected_peak}, selected_min={selected_min}, original={}",
+            before.len()
+        );
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn forest_population_actual_native_red() -> EngineResult<()> {
+        use crate::open_world::{SeoulScaleWorldField as Field, StreamPropKind};
+        use pp_base::{DVec3, Mat4, Quat, Vec3};
+        use pp_render::{SceneDrawItem, TreeProxyDetail, build_spectral_tree_proxy_mesh};
+        let (width, height) = (640, 360);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.hide_player_mesh = true;
+        let diagnostic_mesh = build_spectral_tree_proxy_mesh(
+            14.,
+            [0.24, 0.18, 0.10, 1.],
+            [0.72, 0.50, 0.18],
+            TreeProxyDetail::Medium,
+        );
+        // Actual mesh crown triangles: both builders use the explicit 0.62
+        // leaf roughness and 0.78 bark roughness; no guessed crown spheres.
+        let crowns = |mesh: &pp_render::MeshData| {
+            mesh.indices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter_map(|inds| {
+                    let vs = inds.map(|i| mesh.vertices[i as usize]);
+                    vs.iter()
+                        .all(|v| v.uv_rough_metal[2].to_bits() == 0.62_f32.to_bits())
+                        .then(|| vs.map(|v| DVec3::from_array(v.pos.map(f64::from))))
+                })
+                .collect::<Vec<_>>()
+        };
+        let detailed_mesh =
+            pp_render::build_spectral_tree_mesh(14., [0.24, 0.18, 0.10, 1.], [0.72, 0.50, 0.18]);
+        let far_mesh = pp_render::build_spectral_tree_proxy_mesh(
+            14.,
+            [0.24, 0.18, 0.10, 1.],
+            [0.72, 0.50, 0.18],
+            TreeProxyDetail::Far,
+        );
+        let crown_sets = [
+            crowns(&detailed_mesh),
+            crowns(&diagnostic_mesh),
+            crowns(&far_mesh),
+        ];
+        assert!(crown_sets.iter().all(|c| !c.is_empty()));
+        // Crown triangle rasterization at two independent world-grid resolutions.
+        // Clip to the declared ROI; neighboring submitted roots in a 40m halo
+        // contribute to the mask. No terrain, shadows, or RGB classification.
+        let raster = |items: &[(Mat4, usize)], origin: DVec3, lo: [f64; 2], spacing: f64| {
+            let n = (384. / spacing) as usize;
+            let mut bits = vec![false; n * n];
+            let cross = |a: [f64; 2], b: [f64; 2], p: [f64; 2]| {
+                (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+            };
+            for (m, k) in items {
+                for tri in &crown_sets[*k] {
+                    let v = tri.map(|p| {
+                        let p = m.transform_point3(p.as_vec3()).as_dvec3() + origin;
+                        [(p.x - lo[0]) / spacing, (p.z - lo[1]) / spacing]
+                    });
+                    let area = cross(v[0], v[1], v[2]);
+                    if area.abs() < 1e-12 {
+                        continue;
+                    }
+                    let min_x = v
+                        .iter()
+                        .map(|p| p[0])
+                        .fold(f64::INFINITY, f64::min)
+                        .floor()
+                        .max(0.) as usize;
+                    let max_x = v
+                        .iter()
+                        .map(|p| p[0])
+                        .fold(f64::NEG_INFINITY, f64::max)
+                        .ceil()
+                        .min(n as f64)
+                        .max(0.) as usize;
+                    let min_z = v
+                        .iter()
+                        .map(|p| p[1])
+                        .fold(f64::INFINITY, f64::min)
+                        .floor()
+                        .max(0.) as usize;
+                    let max_z = v
+                        .iter()
+                        .map(|p| p[1])
+                        .fold(f64::NEG_INFINITY, f64::max)
+                        .ceil()
+                        .min(n as f64)
+                        .max(0.) as usize;
+                    for iz in min_z..max_z {
+                        for ix in min_x..max_x {
+                            let p = [ix as f64 + 0.5, iz as f64 + 0.5];
+                            let e = [
+                                cross(v[0], v[1], p),
+                                cross(v[1], v[2], p),
+                                cross(v[2], v[0], p),
+                            ];
+                            if e.iter().all(|q| *q >= 0.) || e.iter().all(|q| *q <= 0.) {
+                                bits[iz * n + ix] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let count = bits.iter().filter(|v| **v).count();
+            (count, n * n)
+        };
+        // Independent equal-solid-angle upper hemisphere intersection, actual
+        // triangles with a conservative per-root local AABB broadphase. Results
+        // are geometry-only, within declared halo, not perspective occupancy.
+        let bounds = crown_sets.each_ref().map(|tris| {
+            let mut lo = DVec3::splat(f64::INFINITY);
+            let mut hi = DVec3::splat(f64::NEG_INFINITY);
+            for t in tris {
+                for p in t {
+                    lo = lo.min(*p);
+                    hi = hi.max(*p);
+                }
+            }
+            (lo, hi)
+        });
+        let eye_closure = |items: &[(Mat4, usize)], eye: Vec3, bands: usize, azimuths: usize| {
+            let inverse: Vec<_> = items
+                .iter()
+                .map(|(m, k)| {
+                    let inv = m.inverse();
+                    (inv, inv.transform_point3(eye).as_dvec3(), *k)
+                })
+                .collect();
+            let mut hits = 0usize;
+            let mut broad_tests = 0usize;
+            let mut tri_tests = 0usize;
+            for iy in 0..bands {
+                let y = (iy as f64 + 0.5) / bands as f64;
+                let r = (1. - y * y).sqrt();
+                for ia in 0..azimuths {
+                    let theta = (ia as f64 + 0.5) * std::f64::consts::TAU / azimuths as f64;
+                    let d = Vec3::new((r * theta.cos()) as f32, y as f32, (r * theta.sin()) as f32);
+                    let hit = inverse.iter().any(|(inv, o, k)| {
+                        broad_tests += 1;
+                        let d = inv.transform_vector3(d).as_dvec3();
+                        let (lo, hi) = bounds[*k];
+                        let mut near = 0f64;
+                        let mut far = f64::INFINITY;
+                        for axis in 0..3 {
+                            if d[axis].abs() < 1e-15 {
+                                if o[axis] < lo[axis] || o[axis] > hi[axis] {
+                                    return false;
+                                }
+                            } else {
+                                let a = (lo[axis] - o[axis]) / d[axis];
+                                let b = (hi[axis] - o[axis]) / d[axis];
+                                near = near.max(a.min(b));
+                                far = far.min(a.max(b));
+                                if far < near {
+                                    return false;
+                                }
+                            }
+                        }
+                        crown_sets[*k].iter().any(|[a, b, c]| {
+                            tri_tests += 1;
+                            let e1 = *b - *a;
+                            let e2 = *c - *a;
+                            let p = d.cross(e2);
+                            let det = e1.dot(p);
+                            if det.abs() < 1e-14 {
+                                return false;
+                            }
+                            let t = *o - *a;
+                            let u = t.dot(p) / det;
+                            if !(0.0..=1.0).contains(&u) {
+                                return false;
+                            }
+                            let q = t.cross(e1);
+                            let v = d.dot(q) / det;
+                            v >= 0. && u + v <= 1. && e2.dot(q) / det > 1e-8
+                        })
+                    });
+                    hits += usize::from(hit);
+                }
+            }
+            (hits, bands * azimuths, broad_tests, tri_tests)
+        };
+        eprintln!(
+            "forest geometry crown triangles detailed/medium/far={:?}",
+            crown_sets.each_ref().map(Vec::len)
+        );
+        let mut a_production_seam = [0usize; 2];
+        let mut population = Vec::new();
+        for (label, center, step) in [
+            ("C", [384., -384.], 32),
+            ("A", [8576., -1664.], 16),
+            ("B", [8448., 1920.], 32),
+        ] {
+            let x = center[0];
+            let z = center[1];
+            let pos = DVec3::new(x, state.sample_world_height_f64(x, z) + 0.02, z);
+            state.render_origin = crate::open_world::snap_render_origin(pos).unwrap();
+            state.player_world_pos = pos;
+            state.player_pos = (pos - state.render_origin).as_vec3();
+            state.player_grounded = true;
+            state.player_vy = 0.;
+            if let Some(ch) = state.player_character {
+                state
+                    .physics
+                    .set_character_position(ch, pos + DVec3::Y * 0.9)?;
+            }
+            state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+            let before = state.player_world_pos;
+            for _ in 0..8 {
+                state.update_frame(
+                    1. / 60.,
+                    &LiveFrameInput {
+                        move_z: 1.,
+                        ..Default::default()
+                    },
+                    16.67,
+                );
+            }
+            eprintln!(
+                "forest {label} actual local Foot motion before={before:?} after={:?} vista={} (fixture placed, not route from spawn)",
+                state.player_world_pos, state.open_world_vista_mode
+            );
+            state.refresh_clipmap(center, true)?;
+            let ground = state.clipmap.surface_height_at(x, z).unwrap();
+            let eye = DVec3::new(x, ground + 1.6, z);
+            let target = eye + DVec3::Z * 20.;
+            state.camera_world_pos = eye;
+            state.camera_world_target = target;
+            state.camera_pos = (eye - state.render_origin).as_vec3();
+            state.camera_target = (target - state.render_origin).as_vec3();
+            let local = |x: f32, z: f32| state.terrain.height_at(x, z);
+            state.prop_streamer.update(x, z, Some(&local));
+            super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+            super::configure_vista_rendering(&mut renderer, &state)?;
+            super::refresh_world_grass(&mut state, &mut renderer, &assets, true)?;
+            state.refresh_distant_forest(true);
+            let scene = build_scene_frame(&state, &assets, width as f32 / height as f32);
+            let local = |x: f32, z: f32| state.terrain.height_at(x, z);
+            let lo = [x - 128., z - 128.];
+            let hi = [x + 256., z + 256.];
+            let inside = |x: f64, z: f64| x >= lo[0] && x < hi[0] && z >= lo[1] && z < hi[1];
+            let seam = |v: f64| v.rem_euclid(128.).min(128. - v.rem_euclid(128.)) < 10.24;
+            let old: Vec<_> = state
+                .prop_streamer
+                .props()
+                .iter()
+                .filter(|p| {
+                    matches!(p.kind, StreamPropKind::SpectralTree)
+                        && inside(p.world_pos.x, p.world_pos.z)
+                })
+                .collect();
+            let old_seam = [
+                old.iter().filter(|p| seam(p.world_pos.x)).count(),
+                old.iter().filter(|p| seam(p.world_pos.z)).count(),
+            ];
+            if label == "A" {
+                assert_eq!(old_seam, [0, 0], "historical legacy root support unchanged");
+            }
+            let mut reference = Vec::new();
+            let mut reference_roots = Vec::new();
+            let mut rejected = [0usize; 4];
+            // Independent test-only planted reference, never the production sampler.
+            for iz in 0..384 / step {
+                for ix in 0..384 / step {
+                    let dx = lo[0] + f64::from(ix * step) + 3. + f64::from((ix * 13 + iz * 7) % 9);
+                    let dz = lo[1] + f64::from(iz * step) + 3. + f64::from((ix * 5 + iz * 11) % 9);
+                    let s = Field::sample_surface(dx, dz, 2.5, Some(&local));
+                    let w = Field::sample_biome_weights(dx, dz);
+                    if label == "C" && (ix + 2 * iz) % 4 != 0 {
+                        rejected[0] += 1;
+                        continue;
+                    }
+                    if label != "C" && w[3] < 0.5 {
+                        rejected[0] += 1;
+                        continue;
+                    }
+                    if Field::sample_road_factor(dx, dz) > 0.25
+                        || s.height < -15.5
+                        || s.normal.y < 0.72
+                    {
+                        rejected[1] += 1;
+                        continue;
+                    }
+                    if state
+                        .prop_streamer
+                        .props()
+                        .iter()
+                        .any(|p| (p.world_pos.x - dx).hypot(p.world_pos.z - dz) < 5.)
+                    {
+                        rejected[2] += 1;
+                        continue;
+                    }
+                    let Some(h) = state.clipmap.surface_height_at(dx, dz) else {
+                        rejected[3] += 1;
+                        continue;
+                    };
+                    let p = DVec3::new(dx, h, dz);
+                    let scale = 1.1 + ((ix * 19 + iz * 13) % 11) as f32 * 0.055;
+                    let yaw = ((ix * 17 + iz * 31) % 360) as f32 * std::f32::consts::PI / 180.;
+                    reference_roots.push(p);
+                    reference.push(SceneDrawItem {
+                        mesh: assets.forest_medium_mesh,
+                        model: Mat4::from_scale_rotation_translation(
+                            Vec3::splat(scale),
+                            Quat::from_rotation_y(yaw),
+                            (p - state.render_origin).as_vec3(),
+                        ),
+                        tint: [0.9, 0.85, 0.65, 1.],
+                        emissive_override: None,
+                        casts_shadow: false,
+                        material_id: pp_render::MaterialAtlasId::WeatheredStone as u32,
+                    });
+                }
+            }
+            let ref_seam = [
+                reference_roots.iter().filter(|p| seam(p.x)).count(),
+                reference_roots.iter().filter(|p| seam(p.z)).count(),
+            ];
+            assert_eq!(
+                scene.stand_draw_range.len(),
+                state.forest_stand.roots().len()
+            );
+            let actual_roots: Vec<_> = state
+                .forest_stand
+                .roots()
+                .iter()
+                .filter(|p| inside(p.world_pos.x, p.world_pos.z))
+                .collect();
+            let production_seam = [
+                actual_roots.iter().filter(|p| seam(p.world_pos.x)).count(),
+                actual_roots.iter().filter(|p| seam(p.world_pos.z)).count(),
+            ];
+            if label == "A" {
+                a_production_seam = production_seam;
+            }
+            population.push((label, actual_roots.len()));
+            let mut old_items = scene.draw_items[..scene.stand_draw_range.start].to_vec();
+            old_items.extend_from_slice(&scene.draw_items[scene.stand_draw_range.end..]);
+            let geometry_old: Vec<_> = old_items
+                .iter()
+                .filter_map(|item| {
+                    let k = if item.mesh == assets.prop_tree_mesh {
+                        0
+                    } else if item.mesh == assets.forest_medium_mesh {
+                        1
+                    } else if item.mesh == assets.forest_far_mesh {
+                        2
+                    } else {
+                        return None;
+                    };
+                    let p =
+                        item.model.transform_point3(Vec3::ZERO).as_dvec3() + state.render_origin;
+                    (p.x >= lo[0] - 40.
+                        && p.x < hi[0] + 40.
+                        && p.z >= lo[1] - 40.
+                        && p.z < hi[1] + 40.)
+                        .then_some((item.model, k))
+                })
+                .collect();
+            let mut geometry_combined = geometry_old.clone();
+            geometry_combined.extend(reference.iter().map(|item| (item.model, 1)));
+            let start = std::time::Instant::now();
+            let old_cover = [
+                raster(&geometry_old, state.render_origin, lo, 1.),
+                raster(&geometry_old, state.render_origin, lo, 0.5),
+            ];
+            let new_cover = [
+                raster(&geometry_combined, state.render_origin, lo, 1.),
+                raster(&geometry_combined, state.render_origin, lo, 0.5),
+            ];
+            let old_eye = [
+                eye_closure(&geometry_old, (eye - state.render_origin).as_vec3(), 16, 64),
+                eye_closure(
+                    &geometry_old,
+                    (eye - state.render_origin).as_vec3(),
+                    32,
+                    128,
+                ),
+            ];
+            let new_eye = [
+                eye_closure(
+                    &geometry_combined,
+                    (eye - state.render_origin).as_vec3(),
+                    16,
+                    64,
+                ),
+                eye_closure(
+                    &geometry_combined,
+                    (eye - state.render_origin).as_vec3(),
+                    32,
+                    128,
+                ),
+            ];
+            eprintln!(
+                "forest {label} geometry-only bounded halo40m: old_items={} reference_items={} projected_crown_union old={old_cover:?} combined={new_cover:?} eye_ray_closure old={old_eye:?} combined={new_eye:?} CPU diagnostic ms={}",
+                geometry_old.len(),
+                reference.len(),
+                start.elapsed().as_millis()
+            );
+            assert!(
+                new_cover[0].0 >= old_cover[0].0
+                    && new_cover[1].0 >= old_cover[1].0
+                    && new_eye[0].0 >= old_eye[0].0
+                    && new_eye[1].0 >= old_eye[1].0
+            );
+            if label == "A" {
+                assert!(
+                    new_cover[0].0 > old_cover[0].0
+                        && new_cover[1].0 > old_cover[1].0
+                        && new_eye[0].0 > old_eye[0].0
+                        && new_eye[1].0 > old_eye[1].0,
+                    "actual geometry reference must increase both independent measures"
+                );
+            }
+            let mut geometry_production = geometry_old.clone();
+            geometry_production.extend(
+                scene.draw_items[scene.stand_draw_range.clone()]
+                    .iter()
+                    .map(|item| (item.model, 1)),
+            );
+            let prod_cover = [
+                raster(&geometry_production, state.render_origin, lo, 1.),
+                raster(&geometry_production, state.render_origin, lo, 0.5),
+            ];
+            let prod_eye = [
+                eye_closure(
+                    &geometry_production,
+                    (eye - state.render_origin).as_vec3(),
+                    16,
+                    64,
+                ),
+                eye_closure(
+                    &geometry_production,
+                    (eye - state.render_origin).as_vec3(),
+                    32,
+                    128,
+                ),
+            ];
+            let ratios = |samples: [(usize, usize); 2]| samples.map(|(n, d)| n as f64 / d as f64);
+            let old_cover_ratio = ratios(old_cover);
+            let prod_cover_ratio = ratios(prod_cover);
+            let old_eye_ratio = ratios(old_eye.map(|(n, d, _, _)| (n, d)));
+            let prod_eye_ratio = ratios(prod_eye.map(|(n, d, _, _)| (n, d)));
+            eprintln!(
+                "forest {label} REAL production roots={} ROI={} seam={production_seam:?}, projected crown union={prod_cover:?}, upper hemisphere closure={prod_eye:?}",
+                state.forest_stand.roots().len(),
+                actual_roots.len()
+            );
+            if label == "A" {
+                for (old, new) in [
+                    (old_cover_ratio, prod_cover_ratio),
+                    (old_eye_ratio, prod_eye_ratio),
+                ] {
+                    let discretization = (old[0] - old[1]).abs() + (new[0] - new[1]).abs();
+                    assert!(
+                        new[0] - old[0] > discretization && new[1] - old[1] > discretization,
+                        "production coverage gain must exceed combined resolution variation: {old:?} -> {new:?}"
+                    );
+                }
+            }
+            let mut combined = old_items.clone();
+            combined.extend_from_slice(&reference);
+            let render = |renderer: &mut GpuSceneRenderer, items: &[SceneDrawItem]| {
+                renderer.render_frame_to_rgba8_with_foliage_batches(
+                    &SceneFrameInput {
+                        camera: scene.camera,
+                        lighting: scene.lighting,
+                        draw_items: items,
+                        skinned_draws: &scene.skinned_draws,
+                        bone_matrices: &scene.bone_matrices,
+                        ribbon_vertices: &scene.ribbon_vertices,
+                        point_lights: &scene.point_lights,
+                        particles: &scene.particles,
+                        foliage_mesh: super::foliage_mesh(&state, &assets),
+                        debug_lines: scene.debug_lines.as_ref(),
+                    },
+                    super::foliage_batch(&state, &assets).as_slice(),
+                )
+            };
+            let baseline = render(&mut renderer, &old_items)?;
+            let baseline_receipt = renderer.static_frame_receipt();
+            let positive = render(&mut renderer, &combined)?;
+            let positive_receipt = renderer.static_frame_receipt();
+            let production = render(&mut renderer, &scene.draw_items)?;
+            let production_receipt = renderer.static_frame_receipt();
+            // Preserve the original unbatched native image paths; explicitly
+            // exercise the existing optimized live static-row publication too.
+            renderer.set_static_batching(true);
+            renderer.set_static_preparation_optimized(true);
+            assert_eq!(render(&mut renderer, &scene.draw_items)?, production);
+            assert_eq!(render(&mut renderer, &scene.draw_items)?, production);
+            assert_eq!(renderer.static_preparation_receipt().written_bytes, 0);
+            renderer.set_static_batching(false);
+            assert_eq!(render(&mut renderer, &old_items)?, baseline);
+            let prod_changed = baseline
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(production.as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count();
+            eprintln!(
+                "forest {label} REAL production changed pixels={prod_changed}, submitted triangles={} receipt={production_receipt:?}",
+                state.forest_stand.roots().len() * diagnostic_mesh.indices.len() / 3
+            );
+            if label == "A" {
+                assert!(prod_changed > 0);
+            }
+            let changed = baseline
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(positive.as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count();
+            let nearest = reference_roots
+                .iter()
+                .map(|p| (p.x - x).hypot(p.z - z))
+                .fold(f64::INFINITY, f64::min);
+            eprintln!(
+                "forest {label} eye={eye:?} old actual ROI trees={} seam={old_seam:?}, independent reference rows={} seam={ref_seam:?} rejected={rejected:?} closest_root={nearest} actual changed_pixels={changed} diagnostic triangle count={} old={baseline_receipt:?} positive={positive_receipt:?}",
+                old.len(),
+                reference.len(),
+                reference.len() * diagnostic_mesh.indices.len() / 3
+            );
+            if let Ok(path) = std::env::var("PLAYPILOT_FOREST_RED_DIR") {
+                for (kind, image) in [
+                    ("old", &baseline),
+                    ("reference", &positive),
+                    ("production", &production),
+                ] {
+                    GpuSceneRenderer::save_rgba8_png(
+                        std::path::Path::new(&path).join(format!("{label}-{kind}.png")),
+                        width,
+                        height,
+                        image,
+                    )?;
+                }
+            }
+            if label == "A" {
+                assert!(
+                    ref_seam.iter().all(|n| *n > 0) && changed > 0,
+                    "positive actual forest stand prerequisite"
+                );
+            }
+        }
+        assert!(
+            a_production_seam.iter().all(|n| *n > 0),
+            "eligible Verdant boundaries lack admitted current rooted trees on both seams: {a_production_seam:?}"
+        );
+        assert!(
+            population[0].1 < population[1].1 && population[2].1 < population[1].1,
+            "C meadow and wet B must remain sparser than Verdant A: {population:?}"
+        );
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
     fn world_vista_distant_forest_changes_far_pixels_with_bounded_draws() -> EngineResult<()> {
         let (width, height) = (1280, 720);
         let mut renderer = GpuSceneRenderer::new_headless(width, height)?;

@@ -153,9 +153,9 @@ use crate::game::world_builder::{
 };
 use crate::open_world::{
     CLIPMAP_BASE_STEP_M, CLIPMAP_MAX_REBUILDS_PER_FRAME, CellPropStreamer, DistantForest,
-    GRACE_WAYPOINTS, LandmarkKind, MACRO_LANDMARKS, RIVER_WATER_LEVEL_M, RegionId, SampleClipmap,
-    SeoulScaleWorldField, TravelMode, VistaGrass, WORLD_HALF_SPAN_M, sample_auto_tour_spline,
-    sample_unloaded_ground_y, snap_render_origin,
+    ForestStand, GRACE_WAYPOINTS, LandmarkKind, MACRO_LANDMARKS, RIVER_WATER_LEVEL_M, RegionId,
+    SampleClipmap, SeoulScaleWorldField, TravelMode, VistaGrass, WORLD_HALF_SPAN_M,
+    sample_auto_tour_spline, sample_unloaded_ground_y, snap_render_origin,
 };
 
 pub const GRACE_ID: &str = "grace_ashen_gate";
@@ -535,6 +535,8 @@ pub struct AshenGameState {
     clipmap_force_refresh: bool,
     pub prop_streamer: CellPropStreamer,
     pub distant_forest: DistantForest,
+    pub(super) forest_stand: ForestStand,
+    pub(super) forest_stand_enabled: bool,
     pub vista_grass: VistaGrass,
     pub vista_grass_cover: bool,
     pub vista_grass_blades: bool,
@@ -1053,6 +1055,8 @@ impl AshenGameState {
             clipmap_force_refresh: false,
             prop_streamer: CellPropStreamer::new(),
             distant_forest: DistantForest::default(),
+            forest_stand: ForestStand::default(),
+            forest_stand_enabled: true,
             vista_grass: VistaGrass::default(),
             vista_grass_cover: true,
             vista_grass_blades: true,
@@ -1142,11 +1146,32 @@ impl AshenGameState {
                 settle,
             );
         }
+        self.refresh_forest_stand(settle);
+    }
+
+    pub(super) fn refresh_forest_stand(&mut self, settle: bool) {
+        if !self.forest_stand_enabled {
+            self.forest_stand.invalidate();
+            return;
+        }
+        if !self.dirty_clipmap_rings.is_empty() {
+            self.forest_stand.suspend_projection();
+            return;
+        }
+        let local = |x: f32, z: f32| self.terrain.height_at(x, z);
+        self.forest_stand.update(
+            [self.camera_world_pos.x, self.camera_world_pos.z],
+            &self.prop_streamer,
+            &self.clipmap,
+            Some(&local),
+            settle,
+        );
     }
 
     pub(super) fn refresh_clipmap(&mut self, camera: [f64; 2], force: bool) -> EngineResult<()> {
         if self.terrain_dirty {
             self.distant_forest.invalidate();
+            self.forest_stand.invalidate();
             self.vista_grass.invalidate();
             self.vista_grass_upload_dirty = true;
             self.medium_grass_dirty = true;

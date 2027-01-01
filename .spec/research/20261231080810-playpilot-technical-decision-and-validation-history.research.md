@@ -20,7 +20,7 @@ Which project-relevant decisions, implementation steps and measured results can 
 
 Non-normative history cutoff 2027-01-01. This record does not change existing SoT/ADR policies, approve dependencies, schemas or deployment, or convert a candidate into an accepted architecture. Source of authority remains [[sot:playpilot/product-intent]], [[sot:playpilot/crate-architecture]], [[sot:playpilot/agent-governance]], [[sot:playpilot/runtime-and-scripting-invariants]], [[sot:playpilot/seoul-scale-open-world]], and [[sot:playpilot/ai-provider-isolation]]. Reference IDs resolve in [[research:playpilot/20261231080809]], with additional candidate density and HLOD references in [[research:playpilot/20261231094801]] and the separately screened comprehensive candidate register [[research:playpilot/20270101113934]], and the additional biome candidate register [[research:playpilot/20270101131500]].
 
-Recovery is bounded to available project handoffs, public source and PR metadata. It is not an exhaustive correspondence archive. PR titles and actual merged timestamps/commits below are from official repository metadata through #142, sorted by actual UTC merge time; PR numbering is not integration order. The recovered Phase 5 decisions are technical summaries, not verbatim correspondence. Published PR evidence, locally observed evidence and candidate acceptance criteria are explicitly distinguished.
+Recovery is bounded to available project handoffs, public source and PR metadata. It is not an exhaustive correspondence archive. PR titles and actual merged timestamps/commits below are from official repository metadata through #143, sorted by actual UTC merge time; PR numbering is not integration order. The recovered Phase 5 decisions are technical summaries, not verbatim correspondence. Published PR evidence, locally observed evidence and candidate acceptance criteria are explicitly distinguished.
 
 ## Findings
 
@@ -189,6 +189,12 @@ Direct GitHub exact PR-head event CI jobs all3 success and exact merge-push Page
 
 The original #135 field and high-image baselines remain historical. Following the separately approved exact changes, #141 retains grass composite 0x318f96ae046527e1 and high PNG SHA256 31756FF58BD4F0970ACEEC24765BDB5F7A10ED6FE49E6CB2516BE422D2B3B764; the near and simulation/tour hashes are unchanged.
 
+### Biome-aware ground material (PR-reported and independently observed, #143)
+
+- [#143](https://github.com/modootoday/playpilot/pull/143): explicit generated static biome-ground material with canonical world-anchored irregular short-grass/litter detail and derivative attenuation; existing ordinary materials, texture/skin/water fallbacks, zero cover, original field/masks/geometry and root populations unchanged. Actual fixed native 70 ring-0 ground-ray samples: structure .398174603→3.165138889, independent short-leaf illustrative reference 3.281785714. Same 640×360 combined fixture 156,597 pixels changed, mean abs RGB8 5.89818721, max 67, unchanged alpha. 35,712 terrain triangles, near 3,033 and medium 682 roots, 178,320 logical foliage bytes retained. Explicit owner approval of only 25 exact image-hash substitutions; all 28 applicable old hashes reproduced with diagnostic marker off, three no-cover controls unchanged with on, original evidence preserved. New nonnormative biome register 14 separately screened identities and preintegration evidence, not implementations of 14 papers.
+- Exact head 97a2c8209199446d1588adaa0e125f2eec608541, tree dc139c586fb20e770af7c6b3df7d09b031c3c0c9, final rebuilt local 96/96 receipt SHA256 6EB79862F8364E89C64CB8D808F2A642DAA30FB7ADF31F9F4728226948EC02A1, 73 existing image/archive plus five new verified. First stale cached diagnostic test-binary failure preserved (07D59716166677719FA4BEBE00CA2853B60A3A26697EB92571D0369F40ECC58B), timestamp-only refresh identical source then successful complete restart. [CI53156777733](https://github.com/modootoday/playpilot/actions/runs/53156777733), [CodeQL53156773719](https://github.com/modootoday/playpilot/actions/runs/53156773719) aggregate164608227002 and Arks policy/lease: independently verified all 10 success before guarded exact-head squash. One ordinary same-head failed Windows-only retry: attempt 1 164608049531 unchanged pp-jobs timing-sensitive assertion (4001 jobs, zero steals, four workers; old #138 same failure), attempt 2 164610782819 success, no changed assertion or waiver. Main 7e804a58ee9684f345bb9411a5a8054588d8ecab actual exact tree.
+- [Automatic Pages53158290351](https://github.com/modootoday/playpilot/actions/runs/53158290351) all three jobs success (build-wasm164612790923, build-pages164613143985, deploy164613341883); exact deployment9007237661 success 2027-01-01T15:25:36Z. Dual fresh public root/demo/player/editor/JS/WASM HTTP200 expected MIME, actual public WASM4,456,195 B, ETag6b37c569-43ff03, Last-Modified15:25:29Z, +5,470 B vs #142; JS107,086 B. Delivery proof only, not device browser execution, graphics performance, physical grass blades or ecological forest simulation.
+
 ### Recovered technical decision register (project-relevant summary)
 Time: 2026-12-31 KST unless separately dated. The sequence is historical; later PR state must be checked against exact current main. All proposed acceptance thresholds are NOT MEASURED and subordinate to existing stricter canonical requirements.
 | Decision ID | Decision / scope | Evidence / constraints |
@@ -207,7 +213,7 @@ Time: 2026-12-31 KST unless separately dated. The sequence is historical; later 
 
 ### Actual public GitHub integration index
 
-142 closed PR records in the bounded range #1–142: 141 merged, 1 closed without merge. This is a merge index, not independent re-execution of every historical test. Always inspect the linked PR/CI/evidence for its exact scope.
+143 closed PR records in the bounded range #1–143: 142 merged, 1 closed without merge. This is a merge index, not independent re-execution of every historical test. Always inspect the linked PR/CI/evidence for its exact scope.
 
 | PR | Scope (published title) | Actual merged UTC | Squash/main commit |
 |---|---|---|---|
@@ -352,6 +358,7 @@ Time: 2026-12-31 KST unless separately dated. The sequence is historical; later 
 | [#140](https://github.com/modootoday/playpilot/pull/140) | feat(render): retain independent bounded foliage layers | 2027-01-01T11:13:39Z | `ec00ae706e50879cef0697b183d80f59d62d3fd3` |
 | [#141](https://github.com/modootoday/playpilot/pull/141) | feat(sample): add bounded medium grass geometry | 2027-01-01T12:13:06Z | `5d709639572dc2a1a710c96d81e99e8c443c9b58` |
 | [#142](https://github.com/modootoday/playpilot/pull/142) | fix(physics): resolve oriented utility box contacts with SAT | 2027-01-01T13:10:10Z | `f3e2bca36a5234fe25abfb91bb0360da1b278467` |
+| [#143](https://github.com/modootoday/playpilot/pull/143) | feat(render): add biome-aware ground cover material | 2027-01-01T15:23:50Z | `7e804a58ee9684f345bb9411a5a8054588d8ecab` |
 
 Closed without merge:
 - [#16](https://github.com/modootoday/playpilot/pull/16): feat(m12-m14): rendering fidelity, 3D editor, C-ABI tests, WebGPU sync. Closed without merge; the reported merge_commit_sha is not treated as integrated main.

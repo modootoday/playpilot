@@ -2190,6 +2190,299 @@ const FOREST_MEDIUM_CELL_BUDGET: usize = 64;
 const FOREST_COARSE_TILE_BUDGET: usize = 24;
 const FAR_ROOTS_PER_QUADRANT: usize = 4;
 
+// One independently bounded, near-camera visual stand layer; the old mixed
+// props and distant catalogue remain intact. One immutable candidate slot per
+// signed half-open 16m cell. No new full-detail trees or far representatives.
+#[cfg(any(test, feature = "native-demo", feature = "web-demo"))]
+const STAND_CELL_M: f64 = 16.0;
+#[cfg(any(test, feature = "native-demo", feature = "web-demo"))]
+const STAND_RADIUS: i32 = 12;
+#[cfg(any(test, feature = "native-demo", feature = "web-demo"))]
+const STAND_MAX_CELLS: usize = 625;
+#[cfg(any(test, feature = "native-demo", feature = "web-demo"))]
+const STAND_FILL_BUDGET: usize = 8;
+#[cfg(any(test, feature = "native-demo", feature = "web-demo"))]
+const STAND_CLEARANCE_M: f64 = 7.0;
+#[cfg(any(test, feature = "native-demo", feature = "web-demo"))]
+const STAND_OLD_CLEARANCE_M: f64 = 5.0;
+#[cfg(any(test, feature = "native-demo", feature = "web-demo"))]
+const STAND_ADMISSION: f64 = 0.75;
+
+#[cfg(any(test, feature = "native-demo", feature = "web-demo"))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StandRoot {
+    pub key: [i32; 2],
+    pub world_pos: DVec3,
+    pub yaw_rad: f32,
+    pub scale: f32,
+    pub tint: [f32; 4],
+}
+
+#[cfg(any(test, feature = "native-demo", feature = "web-demo"))]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct StandReceipt {
+    pub cells: usize,
+    pub filled: usize,
+    pub neighbor_proposals: usize,
+    pub field_probes: usize,
+    pub old_parent_probes: usize,
+    pub old_parent_cells: usize,
+    pub projected: usize,
+    pub rows: usize,
+}
+
+#[cfg(any(test, feature = "native-demo", feature = "web-demo"))]
+#[derive(Debug, Default)]
+pub(crate) struct ForestStand {
+    cells: std::collections::BTreeMap<[i32; 2], Option<StandRoot>>,
+    old_parents: std::collections::BTreeMap<[i32; 2], Vec<StreamedProp>>,
+    projected: Vec<StandRoot>,
+    last_near: Option<[i32; 2]>,
+    last_revision: Option<u64>,
+    receipt: StandReceipt,
+}
+
+#[cfg(any(test, feature = "native-demo", feature = "web-demo"))]
+fn stand_proposal(key: [i32; 2]) -> ([f64; 2], u64) {
+    let seed = splitmix64(
+        (key[0] as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (key[1] as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+            ^ 0xF05E_A702_2027,
+    );
+    let unit = |h: u64| (h >> 11) as f64 / ((1u64 << 53) as f64);
+    (
+        [
+            (f64::from(key[0]) + unit(splitmix64(seed))) * STAND_CELL_M,
+            (f64::from(key[1]) + unit(splitmix64(seed ^ 0xA3E5))) * STAND_CELL_M,
+        ],
+        seed,
+    )
+}
+
+// Conservative symmetric Matérn-II thinning against all potential slots,
+// even when a neighboring proposal is later biome-rejected. This may leave
+// gaps, but the stable ordering cannot create a cross-cell conflict and does
+// not depend on the camera, cache contents, iteration order, or terrain state.
+#[cfg(any(test, feature = "native-demo", feature = "web-demo"))]
+fn stand_spaced(key: [i32; 2], p: [f64; 2], priority: u64, receipt: &mut StandReceipt) -> bool {
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            if dx == 0 && dz == 0 {
+                continue;
+            }
+            let other = [key[0] + dx, key[1] + dz];
+            let (q, rank) = stand_proposal(other);
+            receipt.neighbor_proposals += 1;
+            if (rank, other) < (priority, key)
+                && (p[0] - q[0]).hypot(p[1] - q[1]) < STAND_CLEARANCE_M
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(any(test, feature = "native-demo", feature = "web-demo"))]
+fn stand_candidate(
+    key: [i32; 2],
+    strength: f64,
+    stand: &mut ForestStand,
+    sanctuary: Option<&dyn Fn(f32, f32) -> f32>,
+) -> Option<StandRoot> {
+    let (p, seed) = stand_proposal(key);
+    let [x, z] = p;
+    let cell = CellPropStreamer::world_to_cell(x, z)?;
+    if !(-WORLD_HALF_SPAN_M..WORLD_HALF_SPAN_M).contains(&x)
+        || !(-WORLD_HALF_SPAN_M..WORLD_HALF_SPAN_M).contains(&z)
+        || x.hypot(z) <= SANCTUARY_BLEND_RADIUS_M
+        // Reserve the authored colossal tree's declared footprint; this is
+        // not a general landmark-radius or mesh collision policy.
+        || MACRO_LANDMARKS.iter().any(|lm| lm.kind == LandmarkKind::RadiantWorldTree && (x-lm.xz[0]).hypot(z-lm.xz[1]) <= f64::from(lm.radius_m))
+        || cell.iter().any(|v| !(0..CELL_GRID_DIM).contains(v))
+    {
+        return None;
+    }
+    if !stand_spaced(key, p, seed, &mut stand.receipt) {
+        return None;
+    }
+    let weights = SeoulScaleWorldField::sample_biome_weights(x, z);
+    let suitability = weights
+        .iter()
+        .zip([0.09, 0.16, 0.24, 1.0, 0.38, 0.018, 0.012])
+        .map(|(w, d)| w * d)
+        .sum::<f64>();
+    let patch = 0.4 + 0.6 * value_noise_2d(x / 112. + 17.0, z / 112. - 31.0);
+    let acceptance = (splitmix64(seed ^ 0x47B1) >> 11) as f64 / ((1u64 << 53) as f64);
+    if acceptance >= suitability * patch * strength {
+        return None;
+    }
+    if SeoulScaleWorldField::sample_road_factor(x, z) > 0.25 {
+        return None;
+    }
+    stand.receipt.field_probes += 1;
+    let surf = SeoulScaleWorldField::sample_surface(x, z, 2.5, sanctuary);
+    if !surf.height.is_finite()
+        || surf.height < RIVER_WATER_LEVEL_M + 2.5
+        || !surf.normal.is_finite()
+        || surf.normal.y < 0.72
+    {
+        return None;
+    }
+    // Exclude every canonical old prop in overlapping parent cells, not only
+    // the old visible capped prefix. Cached full old enumeration stays bounded.
+    let min =
+        CellPropStreamer::world_to_cell(x - STAND_OLD_CLEARANCE_M, z - STAND_OLD_CLEARANCE_M)?;
+    let max =
+        CellPropStreamer::world_to_cell(x + STAND_OLD_CLEARANCE_M, z + STAND_OLD_CLEARANCE_M)?;
+    for cz in min[1]..=max[1] {
+        for cx in min[0]..=max[0] {
+            let old = stand.old_parents.entry([cx, cz]).or_insert_with(|| {
+                let mut props = Vec::with_capacity(5);
+                let mut stats = CellProbeStats::default();
+                append_cell_props(
+                    cx,
+                    cz,
+                    sanctuary,
+                    &mut BoundedCellWriter::new(&mut props, usize::MAX),
+                    &mut stats,
+                );
+                stand.receipt.old_parent_probes += stats.surface_samples;
+                props
+            });
+            if old
+                .iter()
+                .any(|q| (q.world_pos.x - x).hypot(q.world_pos.z - z) < STAND_OLD_CLEARANCE_M)
+            {
+                return None;
+            }
+        }
+    }
+    let unit = |h: u64| (h >> 11) as f64 / ((1u64 << 53) as f64);
+    Some(StandRoot {
+        key,
+        world_pos: DVec3::new(x, surf.height, z),
+        yaw_rad: (unit(splitmix64(seed ^ 0x25B3)) * TAU) as f32,
+        scale: (1.1 + 0.55 * unit(splitmix64(seed ^ 0x81C7))) as f32,
+        tint: [0.86, 0.82, 0.68, 1.0],
+    })
+}
+
+#[cfg(any(test, feature = "native-demo", feature = "web-demo"))]
+impl ForestStand {
+    pub(crate) fn roots(&self) -> &[StandRoot] {
+        &self.projected
+    }
+    #[cfg(test)]
+    pub(crate) fn receipt(&self) -> StandReceipt {
+        self.receipt
+    }
+    // A pending or failed GPU terrain publication hides projected rows but
+    // does not discard the immutable canonical cache. Reproject after ack.
+    pub(crate) fn suspend_projection(&mut self) {
+        self.projected.clear();
+        self.last_revision = None;
+        self.receipt = StandReceipt {
+            cells: self.cells.len(),
+            old_parent_cells: self.old_parents.len(),
+            ..Default::default()
+        };
+    }
+    pub(crate) fn invalidate(&mut self) {
+        *self = Self::default();
+    }
+    pub(crate) fn update(
+        &mut self,
+        cam: [f64; 2],
+        near: &CellPropStreamer,
+        clip: &SampleClipmap,
+        sanctuary: Option<&dyn Fn(f32, f32) -> f32>,
+        settle: bool,
+    ) {
+        self.receipt = StandReceipt::default();
+        if cam
+            .iter()
+            .any(|v| !v.is_finite() || v.abs() > WORLD_HALF_SPAN_M + STAND_CELL_M)
+        {
+            self.invalidate();
+            return;
+        }
+        let Some(near_cell) = near.center_cell() else {
+            self.invalidate();
+            return;
+        };
+        let center = cam.map(|v| (v / STAND_CELL_M).floor() as i32);
+        let old_len = self.cells.len();
+        self.cells.retain(|key, _| {
+            (key[0] - center[0]).abs() <= STAND_RADIUS && (key[1] - center[1]).abs() <= STAND_RADIUS
+        });
+        let parent = center.map(|v| v.div_euclid(8) + CELL_GRID_DIM / 2);
+        self.old_parents
+            .retain(|key, _| (key[0] - parent[0]).abs() <= 3 && (key[1] - parent[1]).abs() <= 3);
+        let mut pending = Vec::with_capacity(STAND_MAX_CELLS);
+        for z in center[1] - STAND_RADIUS..=center[1] + STAND_RADIUS {
+            for x in center[0] - STAND_RADIUS..=center[0] + STAND_RADIUS {
+                let key = [x, z];
+                if !self.cells.contains_key(&key) {
+                    let dx = x - center[0];
+                    let dz = z - center[1];
+                    pending.push((dx * dx + dz * dz, key));
+                }
+            }
+        }
+        pending.sort_unstable();
+        let mut changed = old_len != self.cells.len() || self.last_near != Some(near_cell);
+        for (_, key) in pending.into_iter().take(if settle {
+            STAND_MAX_CELLS
+        } else {
+            STAND_FILL_BUDGET
+        }) {
+            let root = stand_candidate(key, STAND_ADMISSION, self, sanctuary);
+            self.cells.insert(key, root);
+            self.receipt.filled += 1;
+            changed = true;
+        }
+        debug_assert!(self.cells.len() <= STAND_MAX_CELLS && self.old_parents.len() <= 49);
+        let revision = clip.surface_revision();
+        if changed || self.last_revision != Some(revision) {
+            self.projected.clear();
+            for mut root in self.cells.values().flatten().copied() {
+                self.receipt.projected += 1;
+                let p = root.world_pos;
+                // The old distant catalogue owns only outside the nominal old
+                // near window. Reserve a clearance halo entirely within that
+                // same window, independent of its actual capped near prefix.
+                if ![-STAND_OLD_CLEARANCE_M, STAND_OLD_CLEARANCE_M]
+                    .into_iter()
+                    .all(|dx| {
+                        [-STAND_OLD_CLEARANCE_M, STAND_OLD_CLEARANCE_M]
+                            .into_iter()
+                            .all(|dz| near_owns(p + DVec3::new(dx, 0., dz), near_cell))
+                    })
+                {
+                    continue;
+                }
+                if near.props().iter().any(|q| {
+                    (q.world_pos.x - p.x).hypot(q.world_pos.z - p.z) < STAND_OLD_CLEARANCE_M
+                }) {
+                    continue;
+                }
+                if let Some(y) = clip.surface_height_at(p.x, p.z)
+                    && y.is_finite()
+                    && y >= RIVER_WATER_LEVEL_M + 2.5
+                {
+                    root.world_pos.y = y;
+                    self.projected.push(root);
+                }
+            }
+        }
+        self.last_near = Some(near_cell);
+        self.last_revision = Some(revision);
+        self.receipt.cells = self.cells.len();
+        self.receipt.old_parent_cells = self.old_parents.len();
+        self.receipt.rows = self.projected.len();
+    }
+}
 /// Opaque shared canopy proxies, not a count of full-detail individual trees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForestDetail {
@@ -3850,6 +4143,311 @@ mod tests {
         assert_eq!(counts, [109, 168, 38, 165, 155, 123, 112, 111]);
     }
 
+    #[test]
+    fn forest_stand_canonical_spacing_biome_budget_and_revisit() -> EngineResult<()> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut counts = Vec::new();
+        for (label, center) in [
+            ("C", [384., -384.]),
+            ("A", [8576., -1664.]),
+            ("B", [8448., 1920.]),
+        ] {
+            let keys: Vec<_> = (0..24)
+                .flat_map(|z| {
+                    (0..24).map(move |x| {
+                        [
+                            (center[0] / 16.) as i32 - 8 + x,
+                            (center[1] / 16.) as i32 - 8 + z,
+                        ]
+                    })
+                })
+                .collect();
+            let evaluate = |strength: f64, reverse: bool| {
+                let mut cache = ForestStand::default();
+                let mut result = BTreeMap::new();
+                let order = if reverse {
+                    keys.iter().rev().copied().collect::<Vec<_>>()
+                } else {
+                    keys.clone()
+                };
+                for key in order {
+                    if let Some(root) = stand_candidate(key, strength, &mut cache, None) {
+                        result.insert(key, root);
+                    }
+                }
+                result
+            };
+            let low = evaluate(0.5, false);
+            let mid = evaluate(STAND_ADMISSION, false);
+            let high = evaluate(1., false);
+            assert_eq!(mid, evaluate(STAND_ADMISSION, true));
+            assert!(
+                low.keys().all(|k| mid.contains_key(k)) && mid.keys().all(|k| high.contains_key(k))
+            );
+            let vals: Vec<_> = mid.values().collect();
+            let mut min_distance = f64::INFINITY;
+            for (i, p) in vals.iter().enumerate() {
+                let w = p.world_pos;
+                assert!(w.x.hypot(w.z) > SANCTUARY_BLEND_RADIUS_M);
+                assert!(
+                    w.x >= f64::from(p.key[0]) * 16.
+                        && w.x < f64::from(p.key[0] + 1) * 16.
+                        && w.z >= f64::from(p.key[1]) * 16.
+                        && w.z < f64::from(p.key[1] + 1) * 16.
+                );
+                assert!(
+                    SeoulScaleWorldField::sample_road_factor(w.x, w.z) <= 0.25
+                        && w.y >= RIVER_WATER_LEVEL_M + 2.5
+                );
+                assert!(
+                    SeoulScaleWorldField::sample_surface(w.x, w.z, 2.5, None)
+                        .normal
+                        .y
+                        >= 0.72
+                );
+                for q in vals.iter().skip(i + 1) {
+                    let d = (w.x - q.world_pos.x).hypot(w.z - q.world_pos.z);
+                    min_distance = min_distance.min(d);
+                    assert!(d >= STAND_CLEARANCE_M);
+                }
+            }
+            eprintln!(
+                "stand {label} actual 24x24 proposal sensitivity strength .5/.75/1 = {}/{}/{}, minimum pair spacing {min_distance}",
+                low.len(),
+                mid.len(),
+                high.len()
+            );
+            counts.push(mid.len());
+        }
+        assert!(counts[0] < counts[1] && counts[2] < counts[1]);
+        // Fixed actual negative proposal classes; the field/masks are not
+        // synthetic and the legacy sampler remains completely unchanged.
+        let mut rejected = [0usize; 5];
+        for (label, center) in [
+            (0, [0., 0.]),
+            (1, [7800., -2100.]),
+            (2, [7200., -1600.]),
+            (3, [8448., 2112.]),
+            (4, [12288., 12288.]),
+        ] {
+            let center = center.map(|v: f64| (v / 16.).floor() as i32);
+            let mut cache = ForestStand::default();
+            for dz in -2..=2 {
+                for dx in -2..=2 {
+                    let key = [center[0] + dx, center[1] + dz];
+                    let ([x, z], _) = stand_proposal(key);
+                    let hard = match label {
+                        0 => x.hypot(z) <= SANCTUARY_BLEND_RADIUS_M,
+                        1 => (x - 7800.).hypot(z + 2100.) <= 260.,
+                        2 => SeoulScaleWorldField::sample_road_factor(x, z) > 0.25,
+                        3 => {
+                            SeoulScaleWorldField::sample_height(x, z, None)
+                                < RIVER_WATER_LEVEL_M + 2.5
+                        }
+                        _ => x.abs() >= WORLD_HALF_SPAN_M || z.abs() >= WORLD_HALF_SPAN_M,
+                    };
+                    if hard {
+                        assert!(stand_candidate(key, 1., &mut cache, None).is_none());
+                        rejected[label] += 1;
+                    }
+                }
+            }
+        }
+        assert!(rejected.iter().all(|n| *n > 0));
+        eprintln!(
+            "stand actual hard rejected proposals sanctuary/colossal footprint/road/wet/world edge={rejected:?}"
+        );
+        let center = [8576., -1664.];
+        let mut near = CellPropStreamer::new();
+        near.update(center[0], center[1], None);
+        let mut clip = SampleClipmap::new()?;
+        clip.refresh(center, 3, true, None)?;
+        let mut stand = ForestStand::default();
+        stand.update(center, &near, &clip, None, false);
+        let first = stand.receipt();
+        assert_eq!(first.filled, 8);
+        assert!(
+            first.neighbor_proposals <= 64
+                && first.field_probes <= 8
+                && first.old_parent_probes <= 8 * 4 * 5
+        );
+        for _ in 0..80 {
+            stand.update(center, &near, &clip, None, false);
+            let r = stand.receipt();
+            assert!(
+                r.filled <= 8
+                    && r.cells <= 625
+                    && r.old_parent_cells <= 49
+                    && r.rows <= 625
+                    && r.neighbor_proposals <= 64
+                    && r.field_probes <= 8
+            );
+        }
+        assert_eq!(stand.receipt().cells, 625);
+        assert_eq!(stand.receipt().filled, 0);
+        assert_eq!(stand.receipt().projected, 0);
+        let original = stand.roots().to_vec();
+        assert!(!original.is_empty());
+        let keys = original.iter().map(|p| p.key).collect::<BTreeSet<_>>();
+        assert_eq!(keys.len(), original.len());
+        for root in &original {
+            assert_eq!(
+                clip.surface_height_at(root.world_pos.x, root.world_pos.z),
+                Some(root.world_pos.y)
+            );
+            assert!(near.props().iter().all(|p| {
+                (p.world_pos.x - root.world_pos.x).hypot(p.world_pos.z - root.world_pos.z)
+                    >= STAND_OLD_CLEARANCE_M
+            }));
+        }
+        let shifted = [center[0] + 16., center[1] + 16.];
+        near.update(shifted[0], shifted[1], None);
+        clip.refresh(shifted, 3, false, None)?;
+        stand.update(shifted, &near, &clip, None, false);
+        let moved = stand.receipt();
+        assert!(moved.filled <= 8 && moved.cells <= 625);
+        for p in stand.roots() {
+            if let Some(q) = original.iter().find(|q| q.key == p.key) {
+                assert_eq!(
+                    (p.world_pos.x, p.world_pos.z, p.scale, p.yaw_rad),
+                    (q.world_pos.x, q.world_pos.z, q.scale, q.yaw_rad)
+                );
+            }
+        }
+        near.update(center[0] + 512., center[1], None);
+        clip.refresh([center[0] + 512., center[1]], 3, true, None)?;
+        stand.update([center[0] + 512., center[1]], &near, &clip, None, false);
+        assert!(stand.receipt().cells <= 8);
+        near.update(center[0], center[1], None);
+        clip.refresh(center, 3, true, None)?;
+        stand.update(center, &near, &clip, None, true);
+        assert_eq!(stand.roots(), original);
+        stand.update(center, &near, &clip, None, false);
+        assert_eq!(stand.receipt().projected, 0);
+        assert_eq!(stand.receipt().filled, 0);
+        let old_revision = clip.surface_revision();
+        clip.refresh(center, 3, true, None)?;
+        assert!(clip.surface_revision() != old_revision);
+        stand.update(center, &near, &clip, None, false);
+        assert_eq!(stand.receipt().filled, 0);
+        assert!(stand.receipt().projected > 0);
+        assert_eq!(stand.roots(), original);
+        stand.suspend_projection();
+        assert!(stand.roots().is_empty());
+        assert_eq!(stand.receipt().cells, 625);
+        stand.update(center, &near, &clip, None, false);
+        assert_eq!(stand.receipt().filled, 0);
+        assert_eq!(stand.roots(), original);
+        stand.update([f64::NAN, 0.], &near, &clip, None, false);
+        assert!(stand.roots().is_empty());
+        stand.update(center, &near, &clip, None, true);
+        assert_eq!(stand.roots(), original);
+        stand.invalidate();
+        assert!(stand.roots().is_empty());
+        eprintln!(
+            "stand actual first={first:?} moved={moved:?}, settled roots={}, warp/revisit exact, no duplicate canonical owners",
+            original.len()
+        );
+        Ok(())
+    }
+    // Fixed, bounded preflight for the actual legacy population support.
+    #[test]
+    fn forest_population_native_preflight_field_and_roots() -> EngineResult<()> {
+        use std::collections::BTreeMap;
+        for (label, center) in [
+            ("C", [384., -384.]),
+            ("A", [8576., -1664.]),
+            ("B", [8448., 1920.]),
+        ] {
+            let mut clip = SampleClipmap::new()?;
+            clip.refresh(center, 3, true, None)?;
+            let lo = [center[0] - 128., center[1] - 128.];
+            let hi = [center[0] + 256., center[1] + 256.];
+            let eligible = |x: f64, z: f64| {
+                let s = SeoulScaleWorldField::sample_surface(x, z, 2.5, None);
+                SeoulScaleWorldField::sample_road_factor(x, z) <= 0.25
+                    && s.height >= RIVER_WATER_LEVEL_M + 2.5
+                    && s.normal.y >= 0.72
+            };
+            let seam = |v: f64| v.rem_euclid(128.).min(128. - v.rem_euclid(128.)) < 10.24;
+            let mut eligible_counts = [0usize; 3];
+            let mut committed = 0;
+            let mut weights = [0.; RegionId::COUNT];
+            for iz in 0..48 {
+                for ix in 0..48 {
+                    let x = lo[0] + 4. + 8. * f64::from(ix);
+                    let z = lo[1] + 4. + 8. * f64::from(iz);
+                    if clip.surface_height_at(x, z).is_some() {
+                        committed += 1;
+                    }
+                    if eligible(x, z) {
+                        eligible_counts[0] += 1;
+                        eligible_counts[1] += usize::from(seam(x));
+                        eligible_counts[2] += usize::from(seam(z));
+                        for (sum, w) in weights
+                            .iter_mut()
+                            .zip(SeoulScaleWorldField::sample_biome_weights(x, z))
+                        {
+                            *sum += w;
+                        }
+                    }
+                }
+            }
+            let mut all = Vec::new();
+            let mut stats = CellProbeStats::default();
+            for iz in 0..3 {
+                for ix in 0..3 {
+                    let [cx, cz] = CellPropStreamer::world_to_cell(
+                        lo[0] + 128. * f64::from(ix),
+                        lo[1] + 128. * f64::from(iz),
+                    )
+                    .unwrap();
+                    assert!(!append_cell_props(
+                        cx,
+                        cz,
+                        None,
+                        &mut BoundedCellWriter::new(&mut all, usize::MAX),
+                        &mut stats
+                    ));
+                }
+            }
+            let mut near = CellPropStreamer::new();
+            near.update(center[0], center[1], None);
+            let within = |p: &StreamedProp| {
+                p.world_pos.x >= lo[0]
+                    && p.world_pos.x < hi[0]
+                    && p.world_pos.z >= lo[1]
+                    && p.world_pos.z < hi[1]
+            };
+            let mut kinds = BTreeMap::new();
+            for p in &all {
+                *kinds.entry(format!("{:?}", p.kind)).or_insert(0usize) += 1;
+            }
+            let actual_trees: Vec<_> = near
+                .props()
+                .iter()
+                .filter(|p| within(p) && matches!(p.kind, StreamPropKind::SpectralTree))
+                .collect();
+            let seam_trees = [
+                actual_trees.iter().filter(|p| seam(p.world_pos.x)).count(),
+                actual_trees.iter().filter(|p| seam(p.world_pos.z)).count(),
+            ];
+            let s = SeoulScaleWorldField::sample_surface(center[0], center[1], 2.5, None);
+            eprintln!(
+                "forest preflight {label} center={center:?} eligible={eligible_counts:?}/2304 committed={committed} eligible_weights={weights:?} raw_kinds={kinds:?} raw_slots={} surface_samples={} actual_window_props={} actual_roi_trees={} seam_trees={seam_trees:?} center_h={} center_normal={:?} center_road={} center_biome={:?} center_committed={:?}",
+                stats.slots,
+                stats.surface_samples,
+                near.props().len(),
+                actual_trees.len(),
+                s.height,
+                s.normal,
+                SeoulScaleWorldField::sample_road_factor(center[0], center[1]),
+                SeoulScaleWorldField::sample_biome_weights(center[0], center[1]),
+                clip.surface_height_at(center[0], center[1])
+            );
+        }
+        Ok(())
+    }
     #[test]
     fn distant_forest_is_bounded_grounded_and_stable_across_streaming() -> EngineResult<()> {
         use std::collections::{BTreeMap, BTreeSet};
