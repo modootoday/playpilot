@@ -4139,6 +4139,195 @@ mod native_runner {
         assert!(!patch.rows.is_empty());
         let steady = publish(&mut state, &mut renderer, &mut patch, "steady", true)?;
         assert_eq!(steady, (0, 0));
+        // Actual missing-parent control at a frozen committed eye. Predeclare
+        // two dry poses whose aligned 4m window spans three parents per axis.
+        let previous_eye = state.camera_world_pos;
+        let previous_target = state.camera_world_target;
+        let mut chosen = None;
+        for [x, z] in [[-152., -24.], [-168., -24.]] {
+            let ground = state.sample_world_height_f64(x, z);
+            if !ground.is_finite() || ground <= crate::open_world::RIVER_WATER_LEVEL_M + 2.5 {
+                continue;
+            }
+            state.camera_world_pos = DVec3::new(x, ground + 1.6, z);
+            state.camera_world_target = state.camera_world_pos + DVec3::NEG_Z * 7.;
+            state.camera_pos = state.to_render_space(state.camera_world_pos);
+            state.camera_target = state.to_render_space(state.camera_world_target);
+            state.refresh_clipmap([x, z], true)?;
+            for _ in 0..90 {
+                if publish(
+                    &mut state,
+                    &mut renderer,
+                    &mut patch,
+                    "unknown-parent-preflight",
+                    false,
+                )? == (0, 0)
+                    && state.vista_grass.receipt().filled_cells == 0
+                    && state.vista_grass.medium_receipt().filled_cells == 0
+                {
+                    break;
+                }
+            }
+            let fine = cell_of(state.camera_world_pos, 4.);
+            let center = cell_of(state.camera_world_pos, 16.);
+            let parents = (fine.0 - 3..=fine.0 + 3)
+                .flat_map(|cx| {
+                    (fine.1 - 3..=fine.1 + 3).map(move |cz| (cx.div_euclid(4), cz.div_euclid(4)))
+                })
+                .collect::<BTreeSet<_>>();
+            let last = [center.0 + 1, center.1 + 1];
+            if parents.len() != 9 {
+                eprintln!(
+                    "unknown-parent preflight {x},{z}: only {} parents",
+                    parents.len()
+                );
+                continue;
+            }
+            let found = patch
+                .cells
+                .values()
+                .flatten()
+                .find(|root| {
+                    patch.keys.contains(&root.key)
+                        && ((root.x - 0.18) / 16.).floor() as i32 <= last[0]
+                        && ((root.x + 0.18) / 16.).floor() as i32 >= last[0]
+                        && ((root.z - 0.18) / 16.).floor() as i32 <= last[1]
+                        && ((root.z + 0.18) / 16.).floor() as i32 >= last[1]
+                })
+                .copied();
+            eprintln!(
+                "unknown-parent preflight {x},{z} parents={parents:?} last={last:?}, accepted key={:?}",
+                found.map(|r| r.key)
+            );
+            if let Some(root) = found {
+                chosen = Some((root, last));
+                break;
+            }
+        }
+        if let Some((root, last)) = chosen {
+            let rev = state.clipmap.surface_revision();
+            let eye = state.camera_world_pos;
+            let origin = state.render_origin;
+            let old_rows = state.vista_grass.rows().to_vec();
+            let old_medium = state.vista_grass.medium_rows().to_vec();
+            let old_keys = patch.keys.clone();
+            let old_patch_rows = patch.rows.clone();
+            let original = patch.rows[patch.keys.iter().position(|k| *k == root.key).unwrap()];
+            assert!(state.vista_grass.test_patch_parent_ready(last, rev));
+            assert_eq!(
+                state
+                    .vista_grass
+                    .test_patch_old_clearance(root.x, root.z, 0.18, rev),
+                Some(true)
+            );
+            eprintln!(
+                "actual previously accepted patch key {:?} XZ={:?} parent={last:?} nested8={} row={original:?}",
+                root.key,
+                [root.x, root.z],
+                (root.key.2 / 4 + root.key.2 % 4) % 2 == 0
+            );
+            state.vista_grass.invalidate();
+            let first = publish(
+                &mut state,
+                &mut renderer,
+                &mut patch,
+                "unknown-parent-first8",
+                true,
+            )?;
+            assert_eq!(state.camera_world_pos, eye);
+            assert_eq!(state.render_origin, origin);
+            assert_eq!(state.clipmap.surface_revision(), rev);
+            assert_eq!(state.vista_grass.receipt().filled_cells, 8);
+            assert_eq!(first.0, 0);
+            assert!(!state.vista_grass.test_patch_parent_ready(last, rev));
+            assert_eq!(
+                state
+                    .vista_grass
+                    .test_patch_old_clearance(root.x, root.z, 0.18, rev),
+                None
+            );
+            assert!(!patch.keys.contains(&root.key));
+            eprintln!(
+                "actual old parent unavailable after first8, same eligible key absent, patch upload={first:?}; no optional field regeneration"
+            );
+            let mut restored = false;
+            for _ in 0..90 {
+                let receipt = publish(
+                    &mut state,
+                    &mut renderer,
+                    &mut patch,
+                    "unknown-parent-normal-retry",
+                    false,
+                )?;
+                assert_eq!(state.camera_world_pos, eye);
+                assert_eq!(state.render_origin, origin);
+                assert_eq!(state.clipmap.surface_revision(), rev);
+                assert_eq!(receipt.0, 0);
+                if let Some(i) = patch.keys.iter().position(|k| *k == root.key) {
+                    assert!(state.vista_grass.test_patch_parent_ready(last, rev));
+                    assert_eq!(
+                        state
+                            .vista_grass
+                            .test_patch_old_clearance(root.x, root.z, 0.18, rev),
+                        Some(true)
+                    );
+                    assert!(super::same_grass_rows(&patch.rows[i..i + 1], &[original]));
+                    assert_eq!(patch.keys.iter().filter(|k| **k == root.key).count(), 1);
+                    if !restored {
+                        eprintln!(
+                            "actual same formerly unavailable key restored exact row and once, upload={receipt:?}"
+                        );
+                        restored = true;
+                    }
+                }
+                if restored
+                    && receipt == (0, 0)
+                    && state.vista_grass.receipt().filled_cells == 0
+                    && state.vista_grass.medium_receipt().filled_cells == 0
+                {
+                    break;
+                }
+            }
+            assert!(restored);
+            assert_eq!(state.vista_grass.rows(), old_rows);
+            assert_eq!(state.vista_grass.medium_rows(), old_medium);
+            assert_eq!(patch.keys, old_keys);
+            assert!(super::same_grass_rows(&patch.rows, &old_patch_rows));
+            assert_eq!(
+                publish(
+                    &mut state,
+                    &mut renderer,
+                    &mut patch,
+                    "unknown-parent-settled",
+                    true
+                )?,
+                (0, 0)
+            );
+        } else {
+            eprintln!(
+                "actual unknown-parent control unavailable: no eligible previously accepted key in preregistered parents"
+            );
+        }
+        // Restore original boundary-motion fixture after the isolated fixed-eye test.
+        state.camera_world_pos = previous_eye;
+        state.camera_world_target = previous_target;
+        state.camera_pos = state.to_render_space(previous_eye);
+        state.camera_target = state.to_render_space(previous_target);
+        state.refresh_clipmap([previous_eye.x, previous_eye.z], true)?;
+        for _ in 0..90 {
+            if publish(
+                &mut state,
+                &mut renderer,
+                &mut patch,
+                "restore-motion-pose",
+                false,
+            )? == (0, 0)
+                && state.vista_grass.receipt().filled_cells == 0
+                && state.vista_grass.medium_receipt().filled_cells == 0
+            {
+                break;
+            }
+        }
         let start4 = cell_of(state.camera_world_pos, 4.);
         let start16 = cell_of(state.camera_world_pos, 16.);
         let mut crossed4 = false;

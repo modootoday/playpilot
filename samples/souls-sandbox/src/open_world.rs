@@ -1945,6 +1945,11 @@ impl VistaGrass {
         &self.medium.rows
     }
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "native-demo"))]
+    pub(crate) fn test_patch_parent_ready(&self, cell: [i32; 2], revision: u64) -> bool {
+        self.projected_revision == Some(revision) && self.projected_cells.contains_key(&cell)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32"), feature = "native-demo"))]
     pub(crate) fn test_patch_old_clearance(
         &self,
         x: f64,
