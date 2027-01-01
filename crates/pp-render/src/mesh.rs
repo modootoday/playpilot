@@ -89,6 +89,31 @@ pub struct MeshData {
     pub indices: Vec<u32>,
 }
 
+/// Width in bytes of one static triangle-list GPU index element.
+/// For triangle lists, 65535 is an ordinary index, not a restart marker.
+pub(crate) fn static_index_element_bytes(indices: &[u32]) -> u64 {
+    if indices.iter().all(|&index| index <= u32::from(u16::MAX)) {
+        2
+    } else {
+        4
+    }
+}
+
+/// Size of the two static GPU mesh buffers for validated triangle-list data.
+/// Vertex and index buffers retain a four-byte minimum; indices include both
+/// original and reversed windings. This is buffer size, not driver VRAM or
+/// decoded/cooked asset size. The width depends on referenced ordinals only.
+pub fn static_mesh_buffer_bytes(vertex_count: usize, indices: &[u32]) -> u64 {
+    (vertex_count as u64)
+        .saturating_mul(PBR_VERTEX_BYTES as u64)
+        .max(4)
+        .saturating_add(
+            (indices.len() as u64)
+                .saturating_mul(2)
+                .saturating_mul(static_index_element_bytes(indices))
+                .max(4),
+        )
+}
 impl MeshData {
     /// Creates an empty mesh.
     pub fn new() -> Self {

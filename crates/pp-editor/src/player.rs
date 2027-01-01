@@ -1435,6 +1435,17 @@ mod streamed_static_tests {
         color: [u8; 4],
         lod_count: usize,
     ) -> EngineResult<(AssetId, SelectedMesh)> {
+        root_with_lod_count_and_width(writer, name, x_positions, color, lod_count, None)
+    }
+
+    fn root_with_lod_count_and_width(
+        writer: &mut PakWriter,
+        name: &str,
+        x_positions: &[f32],
+        color: [u8; 4],
+        lod_count: usize,
+        wide_base: Option<bool>,
+    ) -> EngineResult<(AssetId, SelectedMesh)> {
         let mesh_name = format!("meshes/{name}.ppmesh");
         let mat_name = format!("materials/{name}.ppmat");
         let tex_name = format!("textures/{name}.pptex");
@@ -1461,6 +1472,11 @@ mod streamed_static_tests {
             bounds_radius: 1.2,
             skinned: false,
         };
+        if let Some(wide_base) = wide_base {
+            assert_eq!(lod_count, 1);
+            mesh_chunk.vertices.resize(65_537, mesh_chunk.vertices[0]);
+            mesh_chunk.indices[0] = if wide_base { 65_535 } else { 65_536 };
+        }
         let lods = if lod_count > 0 {
             assert!(lod_count <= 2);
             let lod_name = format!("meshes/{name}-lod{lod_count}.ppmesh");
@@ -1483,12 +1499,19 @@ mod streamed_static_tests {
             }
             // Same authored triangular silhouette, subdivided base geometry
             // (four triangles versus the one-triangle coarse level).
-            mesh_chunk.vertices.extend([
-                corner([0.0, 0.0, 0.0]),
-                corner([0.325, 0.75, 0.0]),
-                corner([-0.325, 0.75, 0.0]),
-            ]);
-            mesh_chunk.indices = vec![0, 3, 5, 3, 1, 4, 5, 4, 2, 3, 4, 5];
+            if let Some(wide_base) = wide_base {
+                // Same triangle twice; two narrow windings exactly equal
+                // one wide triangle's allocation at equal vertex counts.
+                let i = if wide_base { 65_536 } else { 65_535 };
+                mesh_chunk.indices = vec![i, 1, 2, i, 1, 2];
+            } else {
+                mesh_chunk.vertices.extend([
+                    corner([0.0, 0.0, 0.0]),
+                    corner([0.325, 0.75, 0.0]),
+                    corner([-0.325, 0.75, 0.0]),
+                ]);
+                mesh_chunk.indices = vec![0, 3, 5, 3, 1, 4, 5, 4, 2, 3, 4, 5];
+            }
             lods
         } else {
             Vec::new()
@@ -1589,6 +1612,7 @@ mod streamed_static_tests {
         lod: bool,
         lod_a: bool,
         multi_lod: bool,
+        wide_base: Option<bool>,
         terrain: bool,
         active_global_second: bool,
         active_global_b: bool,
@@ -1619,7 +1643,16 @@ mod streamed_static_tests {
         // belongs only to B. This makes ownership loss observable in pixels
         // rather than relying on the far node being outside the frustum.
         let b = root(&mut writer, "region_b", &[2.0, 160.0], [30, 200, 255, 255])?;
-        let shared = if options.multi_lod {
+        let shared = if options.wide_base.is_some() {
+            root_with_lod_count_and_width(
+                &mut writer,
+                "shared",
+                &[-1.3, 60.0],
+                [50, 255, 30, 255],
+                1,
+                options.wide_base,
+            )?
+        } else if options.multi_lod {
             root_with_lod_count(&mut writer, "shared", &[-1.3, 60.0], [50, 255, 30, 255], 2)?
         } else if options.lod {
             root_with_lod(
@@ -2975,6 +3008,65 @@ mod streamed_static_tests {
         Ok(())
     }
     #[test]
+    fn selected_static_index_width_cost_uses_actual_buffers() -> EngineResult<()> {
+        for wide_base in [false, true] {
+            let fixture = fixture_variant(FixtureOptions {
+                wide_base: Some(wide_base),
+                ..FixtureOptions::default()
+            })?;
+            let mut session = LiveProjectSession::open_pak_file_selected_lods(
+                &fixture.path,
+                &ProjectRunConfig::default(),
+            )?;
+            let report = session.step_fixed_tick()?.resolver_report.unwrap();
+            let base = fixture.shared.1;
+            let mut renderer = GpuSceneRenderer::new_headless(160, 120)?;
+            let mut gpu = GpuProjectScene::new(&mut renderer, &session)?;
+            gpu.sync_streamed(&mut renderer, &session, Some(&report))?;
+            let near_used = session.world_loader().unwrap().resolver().used_bytes();
+            let near_usage = renderer.resource_usage();
+            *session.camera_mut() =
+                crate::OrbitCamera::from_eye_and_target([0., 30., 6.], DVec3::new(0., 0.5, 0.));
+            let policy = StaticLodDistance::new(16.)?;
+            let (baseline, _) = gpu.build_draws_and_materials(&mut renderer, &session, false)?;
+            let baseline_pixels = readback(&mut renderer, &session, &baseline)?;
+            gpu.sync_streamed_with_lod(&mut renderer, &mut session, None, Some(policy))?;
+            let (chosen, _, tickets) =
+                gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+            assert_eq!(readback(&mut renderer, &session, &chosen)?, baseline_pixels);
+            if wide_base {
+                assert_eq!(tickets.len(), 2);
+                let (current, pending) = session.selected_only_lod(base.base).unwrap();
+                assert_eq!(current.level, 0);
+                let target = pending.unwrap().mesh();
+                assert_eq!(target.level, 1);
+                gpu.accept_selected_submission(&mut renderer, &mut session, true, &tickets)?;
+                let evicted = session.set_selected_lod_budget(near_used)?;
+                assert!(evicted.evicted.iter().any(|e| e.id == base.base));
+                gpu.sync_streamed(&mut renderer, &session, Some(&evicted))?;
+                let usage = renderer.resource_usage();
+                assert_eq!(near_usage.mesh_bytes - usage.mesh_bytes, 36);
+                let (after, _, ack) =
+                    gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
+                assert!(ack.is_empty());
+                assert_eq!(readback(&mut renderer, &session, &after)?, baseline_pixels);
+                println!(
+                    "actual width-crossing selected eligible U32 base to U16 coarse: tracked {}→{}, saved36B after actual eviction, same pixels",
+                    near_usage.mesh_bytes, usage.mesh_bytes
+                );
+            } else {
+                assert!(tickets.is_empty());
+                assert!(session.selected_only_lod(base.base).is_none());
+                assert_eq!(renderer.resource_usage(), near_usage);
+                println!(
+                    "actual width-crossing selected ineligible U16 base and U32 coarse equal GPU bytes; base retained with exact pixels despite smaller cooked index payload"
+                );
+            }
+            assert_eq!(gpu.release(&mut renderer)?, GpuResourceUsage::default());
+        }
+        Ok(())
+    }
+    #[test]
     fn warm_selected_static_lod_releases_previous_base_pin() -> EngineResult<()> {
         let fixture = fixture_with_options(false, true)?;
         let mut session = LiveProjectSession::open_pak_file_selected_lods(
@@ -3103,7 +3195,9 @@ mod streamed_static_tests {
         let far_used = session.world_loader().unwrap().resolver().used_bytes();
         let far_usage = renderer.resource_usage();
         assert_eq!(near_used - far_used, 300);
-        assert_eq!(near_usage.mesh_bytes - far_usage.mesh_bytes, 288);
+        // Six-to-three packed vertices and twelve-to-three indices, both windings.
+        // Adaptive U16: 3 * 72 + 9 * 2 * 2 = 252 (prior U32 was 288).
+        assert_eq!(near_usage.mesh_bytes - far_usage.mesh_bytes, 252);
         let (after_pressure, _, ack) =
             gpu.build_draws_with_selected_ack(&mut renderer, &session, false)?;
         assert!(ack.is_empty());

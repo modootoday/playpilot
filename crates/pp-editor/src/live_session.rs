@@ -668,8 +668,10 @@ impl LiveProjectSession {
                             // Actual static packed vertices + both index windings;
                             // empty buffers keep a minimum word.
                             let mesh_bytes = |mesh: &pp_assets::MeshAssetChunk| {
-                                (mesh.vertices.len() * pp_render::PBR_VERTEX_BYTES).max(4)
-                                    + (mesh.indices.len() * std::mem::size_of::<u32>() * 2).max(4)
+                                pp_render::static_mesh_buffer_bytes(
+                                    mesh.vertices.len(),
+                                    &mesh.indices,
+                                )
                             };
                             if mesh_bytes(coarse) < mesh_bytes(base)
                                 && reader
