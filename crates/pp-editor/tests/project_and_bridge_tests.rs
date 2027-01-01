@@ -1540,3 +1540,382 @@ end
     );
     Ok(())
 }
+
+#[test]
+fn authored_offline_corridor_grading_cli_seam_and_runtime() -> EngineResult<()> {
+    let bin = env!("CARGO_BIN_EXE_playpilot");
+    let cooker = PathBuf::from(bin).with_file_name(if cfg!(windows) {
+        "pp-cook.exe"
+    } else {
+        "pp-cook"
+    });
+    if !cooker.is_file() {
+        println!("external cooker absent; build pp-cook for authored corridor E2E");
+        return Ok(());
+    }
+    let temp = TempDirGuard::new("offline_corridor")?;
+    let source = temp.path.join("source");
+    let graded = temp.path.join("graded");
+    fs::create_dir(&source).map_err(|e| EngineError::Io(e.to_string()))?;
+    fs::create_dir(&graded).map_err(|e| EngineError::Io(e.to_string()))?;
+    // Existing route fixture's exact compatible seam, not the repeated
+    // (intentionally mismatching) terrain mesh-reuse fixture.
+    let grids = [
+        [0., 2., 4., 1., 5., 5., 2., 3., 6.],
+        [4., 6., 8., 5., 8., 9., 6., 7., 10.],
+    ];
+    let world = serde_json::json!({"version":1,"cell_size":64.0,"chunks":[
+        {"coord":[0,0],"terrain":{"heightfield":"a.ppfh","sample_spacing":32.0},"visual_assets":[],"active_assets":[]},
+        {"coord":[1,0],"terrain":{"heightfield":"b.ppfh","sample_spacing":32.0},"visual_assets":[],"active_assets":[]}
+    ]});
+    let world_bytes = serde_json::to_vec(&world).unwrap();
+    let put = |p: &std::path::Path, data: &[u8]| {
+        fs::write(p, data).map_err(|e| EngineError::Io(e.to_string()))
+    };
+    for (name, heights) in ["a", "b"].into_iter().zip(grids) {
+        put(
+            &source.join(format!("{name}.ppfh")),
+            &encode_heightfield(3, 3, &heights)?,
+        )?;
+    }
+    for dir in [&source, &graded] {
+        put(&dir.join("corridor.world-chunks.json"), &world_bytes)?;
+    }
+    let cook = |dir: &std::path::Path, pack: &std::path::Path| -> EngineResult<()> {
+        let out = Command::new(&cooker)
+            .args(["cook", "--input"])
+            .arg(dir)
+            .arg("--output")
+            .arg(pack)
+            .arg("--validate-refs")
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let out = Command::new(&cooker)
+            .args(["verify", "--input"])
+            .arg(pack)
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        println!(
+            "actual authored corridor pack verification {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        Ok(())
+    };
+    let old_pack = temp.path.join("before.pppak");
+    cook(&source, &old_pack)?;
+    let route =
+        |pack: &std::path::Path, start: &str, goal: &str| -> EngineResult<serde_json::Value> {
+            let out = Command::new(bin)
+                .arg("terrain-route")
+                .arg(pack)
+                .args([
+                    "--camera",
+                    "64,2,32",
+                    "--start",
+                    start,
+                    "--goal",
+                    goal,
+                    "--max-snap",
+                    "0.05",
+                    "--max-slope",
+                    "45",
+                    "--max-triangles",
+                    "64",
+                    "--max-waypoints",
+                    "32",
+                ])
+                .output()
+                .map_err(|e| EngineError::Io(e.to_string()))?;
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).map_err(|e| EngineError::Io(e.to_string()))
+        };
+    let baseline = route(&old_pack, "16,2.75,24", "112,8,24")?;
+    assert!(
+        baseline["waypoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == &serde_json::json!([64., 4.5, 16.]))
+    );
+    println!("actual existing external seam route {baseline}");
+    let grade = |input: &std::path::Path,
+                 output: &std::path::Path,
+                 corner: &str|
+     -> EngineResult<std::process::Output> {
+        Command::new(bin)
+            .arg("grade-corridor")
+            .arg(input)
+            .arg("--output")
+            .arg(output)
+            .args([
+                "--corner",
+                corner,
+                "--spacing",
+                "32",
+                "--point",
+                "0,8,32",
+                "--point",
+                "128,0,32",
+                "--core-half-width",
+                "8",
+                "--outer-half-width",
+                "32",
+                "--max-samples",
+                "18",
+                "--max-segments",
+                "2",
+                "--max-work",
+                "36",
+            ])
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))
+    };
+    for (name, corner) in [("a", "0,0"), ("b", "64,0")] {
+        let input = source.join(format!("{name}.ppfh"));
+        let output = graded.join(format!("{name}.ppfh"));
+        let old = fs::read(&input).map_err(|e| EngineError::Io(e.to_string()))?;
+        let result = grade(&input, &output, corner)?;
+        println!(
+            "actual grade-corridor {name} exit={:?} stdout={} stderr={}",
+            result.status.code(),
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            result.status.success(),
+            "explicit offline corridor grading capability: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read(&input).unwrap(), old);
+    }
+    let expected = [
+        [0., 2., 4., 8., 6., 4., 2., 3., 6.],
+        [4., 6., 8., 4., 2., 0., 6., 7., 10.],
+    ];
+    let mut actual = Vec::new();
+    for (name, expected) in ["a", "b"].into_iter().zip(expected) {
+        let out =
+            pp_assets::decode_heightfield(&fs::read(graded.join(format!("{name}.ppfh"))).unwrap())?;
+        assert_eq!((out.width, out.depth), (3, 3));
+        assert_eq!(
+            out.heights.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected.map(f32::to_bits)
+        );
+        actual.push(out);
+    }
+    for z in 0..3 {
+        assert_eq!(
+            actual[0].sample(2, z).unwrap().to_bits(),
+            actual[1].sample(0, z).unwrap().to_bits()
+        );
+    }
+    let new_pack = temp.path.join("after.pppak");
+    cook(&graded, &new_pack)?;
+    let route = route(&new_pack, "16,7,32", "112,1,32")?;
+    assert!(route["waypoints"].as_array().unwrap().len() >= 3);
+    println!("actual graded external compatible seam route {route}; outside boundary rows exact");
+    // Independent triangle-plane oracle for every actual graded route segment.
+    let path: Vec<_> = route["waypoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            DVec3::new(
+                p[0].as_f64().unwrap(),
+                p[1].as_f64().unwrap(),
+                p[2].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    let mut max_error = 0.0_f64;
+    for pair in path.windows(2) {
+        for step in 0..=16 {
+            let p = pair[0].lerp(pair[1], f64::from(step) / 16.);
+            assert!((0.0..=128.0).contains(&p.x) && (0.0..=64.0).contains(&p.z));
+            let tile = usize::from(p.x >= 64.);
+            let fx = (p.x - tile as f64 * 64.) / 32.;
+            let fz = p.z / 32.;
+            let ix = (fx.floor() as usize).min(1);
+            let iz = (fz.floor() as usize).min(1);
+            let (u, v) = (fx - ix as f64, fz - iz as f64);
+            let h = |dx, dz| f64::from(actual[tile].heights[(iz + dz) * 3 + ix + dx]);
+            let target = if u <= v {
+                h(0, 0) * (1. - v) + h(0, 1) * (v - u) + h(1, 1) * u
+            } else {
+                h(0, 0) * (1. - u) + h(1, 1) * v + h(1, 0) * (u - v)
+            };
+            max_error = max_error.max((p.y - target).abs());
+        }
+    }
+    assert!(max_error < 0.001);
+    let cfg = ProjectRunConfig {
+        camera_position: [64., 2., 32.],
+        ..ProjectRunConfig::default()
+    };
+    let mut live = pp_editor::LiveProjectSession::open_pak_file(&new_pack, &cfg)?;
+    let request = pp_editor::TerrainRouteRequest {
+        start: [16., 7., 32.],
+        goal: [112., 1., 32.],
+        max_snap: 0.05,
+        max_slope_deg: 45.,
+        max_triangles: 64,
+        max_waypoints: 32,
+    };
+    live.step_fixed_tick()?;
+    assert_eq!(
+        serde_json::to_value(live.query_active_terrain_route(&request)?).unwrap(),
+        route
+    );
+    *live.camera_mut() =
+        pp_editor::OrbitCamera::from_eye_and_target([180., 2., 32.], DVec3::new(120., 0., 32.));
+    live.step_fixed_tick()?;
+    let loader = live.world_loader().unwrap();
+    let a = pp_world::ChunkCoord::new(0, 0);
+    let b = pp_world::ChunkCoord::new(1, 0);
+    assert_eq!(loader.state_of(a), pp_world::ChunkState::Visual);
+    assert_eq!(loader.state_of(b), pp_world::ChunkState::Active);
+    assert!(loader.resident_terrain(a)?.is_some());
+    assert!(live.query_active_terrain_route(&request).is_err());
+    println!(
+        "actual graded route independent {} samples max error {max_error}, live exact, Visual keeps terrain payload but excluded from Active route",
+        (path.len() - 1) * 17
+    );
+    // Repeated processing is byte deterministic; create_new prevents writing
+    // any existing destination, even when it is the actual input.
+    let input = source.join("a.ppfh");
+    let output = graded.join("a.ppfh");
+    let before = fs::read(&input).unwrap();
+    let final_bytes = fs::read(&output).unwrap();
+    let repeat = temp.path.join("repeat.ppfh");
+    assert!(grade(&input, &repeat, "0,0")?.status.success());
+    assert_eq!(fs::read(&repeat).unwrap(), final_bytes);
+    assert!(!grade(&input, &output, "0,0")?.status.success());
+    assert!(!grade(&input, &input, "0,0")?.status.success());
+    assert_eq!(fs::read(&input).unwrap(), before);
+    assert_eq!(fs::read(&output).unwrap(), final_bytes);
+    let invalid = temp.path.join("invalid.ppfh");
+    assert!(!grade(&input, &invalid, "NaN,0")?.status.success());
+    assert!(!invalid.exists());
+    let corrupt = temp.path.join("corrupt.ppfh");
+    put(&corrupt, b"not a PPFH")?;
+    assert!(!grade(&corrupt, &invalid, "0,0")?.status.success());
+    assert!(!invalid.exists());
+
+    // Actual runtime physics through the existing benign downward-ray host
+    // path, independent of the corridor and route algorithms. Separate packs
+    // keep the original three-entry capability RED/route predicate intact.
+    for (dir, label, heights) in [
+        (&source, "before", [3., 8.5, 4.5, 2.]),
+        (&graded, "after", [7., 1., 4., 2.]),
+    ] {
+        let script = format!(
+            r#"
+local function check(label,x,z,y)
+    local hit=host.raycast(x,40,z,0,-1,0,80)
+    if hit~=nil and hit.entity_raw==0 and math.abs(hit.py-y)<0.01 and math.abs(hit.px-x)<0.001 and math.abs(hit.pz-z)<0.001 then
+        host.set_flag(label,true)
+    end
+end
+function on_init()
+    if host.raycast(16,40,32,0,-1,0,80)==nil then host.set_flag("init_clear",true) end
+end
+function on_tick(_dt)
+    check("left",16,32,{})
+    check("right",112,32,{})
+    check("seam",64,16,{})
+    check("outside",32,0,{})
+end
+"#,
+            heights[0], heights[1], heights[2], heights[3]
+        );
+        put(&dir.join("probe.luau"), script.as_bytes())?;
+        let pack = temp.path.join(format!("{label}-physics.pppak"));
+        cook(dir, &pack)?;
+        let physical = Command::new(bin)
+            .arg("run")
+            .arg(&pack)
+            .args(["--camera", "64,2,32", "--ticks", "2"])
+            .output()
+            .map_err(|e| EngineError::Io(e.to_string()))?;
+        assert!(
+            physical.status.success(),
+            "{}",
+            String::from_utf8_lossy(&physical.stderr)
+        );
+        let physical: serde_json::Value = serde_json::from_slice(&physical.stdout).unwrap();
+        println!(
+            "actual corridor {label} four positive ground controls plus init miss expected heights {heights:?}: {physical}"
+        );
+        assert_eq!(physical["world_flags_set"], 5);
+        assert_eq!(physical["quarantined_scripts"], 0);
+    }
+
+    #[cfg(feature = "native-player")]
+    {
+        use pp_editor::{TerrainPreviewLimits, WindowMode, render_project_screenshot_with_terrain};
+        let cfg = ProjectRunConfig {
+            camera_position: [64., 35., 55.],
+            ..ProjectRunConfig::default()
+        };
+        let before_png = temp.path.join("before.png");
+        let after_png = temp.path.join("after.png");
+        let (base, base_grid) = render_project_screenshot_with_terrain(
+            &old_pack,
+            &cfg,
+            WindowMode::Play,
+            &before_png,
+            320,
+            180,
+            TerrainPreviewLimits::default(),
+        )?;
+        let (new, new_grid) = render_project_screenshot_with_terrain(
+            &new_pack,
+            &cfg,
+            WindowMode::Play,
+            &after_png,
+            320,
+            180,
+            TerrainPreviewLimits::default(),
+        )?;
+        assert_eq!(base_grid, new_grid);
+        assert_eq!(
+            (
+                base_grid.coordinates,
+                base_grid.unique_grids,
+                base_grid.submitted_triangles
+            ),
+            (2, 2, 16)
+        );
+        assert_eq!((base.gpu_leaks_bytes, new.gpu_leaks_bytes), (0, 0));
+        assert_ne!(
+            fs::read(&before_png).unwrap(),
+            fs::read(&after_png).unwrap()
+        );
+        if let Some(dir) = std::env::var_os("PLAYPILOT_CORRIDOR_GRADE_EVIDENCE_DIR") {
+            let dir = PathBuf::from(dir);
+            fs::create_dir_all(&dir).map_err(|e| EngineError::Io(e.to_string()))?;
+            fs::copy(&before_png, dir.join("before.png"))
+                .map_err(|e| EngineError::Io(e.to_string()))?;
+            fs::copy(&after_png, dir.join("after.png"))
+                .map_err(|e| EngineError::Io(e.to_string()))?;
+        }
+        println!(
+            "actual same-camera native neutral terrain PNGs differ, both {base_grid:?}, teardown zero"
+        );
+    }
+    Ok(())
+}
