@@ -1896,6 +1896,375 @@ mod native_runner {
     }
     #[cfg(test)]
     #[test]
+    fn biome_meadow_ground_actual_material_response() -> EngineResult<()> {
+        use crate::open_world::SeoulScaleWorldField;
+        use pp_assets::{TextureAssetChunk, TexturePixelFormat};
+        use pp_base::DVec3;
+        let (width, height) = (640, 360);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.open_world_vista_mode = true;
+        state.hide_player_mesh = true;
+        state.vista_grass_selection.reference = true;
+        state.medium_grass_selection.reference = true;
+        // Measured candidate selection uses the existing production cover mask;
+        // the recorded camera is deterministic and unchanged for all readbacks.
+        let local = |x: f32, z: f32| state.terrain.height_at(x, z);
+        let mut chosen = None;
+        for x in (-240..=-160).rev().step_by(4) {
+            for z in -24..=24 {
+                let x = f64::from(x);
+                let z = f64::from(z);
+                let s = SeoulScaleWorldField::sample_surface(x, z, 1., Some(&local));
+                let (_, w, road) = SeoulScaleWorldField::sample_height_and_meta(x, z, Some(&local));
+                let density =
+                    crate::open_world::test_grass_cover_density(x, z, s.height, s.normal, w, road);
+                if s.normal.y > 0.97
+                    && road < 0.05
+                    && density > 0.18
+                    && chosen.is_none_or(|(_, _, d)| density > d)
+                {
+                    chosen = Some((x, z, density));
+                }
+            }
+        }
+        let (x, z, density) = chosen.expect("actual eligible dry meadow camera");
+        let root = DVec3::new(x, state.sample_world_height_f64(x, z), z);
+        let eye = root + DVec3::new(0., 1.6, 2.);
+        let target = root + DVec3::new(0., 0.1, -5.);
+        state.camera_world_pos = eye;
+        state.camera_world_target = target;
+        state.camera_pos = (eye - state.render_origin).as_vec3();
+        state.camera_target = (target - state.render_origin).as_vec3();
+        state.refresh_clipmap([eye.x, eye.z], true)?;
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        super::configure_vista_rendering(&mut renderer, &state)?;
+        super::refresh_world_grass(&mut state, &mut renderer, &assets, true)?;
+        let near = state.vista_grass.rows().to_vec();
+        let selected_near = state.vista_grass_selection.selected.clone();
+        let selected_medium = state.medium_grass_selection.selected.clone();
+        let local = |x: f32, z: f32| state.terrain.height_at(x, z);
+        let s = SeoulScaleWorldField::sample_surface(x, z, 1., Some(&local));
+        let (_, w, road) = SeoulScaleWorldField::sample_height_and_meta(x, z, Some(&local));
+        let mask =
+            |xx, zz, h, n, r| crate::open_world::test_grass_cover_density(xx, zz, h, n, w, r);
+        let wet = mask(x, z, -18., s.normal, road);
+        let snow = mask(x, z, 500., s.normal, road);
+        let rock = mask(x, z, s.height, pp_base::Vec3::X, road);
+        let path = mask(x, z, s.height, s.normal, 1.);
+        let core = mask(0., 0., s.height, s.normal, road);
+        assert_eq!([wet, snow, rock, path, core], [0.; 5]);
+        eprintln!(
+            "meadow actual eye={eye:?} target={target:?} density={density} biome={w:?} h={} n={:?} road={road} controls wet/snow/rock/road/core={:?}; near={} selected={} medium={}",
+            s.height,
+            s.normal,
+            [wet, snow, rock, path, core],
+            near.len(),
+            selected_near.len(),
+            selected_medium.len()
+        );
+        // Verify terrain topology and world-space geometry are independent of
+        // the cover flag. This is a bitwise geometry comparison, not image color.
+        let geometry = |state: &AshenGameState| {
+            (0..9)
+                .map(|level| {
+                    let mesh = state.clipmap.mesh(level).expect("committed mesh");
+                    (
+                        mesh.indices.clone(),
+                        mesh.vertices
+                            .iter()
+                            .map(|v| (v.pos.map(f32::to_bits), v.normal.map(f32::to_bits)))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let geometry_before = geometry(&state);
+        let mut sampled_ground = None;
+        let mut images = Vec::new();
+        for (label, cover, blades) in [
+            ("off", false, false),
+            ("material", true, false),
+            ("geometry", false, true),
+            ("both", true, true),
+        ] {
+            state.vista_grass_cover = cover;
+            super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+            let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
+            assert_eq!(geometry(&state), geometry_before);
+            assert_eq!(
+                built
+                    .draw_items
+                    .iter()
+                    .take(9)
+                    .map(|d| d.mesh)
+                    .collect::<Vec<_>>(),
+                assets.clipmap_ring_meshes.to_vec()
+            );
+            assert!(
+                built
+                    .draw_items
+                    .iter()
+                    .take(9)
+                    .all(|d| d.material_id == pp_render::MaterialAtlasId::MossEarth as u32)
+            );
+            if sampled_ground.is_none() {
+                // Independently intersect camera rays with actual committed
+                // triangle positions, not analytical terrain or screen color.
+                let cam = built.camera;
+                let inverse =
+                    (cam.proj_matrix(width as f32 / height as f32) * cam.view_matrix()).inverse();
+                let ring = &state.clipmap.rings()[0];
+                let mesh = state.clipmap.mesh(0).expect("ring0");
+                let offset = ring.anchor - state.render_origin;
+                let origin = cam.position.as_dvec3();
+                let mut count = 0;
+                let mut min_dist = f64::INFINITY;
+                let mut max_dist = 0.0_f64;
+                let mut min_cover = f64::INFINITY;
+                let mut max_cover = 0.0_f64;
+                for yy in (280..340).step_by(9) {
+                    for xx in (180..460).step_by(31) {
+                        let ndc = pp_base::Vec4::new(
+                            (xx as f32 + 0.5) * 2. / width as f32 - 1.,
+                            1. - (yy as f32 + 0.5) * 2. / height as f32,
+                            0.5,
+                            1.,
+                        );
+                        let q = inverse * ndc;
+                        let ray = ((q.truncate() / q.w).as_dvec3() - origin).normalize();
+                        let mut best = f64::INFINITY;
+                        for tri in mesh.indices.as_chunks::<3>().0 {
+                            let p = |i| {
+                                DVec3::from_array(mesh.vertices[i as usize].pos.map(f64::from))
+                                    + offset
+                            };
+                            let aa = p(tri[0]);
+                            let e1 = p(tri[1]) - aa;
+                            let e2 = p(tri[2]) - aa;
+                            let h = ray.cross(e2);
+                            let det = e1.dot(h);
+                            if det.abs() < 1e-12 {
+                                continue;
+                            }
+                            let v = origin - aa;
+                            let u = v.dot(h) / det;
+                            let q = v.cross(e1);
+                            let w = ray.dot(q) / det;
+                            let t = e2.dot(q) / det;
+                            if u >= 0. && w >= 0. && u + w <= 1. && t > 0. {
+                                best = best.min(t);
+                            }
+                        }
+                        assert!(
+                            best.is_finite(),
+                            "ROI sample must hit actual ring0 geometry"
+                        );
+                        let hit = origin + ray * best + state.render_origin;
+                        let local = |x: f32, z: f32| state.terrain.height_at(x, z);
+                        let surf =
+                            SeoulScaleWorldField::sample_surface(hit.x, hit.z, 1., Some(&local));
+                        let (_, w, road) = SeoulScaleWorldField::sample_height_and_meta(
+                            hit.x,
+                            hit.z,
+                            Some(&local),
+                        );
+                        let cover = crate::open_world::test_grass_cover_density(
+                            hit.x,
+                            hit.z,
+                            surf.height,
+                            surf.normal,
+                            w,
+                            road,
+                        );
+                        min_dist = min_dist.min(best);
+                        max_dist = max_dist.max(best);
+                        min_cover = min_cover.min(cover);
+                        max_cover = max_cover.max(cover);
+                        count += 1;
+                    }
+                }
+                assert!(min_cover > 0.18);
+                sampled_ground = Some((count, min_dist, max_dist, min_cover, max_cover));
+                eprintln!(
+                    "meadow independently sampled ring0 ground ROI {sampled_ground:?}; all nine original MossEarth bindings and terrain geometry exact"
+                );
+            }
+            let input = SceneFrameInput {
+                camera: built.camera,
+                lighting: built.lighting,
+                draw_items: &built.draw_items,
+                skinned_draws: &built.skinned_draws,
+                bone_matrices: &built.bone_matrices,
+                ribbon_vertices: &built.ribbon_vertices,
+                point_lights: &built.point_lights,
+                particles: &built.particles,
+                foliage_mesh: None,
+                debug_lines: built.debug_lines.as_ref(),
+            };
+            let mut batches = Vec::new();
+            if blades {
+                batches.extend(super::foliage_batch(&state, &assets));
+                batches.extend(super::medium_foliage_batch(&state, &assets));
+            }
+            let img = renderer.render_frame_to_rgba8_with_foliage_batches(&input, &batches)?;
+            eprintln!(
+                "meadow {label} foliage={:?} static={:?} preparation={:?} usage={:?} terrain_tris={} root_row_bytes={}",
+                renderer.foliage_frame_receipt(),
+                renderer.static_frame_receipt(),
+                renderer.static_preparation_receipt(),
+                renderer.resource_usage(),
+                state.clipmap.total_triangles(),
+                (selected_near.len() + selected_medium.len()) * 48
+            );
+            if let Some(dir) = std::env::var_os("PLAYPILOT_BIOME_EVIDENCE_DIR") {
+                GpuSceneRenderer::save_rgba8_png(
+                    std::path::PathBuf::from(dir).join(format!("{label}.png")),
+                    width,
+                    height,
+                    &img,
+                )?;
+            }
+            images.push(img);
+        }
+        assert_eq!(state.vista_grass.rows(), near);
+        assert!(super::same_grass_rows(
+            &state.vista_grass_selection.selected,
+            &selected_near
+        ));
+        assert!(super::same_grass_rows(
+            &state.medium_grass_selection.selected,
+            &selected_medium
+        ));
+        // Diagnostic-only alternate authored surface: narrow crossed leaf
+        // marks in a small repeatable one-meter tile, not proposed production
+        // shading and not a population change. Preserve the ring geometry.
+        let side = 128_u32;
+        let mut rgba = Vec::with_capacity((side * side * 4) as usize);
+        for py in 0..side {
+            for px in 0..side {
+                let u = px as f64 / f64::from(side);
+                let v = py as f64 / f64::from(side);
+                let mut leaf = 0.0_f64;
+                for iy in 0..8 {
+                    for ix in 0..8 {
+                        let k = (ix + 8 * iy) as f64;
+                        let cx = (ix as f64 + 0.5 + 0.26 * (k * 11.1).sin()) / 8.;
+                        let cz = (iy as f64 + 0.5 + 0.26 * (k * 17.3).cos()) / 8.;
+                        let dx = u - cx;
+                        let dz = v - cz;
+                        let (sn, cs) = (k * 2.399963).sin_cos();
+                        let a = dx * cs + dz * sn;
+                        let b = -dx * sn + dz * cs;
+                        let q = (a / 0.083).powi(2) + (b / 0.016).powi(2);
+                        leaf = leaf.max((1. - q).clamp(0., 1.));
+                    }
+                }
+                let base = [105., 91., 53.];
+                let blade = [138., 169., 77.];
+                rgba.extend((0..3).map(|i| (base[i] + (blade[i] - base[i]) * leaf).round() as u8));
+                rgba.push(255);
+            }
+        }
+        let texture = TextureAssetChunk {
+            width: side,
+            height: side,
+            format: TexturePixelFormat::Rgba8UnormSrgb,
+            mips: vec![rgba],
+        };
+        let set = renderer.upload_texture_set(&pp_render::MaterialTextures {
+            base_color: &texture,
+            normal: None,
+            occlusion_roughness_metallic: None,
+            emissive: None,
+            coverage: pp_render::SurfaceCoverage::Solid,
+        })?;
+        let original = state.clipmap.mesh(0).expect("committed ring0").clone();
+        let mut mesh = original.clone();
+        let anchor = state.clipmap.rings()[0].anchor;
+        for v in &mut mesh.vertices {
+            v.uv_rough_metal[0] = (anchor.x + f64::from(v.pos[0])) as f32;
+            v.uv_rough_metal[1] = (anchor.z + f64::from(v.pos[2])) as f32;
+            v.color = [0.68, 0.68, 0.68, 1.];
+        }
+        let ring_id = assets.clipmap_ring_meshes[0];
+        for id in assets.clipmap_ring_meshes {
+            renderer.set_static_biome_ground(id, false)?;
+        }
+        renderer.replace_mesh_batch(&[(ring_id, &mesh)])?;
+        renderer.set_mesh_textures(ring_id, Some(set))?;
+        let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
+        let img = renderer.render_frame_to_rgba8_with_foliage_batches(
+            &SceneFrameInput {
+                camera: built.camera,
+                lighting: built.lighting,
+                draw_items: &built.draw_items,
+                skinned_draws: &built.skinned_draws,
+                bone_matrices: &built.bone_matrices,
+                ribbon_vertices: &built.ribbon_vertices,
+                point_lights: &built.point_lights,
+                particles: &built.particles,
+                foliage_mesh: None,
+                debug_lines: built.debug_lines.as_ref(),
+            },
+            &[],
+        )?;
+        if let Some(dir) = std::env::var_os("PLAYPILOT_BIOME_EVIDENCE_DIR") {
+            GpuSceneRenderer::save_rgba8_png(
+                std::path::PathBuf::from(dir).join("diagnostic.png"),
+                width,
+                height,
+                &img,
+            )?;
+        }
+        renderer.set_mesh_textures(ring_id, None)?;
+        renderer.replace_mesh_batch(&[(ring_id, &original)])?;
+        for id in assets.clipmap_ring_meshes {
+            renderer.set_static_biome_ground(id, true)?;
+        }
+        renderer.release_texture_set(set)?;
+        // Fixed lower-center terrain ROI. Measure local luminance structure in
+        // the difference from the same no-cover frame, not green pixel count.
+        let detail = |a: &[u8], b: &[u8]| {
+            let mut sum = 0_u64;
+            let mut count = 0_u64;
+            for yy in 280..340_usize {
+                for xx in 180..460_usize {
+                    let i = (yy * width as usize + xx) * 4;
+                    let j = i + 4;
+                    for c in 0..3 {
+                        let v = i32::from(a[i + c]) - i32::from(b[i + c]);
+                        let u = i32::from(a[j + c]) - i32::from(b[j + c]);
+                        sum += u64::from((v - u).unsigned_abs());
+                        count += 1;
+                    }
+                }
+            }
+            sum as f64 / count as f64
+        };
+        let old = detail(&images[1], &images[0]);
+        let diagnostic = detail(&img, &images[0]);
+        eprintln!(
+            "meadow actual fixed ROI x180..459 y280..339 adjacent RGB difference structure material={old:.6} diagnostic={diagnostic:.6}"
+        );
+        assert!(diagnostic > 0.5, "diagnostic positive structure");
+        assert!(
+            old >= diagnostic * 0.5,
+            "eligible meadow material lacks independent short-leaf surface structure: {old} versus diagnostic {diagnostic}"
+        );
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
     fn grass_medium_actual_original_tuft_distance() -> EngineResult<()> {
         use pp_base::DVec3;
         let (width, height) = (1280, 720);
