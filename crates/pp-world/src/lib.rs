@@ -16,6 +16,7 @@ pub mod foliage;
 pub mod geo_clipmap;
 pub mod net_trace;
 pub mod polyline;
+pub mod road_network;
 pub mod state;
 pub mod streaming;
 pub mod terrain;

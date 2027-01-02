@@ -3086,9 +3086,40 @@ pub struct WorldTourSmokeReport {
     pub digest: u64,
 }
 
+// Explicit diagnostic only: validate declared endpoint connectivity, without
+// altering the tour, field, report, terrain or runtime traversal.
+fn validate_authored_road_network() -> EngineResult<pp_world::road_network::RoadNetwork> {
+    use pp_world::road_network::{RoadNetwork, RoadNetworkLimits};
+    let chains = ROAD_CHAINS.map(|(points, _)| points);
+    let fail = |e| EngineError::InvalidArgument(format!("authored road topology: {e:?}"));
+    let graph = RoadNetwork::from_chains(
+        &chains,
+        RoadNetworkLimits {
+            max_occurrences: 128,
+            max_work: 2048,
+            max_route_points: 128,
+        },
+    )
+    .map_err(fail)?;
+    let anchor = GRACE_WAYPOINTS[0].xz;
+    for wp in &GRACE_WAYPOINTS {
+        let route = graph.shortest_route(anchor, wp.xz).map_err(fail)?;
+        if route.points.first() != Some(&anchor)
+            || route.points.last() != Some(&wp.xz)
+            || !route.horizontal_length.is_finite()
+        {
+            return Err(EngineError::InvalidArgument(
+                "invalid authored road route endpoints".into(),
+            ));
+        }
+    }
+    Ok(graph)
+}
+
 /// Runs a deterministic headless tour visiting all 9 Sites of Grace, all 7 regions,
 /// and 200 spline checkpoints across the `603.98 km^2` continent.
 pub fn run_world_tour_smoke() -> EngineResult<WorldTourSmokeReport> {
+    validate_authored_road_network()?;
     let mut regions_seen = [false; RegionId::COUNT];
     let mut clipmap = SampleClipmap::new()?;
     let mut streamer = CellPropStreamer::new();
@@ -4060,6 +4091,40 @@ mod tests {
         let chains: Vec<_> = ROAD_CHAINS.iter().map(|(points, _)| *points).collect();
         let occurrences: usize = chains.iter().map(|c| c.len()).sum();
         let g = graph(&chains, 26).unwrap();
+        let actual = validate_authored_road_network().unwrap();
+        assert_eq!(actual.nodes(), g.0);
+        assert_eq!(actual.edges(), g.1);
+        assert_eq!(actual.point_occurrences(), 26);
+        assert_eq!(actual.component_count(), 1);
+        for &a in actual.nodes() {
+            for &b in actual.nodes() {
+                let expected = route(&g, a, b).unwrap();
+                let result = actual.shortest_route(a, b).unwrap();
+                assert!((result.horizontal_length - expected.1).abs() < 1e-9);
+                assert_eq!(result.points.first(), Some(&a));
+                assert_eq!(result.points.last(), Some(&b));
+                let mut independent_length = 0.;
+                for (i, point) in result.points.iter().enumerate() {
+                    assert!(!result.points[..i].contains(point));
+                }
+                if a == b {
+                    assert_eq!(result.points, vec![a]);
+                }
+                for seg in result.points.windows(2) {
+                    let i = actual.nodes().iter().position(|p| *p == seg[0]).unwrap();
+                    let j = actual.nodes().iter().position(|p| *p == seg[1]).unwrap();
+                    assert!(actual.edges().contains(&(i.min(j), i.max(j))));
+                    let p = g.0[i];
+                    let q = g.0[j];
+                    assert!(g.1.contains(&(i.min(j), i.max(j))));
+                    independent_length += (p[0] - q[0]).hypot(p[1] - q[1]);
+                }
+                assert!((independent_length - result.horizontal_length).abs() < 1e-9);
+            }
+        }
+        eprintln!(
+            "actual production authored road graph all 361 ordered endpoint pairs match independent Floyd-Warshall lengths"
+        );
         let (nodes, edges, d, _) = &g;
         let comps = (0..nodes.len())
             .filter(|&i| (0..i).all(|j| !d[i][j].is_finite()))
@@ -4103,6 +4168,13 @@ mod tests {
             ]
         );
         assert!((length - 21758.878179275078).abs() < 1e-9);
+        let produced = actual.shortest_route(start, end).unwrap();
+        assert_eq!(produced.points, points);
+        assert!((produced.horizontal_length - length).abs() < 1e-9);
+        assert_eq!(
+            actual.shortest_route(end, start).unwrap().points,
+            points.iter().copied().rev().collect::<Vec<_>>()
+        );
         let reverse = route(&g, end, start).unwrap();
         assert_eq!(reverse.0, points.iter().copied().rev().collect::<Vec<_>>());
         assert_eq!(route(&g, start, start).unwrap(), (vec![start], 0.));
@@ -4178,7 +4250,7 @@ mod tests {
         assert!(graph(&[&invalid], 2).is_none());
         assert!(graph(&[&overflow], 2).is_none());
         eprintln!(
-            "actual PolylineField crossing zero distance for five chains; independent diagnostic T/X unsplit disconnected, split planar7; oriented duplicate dedup, one-bit seam nonweld, signed zero connects, invalid/cap/degenerate diagnostic rejects. Existing production capability remains geometry-only; no actual authored network route consumer established."
+            "actual PolylineField crossing zero distance for five chains; independent diagnostic T/X unsplit disconnected, split planar7; oriented duplicate dedup, one-bit seam nonweld, signed zero connects, invalid/cap/degenerate diagnostic rejects. The original PolylineField remains geometry-only; the separate authored network consumer is tested against this independent oracle."
         );
     }
 
