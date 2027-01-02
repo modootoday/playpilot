@@ -1251,10 +1251,30 @@ mod native_runner {
             [0.72, 0.50, 0.18],
             TreeProxyDetail::Far,
         );
+        let actual_ordinary = pp_render::build_ordinary_tree_proxy_mesh(
+            14.,
+            [0.15, 0.105, 0.065, 1.],
+            [0.19, 0.29, 0.10, 1.],
+            [0.19, 0.29, 0.10, 1.],
+            TreeProxyDetail::Medium,
+        );
+        assert_eq!(actual_ordinary.indices.len(), 600);
+        let mut old_ordinary = diagnostic_mesh.clone();
+        for v in &mut old_ordinary.vertices {
+            v.color = if v.uv_rough_metal[2].to_bits() == 0.62_f32.to_bits() {
+                [0.19, 0.29, 0.10, 1.]
+            } else {
+                [0.15, 0.105, 0.065, 1.]
+            };
+            v.emissive = [0.; 3];
+        }
+        let old_handle = renderer.upload_mesh(&old_ordinary)?;
+        renderer.set_mesh_textures(old_handle, Some(assets.ordinary_forest_textures))?;
         let crown_sets = [
             crowns(&detailed_mesh),
             crowns(&diagnostic_mesh),
             crowns(&far_mesh),
+            crowns(&actual_ordinary),
         ];
         assert!(crown_sets.iter().all(|c| !c.is_empty()));
         // Crown triangle rasterization at two independent world-grid resolutions.
@@ -1397,7 +1417,7 @@ mod native_runner {
             (hits, bands * azimuths, broad_tests, tri_tests)
         };
         eprintln!(
-            "forest geometry crown triangles detailed/medium/far={:?}",
+            "forest geometry crown triangles detailed/spectral-medium/far/ordinary-medium={:?}",
             crown_sets.each_ref().map(Vec::len)
         );
         let mut a_production_seam = [0usize; 2];
@@ -1634,6 +1654,30 @@ mod native_runner {
                     .iter()
                     .map(|item| (item.model, 1)),
             );
+            let old_shape_cover = [
+                raster(&geometry_production, state.render_origin, lo, 1.),
+                raster(&geometry_production, state.render_origin, lo, 0.5),
+            ];
+            let old_shape_eye = [
+                eye_closure(
+                    &geometry_production,
+                    (eye - state.render_origin).as_vec3(),
+                    16,
+                    64,
+                ),
+                eye_closure(
+                    &geometry_production,
+                    (eye - state.render_origin).as_vec3(),
+                    32,
+                    128,
+                ),
+            ];
+            for item in &mut geometry_production[geometry_old.len()..] {
+                item.1 = 3;
+            }
+            eprintln!(
+                "Isolated old shape {label} former exact committed production cover={old_shape_cover:?} eye={old_shape_eye:?}"
+            );
             let prod_cover = [
                 raster(&geometry_production, state.render_origin, lo, 1.),
                 raster(&geometry_production, state.render_origin, lo, 0.5),
@@ -1666,6 +1710,11 @@ mod native_runner {
                 for (old, new) in [
                     (old_cover_ratio, prod_cover_ratio),
                     (old_eye_ratio, prod_eye_ratio),
+                    (old_cover_ratio, ratios(old_shape_cover)),
+                    (
+                        old_eye_ratio,
+                        ratios(old_shape_eye.map(|(n, d, _, _)| (n, d))),
+                    ),
                 ] {
                     let discretization = (old[0] - old[1]).abs() + (new[0] - new[1]).abs();
                     assert!(
@@ -1699,6 +1748,27 @@ mod native_runner {
             let positive_receipt = renderer.static_frame_receipt();
             let production = render(&mut renderer, &scene.draw_items)?;
             let production_receipt = renderer.static_frame_receipt();
+            let mut old_shape_items = scene.draw_items.clone();
+            for i in &mut old_shape_items[scene.stand_draw_range.clone()] {
+                i.mesh = old_handle;
+            }
+            let old_shape_pixels = render(&mut renderer, &old_shape_items)?;
+            assert_eq!(renderer.static_frame_receipt(), production_receipt);
+            assert_eq!(
+                old_shape_pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(production.as_chunks::<4>().0)
+                    .filter(|(a, b)| a != b)
+                    .count(),
+                match label {
+                    "A" => 76475,
+                    "C" => 16340,
+                    "B" => 0,
+                    _ => unreachable!(),
+                }
+            );
             // Preserve the original unbatched native image paths; explicitly
             // exercise the existing optimized live static-row publication too.
             renderer.set_static_batching(true);
@@ -1717,7 +1787,7 @@ mod native_runner {
                 .count();
             eprintln!(
                 "forest {label} REAL production changed pixels={prod_changed}, submitted triangles={} receipt={production_receipt:?}",
-                state.forest_stand.roots().len() * diagnostic_mesh.indices.len() / 3
+                state.forest_stand.roots().len() * actual_ordinary.indices.len() / 3
             );
             if label == "A" {
                 assert!(prod_changed > 0);
@@ -1768,8 +1838,758 @@ mod native_runner {
             population[0].1 < population[1].1 && population[2].1 < population[1].1,
             "C meadow and wet B must remain sparser than Verdant A: {population:?}"
         );
+        renderer.release_mesh(old_handle)?;
         Ok(())
     }
+    #[test]
+    fn ordinary_forest_irregular_crown_shape_redistribution_diagnostic() -> EngineResult<()> {
+        use pp_base::{DVec3, Mat4, Quat, Vec3};
+        use pp_render::{
+            MeshData, PbrVertex, SceneDrawItem, TreeProxyDetail, build_cylinder_mesh,
+            build_ordinary_tree_proxy_mesh,
+        };
+        use std::f32::consts::TAU;
+        let (width, height) = (640, 360);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.hide_player_mesh = true;
+        let bark = [0.15, 0.105, 0.065, 1.];
+        let foliage = [0.19, 0.29, 0.10, 1.];
+        let actual_data =
+            build_ordinary_tree_proxy_mesh(14., bark, foliage, foliage, TreeProxyDetail::Medium);
+        // Reconstruct only the historical isolated comparison from the unchanged
+        // spectral proxy, applying the previously verified ordinary palette.
+        let mut diagnostic_mesh =
+            pp_render::build_spectral_tree_proxy_mesh(14., bark, [0.; 3], TreeProxyDetail::Medium);
+        for v in &mut diagnostic_mesh.vertices {
+            v.color = if v.uv_rough_metal[2].to_bits() == 0.62_f32.to_bits() {
+                foliage
+            } else {
+                bark
+            };
+            v.emissive = [0.; 3];
+        }
+        let h = 14.;
+        let build_candidate = |redistribute: bool| {
+            let mut candidate = MeshData::new();
+            let trunk = build_cylinder_mesh(
+                h * 0.043,
+                h * 0.016,
+                h * 0.62,
+                6,
+                bark,
+                [0.78, 0.04],
+                [0.; 3],
+            );
+            candidate.append_transformed(
+                &trunk,
+                Mat4::from_translation(Vec3::Y * h * 0.29),
+                None,
+                None,
+            );
+            let trunk_triangles = candidate.indices.len() / 3;
+            // Two actual connected tapered woody branches start within the trunk
+            // and end within the deliberately asymmetric upper clumps.
+            for (start, end) in [
+                (Vec3::new(0., 0.43, 0.), Vec3::new(-0.20, 0.71, -0.04)),
+                (Vec3::new(0., 0.38, 0.), Vec3::new(0.20, 0.64, 0.07)),
+            ] {
+                let a = start * h;
+                let b = end * h;
+                let axis = b - a;
+                let branch = build_cylinder_mesh(
+                    h * 0.022,
+                    h * 0.008,
+                    axis.length(),
+                    4,
+                    bark,
+                    [0.78, 0.04],
+                    [0.; 3],
+                );
+                candidate.append_transformed(
+                    &branch,
+                    Mat4::from_rotation_translation(
+                        Quat::from_rotation_arc(Vec3::Y, axis.normalize()),
+                        (a + b) * 0.5,
+                    ),
+                    None,
+                    None,
+                );
+            }
+            let woody_triangles = candidate.indices.len() / 3;
+            // Deliberately unequal clump heights, offsets, ring phases and radii.
+            // Fixed deterministic profile, no per-root shape data.
+            let clumps = if redistribute {
+                [
+                    (Vec3::new(-0.02, 0.79, 0.015), Vec3::new(0.23, 0.20, 0.225)),
+                    (
+                        Vec3::new(-0.20, 0.63, 0.035),
+                        Vec3::new(0.185, 0.165, 0.185),
+                    ),
+                    (Vec3::new(0.20, 0.66, -0.025), Vec3::new(0.185, 0.18, 0.18)),
+                    (Vec3::new(0.025, 0.63, 0.205), Vec3::new(0.18, 0.16, 0.15)),
+                    (Vec3::new(-0.065, 0.68, -0.20), Vec3::new(0.18, 0.17, 0.155)),
+                    (Vec3::new(0.13, 0.81, -0.08), Vec3::new(0.15, 0.16, 0.14)),
+                ]
+            } else {
+                [
+                    (Vec3::new(-0.04, 0.79, 0.03), Vec3::new(0.22, 0.17, 0.19)),
+                    (Vec3::new(-0.20, 0.71, -0.04), Vec3::new(0.17, 0.15, 0.16)),
+                    (Vec3::new(0.20, 0.64, 0.07), Vec3::new(0.17, 0.14, 0.17)),
+                    (Vec3::new(0.05, 0.67, 0.19), Vec3::new(0.16, 0.13, 0.16)),
+                    (Vec3::new(-0.03, 0.74, -0.18), Vec3::new(0.17, 0.15, 0.17)),
+                    (Vec3::new(0.14, 0.86, -0.09), Vec3::new(0.13, 0.11, 0.12)),
+                ]
+            };
+            for (k, (center, radii)) in clumps.into_iter().enumerate() {
+                let center = center * h;
+                let radii = radii * h;
+                let base = candidate.vertices.len() as u32;
+                let vertex = |q: Vec3, uv: [f32; 2]| {
+                    let position = center + q * radii;
+                    let normal = (q / radii).normalize();
+                    PbrVertex::new(
+                        position.to_array(),
+                        normal.to_array(),
+                        foliage,
+                        [uv[0], uv[1], 0.62, 0.],
+                        [0.; 3],
+                        1.,
+                    )
+                };
+                candidate.vertices.push(vertex(Vec3::NEG_Y, [0.5, 0.]));
+                for ring in 0..2 {
+                    let y = if ring == 0 { -0.36 } else { 0.42 };
+                    for j in 0..=6 {
+                        let j0 = j % 6;
+                        let angle = j0 as f32 * TAU / 6. + k as f32 * 0.37 + ring as f32 * 0.21;
+                        let radial = if redistribute {
+                            [0.99, 0.90, 0.98, 0.93, 1., 0.89]
+                        } else {
+                            [0.94, 0.79, 0.96, 0.86, 1., 0.82]
+                        }[(j0 + k + ring * 2) % 6];
+                        let q = Vec3::new(angle.cos() * radial, y, angle.sin() * radial);
+                        candidate
+                            .vertices
+                            .push(vertex(q, [j as f32 / 6., (y + 1.) / 2.]));
+                    }
+                }
+                candidate.vertices.push(vertex(Vec3::Y, [0.5, 1.]));
+                let mut face = |i: u32, j: u32, k: u32| {
+                    let mut idx = [base + i, base + j, base + k];
+                    let v = idx.map(|i| Vec3::from_array(candidate.vertices[i as usize].pos));
+                    let n = (v[1] - v[0]).cross(v[2] - v[0]);
+                    assert!(n.length_squared() > 1e-8);
+                    if n.dot((v[0] + v[1] + v[2]) / 3. - center) < 0. {
+                        idx.swap(1, 2);
+                    }
+                    candidate.indices.extend(idx);
+                };
+                for j in 0..6u32 {
+                    face(0, 1 + j, 2 + j);
+                    face(1 + j, 8 + j, 2 + j);
+                    face(2 + j, 8 + j, 9 + j);
+                    face(15, 9 + j, 8 + j);
+                }
+            }
+            assert_eq!(trunk_triangles, 24);
+            assert_eq!(woody_triangles, 56);
+            assert_eq!(candidate.indices.len() / 3, 200);
+            (candidate, woody_triangles)
+        };
+        let (v1, _) = build_candidate(false);
+        let (candidate, woody_triangles) = build_candidate(true);
+        assert_eq!(actual_data.vertices, candidate.vertices);
+        assert_eq!(actual_data.indices, candidate.indices);
+        let all_bounds = |mesh: &MeshData| {
+            mesh.vertices.iter().fold(
+                (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                |(lo, hi), v| {
+                    let p = Vec3::from_array(v.pos);
+                    (lo.min(p), hi.max(p))
+                },
+            )
+        };
+        let old_bounds = all_bounds(&diagnostic_mesh);
+        let new_bounds = all_bounds(&candidate);
+        // Candidate may redistribute inside the old measured envelope, not grow it.
+        assert!(new_bounds.0.cmpge(old_bounds.0 - Vec3::splat(1e-5)).all());
+        assert!(new_bounds.1.cmple(old_bounds.1 + Vec3::splat(1e-5)).all());
+        assert_eq!(v1.vertices.len(), candidate.vertices.len());
+        assert_eq!(v1.indices.len(), candidate.indices.len());
+        for v in &candidate.vertices {
+            let n = Vec3::from_array(v.normal);
+            assert!(
+                Vec3::from_array(v.pos).is_finite()
+                    && n.is_finite()
+                    && (n.length() - 1.).abs() < 1e-5
+            );
+            assert!(v.uv_rough_metal.iter().all(|x| x.is_finite()));
+            assert_eq!(v.emissive, [0.; 3]);
+        }
+        for inds in candidate.indices.as_chunks::<3>().0 {
+            let vs = inds.map(|i| candidate.vertices[i as usize]);
+            let p = vs.map(|v| Vec3::from_array(v.pos));
+            let n = (p[1] - p[0]).cross(p[2] - p[0]);
+            assert!(n.length_squared() > 1e-8);
+            let normals = vs.map(|v| Vec3::from_array(v.normal));
+            assert!(n.dot(normals[0] + normals[1] + normals[2]) > 0.);
+        }
+        let usage = renderer.resource_usage();
+        let candidate_handle = renderer.upload_mesh(&candidate)?;
+        renderer.set_mesh_textures(candidate_handle, Some(assets.ordinary_forest_textures))?;
+        let old_handle = renderer.upload_mesh(&diagnostic_mesh)?;
+        renderer.set_mesh_textures(old_handle, Some(assets.ordinary_forest_textures))?;
+        let extra = renderer.resource_usage();
+        assert_eq!(extra.meshes, usage.meshes + 2);
+        assert_eq!(extra.texture_sets, usage.texture_sets);
+        eprintln!(
+            "crown shape actual old vertices={} triangles={} bounds={old_bounds:?}; new vertices={} triangles={} woody={woody_triangles} bounds={new_bounds:?} tracked mesh added={}",
+            diagnostic_mesh.vertices.len(),
+            diagnostic_mesh.indices.len() / 3,
+            candidate.vertices.len(),
+            candidate.indices.len() / 3,
+            extra.mesh_bytes
+                - usage.mesh_bytes
+                - (diagnostic_mesh.vertices.len() * std::mem::size_of::<PbrVertex>()
+                    + diagnostic_mesh.indices.len() * std::mem::size_of::<u32>())
+                    as u64
+        );
+        let crowns = |mesh: &pp_render::MeshData| {
+            mesh.indices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter_map(|inds| {
+                    let vs = inds.map(|i| mesh.vertices[i as usize]);
+                    vs.iter()
+                        .all(|v| v.uv_rough_metal[2].to_bits() == 0.62_f32.to_bits())
+                        .then(|| vs.map(|v| DVec3::from_array(v.pos.map(f64::from))))
+                })
+                .collect::<Vec<_>>()
+        };
+        let detailed_mesh =
+            pp_render::build_spectral_tree_mesh(14., [0.24, 0.18, 0.10, 1.], [0.72, 0.50, 0.18]);
+        let far_mesh = pp_render::build_spectral_tree_proxy_mesh(
+            14.,
+            [0.24, 0.18, 0.10, 1.],
+            [0.72, 0.50, 0.18],
+            TreeProxyDetail::Far,
+        );
+        let crown_sets = [
+            crowns(&detailed_mesh),
+            crowns(&diagnostic_mesh),
+            crowns(&far_mesh),
+            crowns(&candidate),
+            crowns(&v1),
+        ];
+        assert!(crown_sets.iter().all(|c| !c.is_empty()));
+        // Crown triangle rasterization at two independent world-grid resolutions.
+        // Clip to the declared ROI; neighboring submitted roots in a 40m halo
+        // contribute to the mask. No terrain, shadows, or RGB classification.
+        let raster = |items: &[(Mat4, usize)], origin: DVec3, lo: [f64; 2], spacing: f64| {
+            let n = (384. / spacing) as usize;
+            let mut bits = vec![false; n * n];
+            let cross = |a: [f64; 2], b: [f64; 2], p: [f64; 2]| {
+                (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+            };
+            for (m, k) in items {
+                for tri in &crown_sets[*k] {
+                    let v = tri.map(|p| {
+                        let p = m.transform_point3(p.as_vec3()).as_dvec3() + origin;
+                        [(p.x - lo[0]) / spacing, (p.z - lo[1]) / spacing]
+                    });
+                    let area = cross(v[0], v[1], v[2]);
+                    if area.abs() < 1e-12 {
+                        continue;
+                    }
+                    let min_x = v
+                        .iter()
+                        .map(|p| p[0])
+                        .fold(f64::INFINITY, f64::min)
+                        .floor()
+                        .max(0.) as usize;
+                    let max_x = v
+                        .iter()
+                        .map(|p| p[0])
+                        .fold(f64::NEG_INFINITY, f64::max)
+                        .ceil()
+                        .min(n as f64)
+                        .max(0.) as usize;
+                    let min_z = v
+                        .iter()
+                        .map(|p| p[1])
+                        .fold(f64::INFINITY, f64::min)
+                        .floor()
+                        .max(0.) as usize;
+                    let max_z = v
+                        .iter()
+                        .map(|p| p[1])
+                        .fold(f64::NEG_INFINITY, f64::max)
+                        .ceil()
+                        .min(n as f64)
+                        .max(0.) as usize;
+                    for iz in min_z..max_z {
+                        for ix in min_x..max_x {
+                            let p = [ix as f64 + 0.5, iz as f64 + 0.5];
+                            let e = [
+                                cross(v[0], v[1], p),
+                                cross(v[1], v[2], p),
+                                cross(v[2], v[0], p),
+                            ];
+                            if e.iter().all(|q| *q >= 0.) || e.iter().all(|q| *q <= 0.) {
+                                bits[iz * n + ix] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let count = bits.iter().filter(|v| **v).count();
+            (count, n * n)
+        };
+        // Independent equal-solid-angle upper hemisphere intersection, actual
+        // triangles with a conservative per-root local AABB broadphase. Results
+        // are geometry-only, within declared halo, not perspective occupancy.
+        let bounds = crown_sets.each_ref().map(|tris| {
+            let mut lo = DVec3::splat(f64::INFINITY);
+            let mut hi = DVec3::splat(f64::NEG_INFINITY);
+            for t in tris {
+                for p in t {
+                    lo = lo.min(*p);
+                    hi = hi.max(*p);
+                }
+            }
+            (lo, hi)
+        });
+        let eye_closure = |items: &[(Mat4, usize)], eye: Vec3, bands: usize, azimuths: usize| {
+            let inverse: Vec<_> = items
+                .iter()
+                .map(|(m, k)| {
+                    let inv = m.inverse();
+                    (inv, inv.transform_point3(eye).as_dvec3(), *k)
+                })
+                .collect();
+            let mut hits = 0usize;
+            let mut broad_tests = 0usize;
+            let mut tri_tests = 0usize;
+            for iy in 0..bands {
+                let y = (iy as f64 + 0.5) / bands as f64;
+                let r = (1. - y * y).sqrt();
+                for ia in 0..azimuths {
+                    let theta = (ia as f64 + 0.5) * std::f64::consts::TAU / azimuths as f64;
+                    let d = Vec3::new((r * theta.cos()) as f32, y as f32, (r * theta.sin()) as f32);
+                    let hit = inverse.iter().any(|(inv, o, k)| {
+                        broad_tests += 1;
+                        let d = inv.transform_vector3(d).as_dvec3();
+                        let (lo, hi) = bounds[*k];
+                        let mut near = 0f64;
+                        let mut far = f64::INFINITY;
+                        for axis in 0..3 {
+                            if d[axis].abs() < 1e-15 {
+                                if o[axis] < lo[axis] || o[axis] > hi[axis] {
+                                    return false;
+                                }
+                            } else {
+                                let a = (lo[axis] - o[axis]) / d[axis];
+                                let b = (hi[axis] - o[axis]) / d[axis];
+                                near = near.max(a.min(b));
+                                far = far.min(a.max(b));
+                                if far < near {
+                                    return false;
+                                }
+                            }
+                        }
+                        crown_sets[*k].iter().any(|[a, b, c]| {
+                            tri_tests += 1;
+                            let e1 = *b - *a;
+                            let e2 = *c - *a;
+                            let p = d.cross(e2);
+                            let det = e1.dot(p);
+                            if det.abs() < 1e-14 {
+                                return false;
+                            }
+                            let t = *o - *a;
+                            let u = t.dot(p) / det;
+                            if !(0.0..=1.0).contains(&u) {
+                                return false;
+                            }
+                            let q = t.cross(e1);
+                            let v = d.dot(q) / det;
+                            v >= 0. && u + v <= 1. && e2.dot(q) / det > 1e-8
+                        })
+                    });
+                    hits += usize::from(hit);
+                }
+            }
+            (hits, bands * azimuths, broad_tests, tri_tests)
+        };
+        // Same fixed historic A/C/B shots, followed by the first eligible
+        // dry-edge fixture from a predeclared signed offset sequence.
+        let bx = 8448.;
+        let bz = 1920.;
+        let dry = [-192., -128., -64., 64., 128., 192.]
+            .into_iter()
+            .map(|dx| [bx + dx, bz])
+            .collect::<Vec<_>>();
+        let mut views = vec![
+            ("C", [384., -384.]),
+            ("A", [8576., -1664.]),
+            ("B", [8448., 1920.]),
+        ];
+        views.extend(dry.into_iter().map(|center| ("D", center)));
+        let mut dry_selected = false;
+        let mut populations = Vec::new();
+        for (label, center) in views {
+            if label == "D" && dry_selected {
+                break;
+            }
+            let x = center[0];
+            let z = center[1];
+            let h = state.sample_world_height_f64(x, z);
+            if label == "D" && h <= -15.5 {
+                eprintln!("dry preflight {center:?} analytic height={h} reject wet");
+                continue;
+            }
+            let pos = DVec3::new(x, h + 0.02, z);
+            state.render_origin = crate::open_world::snap_render_origin(pos).unwrap();
+            state.player_world_pos = pos;
+            state.player_pos = (pos - state.render_origin).as_vec3();
+            state.player_grounded = true;
+            state.player_vy = 0.;
+            if let Some(ch) = state.player_character {
+                state
+                    .physics
+                    .set_character_position(ch, pos + DVec3::Y * 0.9)?;
+            }
+            state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+            let before = state.player_world_pos;
+            for _ in 0..8 {
+                state.update_frame(
+                    1. / 60.,
+                    &LiveFrameInput {
+                        move_z: 1.,
+                        ..Default::default()
+                    },
+                    16.67,
+                );
+            }
+            eprintln!(
+                "forest {label} actual local Foot motion before={before:?} after={:?} vista={} (fixture placed, not route from spawn)",
+                state.player_world_pos, state.open_world_vista_mode
+            );
+            state.refresh_clipmap(center, true)?;
+            let ground = state.clipmap.surface_height_at(x, z).unwrap();
+            let eye = DVec3::new(x, ground + 1.6, z);
+            let target = eye + DVec3::Z * 20.;
+            state.camera_world_pos = eye;
+            state.camera_world_target = target;
+            state.camera_pos = (eye - state.render_origin).as_vec3();
+            state.camera_target = (target - state.render_origin).as_vec3();
+            let local = |x: f32, z: f32| state.terrain.height_at(x, z);
+            state.prop_streamer.update(x, z, Some(&local));
+            super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+            super::configure_vista_rendering(&mut renderer, &state)?;
+            super::refresh_world_grass(&mut state, &mut renderer, &assets, true)?;
+            state.refresh_distant_forest(true);
+            // Predeclared dry offsets and cardinal headings; choose first
+            // visible old stand contribution before rendering any candidate.
+            if label == "D" {
+                if !ground.is_finite() || ground <= -15.5 {
+                    eprintln!("dry preflight {center:?} committed height={ground} reject wet");
+                    continue;
+                }
+                let mut chosen = None;
+                for (yaw, dir) in [
+                    ("N", DVec3::Z),
+                    ("E", DVec3::X),
+                    ("S", DVec3::NEG_Z),
+                    ("W", DVec3::NEG_X),
+                ] {
+                    state.camera_world_target = eye + dir * 20.;
+                    state.camera_target =
+                        (state.camera_world_target - state.render_origin).as_vec3();
+                    super::configure_vista_rendering(&mut renderer, &state)?;
+                    super::refresh_world_grass(&mut state, &mut renderer, &assets, true)?;
+                    let probe = build_scene_frame(&state, &assets, width as f32 / height as f32);
+                    let pr = probe.stand_draw_range.clone();
+                    let mut off = probe.draw_items[..pr.start].to_vec();
+                    off.extend_from_slice(&probe.draw_items[pr.end..]);
+                    let capture = |renderer: &mut GpuSceneRenderer, draws: &[SceneDrawItem]| {
+                        renderer.render_frame_to_rgba8_with_foliage_batches(
+                            &SceneFrameInput {
+                                camera: probe.camera,
+                                lighting: probe.lighting,
+                                draw_items: draws,
+                                skinned_draws: &probe.skinned_draws,
+                                bone_matrices: &probe.bone_matrices,
+                                ribbon_vertices: &probe.ribbon_vertices,
+                                point_lights: &probe.point_lights,
+                                particles: &probe.particles,
+                                foliage_mesh: super::foliage_mesh(&state, &assets),
+                                debug_lines: probe.debug_lines.as_ref(),
+                            },
+                            super::foliage_batch(&state, &assets).as_slice(),
+                        )
+                    };
+                    let mut old_items = probe.draw_items.clone();
+                    for item in &mut old_items[pr.clone()] {
+                        item.mesh = old_handle;
+                    }
+                    let old = capture(&mut renderer, &old_items)?;
+                    let off = capture(&mut renderer, &off)?;
+                    let delta = old
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(off.as_chunks::<4>().0)
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    eprintln!(
+                        "dry preflight {center:?} yaw={yaw} committed={ground} actual roots={} old/off pixels={delta}",
+                        pr.len()
+                    );
+                    if delta > 0 && !pr.is_empty() {
+                        chosen = Some(yaw);
+                        break;
+                    }
+                }
+                if chosen.is_none() {
+                    continue;
+                }
+                dry_selected = true;
+                eprintln!(
+                    "dry selected first qualifying {center:?} yaw={chosen:?} before candidate capture"
+                );
+            }
+            let scene = build_scene_frame(&state, &assets, width as f32 / height as f32);
+            let lo = [x - 128., z - 128.];
+            let hi = [x + 256., z + 256.];
+            let range = scene.stand_draw_range.clone();
+            let roots = state.forest_stand.roots().to_vec();
+            assert_eq!(range.len(), roots.len());
+            assert!(
+                scene.draw_items[range.clone()]
+                    .iter()
+                    .all(|i| i.mesh == assets.ordinary_forest_mesh && !i.casts_shadow)
+            );
+            populations.push((label, roots.len()));
+            let geometry_old: Vec<_> = scene
+                .draw_items
+                .iter()
+                .filter_map(|item| {
+                    let k = if item.mesh == assets.prop_tree_mesh {
+                        0
+                    } else if item.mesh == assets.forest_medium_mesh
+                        || item.mesh == assets.ordinary_forest_mesh
+                    {
+                        1
+                    } else if item.mesh == assets.forest_far_mesh {
+                        2
+                    } else {
+                        return None;
+                    };
+                    let p =
+                        item.model.transform_point3(Vec3::ZERO).as_dvec3() + state.render_origin;
+                    (p.x >= lo[0] - 40.
+                        && p.x < hi[0] + 40.
+                        && p.z >= lo[1] - 40.
+                        && p.z < hi[1] + 40.)
+                        .then_some((item.model, k))
+                })
+                .collect();
+            let mut geometry_new = geometry_old.clone();
+            // Derive exact candidate owners by rebuilding from same ordered full
+            // draw items, changing only their crown-mesh index in this oracle.
+            geometry_new.clear();
+            for (index, item) in scene.draw_items.iter().enumerate() {
+                let k = if range.contains(&index) {
+                    3
+                } else if item.mesh == assets.prop_tree_mesh {
+                    0
+                } else if item.mesh == assets.forest_medium_mesh {
+                    1
+                } else if item.mesh == assets.forest_far_mesh {
+                    2
+                } else {
+                    continue;
+                };
+                let p = item.model.transform_point3(Vec3::ZERO).as_dvec3() + state.render_origin;
+                if p.x >= lo[0] - 40.
+                    && p.x < hi[0] + 40.
+                    && p.z >= lo[1] - 40.
+                    && p.z < hi[1] + 40.
+                {
+                    geometry_new.push((item.model, k));
+                }
+            }
+            assert_eq!(geometry_new.len(), geometry_old.len());
+            for (a, b) in geometry_old.iter().zip(&geometry_new) {
+                assert_eq!(a.0, b.0);
+            }
+            let old_cover = [
+                raster(&geometry_old, state.render_origin, lo, 1.),
+                raster(&geometry_old, state.render_origin, lo, 0.5),
+            ];
+            let new_cover = [
+                raster(&geometry_new, state.render_origin, lo, 1.),
+                raster(&geometry_new, state.render_origin, lo, 0.5),
+            ];
+            let local_eye = (eye - state.render_origin).as_vec3();
+            let old_eye = [
+                eye_closure(&geometry_old, local_eye, 16, 64),
+                eye_closure(&geometry_old, local_eye, 32, 128),
+            ];
+            let new_eye = [
+                eye_closure(&geometry_new, local_eye, 16, 64),
+                eye_closure(&geometry_new, local_eye, 32, 128),
+            ];
+            let v1_halo: Vec<_> = geometry_new
+                .iter()
+                .map(|(m, k)| (*m, if *k == 3 { 4 } else { *k }))
+                .collect();
+            let v1_cover = [
+                raster(&v1_halo, state.render_origin, lo, 1.),
+                raster(&v1_halo, state.render_origin, lo, 0.5),
+            ];
+            let v1_eye = [
+                eye_closure(&v1_halo, local_eye, 16, 64),
+                eye_closure(&v1_halo, local_eye, 32, 128),
+            ];
+            let mut full_old = geometry_old.clone();
+            let mut full_new = geometry_new.clone();
+            let mut full_v1 = v1_halo.clone();
+            for item in &scene.draw_items[range.clone()] {
+                let p = item.model.transform_point3(Vec3::ZERO).as_dvec3() + state.render_origin;
+                if !(p.x >= lo[0] - 40.
+                    && p.x < hi[0] + 40.
+                    && p.z >= lo[1] - 40.
+                    && p.z < hi[1] + 40.)
+                {
+                    full_old.push((item.model, 1));
+                    full_new.push((item.model, 3));
+                    full_v1.push((item.model, 4));
+                }
+            }
+            let full_eye = |g: &[(Mat4, usize)]| {
+                [
+                    eye_closure(g, local_eye, 16, 64),
+                    eye_closure(g, local_eye, 32, 128),
+                ]
+            };
+            eprintln!(
+                "crown shape {label} same-halo V1 ground={v1_cover:?} eye={v1_eye:?}; historical full-root eye old={:?} V1={:?} V2={:?}",
+                full_eye(&full_old),
+                full_eye(&full_v1),
+                full_eye(&full_new)
+            );
+            let mut items = scene.draw_items.clone();
+            for item in &mut items[range.clone()] {
+                item.mesh = candidate_handle;
+            }
+            for (a, b) in items.iter().zip(&scene.draw_items) {
+                assert_eq!(SceneDrawItem { mesh: b.mesh, ..*a }, *b);
+            }
+            let render = |renderer: &mut GpuSceneRenderer, items: &[SceneDrawItem]| {
+                renderer.render_frame_to_rgba8_with_foliage_batches(
+                    &SceneFrameInput {
+                        camera: scene.camera,
+                        lighting: scene.lighting,
+                        draw_items: items,
+                        skinned_draws: &scene.skinned_draws,
+                        bone_matrices: &scene.bone_matrices,
+                        ribbon_vertices: &scene.ribbon_vertices,
+                        point_lights: &scene.point_lights,
+                        particles: &scene.particles,
+                        foliage_mesh: super::foliage_mesh(&state, &assets),
+                        debug_lines: scene.debug_lines.as_ref(),
+                    },
+                    super::foliage_batch(&state, &assets).as_slice(),
+                )
+            };
+            renderer.set_static_batching(false);
+            let mut old_items = scene.draw_items.clone();
+            for item in &mut old_items[range.clone()] {
+                item.mesh = old_handle;
+            }
+            let old = render(&mut renderer, &old_items)?;
+            let old_receipt = renderer.static_frame_receipt();
+            let candidate_pixels = render(&mut renderer, &items)?;
+            let new_receipt = renderer.static_frame_receipt();
+            assert_eq!(render(&mut renderer, &scene.draw_items)?, candidate_pixels);
+            assert_eq!(renderer.static_frame_receipt(), new_receipt);
+            assert_eq!(old_receipt.shadows, new_receipt.shadows);
+            renderer.set_static_batching(true);
+            renderer.set_static_preparation_optimized(true);
+            assert_eq!(render(&mut renderer, &items)?, candidate_pixels);
+            assert_eq!(render(&mut renderer, &items)?, candidate_pixels);
+            assert_eq!(renderer.static_preparation_receipt().written_bytes, 0);
+            renderer.set_static_batching(false);
+            let mut off = scene.draw_items[..range.start].to_vec();
+            off.extend_from_slice(&scene.draw_items[range.end..]);
+            let off_pixels = render(&mut renderer, &off)?;
+            let changed = |a: &[u8], b: &[u8]| {
+                a.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(b.as_chunks::<4>().0)
+                    .filter(|(a, b)| a != b)
+                    .count()
+            };
+            let diffs = [
+                changed(&old, &candidate_pixels),
+                changed(&old, &off_pixels),
+                changed(&candidate_pixels, &off_pixels),
+            ];
+            eprintln!(
+                "crown shape {label} roots={} ground old={old_cover:?} new={new_cover:?} eye old={old_eye:?} new={new_eye:?} changed old/new,old/off,new/off={diffs:?} old receipt={old_receipt:?} new receipt={new_receipt:?}",
+                roots.len()
+            );
+            if let Some(dir) = std::env::var_os("PLAYPILOT_CROWN_SHAPE_DIR") {
+                for (tag, pixels) in [
+                    ("old", &old),
+                    ("new", &candidate_pixels),
+                    ("off", &off_pixels),
+                ] {
+                    GpuSceneRenderer::save_rgba8_png(
+                        std::path::PathBuf::from(&dir).join(format!("{label}-{tag}.png")),
+                        width,
+                        height,
+                        pixels,
+                    )?;
+                }
+            }
+            assert_eq!(state.forest_stand.roots(), roots);
+            state.forest_stand_enabled = false;
+            let disabled = build_scene_frame(&state, &assets, width as f32 / height as f32);
+            assert!(disabled.stand_draw_range.is_empty());
+            assert_eq!(disabled.draw_items, off);
+            state.forest_stand_enabled = true;
+            assert_eq!(
+                build_scene_frame(&state, &assets, width as f32 / height as f32).draw_items,
+                scene.draw_items
+            );
+            assert_eq!(state.forest_stand.roots(), roots);
+            if label == "A" || label == "C" {
+                assert!(diffs.iter().all(|n| *n > 0));
+            }
+        }
+        assert_eq!(&populations[..3], &[("C", 22), ("A", 266), ("B", 116)]);
+        eprintln!("crown shape dry qualifying view selected={dry_selected}");
+        renderer.release_mesh(old_handle)?;
+        renderer.release_mesh(candidate_handle)?;
+        assert_eq!(renderer.resource_usage(), usage);
+        Ok(())
+    }
+
     #[test]
     fn ordinary_forest_stand_material_actual_red() -> EngineResult<()> {
         use pp_assets::{TextureAssetChunk, TexturePixelFormat};
@@ -1781,7 +2601,7 @@ mod native_runner {
         let (width, height) = (640, 360);
         let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
         let terrain = build_ashen_terrain()?;
-        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut assets = build_and_upload_world(&mut renderer, &terrain)?;
         let mut state = AshenGameState::new_with_colliders(
             terrain,
             assets.obstacles.clone(),
@@ -1832,6 +2652,69 @@ mod native_runner {
             [0.19, 0.29, 0.10, 1.],
             TreeProxyDetail::Medium,
         );
+        assert_eq!(actual_data.indices.len(), 600);
+        assert_eq!(actual_data.vertices.len(), 236);
+        assert!(actual_data.vertices.iter().all(|v| v.emissive == [0.; 3]));
+        let new_usage = renderer.resource_usage();
+        eprintln!("Actual V2 ordinary singleton {new_usage:?}");
+        assert_eq!(new_usage.mesh_bytes, 24_448_032);
+        assert_eq!(new_usage.skinned_meshes, 8);
+        assert_eq!(new_usage.meshes, 55);
+        assert_eq!(new_usage.texture_sets, 1);
+        assert_eq!(new_usage.texture_bytes, 16);
+        let invalid_map = TextureAssetChunk {
+            width: 1,
+            height: 1,
+            format: TexturePixelFormat::Rgba8UnormSrgb,
+            mips: vec![vec![255; 3]],
+        };
+        assert!(
+            super::world_builder::upload_ordinary_forest_material(
+                &mut renderer,
+                &actual_data,
+                &invalid_map
+            )
+            .is_err()
+        );
+        assert_eq!(renderer.resource_usage(), new_usage);
+        let mut invalid_mesh = actual_data.clone();
+        invalid_mesh.indices[0] = u32::MAX;
+        assert!(
+            super::world_builder::upload_ordinary_forest_material(
+                &mut renderer,
+                &invalid_mesh,
+                &invalid_map
+            )
+            .is_err()
+        );
+        assert_eq!(renderer.resource_usage(), new_usage);
+        renderer.release_mesh(assets.ordinary_forest_mesh)?;
+        let released = renderer.resource_usage();
+        eprintln!(
+            "Actual V2 mesh released {released:?}, mesh delta={}",
+            new_usage.mesh_bytes - released.mesh_bytes
+        );
+        assert_eq!(new_usage.mesh_bytes - released.mesh_bytes, 19392);
+        // Independently reconstruct the original ordinary palette on the
+        // unchanged spectral geometry for the isolated material comparison.
+        let mut isolated_data = build_spectral_tree_proxy_mesh(
+            14.,
+            [0.15, 0.105, 0.065, 1.],
+            [0.; 3],
+            TreeProxyDetail::Medium,
+        );
+        for v in &mut isolated_data.vertices {
+            v.color = if v.uv_rough_metal[2].to_bits() == 0.62_f32.to_bits() {
+                [0.19, 0.29, 0.10, 1.]
+            } else {
+                [0.15, 0.105, 0.065, 1.]
+            };
+            v.emissive = [0.; 3];
+        }
+        let old_mesh = renderer.upload_mesh(&isolated_data)?;
+        renderer.set_mesh_textures(old_mesh, Some(assets.ordinary_forest_textures))?;
+        assets.ordinary_forest_mesh = old_mesh;
+        let actual_data = isolated_data;
         assert_eq!(actual_data.indices, ordinary.indices);
         assert_eq!(actual_data.vertices, ordinary.vertices);
         let usage0 = renderer.resource_usage();
@@ -1866,8 +2749,17 @@ mod native_runner {
         );
         assert_eq!(renderer.resource_usage(), usage0);
         eprintln!(
-            "ordinary stand production singleton {usage0:?}, actual invalid texture after mesh rollback and invalid mesh no allocations exact"
+            "ordinary stand isolated old singleton {usage0:?}, actual invalid texture after mesh rollback and invalid mesh no allocations exact"
         );
+        let live_handle = renderer.upload_mesh(&build_ordinary_tree_proxy_mesh(
+            14.,
+            [0.15, 0.105, 0.065, 1.],
+            [0.19, 0.29, 0.10, 1.],
+            [0.19, 0.29, 0.10, 1.],
+            TreeProxyDetail::Medium,
+        ))?;
+        renderer.set_mesh_textures(live_handle, Some(assets.ordinary_forest_textures))?;
+        assets.ordinary_forest_mesh = live_handle;
         let texture_mesh = renderer.upload_mesh(&spectral)?;
         let palette_mesh = renderer.upload_mesh(&ordinary)?;
         let both_mesh = renderer.upload_mesh(&ordinary)?;
@@ -1887,7 +2779,7 @@ mod native_runner {
         renderer.set_mesh_textures(texture_mesh, Some(authored))?;
         renderer.set_mesh_textures(both_mesh, Some(authored))?;
         let usage1 = renderer.resource_usage();
-        assert_eq!(usage1.meshes, usage0.meshes + 3);
+        assert_eq!(usage1.meshes, usage0.meshes + 4);
         assert_eq!(usage1.texture_sets, usage0.texture_sets + 1);
         eprintln!(
             "ordinary stand diagnostic resources {usage0:?} -> {usage1:?}; semantic crown/bark vertices={semantic_counts:?}, indices={}",
@@ -1980,6 +2872,31 @@ mod native_runner {
             let old_off = render(&mut renderer, &off)?;
             let production = render(&mut renderer, &scene.draw_items)?;
             let production_receipt = renderer.static_frame_receipt();
+            let mut isolated_old = scene.draw_items.clone();
+            for row in &mut isolated_old[range.clone()] {
+                row.mesh = old_mesh;
+            }
+            let old_shape_pixels = render(&mut renderer, &isolated_old)?;
+            assert_eq!(renderer.static_frame_receipt(), production_receipt);
+            let delta = production
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(old_shape_pixels.as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(
+                delta,
+                match label {
+                    "A" => 76475,
+                    "C" => 16340,
+                    "B" => 0,
+                    _ => unreachable!(),
+                }
+            );
+            eprintln!(
+                "Ordinary stand {label} live V2 vs isolated old shape changed={delta}; exact scene receipt {production_receipt:?}"
+            );
             renderer.set_static_batching(true);
             renderer.set_static_preparation_optimized(true);
             assert_eq!(render(&mut renderer, &scene.draw_items)?, production);
@@ -2052,8 +2969,8 @@ mod native_runner {
                 images.push(image);
             }
             assert_eq!(
-                production, images[3],
-                "production must match the independent combined palette+texture reference"
+                old_shape_pixels, images[3],
+                "isolated old topology must match the independent combined palette+texture reference"
             );
             assert_eq!(render(&mut renderer, &off)?, old_off);
             let original_roots = state.forest_stand.roots().to_vec();
@@ -2111,9 +3028,10 @@ mod native_runner {
             renderer.release_mesh(mesh)?;
         }
         renderer.release_texture_set(authored)?;
+        renderer.release_mesh(live_handle)?;
         assert_eq!(renderer.resource_usage(), usage0);
         assert!(verified_actual_material);
-        renderer.release_mesh(assets.ordinary_forest_mesh)?;
+        renderer.release_mesh(old_mesh)?;
         renderer.release_texture_set(assets.ordinary_forest_textures)?;
         let final_usage = renderer.resource_usage();
         assert_eq!(final_usage.meshes, usage0.meshes - 1);
@@ -2122,7 +3040,7 @@ mod native_runner {
         assert_eq!(final_usage.texture_bytes, usage0.texture_bytes - 16);
         assert_eq!(final_usage.skinned_meshes, usage0.skinned_meshes);
         eprintln!(
-            "ordinary stand actual material release exact {usage0:?} -> {final_usage:?}; optimized repeat zero-write; opt-out retains singleton"
+            "ordinary stand isolated old material release exact {usage0:?} -> {final_usage:?}; optimized repeat zero-write; opt-out retains singleton"
         );
         Ok(())
     }
