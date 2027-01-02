@@ -3,6 +3,7 @@
 
 pub mod cape;
 pub mod combat_live;
+mod grass_patch;
 pub mod renderer_bridge;
 pub mod systems;
 #[cfg(all(target_arch = "wasm32", feature = "web-demo"))]
@@ -331,6 +332,26 @@ fn refresh_world_grass(
     Ok(near_bytes)
 }
 
+/// Production-only optional layer follows the checked mandatory old tiers.
+fn refresh_grass_with_patch(
+    state: &mut combat_live::AshenGameState,
+    renderer: &mut pp_render::GpuSceneRenderer,
+    assets: &world_builder::AshenWorldAssets,
+    settle: bool,
+) -> pp_base::EngineResult<usize> {
+    let mandatory = refresh_world_grass(state, renderer, assets, settle)?;
+    Ok(mandatory + grass_patch::GrassPatch::refresh(state, renderer, settle))
+}
+
+fn live_foliage_batches(
+    state: &combat_live::AshenGameState,
+    assets: &world_builder::AshenWorldAssets,
+) -> Vec<pp_render::FoliageBatchDraw> {
+    let mut batches = world_foliage_batches(state, assets);
+    batches.extend(state.grass_patch.draw(state));
+    batches
+}
+
 fn medium_foliage_batch(
     state: &combat_live::AshenGameState,
     assets: &world_builder::AshenWorldAssets,
@@ -490,7 +511,8 @@ mod native_runner {
         state.refresh_distant_forest(true);
         let forest_refresh_ms = forest_started.elapsed().as_secs_f64() * 1000.0;
         let grass_started = Instant::now();
-        let grass_upload = super::refresh_world_grass(&mut state, &mut renderer, &assets, true)?;
+        let grass_upload =
+            super::refresh_grass_with_patch(&mut state, &mut renderer, &assets, true)?;
         let grass_refresh_ms = grass_started.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
             "vista grass {:?}, upload={}B refresh={:.2}ms tuft triangles={} selection={:?}",
@@ -525,7 +547,7 @@ mod native_runner {
         let render_start = Instant::now();
         let scene_rgba = renderer.render_frame_to_rgba8_with_foliage_batches(
             &scene_input,
-            super::world_foliage_batches(&state, &assets).as_slice(),
+            super::live_foliage_batches(&state, &assets).as_slice(),
         )?;
         eprintln!(
             "native foliage receipt: {:?}",
@@ -621,7 +643,8 @@ mod native_runner {
         state.refresh_distant_forest(true);
         let forest_refresh_ms = forest_started.elapsed().as_secs_f64() * 1000.0;
         let grass_started = Instant::now();
-        let grass_upload = super::refresh_world_grass(&mut state, &mut renderer, &assets, true)?;
+        let grass_upload =
+            super::refresh_grass_with_patch(&mut state, &mut renderer, &assets, true)?;
         let grass_refresh_ms = grass_started.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
             "vista grass {:?}, upload={}B refresh={:.2}ms tuft triangles={} selection={:?}",
@@ -657,7 +680,7 @@ mod native_runner {
         for _ in 0..3 {
             let scene_rgba = renderer.render_frame_to_rgba8_with_foliage_batches(
                 &scene_input,
-                super::world_foliage_batches(&state, &assets).as_slice(),
+                super::live_foliage_batches(&state, &assets).as_slice(),
             )?;
             let _ = compose_egui_overlay(
                 &renderer,
@@ -675,7 +698,7 @@ mod native_runner {
             let t0 = Instant::now();
             let scene_rgba = renderer.render_frame_to_rgba8_with_foliage_batches(
                 &scene_input,
-                super::world_foliage_batches(&state, &assets).as_slice(),
+                super::live_foliage_batches(&state, &assets).as_slice(),
             )?;
             let _ = compose_egui_overlay(
                 &renderer,
@@ -3169,6 +3192,1599 @@ mod native_runner {
         assert!(changed(0, 1) > 0 && changed(0, 2) > 0 && changed(0, 3) > 0 && changed(2, 3) > 0);
         Ok(())
     }
+    #[test]
+    fn grass_patch_root_nested_population_actual_preflight() -> EngineResult<()> {
+        use crate::open_world::SeoulScaleWorldField;
+        use pp_base::{DVec3, Vec3};
+        use pp_render::{MeshData, PbrVertex};
+        let (width, height) = (640, 360);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.open_world_vista_mode = true;
+        state.hide_player_mesh = true;
+        state.vista_grass_selection.reference = true;
+        state.medium_grass_selection.reference = true;
+        let local = |x: f32, z: f32| state.terrain.height_at(x, z);
+        let mut chosen = None;
+        for x in (-240..=-160).rev().step_by(4) {
+            for z in -24..=24 {
+                let (x, z) = (f64::from(x), f64::from(z));
+                let s = SeoulScaleWorldField::sample_surface(x, z, 1., Some(&local));
+                let (_, w, road) = SeoulScaleWorldField::sample_height_and_meta(x, z, Some(&local));
+                let density =
+                    crate::open_world::test_grass_cover_density(x, z, s.height, s.normal, w, road);
+                if s.normal.y > 0.97
+                    && road < 0.05
+                    && density > 0.18
+                    && chosen.is_none_or(|(_, _, d)| density > d)
+                {
+                    chosen = Some((x, z, density));
+                }
+            }
+        }
+        let (x, z, density) = chosen.expect("actual eligible meadow");
+        let root = DVec3::new(x, state.sample_world_height_f64(x, z), z);
+        let eye = root + DVec3::new(0., 1.6, 2.);
+        let target = root + DVec3::new(0., 0.1, -5.);
+        state.camera_world_pos = eye;
+        state.camera_world_target = target;
+        state.camera_pos = (eye - state.render_origin).as_vec3();
+        state.camera_target = (target - state.render_origin).as_vec3();
+        state.refresh_clipmap([eye.x, eye.z], true)?;
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        super::configure_vista_rendering(&mut renderer, &state)?;
+        super::refresh_world_grass(&mut state, &mut renderer, &assets, true)?;
+        let near = state.vista_grass.rows().to_vec();
+        let selected = state.vista_grass_selection.selected.clone();
+        let medium = state.medium_grass_selection.selected.clone();
+        let local = |x: f32, z: f32| state.terrain.height_at(x, z);
+        let surface = SeoulScaleWorldField::sample_surface(x, z, 1., Some(&local));
+        let (_, w, road) = SeoulScaleWorldField::sample_height_and_meta(x, z, Some(&local));
+        let cover =
+            |xx, zz, h, n, r| crate::open_world::test_grass_cover_density(xx, zz, h, n, w, r);
+        assert_eq!(
+            [
+                cover(x, z, -18., surface.normal, road),
+                cover(x, z, 500., surface.normal, road),
+                cover(x, z, surface.height, Vec3::X, road),
+                cover(x, z, surface.height, surface.normal, 1.),
+                cover(0., 0., surface.height, surface.normal, road)
+            ],
+            [0.; 5]
+        );
+        for (label, px, pz) in [
+            ("path", 140., 1200.),
+            ("wet", 8448., 1920.),
+            ("core", 0., 0.),
+        ] {
+            let surf = SeoulScaleWorldField::sample_surface(px, pz, 1., Some(&local));
+            let (_, weights, road) =
+                SeoulScaleWorldField::sample_height_and_meta(px, pz, Some(&local));
+            let d = crate::open_world::test_grass_cover_density(
+                px,
+                pz,
+                surf.height,
+                surf.normal,
+                weights,
+                road,
+            );
+            eprintln!(
+                "patch actual hard mask preflight {label} ({px},{pz}) h={} road={road} density={d}",
+                surf.height
+            );
+            assert_eq!(d, 0.);
+            match label {
+                "path" => assert!(road >= 0.25),
+                "wet" => assert!(surf.height <= crate::open_world::RIVER_WATER_LEVEL_M + 2.5),
+                _ => {}
+            }
+        }
+        let geo = |s: &AshenGameState| {
+            (0..9)
+                .map(|level| {
+                    let m = s.clipmap.mesh(level).unwrap();
+                    (
+                        m.indices.clone(),
+                        m.vertices
+                            .iter()
+                            .map(|v| (v.pos.map(f32::to_bits), v.normal.map(f32::to_bits)))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let terrain_geo = geo(&state);
+        let old = pp_render::build_grass_tuft_mesh();
+        let mut short = MeshData::new();
+        for (yaw, h, width, lean, curl) in [
+            (0.37_f32, 0.26, 0.025, 0.08, 0.01),
+            (1.49, 0.34, 0.031, 0.10, -0.02),
+            (2.68, 0.41, 0.028, 0.09, 0.015),
+            (3.83, 0.29, 0.024, 0.075, -0.01),
+            (5.16, 0.36, 0.029, 0.1, 0.02),
+        ] {
+            let (sin, cos) = yaw.sin_cos();
+            let rotate = |v: Vec3| Vec3::new(v.x * cos - v.z * sin, v.y, v.x * sin + v.z * cos);
+            let v = |t: f32, side: f32| {
+                let p = rotate(Vec3::new(
+                    curl * t * t + side * width * (1. - t * t),
+                    h * t,
+                    lean * t * t,
+                ));
+                let c = [0.17 + 0.12 * t, 0.22 + 0.10 * t, 0.10 + 0.04 * t, 1.];
+                PbrVertex::new(
+                    p.to_array(),
+                    rotate(Vec3::new(side * 0.25, -lean * t / h, 1.))
+                        .normalize()
+                        .to_array(),
+                    c,
+                    [side * 0.5 + 0.5, h * t, 0.68, 0.],
+                    [0.; 3],
+                    0.65 + 0.35 * t,
+                )
+            };
+            short.push_quad(v(0., -1.), v(0., 1.), v(0.55, 1.), v(0.55, -1.));
+            short.push_tri(v(0.55, -1.), v(0.55, 1.), v(1., 0.));
+        }
+        let usage0 = renderer.resource_usage();
+        let short_id = renderer.upload_mesh(&short)?;
+        let patch_batch = renderer.create_foliage_batch()?;
+        let usage1 = renderer.resource_usage();
+        eprintln!(
+            "microclump same-root eye={eye:?} target={target:?} density={density} near={} medium={} row bytes={} added mesh resources {usage0:?}->{usage1:?}",
+            selected.len(),
+            medium.len(),
+            (selected.len() + medium.len()) * 48
+        );
+        let changed = |a: &[u8], b: &[u8]| {
+            a.as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count()
+        };
+        let mut previous_keys = Vec::new();
+        for view in 0..2 {
+            if view == 1 {
+                let eye2 = eye + DVec3::new(0.6, 0.7, 0.4);
+                state.camera_world_pos = eye2;
+                state.camera_pos = (eye2 - state.render_origin).as_vec3();
+            }
+            // A camera move may legitimately re-anchor the ring; freeze only
+            // the actual acknowledged geometry/rows for this camera.
+            state.vista_grass_cover = false;
+            super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+            super::refresh_world_grass(&mut state, &mut renderer, &assets, true)?;
+            let camera_geo = geo(&state);
+            let camera_anchors: Vec<_> = state.clipmap.rings().iter().map(|r| r.anchor).collect();
+            let camera_near = state.vista_grass.rows().to_vec();
+            let camera_medium = state.vista_grass.medium_rows().to_vec();
+            let current_selected = state.vista_grass_selection.selected.clone();
+            let current_medium = state.medium_grass_selection.selected.clone();
+            if view == 0 {
+                assert!(camera_geo == terrain_geo, "first original camera geometry");
+                assert!(camera_near == near);
+                assert!(super::same_grass_rows(&current_selected, &selected));
+                assert!(super::same_grass_rows(&current_medium, &medium));
+            }
+            let keys =
+                |rows: &[crate::open_world::VistaGrassRow]| -> std::collections::BTreeSet<_> {
+                    rows.iter()
+                        .map(|r| {
+                            (
+                                r.position.x.to_bits(),
+                                r.position.z.to_bits(),
+                                r.yaw.to_bits(),
+                                r.scale.to_bits(),
+                            )
+                        })
+                        .collect()
+                };
+            let old_keys = keys(&near);
+            let current_keys = keys(&camera_near);
+            eprintln!(
+                "microclump camera {view} actual near roots {} common initial XZ/yaw/scale={} medium={} anchors={camera_anchors:?}",
+                current_keys.len(),
+                old_keys.intersection(&current_keys).count(),
+                current_medium.len()
+            );
+            let selected = current_selected;
+            let medium = current_medium;
+            // Test-only fixed bounded population, exact signed cell/stratum
+            // identity and nested checkerboard 8/16 subsets. No runtime cache.
+            let center = [
+                (state.camera_world_pos.x / 4.).floor() as i32,
+                (state.camera_world_pos.z / 4.).floor() as i32,
+            ];
+            let mix = |mut x: u64| {
+                x = x.wrapping_add(0x9e3779b97f4a7c15);
+                x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+                x ^ (x >> 31)
+            };
+            let mut patch16 = Vec::new();
+            let mut patch8 = Vec::new();
+            let mut patch_keys = Vec::new();
+            let mut rejected = [0usize; 4];
+            let mut tested = 0;
+            let local = |x: f32, z: f32| state.terrain.height_at(x, z);
+            let revision = state.clipmap.surface_revision();
+            for cz in center[1] - 3..=center[1] + 3 {
+                for cx in center[0] - 3..=center[0] + 3 {
+                    for iz in 0..4 {
+                        for ix in 0..4 {
+                            tested += 1;
+                            let slot = iz * 4 + ix;
+                            let seed = mix((cx as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                                ^ (cz as u64).wrapping_mul(0xd6e8feb86659fd93)
+                                ^ (slot as u64).wrapping_mul(0xa0761d6478bd642f)
+                                ^ 0x7061746368);
+                            let rand = |i| ((mix(seed ^ i) >> 11) as f64) / (1u64 << 53) as f64;
+                            let x = cx as f64 * 4. + ix as f64 + 0.2 + 0.6 * rand(1);
+                            let z = cz as f64 * 4. + iz as f64 + 0.2 + 0.6 * rand(2);
+                            let surf = SeoulScaleWorldField::sample_surface(x, z, 1., Some(&local));
+                            let (_, weights, road) =
+                                SeoulScaleWorldField::sample_height_and_meta(x, z, Some(&local));
+                            let d = crate::open_world::test_grass_cover_density(
+                                x,
+                                z,
+                                surf.height,
+                                surf.normal,
+                                weights,
+                                road,
+                            );
+                            if d <= 0. || rand(3) >= d {
+                                rejected[0] += 1;
+                                continue;
+                            }
+                            match state
+                                .vista_grass
+                                .test_patch_old_clearance(x, z, 0.18, revision)
+                            {
+                                None => {
+                                    rejected[1] += 1;
+                                    continue;
+                                }
+                                Some(false) => {
+                                    rejected[2] += 1;
+                                    continue;
+                                }
+                                Some(true) => {}
+                            }
+                            let Some(y) = state.clipmap.surface_height_at(x, z) else {
+                                rejected[3] += 1;
+                                continue;
+                            };
+                            if !y.is_finite() || y <= crate::open_world::RIVER_WATER_LEVEL_M + 2.5 {
+                                rejected[3] += 1;
+                                continue;
+                            }
+                            assert!(d > 0. && road < 0.25 && x.hypot(z) > 92.);
+                            let p = (DVec3::new(x, y, z) - state.render_origin).as_vec3();
+                            let row = pp_render::FoliageInstanceGpu {
+                                position: p,
+                                scale: (0.75 + 0.35 * rand(4)) as f32,
+                                height_mul: (0.65 + 0.25 * rand(5)) as f32,
+                                yaw: (rand(6) * std::f64::consts::TAU) as f32,
+                                phase: (rand(7) * std::f64::consts::TAU) as f32,
+                                color: [
+                                    0.19 + 0.04 * rand(8) as f32,
+                                    0.25 + 0.05 * rand(9) as f32,
+                                    0.08 + 0.03 * rand(10) as f32,
+                                ],
+                                tip_boost: 0.35,
+                            };
+                            patch_keys.push((cx, cz, slot));
+                            patch16.push(row);
+                            if (ix + iz) % 2 == 0 {
+                                patch8.push(row);
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(tested, 49 * 16);
+            assert_eq!(
+                patch_keys
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                patch16.len()
+            );
+            assert!(patch8.iter().all(|p| patch16.contains(p)));
+            assert!(patch8.len() <= 392 && patch16.len() <= 784);
+            assert_eq!(rejected.iter().sum::<usize>() + patch16.len(), tested);
+            eprintln!(
+                "patch diagnostic view{view} fixed cells49 candidates={tested} subset8={} subset16={} rejected density/unready/old-clearance/unsupported={rejected:?}, old near={} medium={}",
+                patch8.len(),
+                patch16.len(),
+                selected.len(),
+                medium.len()
+            );
+            if view == 0 {
+                previous_keys = patch_keys.clone();
+            } else {
+                eprintln!(
+                    "patch common stable keys across cameras={} / {}",
+                    patch_keys
+                        .iter()
+                        .filter(|k| previous_keys.contains(k))
+                        .count(),
+                    previous_keys.len()
+                );
+            }
+            let mut images: Vec<Vec<u8>> = Vec::new();
+            for (label, profile, old_rows, patch) in [
+                ("off", false, false, 0),
+                ("material", true, false, 0),
+                ("geometry", false, true, 0),
+                ("both", true, true, 0),
+                ("patch8-off", false, true, 8),
+                ("patch8-on", true, true, 8),
+                ("patch16-off", false, true, 16),
+                ("patch16-on", true, true, 16),
+                ("patch-only", true, false, 16),
+                ("near-only", true, true, 0),
+            ] {
+                state.vista_grass_cover = profile;
+                super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+                let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
+                assert!(geo(&state) == camera_geo);
+                assert!(
+                    state
+                        .clipmap
+                        .rings()
+                        .iter()
+                        .map(|r| r.anchor)
+                        .eq(camera_anchors.iter().copied())
+                );
+                assert!(state.vista_grass.rows() == camera_near);
+                assert!(state.vista_grass.medium_rows() == camera_medium);
+                assert!(super::same_grass_rows(
+                    &state.vista_grass_selection.selected,
+                    &selected
+                ));
+                assert!(super::same_grass_rows(
+                    &state.medium_grass_selection.selected,
+                    &medium
+                ));
+                let input = SceneFrameInput {
+                    camera: built.camera,
+                    lighting: built.lighting,
+                    draw_items: &built.draw_items,
+                    skinned_draws: &built.skinned_draws,
+                    bone_matrices: &built.bone_matrices,
+                    ribbon_vertices: &built.ribbon_vertices,
+                    point_lights: &built.point_lights,
+                    particles: &built.particles,
+                    foliage_mesh: None,
+                    debug_lines: built.debug_lines.as_ref(),
+                };
+                let mut batches = Vec::new();
+                if old_rows {
+                    batches.extend(super::foliage_batch(&state, &assets));
+                    if label != "near-only" {
+                        batches.extend(super::medium_foliage_batch(&state, &assets));
+                    }
+                }
+                let patch_rows = if patch == 8 {
+                    patch8.as_slice()
+                } else if patch == 16 {
+                    patch16.as_slice()
+                } else {
+                    &[]
+                };
+                let update = renderer.update_foliage_batch(patch_batch, patch_rows)?;
+                if !patch_rows.is_empty() {
+                    batches.push(pp_render::FoliageBatchDraw {
+                        batch: patch_batch,
+                        mesh: short_id,
+                        casts_shadows: false,
+                    });
+                }
+                assert_eq!(
+                    renderer
+                        .update_foliage_batch(patch_batch, patch_rows)?
+                        .written_bytes,
+                    0
+                );
+                let img = renderer.render_frame_to_rgba8_with_foliage_batches(&input, &batches)?;
+                let receipts = renderer.foliage_frame_receipt();
+                assert_eq!(
+                    receipts.scene_instances,
+                    patch_rows.len()
+                        + if old_rows {
+                            selected.len()
+                                + if label == "near-only" {
+                                    0
+                                } else {
+                                    medium.len()
+                                }
+                        } else {
+                            0
+                        }
+                );
+                assert_eq!(receipts.shadow_draws, 0);
+                eprintln!("patch view{view} {label}: rows update={update:?} render={receipts:?}");
+                if let Some(dir) = std::env::var_os("PLAYPILOT_GRASS_PATCH_RED_DIR") {
+                    GpuSceneRenderer::save_rgba8_png(
+                        std::path::PathBuf::from(dir).join(format!("{view}-{label}.png")),
+                        width,
+                        height,
+                        &img,
+                    )?;
+                }
+                if label == "patch16-on" {
+                    super::refresh_grass_with_patch(&mut state, &mut renderer, &assets, true)?;
+                    let (keys, rows, cells, _, pending) = state.grass_patch.control();
+                    assert_eq!(keys.len(), rows.len());
+                    assert_eq!(patch_keys.len(), patch16.len());
+                    assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+                    let mut reference: Vec<_> = patch_keys
+                        .iter()
+                        .copied()
+                        .zip(patch16.iter().copied())
+                        .collect();
+                    reference.sort_by_key(|(key, _)| *key);
+                    let reference_keys: Vec<_> = reference.iter().map(|(key, _)| *key).collect();
+                    let reference_rows: Vec<_> =
+                        reference.into_iter().map(|(_, row)| row).collect();
+                    assert_eq!(keys, reference_keys);
+                    assert!(super::same_grass_rows(rows, &reference_rows));
+                    assert_eq!((cells, pending), (49, 0));
+                    let actual = renderer.render_frame_to_rgba8_with_foliage_batches(
+                        &input,
+                        &super::live_foliage_batches(&state, &assets),
+                    )?;
+                    assert_eq!(
+                        actual, img,
+                        "production short patch exactly matches independent full-16 mesh/roots"
+                    );
+                    assert_eq!(renderer.foliage_frame_receipt(), receipts);
+                    if let Some(dir) = std::env::var_os("PLAYPILOT_GRASS_PATCH_PRODUCTION_DIR") {
+                        GpuSceneRenderer::save_rgba8_png(
+                            std::path::PathBuf::from(&dir)
+                                .join(format!("meadow-{view}-production.png")),
+                            width,
+                            height,
+                            &actual,
+                        )?;
+                        GpuSceneRenderer::save_rgba8_png(
+                            std::path::PathBuf::from(dir).join(format!("meadow-{view}-old.png")),
+                            width,
+                            height,
+                            &images[3],
+                        )?;
+                    }
+                    eprintln!(
+                        "actual production meadow view{view}: {} full roots, {} changed pixels, exact independent 16-strata control",
+                        rows.len(),
+                        changed(&images[3], &actual)
+                    );
+                }
+                images.push(img);
+            }
+            let counts = [
+                changed(&images[2], &images[4]),
+                changed(&images[3], &images[5]),
+                changed(&images[2], &images[6]),
+                changed(&images[3], &images[7]),
+                changed(&images[1], &images[8]),
+            ];
+            eprintln!(
+                "patch view{view} native changed 8off/8on/16off/16on/patch-only={counts:?}; extra tris8={} 16={}, logical row bytes8={} 16={}",
+                patch8.len() * 15,
+                patch16.len() * 15,
+                patch8.len() * 48,
+                patch16.len() * 48
+            );
+            // Fixed full-frame projection and fixed 16m x 16m ground
+            // lattice, predeclared independently of output differences.
+            // Undeformed geometric proxies only: no GPU depth/wind/occlusion.
+            let camera = build_scene_frame(&state, &assets, width as f32 / height as f32).camera;
+            let vp = camera
+                .proj_matrix_for_depth(width as f32 / height as f32, renderer.depth_mode())
+                * camera.view_matrix();
+            let cross = |a: [f32; 2], b: [f32; 2], p: [f32; 2]| {
+                (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+            };
+            let raster = |hits: &mut [u16], w: usize, h: usize, p: [[f32; 2]; 3]| {
+                if p.iter().flatten().any(|v| !v.is_finite())
+                    || cross(p[0], p[1], p[2]).abs() <= f32::EPSILON
+                {
+                    return;
+                }
+                let minx = p
+                    .iter()
+                    .map(|p| p[0])
+                    .fold(f32::INFINITY, f32::min)
+                    .floor()
+                    .max(0.);
+                let maxx = p
+                    .iter()
+                    .map(|p| p[0])
+                    .fold(f32::NEG_INFINITY, f32::max)
+                    .ceil()
+                    .min((w - 1) as f32);
+                let miny = p
+                    .iter()
+                    .map(|p| p[1])
+                    .fold(f32::INFINITY, f32::min)
+                    .floor()
+                    .max(0.);
+                let maxy = p
+                    .iter()
+                    .map(|p| p[1])
+                    .fold(f32::NEG_INFINITY, f32::max)
+                    .ceil()
+                    .min((h - 1) as f32);
+                if minx > maxx || miny > maxy {
+                    return;
+                }
+                for y in miny as usize..=maxy as usize {
+                    for x in minx as usize..=maxx as usize {
+                        let q = [x as f32 + 0.5, y as f32 + 0.5];
+                        let c = [
+                            cross(p[0], p[1], q),
+                            cross(p[1], p[2], q),
+                            cross(p[2], p[0], q),
+                        ];
+                        if c.iter().all(|v| *v >= 0.) || c.iter().all(|v| *v <= 0.) {
+                            let h = &mut hits[y * w + x];
+                            *h = h.saturating_add(1);
+                        }
+                    }
+                }
+            };
+            let grid = 320usize;
+            let spacing = 0.05;
+            let x0 = state.camera_world_pos.x - 8.;
+            let z0 = state.camera_world_pos.z - 8.;
+            let masks = |mesh: &MeshData, rows: &[pp_render::FoliageInstanceGpu]| {
+                let mut screen = vec![0u16; (width * height) as usize];
+                let mut ground = vec![0u16; grid * grid];
+                let plane = |p: pp_base::Vec4, i: usize| match i {
+                    0 => p.w + p.x,
+                    1 => p.w - p.x,
+                    2 => p.w + p.y,
+                    3 => p.w - p.y,
+                    4 => p.z,
+                    _ => p.w - p.z,
+                };
+                for row in rows {
+                    let (sn, cs) = row.yaw.sin_cos();
+                    for ids in mesh.indices.as_chunks::<3>().0 {
+                        let positions = ids.map(|i| {
+                            let p = Vec3::from_array(mesh.vertices[i as usize].pos);
+                            let p = Vec3::new(p.x, p.y * row.height_mul.max(0.1), p.z)
+                                * row.scale.max(0.05);
+                            row.position + Vec3::new(p.x * cs - p.z * sn, p.y, p.x * sn + p.z * cs)
+                        });
+                        let world = positions.map(|p| p.as_dvec3() + state.render_origin);
+                        raster(
+                            &mut ground,
+                            grid,
+                            grid,
+                            world.map(|p| {
+                                [((p.x - x0) / spacing) as f32, ((p.z - z0) / spacing) as f32]
+                            }),
+                        );
+                        let mut poly = positions.map(|p| vp * p.extend(1.)).to_vec();
+                        for k in 0..6 {
+                            if poly.is_empty() {
+                                break;
+                            }
+                            let mut clipped = Vec::with_capacity(9);
+                            let mut prev = *poly.last().unwrap();
+                            let mut dprev = plane(prev, k);
+                            for &cur in &poly {
+                                let dcur = plane(cur, k);
+                                if (dprev >= 0.) != (dcur >= 0.) {
+                                    clipped.push(prev.lerp(cur, dprev / (dprev - dcur)));
+                                }
+                                if dcur >= 0. {
+                                    clipped.push(cur);
+                                }
+                                prev = cur;
+                                dprev = dcur;
+                            }
+                            poly = clipped;
+                        }
+                        if poly.len() < 3 || poly.iter().any(|p| !p.is_finite() || p.w <= 0.) {
+                            continue;
+                        }
+                        let project = |p: pp_base::Vec4| {
+                            [
+                                (p.x / p.w * 0.5 + 0.5) * width as f32,
+                                (0.5 - p.y / p.w * 0.5) * height as f32,
+                            ]
+                        };
+                        for i in 1..poly.len() - 1 {
+                            raster(
+                                &mut screen,
+                                width as usize,
+                                height as usize,
+                                [project(poly[0]), project(poly[i]), project(poly[i + 1])],
+                            );
+                        }
+                    }
+                }
+                (screen, ground)
+            };
+            let (a, ag) = masks(&old, &selected);
+            let count = |a: &[u16], b: &[u16]| {
+                let old = a.iter().filter(|n| **n > 0).count();
+                let patch = b.iter().filter(|n| **n > 0).count();
+                let union = a.iter().zip(b).filter(|(a, b)| **a > 0 || **b > 0).count();
+                (old, patch, union, union - old, old + patch - union)
+            };
+            for (label, rows) in [(8, &patch8), (16, &patch16)] {
+                let (b, bg) = masks(&short, rows);
+                let mut support_a = ag.clone();
+                let mut support_b = bg.clone();
+                let mut grounds = 0;
+                for i in 0..grid * grid {
+                    let xx = x0 + (i % grid) as f64 * spacing + 0.5 * spacing;
+                    let zz = z0 + (i / grid) as f64 * spacing + 0.5 * spacing;
+                    if state.clipmap.surface_height_at(xx, zz).is_some() {
+                        grounds += 1;
+                    } else {
+                        support_a[i] = 0;
+                        support_b[i] = 0;
+                    }
+                }
+                eprintln!(
+                    "patch view{view} subset{label} fixed full-frame undeformed old/patch/union/exclusive/overlap={:?}/230400; fixed committed-ground XZ={:?}/{grounds} of102400, no wind/depth/occlusion or carpet claim",
+                    count(&a, &b),
+                    count(&support_a, &support_b)
+                );
+            }
+        }
+        state.grass_patch.release(&mut renderer)?;
+        renderer.release_foliage_batch(patch_batch)?;
+        renderer.release_mesh(short_id)?;
+        assert_eq!(renderer.resource_usage(), usage0);
+        Ok(())
+    }
+    #[test]
+    fn grass_patch_root_actual_lifecycle_preflight() -> EngineResult<()> {
+        use crate::open_world::SeoulScaleWorldField;
+        use pp_base::{DVec3, Vec3};
+        use pp_render::{FoliageBatchDraw, FoliageInstanceGpu, MeshData, PbrVertex};
+        use std::collections::{BTreeMap, BTreeSet};
+        type Cell = (i32, i32);
+        type Key = (i32, i32, i32);
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        struct Canonical {
+            key: Key,
+            x: f64,
+            z: f64,
+            scale: f32,
+            height: f32,
+            yaw: f32,
+            phase: f32,
+            color: [f32; 3],
+        }
+        #[derive(Default)]
+        struct PatchReference {
+            cells: BTreeMap<Cell, Vec<Canonical>>,
+            rows: Vec<FoliageInstanceGpu>,
+            keys: Vec<Key>,
+            visible: bool,
+            last_origin: Option<DVec3>,
+            last_revision: Option<u64>,
+        }
+        let (width, height) = (640, 360);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.hide_player_mesh = true;
+        let mut short = MeshData::new();
+        for (yaw, h, width, lean, curl) in [
+            (0.37_f32, 0.26, 0.025, 0.08, 0.01),
+            (1.49, 0.34, 0.031, 0.10, -0.02),
+            (2.68, 0.41, 0.028, 0.09, 0.015),
+            (3.83, 0.29, 0.024, 0.075, -0.01),
+            (5.16, 0.36, 0.029, 0.1, 0.02),
+        ] {
+            let (sin, cos) = yaw.sin_cos();
+            let rotate = |v: Vec3| Vec3::new(v.x * cos - v.z * sin, v.y, v.x * sin + v.z * cos);
+            let v = |t: f32, side: f32| {
+                let p = rotate(Vec3::new(
+                    curl * t * t + side * width * (1. - t * t),
+                    h * t,
+                    lean * t * t,
+                ));
+                let c = [0.17 + 0.12 * t, 0.22 + 0.10 * t, 0.10 + 0.04 * t, 1.];
+                PbrVertex::new(
+                    p.to_array(),
+                    rotate(Vec3::new(side * 0.25, -lean * t / h, 1.))
+                        .normalize()
+                        .to_array(),
+                    c,
+                    [side * 0.5 + 0.5, h * t, 0.68, 0.],
+                    [0.; 3],
+                    0.65 + 0.35 * t,
+                )
+            };
+            short.push_quad(v(0., -1.), v(0., 1.), v(0.55, 1.), v(0.55, -1.));
+            short.push_tri(v(0.55, -1.), v(0.55, 1.), v(1., 0.));
+        }
+        let resource0 = renderer.resource_usage();
+        let short_id = renderer.upload_mesh(&short)?;
+        let batch = renderer.create_foliage_batch()?;
+        let mut patch = PatchReference::default();
+        let cell_of = |p: DVec3, spacing: f64| {
+            (
+                (p.x / spacing).floor() as i32,
+                (p.z / spacing).floor() as i32,
+            )
+        };
+        let mix = |mut x: u64| {
+            x = x.wrapping_add(0x9e3779b97f4a7c15);
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+            x ^ (x >> 31)
+        };
+        let place = |s: &mut AshenGameState, x: f64, z: f64| -> EngineResult<()> {
+            let p = DVec3::new(x, s.sample_world_height_f64(x, z) + 0.02, z);
+            s.render_origin = crate::open_world::snap_render_origin(p).unwrap();
+            s.player_world_pos = p;
+            s.player_pos = (p - s.render_origin).as_vec3();
+            s.player_grounded = true;
+            s.player_vy = 0.;
+            if let Some(ch) = s.player_character {
+                s.physics.set_character_position(ch, p + DVec3::Y * 0.9)?;
+            }
+            Ok(())
+        };
+        place(&mut state, -155.7, -24.4)?;
+        let mut max_proposals = 0usize;
+        let mut saw_unavailable = false;
+        let mut saw_empty_ready = false;
+        let mut saw_rows = false;
+        let mut max_rows = 0usize;
+        let mut publish = |s: &mut AshenGameState,
+                           r: &mut GpuSceneRenderer,
+                           p: &mut PatchReference,
+                           label: &str,
+                           snapshot: bool|
+         -> EngineResult<(usize, usize)> {
+            // Existing real normal-budget production acknowledgement and refresh.
+            super::upload_clipmap_batch(s, r, &assets)?;
+            super::configure_vista_rendering(r, s)?;
+            let old_written = super::refresh_world_grass(s, r, &assets, false)?;
+            let n = s.vista_grass.receipt();
+            let m = s.vista_grass.medium_receipt();
+            assert!(n.cells <= 81 && n.filled_cells <= 8 && n.field_evaluations <= 8 * 128 * 5);
+            assert!(m.cells <= 625 && m.filled_cells <= 8 && m.field_evaluations <= 8 * 128 * 5);
+            let old_near = s.vista_grass.rows().to_vec();
+            let old_medium = s.vista_grass.medium_rows().to_vec();
+            let old_selected = s.vista_grass_selection.selected.clone();
+            let old_selected_medium = s.medium_grass_selection.selected.clone();
+            let center = cell_of(s.camera_world_pos, 4.);
+            let target = (center.0 - 3..=center.0 + 3)
+                .flat_map(|cx| (center.1 - 3..=center.1 + 3).map(move |cz| (cx, cz)))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(target.len(), 49);
+            p.cells.retain(|key, _| target.contains(key));
+            let mut missing = target
+                .iter()
+                .filter(|key| !p.cells.contains_key(key))
+                .copied()
+                .collect::<Vec<_>>();
+            missing.sort_by_key(|&(x, z)| ((x - center.0).abs() + (z - center.1).abs(), x, z));
+            let local = |x: f32, z: f32| s.terrain.height_at(x, z);
+            let mut evaluations = 0usize;
+            for (cx, cz) in missing.into_iter().take(8) {
+                let mut roots = Vec::new();
+                for iz in 0..4 {
+                    for ix in 0..4 {
+                        evaluations += 1;
+                        let slot = iz * 4 + ix;
+                        let seed = mix((cx as u64).wrapping_mul(0x9e3779b97f4a7c15)
+                            ^ (cz as u64).wrapping_mul(0xd6e8feb86659fd93)
+                            ^ (slot as u64).wrapping_mul(0xa0761d6478bd642f)
+                            ^ 0x7061746368);
+                        let rand = |i| ((mix(seed ^ i) >> 11) as f64) / (1u64 << 53) as f64;
+                        let x = cx as f64 * 4. + ix as f64 + 0.2 + 0.6 * rand(1);
+                        let z = cz as f64 * 4. + iz as f64 + 0.2 + 0.6 * rand(2);
+                        let surf = SeoulScaleWorldField::sample_surface(x, z, 1., Some(&local));
+                        let (_, weights, road) =
+                            SeoulScaleWorldField::sample_height_and_meta(x, z, Some(&local));
+                        let d = crate::open_world::test_grass_cover_density(
+                            x,
+                            z,
+                            surf.height,
+                            surf.normal,
+                            weights,
+                            road,
+                        );
+                        if d <= 0. || rand(3) >= d {
+                            continue;
+                        }
+                        assert!(road < 0.25 && x.hypot(z) > 92.);
+                        roots.push(Canonical {
+                            key: (cx, cz, slot),
+                            x,
+                            z,
+                            scale: (0.75 + 0.35 * rand(4)) as f32,
+                            height: (0.65 + 0.25 * rand(5)) as f32,
+                            yaw: (rand(6) * std::f64::consts::TAU) as f32,
+                            phase: (rand(7) * std::f64::consts::TAU) as f32,
+                            color: [
+                                0.19 + 0.04 * rand(8) as f32,
+                                0.25 + 0.05 * rand(9) as f32,
+                                0.08 + 0.03 * rand(10) as f32,
+                            ],
+                        });
+                    }
+                }
+                p.cells.insert((cx, cz), roots);
+            }
+            assert!(p.cells.len() <= 49 && evaluations <= 128);
+            max_proposals = max_proposals.max(evaluations);
+            let rev = s.clipmap.surface_revision();
+            let mut pending = target.len() - p.cells.len();
+            let mut empty_ready = 0usize;
+            let mut ready = 0usize;
+            let mut unavailable_roots = 0usize;
+            let mut keys = Vec::new();
+            let mut rows = Vec::new();
+            let mut nested8 = 0usize;
+            if s.vista_grass_blades {
+                for (&(cx, cz), roots) in &p.cells {
+                    let mx = cx as f64 * 4. + 2.;
+                    let mz = cz as f64 * 4. + 2.;
+                    // Readiness is independent of whether density accepts any candidate.
+                    if s.vista_grass
+                        .test_patch_old_clearance(mx, mz, 0., rev)
+                        .is_none()
+                        || s.clipmap.surface_height_at(mx, mz).is_none()
+                    {
+                        pending += 1;
+                        continue;
+                    }
+                    let mut cell_rows = 0;
+                    let mut unknown = false;
+                    for root in roots {
+                        match s
+                            .vista_grass
+                            .test_patch_old_clearance(root.x, root.z, 0.18, rev)
+                        {
+                            None => {
+                                unavailable_roots += 1;
+                                unknown = true;
+                                continue;
+                            }
+                            Some(false) => continue,
+                            Some(true) => {}
+                        }
+                        let Some(y) = s.clipmap.surface_height_at(root.x, root.z) else {
+                            unavailable_roots += 1;
+                            unknown = true;
+                            continue;
+                        };
+                        if !y.is_finite() || y <= crate::open_world::RIVER_WATER_LEVEL_M + 2.5 {
+                            continue;
+                        }
+                        let p = (DVec3::new(root.x, y, root.z) - s.render_origin).as_vec3();
+                        assert!(p.is_finite());
+                        keys.push(root.key);
+                        rows.push(FoliageInstanceGpu {
+                            position: p,
+                            scale: root.scale,
+                            height_mul: root.height,
+                            yaw: root.yaw,
+                            phase: root.phase,
+                            color: root.color,
+                            tip_boost: 0.35,
+                        });
+                        cell_rows += 1;
+                        if (root.key.2 / 4 + root.key.2 % 4) % 2 == 0 {
+                            nested8 += 1;
+                        }
+                    }
+                    if unknown {
+                        pending += 1;
+                    } else if cell_rows == 0 {
+                        empty_ready += 1;
+                    } else {
+                        ready += 1;
+                    }
+                }
+                assert_eq!(pending + empty_ready + ready, 49);
+            }
+            assert!(rows.len() <= 784 && nested8 <= 392);
+            assert_eq!(
+                keys.iter().copied().collect::<BTreeSet<_>>().len(),
+                keys.len()
+            );
+            saw_unavailable |= pending > 0;
+            saw_empty_ready |= empty_ready > 0;
+            saw_rows |= !rows.is_empty();
+            max_rows = max_rows.max(rows.len());
+            let upload = r.update_foliage_batch(batch, &rows)?;
+            let actual_bytes = super::grass_patch::GrassPatch::refresh(s, r, false);
+            let (actual_keys, actual_rows, actual_cells, actual_proposals, actual_pending) =
+                s.grass_patch.control();
+            assert!(actual_cells <= 49 && actual_proposals <= 128);
+            if s.vista_grass_blades {
+                assert_eq!(actual_keys, keys.as_slice());
+                assert!(super::same_grass_rows(actual_rows, &rows));
+                assert_eq!(actual_pending, pending);
+                assert_eq!(actual_proposals, evaluations);
+            } else {
+                assert!(s.grass_patch.draw(s).is_none());
+            }
+            if label == "yaw-repeat" || label == "unknown-parent-settled" || label == "off-repeat" {
+                assert_eq!(actual_bytes, 0);
+            }
+            p.rows = rows;
+            p.keys = keys;
+            p.visible = !p.rows.is_empty();
+            p.last_origin = Some(s.render_origin);
+            p.last_revision = Some(rev);
+            assert!(s.vista_grass.rows() == old_near && s.vista_grass.medium_rows() == old_medium);
+            assert!(super::same_grass_rows(
+                &s.vista_grass_selection.selected,
+                &old_selected
+            ));
+            assert!(super::same_grass_rows(
+                &s.medium_grass_selection.selected,
+                &old_selected_medium
+            ));
+            assert_eq!(s.vista_grass.receipt(), n);
+            assert_eq!(s.vista_grass.medium_receipt(), m);
+            if snapshot {
+                let built = build_scene_frame(s, &assets, width as f32 / height as f32);
+                let input = SceneFrameInput {
+                    camera: built.camera,
+                    lighting: built.lighting,
+                    draw_items: &built.draw_items,
+                    skinned_draws: &built.skinned_draws,
+                    bone_matrices: &built.bone_matrices,
+                    ribbon_vertices: &built.ribbon_vertices,
+                    point_lights: &built.point_lights,
+                    particles: &built.particles,
+                    foliage_mesh: super::foliage_mesh(s, &assets),
+                    debug_lines: built.debug_lines.as_ref(),
+                };
+                let batches = super::world_foliage_batches(s, &assets);
+                let old =
+                    r.render_frame_to_rgba8_with_foliage_batches(&input, batches.as_slice())?;
+                let old_receipt = r.foliage_frame_receipt();
+                let mut more = batches.to_vec();
+                if p.visible {
+                    more.push(FoliageBatchDraw {
+                        batch,
+                        mesh: short_id,
+                        casts_shadows: false,
+                    });
+                }
+                let new = r.render_frame_to_rgba8_with_foliage_batches(&input, &more)?;
+                let new_receipt = r.foliage_frame_receipt();
+                let actual = r.render_frame_to_rgba8_with_foliage_batches(
+                    &input,
+                    &super::live_foliage_batches(s, &assets),
+                )?;
+                assert_eq!(
+                    actual, new,
+                    "conservative production cull preserves independent full-reference pixels"
+                );
+                assert_eq!(
+                    r.foliage_frame_receipt().shadow_instances,
+                    new_receipt.shadow_instances
+                );
+                eprintln!(
+                    "actual production patch {label} rows={} selected={} bytes={actual_bytes}",
+                    p.rows.len(),
+                    r.foliage_frame_receipt().scene_instances - old_receipt.scene_instances
+                );
+                assert_eq!(
+                    new_receipt.scene_instances,
+                    old_receipt.scene_instances + p.rows.len()
+                );
+                assert_eq!(new_receipt.shadow_instances, old_receipt.shadow_instances);
+                let px = old
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(new.as_chunks::<4>().0)
+                    .filter(|(a, b)| a != b)
+                    .count();
+                eprintln!(
+                    "patch reference {label} eye={:?} origin={:?} rev={rev} center={center:?} cells={} pending={pending} ready={ready} empty={empty_ready} unavailable_roots={unavailable_roots} rows={} nested8={nested8} eval={evaluations} old near={n:?} medium={m:?} old_write={old_written} patch_write={upload:?} pixels={px}",
+                    s.camera_world_pos,
+                    s.render_origin,
+                    p.cells.len(),
+                    p.rows.len()
+                );
+                assert_eq!(
+                    r.render_frame_to_rgba8_with_foliage_batches(&input, batches.as_slice())?,
+                    old
+                );
+            }
+            Ok((evaluations, upload.written_bytes))
+        };
+        state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+        publish(&mut state, &mut renderer, &mut patch, "cold", true)?;
+        for i in 0..90 {
+            state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+            let (e, _) = publish(&mut state, &mut renderer, &mut patch, "normal-fill", false)?;
+            if i > 10
+                && e == 0
+                && state.vista_grass.receipt().filled_cells == 0
+                && state.vista_grass.medium_receipt().filled_cells == 0
+            {
+                break;
+            }
+        }
+        assert_eq!(patch.cells.len(), 49);
+        assert!(!patch.rows.is_empty());
+        let steady = publish(&mut state, &mut renderer, &mut patch, "steady", true)?;
+        assert_eq!(steady, (0, 0));
+        // Actual missing-parent control at a frozen committed eye. Predeclare
+        // two dry poses whose aligned 4m window spans three parents per axis.
+        let previous_eye = state.camera_world_pos;
+        let previous_target = state.camera_world_target;
+        let mut chosen = None;
+        for [x, z] in [[-152., -24.], [-168., -24.]] {
+            let ground = state.sample_world_height_f64(x, z);
+            if !ground.is_finite() || ground <= crate::open_world::RIVER_WATER_LEVEL_M + 2.5 {
+                continue;
+            }
+            state.camera_world_pos = DVec3::new(x, ground + 1.6, z);
+            state.camera_world_target = state.camera_world_pos + DVec3::NEG_Z * 7.;
+            state.camera_pos = state.to_render_space(state.camera_world_pos);
+            state.camera_target = state.to_render_space(state.camera_world_target);
+            state.refresh_clipmap([x, z], true)?;
+            for _ in 0..90 {
+                if publish(
+                    &mut state,
+                    &mut renderer,
+                    &mut patch,
+                    "unknown-parent-preflight",
+                    false,
+                )? == (0, 0)
+                    && state.vista_grass.receipt().filled_cells == 0
+                    && state.vista_grass.medium_receipt().filled_cells == 0
+                {
+                    break;
+                }
+            }
+            let fine = cell_of(state.camera_world_pos, 4.);
+            let center = cell_of(state.camera_world_pos, 16.);
+            let parents = (fine.0 - 3..=fine.0 + 3)
+                .flat_map(|cx| {
+                    (fine.1 - 3..=fine.1 + 3).map(move |cz| (cx.div_euclid(4), cz.div_euclid(4)))
+                })
+                .collect::<BTreeSet<_>>();
+            let last = [center.0 + 1, center.1 + 1];
+            if parents.len() != 9 {
+                eprintln!(
+                    "unknown-parent preflight {x},{z}: only {} parents",
+                    parents.len()
+                );
+                continue;
+            }
+            let found = patch
+                .cells
+                .values()
+                .flatten()
+                .find(|root| {
+                    patch.keys.contains(&root.key)
+                        && ((root.x - 0.18) / 16.).floor() as i32 <= last[0]
+                        && ((root.x + 0.18) / 16.).floor() as i32 >= last[0]
+                        && ((root.z - 0.18) / 16.).floor() as i32 <= last[1]
+                        && ((root.z + 0.18) / 16.).floor() as i32 >= last[1]
+                })
+                .copied();
+            eprintln!(
+                "unknown-parent preflight {x},{z} parents={parents:?} last={last:?}, accepted key={:?}",
+                found.map(|r| r.key)
+            );
+            if let Some(root) = found {
+                chosen = Some((root, last));
+                break;
+            }
+        }
+        if let Some((root, last)) = chosen {
+            let rev = state.clipmap.surface_revision();
+            let eye = state.camera_world_pos;
+            let origin = state.render_origin;
+            let old_rows = state.vista_grass.rows().to_vec();
+            let old_medium = state.vista_grass.medium_rows().to_vec();
+            let old_keys = patch.keys.clone();
+            let old_patch_rows = patch.rows.clone();
+            let original = patch.rows[patch.keys.iter().position(|k| *k == root.key).unwrap()];
+            assert!(state.vista_grass.test_patch_parent_ready(last, rev));
+            assert_eq!(
+                state
+                    .vista_grass
+                    .test_patch_old_clearance(root.x, root.z, 0.18, rev),
+                Some(true)
+            );
+            eprintln!(
+                "actual previously accepted patch key {:?} XZ={:?} parent={last:?} nested8={} row={original:?}",
+                root.key,
+                [root.x, root.z],
+                (root.key.2 / 4 + root.key.2 % 4) % 2 == 0
+            );
+            state.vista_grass.invalidate();
+            let first = publish(
+                &mut state,
+                &mut renderer,
+                &mut patch,
+                "unknown-parent-first8",
+                true,
+            )?;
+            assert_eq!(state.camera_world_pos, eye);
+            assert_eq!(state.render_origin, origin);
+            assert_eq!(state.clipmap.surface_revision(), rev);
+            assert_eq!(state.vista_grass.receipt().filled_cells, 8);
+            assert_eq!(first.0, 0);
+            assert!(!state.vista_grass.test_patch_parent_ready(last, rev));
+            assert_eq!(
+                state
+                    .vista_grass
+                    .test_patch_old_clearance(root.x, root.z, 0.18, rev),
+                None
+            );
+            assert!(!patch.keys.contains(&root.key));
+            eprintln!(
+                "actual old parent unavailable after first8, same eligible key absent, patch upload={first:?}; no optional field regeneration"
+            );
+            let mut restored = false;
+            for _ in 0..90 {
+                let receipt = publish(
+                    &mut state,
+                    &mut renderer,
+                    &mut patch,
+                    "unknown-parent-normal-retry",
+                    false,
+                )?;
+                assert_eq!(state.camera_world_pos, eye);
+                assert_eq!(state.render_origin, origin);
+                assert_eq!(state.clipmap.surface_revision(), rev);
+                assert_eq!(receipt.0, 0);
+                if let Some(i) = patch.keys.iter().position(|k| *k == root.key) {
+                    assert!(state.vista_grass.test_patch_parent_ready(last, rev));
+                    assert_eq!(
+                        state
+                            .vista_grass
+                            .test_patch_old_clearance(root.x, root.z, 0.18, rev),
+                        Some(true)
+                    );
+                    assert!(super::same_grass_rows(&patch.rows[i..i + 1], &[original]));
+                    assert_eq!(patch.keys.iter().filter(|k| **k == root.key).count(), 1);
+                    if !restored {
+                        eprintln!(
+                            "actual same formerly unavailable key restored exact row and once, upload={receipt:?}"
+                        );
+                        restored = true;
+                    }
+                }
+                if restored
+                    && receipt == (0, 0)
+                    && state.vista_grass.receipt().filled_cells == 0
+                    && state.vista_grass.medium_receipt().filled_cells == 0
+                {
+                    break;
+                }
+            }
+            assert!(restored);
+            assert_eq!(state.vista_grass.rows(), old_rows);
+            assert_eq!(state.vista_grass.medium_rows(), old_medium);
+            assert_eq!(patch.keys, old_keys);
+            assert!(super::same_grass_rows(&patch.rows, &old_patch_rows));
+            assert_eq!(
+                publish(
+                    &mut state,
+                    &mut renderer,
+                    &mut patch,
+                    "unknown-parent-settled",
+                    true
+                )?,
+                (0, 0)
+            );
+        } else {
+            eprintln!(
+                "actual unknown-parent control unavailable: no eligible previously accepted key in preregistered parents"
+            );
+        }
+        // Restore original boundary-motion fixture after the isolated fixed-eye test.
+        state.camera_world_pos = previous_eye;
+        state.camera_world_target = previous_target;
+        state.camera_pos = state.to_render_space(previous_eye);
+        state.camera_target = state.to_render_space(previous_target);
+        state.refresh_clipmap([previous_eye.x, previous_eye.z], true)?;
+        for _ in 0..90 {
+            if publish(
+                &mut state,
+                &mut renderer,
+                &mut patch,
+                "restore-motion-pose",
+                false,
+            )? == (0, 0)
+                && state.vista_grass.receipt().filled_cells == 0
+                && state.vista_grass.medium_receipt().filled_cells == 0
+            {
+                break;
+            }
+        }
+        let start4 = cell_of(state.camera_world_pos, 4.);
+        let start16 = cell_of(state.camera_world_pos, 16.);
+        let mut crossed4 = false;
+        let mut crossed16 = false;
+        for _ in 0..180 {
+            let fwd = Vec3::new(state.camera_rig.yaw.sin(), 0., state.camera_rig.yaw.cos());
+            let right = Vec3::new(-fwd.z, 0., fwd.x);
+            let wish = Vec3::NEG_X;
+            state.update_frame(
+                1. / 60.,
+                &LiveFrameInput {
+                    move_x: wish.dot(right),
+                    move_z: wish.dot(fwd),
+                    ..Default::default()
+                },
+                16.67,
+            );
+            let c4 = cell_of(state.camera_world_pos, 4.) != start4;
+            let c16 = cell_of(state.camera_world_pos, 16.) != start16;
+            let snapshot = (c4 && !crossed4) || (c16 && !crossed16);
+            publish(
+                &mut state,
+                &mut renderer,
+                &mut patch,
+                "actual-boundary",
+                snapshot,
+            )?;
+            crossed4 |= c4;
+            crossed16 |= c16;
+            if crossed4 && crossed16 {
+                break;
+            }
+        }
+        assert!(crossed4 && crossed16);
+        for _ in 0..90 {
+            state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+            if publish(&mut state, &mut renderer, &mut patch, "edge-fill", false)? == (0, 0)
+                && state.vista_grass.receipt().filled_cells == 0
+                && state.vista_grass.medium_receipt().filled_cells == 0
+            {
+                break;
+            }
+        }
+        state.update_frame(
+            1. / 60.,
+            &LiveFrameInput {
+                mouse_dx: 110.,
+                ..Default::default()
+            },
+            16.67,
+        );
+        publish(
+            &mut state,
+            &mut renderer,
+            &mut patch,
+            "stationary-yaw",
+            true,
+        )?;
+        for _ in 0..16 {
+            publish(&mut state, &mut renderer, &mut patch, "yaw-fill", false)?;
+        }
+        assert_eq!(
+            publish(&mut state, &mut renderer, &mut patch, "yaw-repeat", false)?,
+            (0, 0)
+        );
+        let saved_keys = patch.keys.clone();
+        let saved_rows = patch.rows.clone();
+        let saved_origin = state.render_origin;
+        state.render_origin = saved_origin + DVec3::new(512., 0., -512.);
+        state.camera_pos = state.to_render_space(state.camera_world_pos);
+        state.camera_target = state.to_render_space(state.camera_world_target);
+        publish(&mut state, &mut renderer, &mut patch, "forced-origin", true)?;
+        assert_eq!(patch.keys, saved_keys);
+        for (old, new) in saved_rows.iter().zip(&patch.rows) {
+            assert!(
+                ((old.position.as_dvec3() + saved_origin)
+                    - (new.position.as_dvec3() + state.render_origin))
+                    .length()
+                    < 0.001
+            );
+        }
+        state.render_origin = saved_origin;
+        state.camera_pos = state.to_render_space(state.camera_world_pos);
+        state.camera_target = state.to_render_space(state.camera_world_target);
+        publish(&mut state, &mut renderer, &mut patch, "origin-return", true)?;
+        assert_eq!(patch.keys, saved_keys);
+        assert!(super::same_grass_rows(&patch.rows, &saved_rows));
+        // Actual renderer invalid mesh transaction, then actual missing pending
+        // ring acknowledgement failure. No optional refresh/draw while dirty.
+        let mut invalid = short.clone();
+        invalid.indices[0] = u32::MAX;
+        let usage = renderer.resource_usage();
+        assert!(
+            renderer
+                .replace_mesh_batch(&[(assets.clipmap_ring_meshes[0], &invalid)])
+                .is_err()
+        );
+        assert_eq!(renderer.resource_usage(), usage);
+        let old_near = state.vista_grass.rows().to_vec();
+        state.dirty_clipmap_rings.push(usize::MAX);
+        assert!(super::upload_clipmap_batch(&mut state, &mut renderer, &assets).is_err());
+        assert!(state.grass_patch.draw(&state).is_none());
+        patch.visible = false;
+        patch.last_origin = None;
+        patch.last_revision = None;
+        assert!(!state.dirty_clipmap_rings.is_empty() && !patch.visible);
+        assert_eq!(patch.keys, saved_keys);
+        assert!(state.vista_grass.rows() == old_near);
+        eprintln!(
+            "patch reference failed terrain acknowledgement retains canonical cache, suppress descriptor, no refresh/upload/frame"
+        );
+        state.dirty_clipmap_rings.retain(|i| *i != usize::MAX);
+        state.dirty_clipmap_rings.push(0);
+        publish(&mut state, &mut renderer, &mut patch, "ack-retry", true)?;
+        assert_eq!(patch.keys, saved_keys);
+        assert!(super::same_grass_rows(&patch.rows, &saved_rows));
+        let saved_player = state.player_world_pos;
+        assert!(state.teleport_to_grace("grace_crownspire"));
+        state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+        publish(&mut state, &mut renderer, &mut patch, "far-teleport", true)?;
+        let far_cell = cell_of(state.camera_world_pos, 4.);
+        assert!(
+            patch
+                .keys
+                .iter()
+                .all(|(x, z, _)| (*x - far_cell.0).abs() <= 3 && (*z - far_cell.1).abs() <= 3)
+        );
+        place(&mut state, saved_player.x, saved_player.z)?;
+        state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+        publish(
+            &mut state,
+            &mut renderer,
+            &mut patch,
+            "fixture-return",
+            true,
+        )?;
+        for _ in 0..90 {
+            state.update_frame(1. / 60., &LiveFrameInput::default(), 16.67);
+            if publish(&mut state, &mut renderer, &mut patch, "return-fill", false)? == (0, 0)
+                && state.vista_grass.receipt().filled_cells == 0
+                && state.vista_grass.medium_receipt().filled_cells == 0
+            {
+                break;
+            }
+        }
+        publish(&mut state, &mut renderer, &mut patch, "return-steady", true)?;
+        let common = patch.keys.iter().filter(|k| saved_keys.contains(k)).count();
+        eprintln!(
+            "patch reference returned camera common canonical keys {common}/{} previous={} (fixture return, not exact saved camera pose)",
+            patch.keys.len(),
+            saved_keys.len()
+        );
+        state.vista_grass_blades = false;
+        publish(&mut state, &mut renderer, &mut patch, "explicit-off", true)?;
+        assert!(!patch.visible && patch.rows.is_empty());
+        assert_eq!(
+            publish(&mut state, &mut renderer, &mut patch, "off-repeat", false)?.1,
+            0
+        );
+        drop(publish);
+        assert!(saw_unavailable && saw_rows);
+        eprintln!(
+            "patch reference actual bounded max proposals={max_proposals} max rows={max_rows} empty-ready observed={saw_empty_ready}; no production patch cache"
+        );
+        state.grass_patch.release(&mut renderer)?;
+        renderer.release_foliage_batch(batch)?;
+        renderer.release_mesh(short_id)?;
+        assert_eq!(renderer.resource_usage(), resource0);
+        Ok(())
+    }
+
+    #[test]
+    fn grass_patch_root_production_actual_parent_and_draw() -> EngineResult<()> {
+        use pp_base::DVec3;
+        let (width, height) = (640, 360);
+        let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
+        let terrain = build_ashen_terrain()?;
+        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut state = AshenGameState::new_with_colliders(
+            terrain,
+            assets.obstacles.clone(),
+            assets.parapet_colliders.clone(),
+            false,
+            assets.grass_count,
+        )?;
+        state.populate_editor_props(&assets.editable_templates)?;
+        state.hide_player_mesh = true;
+        state.open_world_vista_mode = true;
+        state.vista_grass_selection.reference = true;
+        state.camera_world_pos = DVec3::new(
+            -152.,
+            state.sample_world_height_f64(-152., -24.) + 1.5,
+            -24.,
+        );
+        state.camera_world_target = state.camera_world_pos + DVec3::new(0., -1.5, -7.);
+        state.camera_pos = state.to_render_space(state.camera_world_pos);
+        state.camera_target = state.to_render_space(state.camera_world_target);
+        state.refresh_clipmap([-152., -24.], true)?;
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        super::configure_vista_rendering(&mut renderer, &state)?;
+        super::refresh_world_grass(&mut state, &mut renderer, &assets, true)?;
+        let baseline = renderer.resource_usage();
+        let old_near = state.vista_grass.rows().to_vec();
+        let old_medium = state.vista_grass.medium_rows().to_vec();
+        super::refresh_grass_with_patch(&mut state, &mut renderer, &assets, true)?;
+        let (keys, rows, cells, _, pending) = state.grass_patch.control();
+        assert_eq!(cells, 49);
+        assert_eq!(pending, 0);
+        let key = (-36, -4, 4);
+        let row = rows[keys
+            .iter()
+            .position(|k| *k == key)
+            .expect("fixed eligible key")];
+        assert_eq!(rows.len(), 417);
+        let all_keys = keys.to_vec();
+        let all_rows = rows.to_vec();
+        assert_eq!(state.vista_grass.rows(), old_near);
+        assert_eq!(state.vista_grass.medium_rows(), old_medium);
+        let built = build_scene_frame(&state, &assets, width as f32 / height as f32);
+        let input = SceneFrameInput {
+            camera: built.camera,
+            lighting: built.lighting,
+            draw_items: &built.draw_items,
+            skinned_draws: &built.skinned_draws,
+            bone_matrices: &built.bone_matrices,
+            ribbon_vertices: &built.ribbon_vertices,
+            point_lights: &built.point_lights,
+            particles: &built.particles,
+            foliage_mesh: super::foliage_mesh(&state, &assets),
+            debug_lines: built.debug_lines.as_ref(),
+        };
+        let old = renderer.render_frame_to_rgba8_with_foliage_batches(
+            &input,
+            &super::world_foliage_batches(&state, &assets),
+        )?;
+        let prior = renderer.foliage_frame_receipt();
+        let image = renderer.render_frame_to_rgba8_with_foliage_batches(
+            &input,
+            &super::live_foliage_batches(&state, &assets),
+        )?;
+        let after = renderer.foliage_frame_receipt();
+        let changed = old
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(image.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed > 0);
+        assert_eq!(
+            after.scene_instances,
+            prior.scene_instances + all_rows.len()
+        );
+        assert_eq!(after.shadow_instances, prior.shadow_instances);
+        if let Some(dir) = std::env::var_os("PLAYPILOT_GRASS_PATCH_PRODUCTION_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (name, bytes) in [("fixed-old.png", old), ("fixed-production.png", image)] {
+                GpuSceneRenderer::save_rgba8_png(dir.join(name), width, height, &bytes)?;
+            }
+        }
+        eprintln!(
+            "actual production patch fixed rows={} changed={changed} old={prior:?} new={after:?}",
+            all_rows.len()
+        );
+        state.vista_grass.invalidate();
+        super::refresh_world_grass(&mut state, &mut renderer, &assets, false)?;
+        let first_write = super::grass_patch::GrassPatch::refresh(&mut state, &mut renderer, false);
+        assert_eq!(first_write, 19_200);
+        let rev = state.clipmap.surface_revision();
+        assert!(!state.vista_grass.test_patch_parent_ready([-9, -1], rev));
+        let (keys, rows, _, eval, pending) = state.grass_patch.control();
+        assert_eq!(rows.len(), 400);
+        assert!(!keys.contains(&key));
+        assert_eq!(eval, 0);
+        assert!(pending > 0);
+        let mut restored_write = None;
+        for _ in 0..90 {
+            super::refresh_world_grass(&mut state, &mut renderer, &assets, false)?;
+            let write = super::grass_patch::GrassPatch::refresh(&mut state, &mut renderer, false);
+            if restored_write.is_none() && state.grass_patch.control().0.contains(&key) {
+                restored_write = Some(write);
+            }
+            if state.vista_grass.receipt().filled_cells == 0
+                && state.vista_grass.medium_receipt().filled_cells == 0
+            {
+                break;
+            }
+        }
+        assert_eq!(restored_write, Some(20_016));
+        eprintln!(
+            "actual production unknown parent first8=400/19200B -> restored417/20016B, exact key once, no optional proposals"
+        );
+        let (keys, rows, _, eval, pending) = state.grass_patch.control();
+        assert_eq!(eval, 0);
+        assert_eq!(pending, 0);
+        assert_eq!(keys, all_keys);
+        assert!(super::same_grass_rows(rows, &all_rows));
+        assert!(super::same_grass_rows(
+            &rows[keys.iter().position(|k| *k == key).unwrap()..][..1],
+            &[row]
+        ));
+        assert_eq!(state.vista_grass.rows(), old_near);
+        assert_eq!(state.vista_grass.medium_rows(), old_medium);
+        assert_eq!(
+            super::refresh_grass_with_patch(&mut state, &mut renderer, &assets, false)?,
+            0
+        );
+        // A failed optional slot does not invalidate old mandatory geometry.
+        state.grass_patch.inject_released_batch(&mut renderer)?;
+        super::refresh_grass_with_patch(&mut state, &mut renderer, &assets, false)?;
+        assert!(state.grass_patch.draw(&state).is_none());
+        assert!(!super::world_foliage_batches(&state, &assets).is_empty());
+        super::refresh_grass_with_patch(&mut state, &mut renderer, &assets, false)?;
+        assert!(state.grass_patch.draw(&state).is_some());
+        state.dirty_clipmap_rings.push(usize::MAX);
+        assert!(super::upload_clipmap_batch(&mut state, &mut renderer, &assets).is_err());
+        assert!(state.grass_patch.draw(&state).is_none());
+        state.dirty_clipmap_rings.clear();
+        state.vista_grass_blades = false;
+        super::refresh_grass_with_patch(&mut state, &mut renderer, &assets, false)?;
+        assert!(state.grass_patch.draw(&state).is_none());
+        assert_eq!(renderer.resource_usage(), baseline);
+        state.vista_grass_blades = true;
+        super::refresh_grass_with_patch(&mut state, &mut renderer, &assets, false)?;
+        let (keys, rows, _, proposals, pending) = state.grass_patch.control();
+        assert_eq!(keys, all_keys);
+        assert!(super::same_grass_rows(rows, &all_rows));
+        assert_eq!((proposals, pending), (0, 0));
+        assert!(state.grass_patch.draw(&state).is_some());
+        assert_eq!(
+            super::refresh_grass_with_patch(&mut state, &mut renderer, &assets, false)?,
+            0
+        );
+        state.grass_patch.release(&mut renderer)?;
+        assert_eq!(renderer.resource_usage(), baseline);
+        eprintln!(
+            "actual explicit off/re-enable exact canonical rows, zero proposals and steady writes, release exact"
+        );
+        state.camera_world_pos = DVec3::new(0., state.sample_world_height_f64(0., 0.) + 1.5, 0.);
+        state.camera_world_target = state.camera_world_pos + DVec3::new(0., -1., -7.);
+        state.camera_pos = state.to_render_space(state.camera_world_pos);
+        state.camera_target = state.to_render_space(state.camera_world_target);
+        state.refresh_clipmap([0., 0.], true)?;
+        super::upload_clipmap_batch(&mut state, &mut renderer, &assets)?;
+        super::refresh_grass_with_patch(&mut state, &mut renderer, &assets, true)?;
+        assert!(state.grass_patch.control().0.is_empty());
+        assert!(state.grass_patch.draw(&state).is_none());
+        assert_eq!(renderer.resource_usage(), baseline);
+        eprintln!("actual protected sanctuary patch empty; no new mesh/batch");
+        Ok(())
+    }
+
     #[cfg(test)]
     #[test]
     fn biome_meadow_ground_actual_material_response() -> EngineResult<()> {
@@ -5709,7 +7325,7 @@ mod native_runner {
                         rt.window.request_redraw();
                         return;
                     }
-                    if let Err(err) = super::refresh_world_grass(
+                    if let Err(err) = super::refresh_grass_with_patch(
                         &mut rt.state,
                         &mut rt.renderer,
                         &rt.assets,
@@ -5719,7 +7335,7 @@ mod native_runner {
                         rt.window.request_redraw();
                         return;
                     }
-                    let supplemental = super::world_foliage_batches(&rt.state, &rt.assets);
+                    let supplemental = super::live_foliage_batches(&rt.state, &rt.assets);
                     let scene_input = SceneFrameInput {
                         camera: built.camera,
                         lighting: built.lighting,
@@ -6264,7 +7880,7 @@ mod web_runner {
                         rt.window.request_redraw();
                         return;
                     }
-                    if let Err(err) = super::refresh_world_grass(
+                    if let Err(err) = super::refresh_grass_with_patch(
                         &mut rt.state,
                         &mut rt.renderer,
                         &rt.assets,
@@ -6274,7 +7890,7 @@ mod web_runner {
                         rt.window.request_redraw();
                         return;
                     }
-                    let supplemental = super::world_foliage_batches(&rt.state, &rt.assets);
+                    let supplemental = super::live_foliage_batches(&rt.state, &rt.assets);
                     let scene_input = SceneFrameInput {
                         camera: built.camera,
                         lighting: built.lighting,
