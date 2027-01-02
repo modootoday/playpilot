@@ -4173,7 +4173,7 @@ mod native_runner {
                 let old =
                     r.render_frame_to_rgba8_with_foliage_batches(&input, batches.as_slice())?;
                 let old_receipt = r.foliage_frame_receipt();
-                let mut more = batches.as_slice().to_vec();
+                let mut more = batches.to_vec();
                 if p.visible {
                     more.push(FoliageBatchDraw {
                         batch,
