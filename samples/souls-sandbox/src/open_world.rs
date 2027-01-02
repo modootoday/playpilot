@@ -1012,7 +1012,7 @@ impl SeoulScaleWorldField {
 const GRASS_CORE_RADIUS_M: f64 = SANCTUARY_CORE_RADIUS_M;
 const GRASS_FULL_DENSITY_RADIUS_M: f64 = 160.0;
 
-fn grass_cover_density(
+pub(crate) fn grass_cover_density(
     x: f64,
     z: f64,
     height: f64,
@@ -1944,6 +1944,43 @@ impl VistaGrass {
     pub fn medium_rows(&self) -> &[VistaGrassRow] {
         &self.medium.rows
     }
+    /// Clearance is unknown until every intersected canonical near parent has
+    /// a complete committed projection. Check readiness before any rejection.
+    #[cfg(any(feature = "native-demo", feature = "web-demo"))]
+    pub(crate) fn patch_old_clearance(
+        &self,
+        x: f64,
+        z: f64,
+        clearance: f64,
+        revision: u64,
+    ) -> Option<bool> {
+        if self.projected_revision != Some(revision) {
+            return None;
+        }
+        let min = [
+            ((x - clearance) / GRASS_CELL_M).floor() as i32,
+            ((z - clearance) / GRASS_CELL_M).floor() as i32,
+        ];
+        let max = [
+            ((x + clearance) / GRASS_CELL_M).floor() as i32,
+            ((z + clearance) / GRASS_CELL_M).floor() as i32,
+        ];
+        let mut clear = true;
+        for iz in min[1]..=max[1] {
+            for ix in min[0]..=max[0] {
+                let cell = [ix, iz];
+                if !self.projected_cells.contains_key(&cell) {
+                    return None;
+                }
+                let roots = self.cells.get(&cell)?;
+                clear &= !roots
+                    .iter()
+                    .any(|r| (r.xz[0] - x).hypot(r.xz[1] - z) < clearance);
+            }
+        }
+        Some(clear)
+    }
+
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "native-demo"))]
     pub(crate) fn test_patch_parent_ready(&self, cell: [i32; 2], revision: u64) -> bool {
         self.projected_revision == Some(revision) && self.projected_cells.contains_key(&cell)
@@ -3141,7 +3178,7 @@ pub fn run_world_tour_smoke() -> EngineResult<WorldTourSmokeReport> {
 // ---------------------------------------------------------------------------
 
 #[inline]
-const fn splitmix64(mut x: u64) -> u64 {
+pub(crate) const fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = x;
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
