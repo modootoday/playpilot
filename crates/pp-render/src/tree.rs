@@ -2,7 +2,7 @@
 
 use std::f32::consts::{PI, TAU};
 
-use pp_base::{Mat4, Vec3};
+use pp_base::{Mat4, Quat, Vec3};
 
 use crate::mesh::{
     MeshData, PbrVertex, build_cylinder_mesh, build_sphere_mesh, lerp, lerp_col4, push_sweep,
@@ -81,7 +81,7 @@ pub fn build_spectral_tree_proxy_mesh(
 /// Builds an opaque rooted tree proxy with an ordinary, non-emissive palette.
 ///
 /// Colors are authored independently for bark, crown center, and outer crown.
-/// Geometry and surface factors are identical to the corresponding spectral proxy.
+/// Medium uses a forked trunk and asymmetric crown; Far retains the shared proxy geometry.
 pub fn build_ordinary_tree_proxy_mesh(
     height: f32,
     bark: [f32; 4],
@@ -89,7 +89,125 @@ pub fn build_ordinary_tree_proxy_mesh(
     outer_leaf: [f32; 4],
     detail: TreeProxyDetail,
 ) -> MeshData {
-    build_tree_proxy_with_palette(height, bark, inner_leaf, outer_leaf, [0.0; 3], detail)
+    match detail {
+        TreeProxyDetail::Medium => build_ordinary_medium_tree(height, bark, inner_leaf, outer_leaf),
+        TreeProxyDetail::Far => {
+            build_tree_proxy_with_palette(height, bark, inner_leaf, outer_leaf, [0.0; 3], detail)
+        }
+    }
+}
+
+fn build_ordinary_medium_tree(
+    height: f32,
+    bark: [f32; 4],
+    inner: [f32; 4],
+    outer: [f32; 4],
+) -> MeshData {
+    let h = height.abs().max(4.0);
+    let mut candidate = MeshData::new();
+    let trunk = build_cylinder_mesh(
+        h * 0.043,
+        h * 0.016,
+        h * 0.62,
+        6,
+        bark,
+        [0.78, 0.04],
+        [0.; 3],
+    );
+    candidate.append_transformed(
+        &trunk,
+        Mat4::from_translation(Vec3::Y * h * 0.29),
+        None,
+        None,
+    );
+    // Two actual connected tapered woody branches start within the trunk
+    // and end within the deliberately asymmetric upper clumps.
+    for (start, end) in [
+        (Vec3::new(0., 0.43, 0.), Vec3::new(-0.20, 0.71, -0.04)),
+        (Vec3::new(0., 0.38, 0.), Vec3::new(0.20, 0.64, 0.07)),
+    ] {
+        let a = start * h;
+        let b = end * h;
+        let axis = b - a;
+        let branch = build_cylinder_mesh(
+            h * 0.022,
+            h * 0.008,
+            axis.length(),
+            4,
+            bark,
+            [0.78, 0.04],
+            [0.; 3],
+        );
+        candidate.append_transformed(
+            &branch,
+            Mat4::from_rotation_translation(
+                Quat::from_rotation_arc(Vec3::Y, axis.normalize()),
+                (a + b) * 0.5,
+            ),
+            None,
+            None,
+        );
+    }
+    // Deliberately unequal clump heights, offsets, ring phases and radii.
+    // Fixed deterministic profile, no per-root shape data.
+    let clumps = [
+        (Vec3::new(-0.02, 0.79, 0.015), Vec3::new(0.23, 0.20, 0.225)),
+        (
+            Vec3::new(-0.20, 0.63, 0.035),
+            Vec3::new(0.185, 0.165, 0.185),
+        ),
+        (Vec3::new(0.20, 0.66, -0.025), Vec3::new(0.185, 0.18, 0.18)),
+        (Vec3::new(0.025, 0.63, 0.205), Vec3::new(0.18, 0.16, 0.15)),
+        (Vec3::new(-0.065, 0.68, -0.20), Vec3::new(0.18, 0.17, 0.155)),
+        (Vec3::new(0.13, 0.81, -0.08), Vec3::new(0.15, 0.16, 0.14)),
+    ];
+    for (k, (center, radii)) in clumps.into_iter().enumerate() {
+        let center = center * h;
+        let radii = radii * h;
+        let base = candidate.vertices.len() as u32;
+        let vertex = |q: Vec3, uv: [f32; 2]| {
+            let position = center + q * radii;
+            let normal = (q / radii).normalize();
+            PbrVertex::new(
+                position.to_array(),
+                normal.to_array(),
+                if k == 0 { inner } else { outer },
+                [uv[0], uv[1], 0.62, 0.],
+                [0.; 3],
+                1.,
+            )
+        };
+        candidate.vertices.push(vertex(Vec3::NEG_Y, [0.5, 0.]));
+        for ring in 0..2 {
+            let y = if ring == 0 { -0.36 } else { 0.42 };
+            for j in 0..=6 {
+                let j0 = j % 6;
+                let angle = j0 as f32 * TAU / 6. + k as f32 * 0.37 + ring as f32 * 0.21;
+                let radial = [0.99, 0.90, 0.98, 0.93, 1., 0.89][(j0 + k + ring * 2) % 6];
+                let q = Vec3::new(angle.cos() * radial, y, angle.sin() * radial);
+                candidate
+                    .vertices
+                    .push(vertex(q, [j as f32 / 6., (y + 1.) / 2.]));
+            }
+        }
+        candidate.vertices.push(vertex(Vec3::Y, [0.5, 1.]));
+        let mut face = |i: u32, j: u32, k: u32| {
+            let mut idx = [base + i, base + j, base + k];
+            let v = idx.map(|i| Vec3::from_array(candidate.vertices[i as usize].pos));
+            let n = (v[1] - v[0]).cross(v[2] - v[0]);
+            if n.dot((v[0] + v[1] + v[2]) / 3. - center) < 0. {
+                idx.swap(1, 2);
+            }
+            candidate.indices.extend(idx);
+        };
+        for j in 0..6u32 {
+            face(0, 1 + j, 2 + j);
+            face(1 + j, 8 + j, 2 + j);
+            face(2 + j, 8 + j, 9 + j);
+            face(15, 9 + j, 8 + j);
+        }
+    }
+    candidate
 }
 
 fn build_tree_proxy_with_palette(

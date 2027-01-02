@@ -1251,10 +1251,30 @@ mod native_runner {
             [0.72, 0.50, 0.18],
             TreeProxyDetail::Far,
         );
+        let actual_ordinary = pp_render::build_ordinary_tree_proxy_mesh(
+            14.,
+            [0.15, 0.105, 0.065, 1.],
+            [0.19, 0.29, 0.10, 1.],
+            [0.19, 0.29, 0.10, 1.],
+            TreeProxyDetail::Medium,
+        );
+        assert_eq!(actual_ordinary.indices.len(), 600);
+        let mut old_ordinary = diagnostic_mesh.clone();
+        for v in &mut old_ordinary.vertices {
+            v.color = if v.uv_rough_metal[2].to_bits() == 0.62_f32.to_bits() {
+                [0.19, 0.29, 0.10, 1.]
+            } else {
+                [0.15, 0.105, 0.065, 1.]
+            };
+            v.emissive = [0.; 3];
+        }
+        let old_handle = renderer.upload_mesh(&old_ordinary)?;
+        renderer.set_mesh_textures(old_handle, Some(assets.ordinary_forest_textures))?;
         let crown_sets = [
             crowns(&detailed_mesh),
             crowns(&diagnostic_mesh),
             crowns(&far_mesh),
+            crowns(&actual_ordinary),
         ];
         assert!(crown_sets.iter().all(|c| !c.is_empty()));
         // Crown triangle rasterization at two independent world-grid resolutions.
@@ -1397,7 +1417,7 @@ mod native_runner {
             (hits, bands * azimuths, broad_tests, tri_tests)
         };
         eprintln!(
-            "forest geometry crown triangles detailed/medium/far={:?}",
+            "forest geometry crown triangles detailed/spectral-medium/far/ordinary-medium={:?}",
             crown_sets.each_ref().map(Vec::len)
         );
         let mut a_production_seam = [0usize; 2];
@@ -1634,6 +1654,30 @@ mod native_runner {
                     .iter()
                     .map(|item| (item.model, 1)),
             );
+            let old_shape_cover = [
+                raster(&geometry_production, state.render_origin, lo, 1.),
+                raster(&geometry_production, state.render_origin, lo, 0.5),
+            ];
+            let old_shape_eye = [
+                eye_closure(
+                    &geometry_production,
+                    (eye - state.render_origin).as_vec3(),
+                    16,
+                    64,
+                ),
+                eye_closure(
+                    &geometry_production,
+                    (eye - state.render_origin).as_vec3(),
+                    32,
+                    128,
+                ),
+            ];
+            for item in &mut geometry_production[geometry_old.len()..] {
+                item.1 = 3;
+            }
+            eprintln!(
+                "Isolated old shape {label} former exact committed production cover={old_shape_cover:?} eye={old_shape_eye:?}"
+            );
             let prod_cover = [
                 raster(&geometry_production, state.render_origin, lo, 1.),
                 raster(&geometry_production, state.render_origin, lo, 0.5),
@@ -1666,6 +1710,11 @@ mod native_runner {
                 for (old, new) in [
                     (old_cover_ratio, prod_cover_ratio),
                     (old_eye_ratio, prod_eye_ratio),
+                    (old_cover_ratio, ratios(old_shape_cover)),
+                    (
+                        old_eye_ratio,
+                        ratios(old_shape_eye.map(|(n, d, _, _)| (n, d))),
+                    ),
                 ] {
                     let discretization = (old[0] - old[1]).abs() + (new[0] - new[1]).abs();
                     assert!(
@@ -1699,6 +1748,27 @@ mod native_runner {
             let positive_receipt = renderer.static_frame_receipt();
             let production = render(&mut renderer, &scene.draw_items)?;
             let production_receipt = renderer.static_frame_receipt();
+            let mut old_shape_items = scene.draw_items.clone();
+            for i in &mut old_shape_items[scene.stand_draw_range.clone()] {
+                i.mesh = old_handle;
+            }
+            let old_shape_pixels = render(&mut renderer, &old_shape_items)?;
+            assert_eq!(renderer.static_frame_receipt(), production_receipt);
+            assert_eq!(
+                old_shape_pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(production.as_chunks::<4>().0)
+                    .filter(|(a, b)| a != b)
+                    .count(),
+                match label {
+                    "A" => 76475,
+                    "C" => 16340,
+                    "B" => 0,
+                    _ => unreachable!(),
+                }
+            );
             // Preserve the original unbatched native image paths; explicitly
             // exercise the existing optimized live static-row publication too.
             renderer.set_static_batching(true);
@@ -1717,7 +1787,7 @@ mod native_runner {
                 .count();
             eprintln!(
                 "forest {label} REAL production changed pixels={prod_changed}, submitted triangles={} receipt={production_receipt:?}",
-                state.forest_stand.roots().len() * diagnostic_mesh.indices.len() / 3
+                state.forest_stand.roots().len() * actual_ordinary.indices.len() / 3
             );
             if label == "A" {
                 assert!(prod_changed > 0);
@@ -1768,6 +1838,7 @@ mod native_runner {
             population[0].1 < population[1].1 && population[2].1 < population[1].1,
             "C meadow and wet B must remain sparser than Verdant A: {population:?}"
         );
+        renderer.release_mesh(old_handle)?;
         Ok(())
     }
     #[test]
@@ -1793,8 +1864,20 @@ mod native_runner {
         state.hide_player_mesh = true;
         let bark = [0.15, 0.105, 0.065, 1.];
         let foliage = [0.19, 0.29, 0.10, 1.];
-        let diagnostic_mesh =
+        let actual_data =
             build_ordinary_tree_proxy_mesh(14., bark, foliage, foliage, TreeProxyDetail::Medium);
+        // Reconstruct only the historical isolated comparison from the unchanged
+        // spectral proxy, applying the previously verified ordinary palette.
+        let mut diagnostic_mesh =
+            pp_render::build_spectral_tree_proxy_mesh(14., bark, [0.; 3], TreeProxyDetail::Medium);
+        for v in &mut diagnostic_mesh.vertices {
+            v.color = if v.uv_rough_metal[2].to_bits() == 0.62_f32.to_bits() {
+                foliage
+            } else {
+                bark
+            };
+            v.emissive = [0.; 3];
+        }
         let h = 14.;
         let build_candidate = |redistribute: bool| {
             let mut candidate = MeshData::new();
@@ -1925,6 +2008,8 @@ mod native_runner {
         };
         let (v1, _) = build_candidate(false);
         let (candidate, woody_triangles) = build_candidate(true);
+        assert_eq!(actual_data.vertices, candidate.vertices);
+        assert_eq!(actual_data.indices, candidate.indices);
         let all_bounds = |mesh: &MeshData| {
             mesh.vertices.iter().fold(
                 (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
@@ -1962,8 +2047,10 @@ mod native_runner {
         let usage = renderer.resource_usage();
         let candidate_handle = renderer.upload_mesh(&candidate)?;
         renderer.set_mesh_textures(candidate_handle, Some(assets.ordinary_forest_textures))?;
+        let old_handle = renderer.upload_mesh(&diagnostic_mesh)?;
+        renderer.set_mesh_textures(old_handle, Some(assets.ordinary_forest_textures))?;
         let extra = renderer.resource_usage();
-        assert_eq!(extra.meshes, usage.meshes + 1);
+        assert_eq!(extra.meshes, usage.meshes + 2);
         assert_eq!(extra.texture_sets, usage.texture_sets);
         eprintln!(
             "crown shape actual old vertices={} triangles={} bounds={old_bounds:?}; new vertices={} triangles={} woody={woody_triangles} bounds={new_bounds:?} tracked mesh added={}",
@@ -1971,7 +2058,11 @@ mod native_runner {
             diagnostic_mesh.indices.len() / 3,
             candidate.vertices.len(),
             candidate.indices.len() / 3,
-            extra.mesh_bytes - usage.mesh_bytes
+            extra.mesh_bytes
+                - usage.mesh_bytes
+                - (diagnostic_mesh.vertices.len() * std::mem::size_of::<PbrVertex>()
+                    + diagnostic_mesh.indices.len() * std::mem::size_of::<u32>())
+                    as u64
         );
         let crowns = |mesh: &pp_render::MeshData| {
             mesh.indices
@@ -2249,7 +2340,11 @@ mod native_runner {
                             super::foliage_batch(&state, &assets).as_slice(),
                         )
                     };
-                    let old = capture(&mut renderer, &probe.draw_items)?;
+                    let mut old_items = probe.draw_items.clone();
+                    for item in &mut old_items[pr.clone()] {
+                        item.mesh = old_handle;
+                    }
+                    let old = capture(&mut renderer, &old_items)?;
                     let off = capture(&mut renderer, &off)?;
                     let delta = old
                         .as_chunks::<4>()
@@ -2421,10 +2516,16 @@ mod native_runner {
                 )
             };
             renderer.set_static_batching(false);
-            let old = render(&mut renderer, &scene.draw_items)?;
+            let mut old_items = scene.draw_items.clone();
+            for item in &mut old_items[range.clone()] {
+                item.mesh = old_handle;
+            }
+            let old = render(&mut renderer, &old_items)?;
             let old_receipt = renderer.static_frame_receipt();
             let candidate_pixels = render(&mut renderer, &items)?;
             let new_receipt = renderer.static_frame_receipt();
+            assert_eq!(render(&mut renderer, &scene.draw_items)?, candidate_pixels);
+            assert_eq!(renderer.static_frame_receipt(), new_receipt);
             assert_eq!(old_receipt.shadows, new_receipt.shadows);
             renderer.set_static_batching(true);
             renderer.set_static_preparation_optimized(true);
@@ -2467,12 +2568,23 @@ mod native_runner {
                 }
             }
             assert_eq!(state.forest_stand.roots(), roots);
+            state.forest_stand_enabled = false;
+            let disabled = build_scene_frame(&state, &assets, width as f32 / height as f32);
+            assert!(disabled.stand_draw_range.is_empty());
+            assert_eq!(disabled.draw_items, off);
+            state.forest_stand_enabled = true;
+            assert_eq!(
+                build_scene_frame(&state, &assets, width as f32 / height as f32).draw_items,
+                scene.draw_items
+            );
+            assert_eq!(state.forest_stand.roots(), roots);
             if label == "A" || label == "C" {
                 assert!(diffs.iter().all(|n| *n > 0));
             }
         }
         assert_eq!(&populations[..3], &[("C", 22), ("A", 266), ("B", 116)]);
         eprintln!("crown shape dry qualifying view selected={dry_selected}");
+        renderer.release_mesh(old_handle)?;
         renderer.release_mesh(candidate_handle)?;
         assert_eq!(renderer.resource_usage(), usage);
         Ok(())
@@ -2489,7 +2601,7 @@ mod native_runner {
         let (width, height) = (640, 360);
         let mut renderer = GpuSceneRenderer::new_headless(width, height)?;
         let terrain = build_ashen_terrain()?;
-        let assets = build_and_upload_world(&mut renderer, &terrain)?;
+        let mut assets = build_and_upload_world(&mut renderer, &terrain)?;
         let mut state = AshenGameState::new_with_colliders(
             terrain,
             assets.obstacles.clone(),
@@ -2540,6 +2652,69 @@ mod native_runner {
             [0.19, 0.29, 0.10, 1.],
             TreeProxyDetail::Medium,
         );
+        assert_eq!(actual_data.indices.len(), 600);
+        assert_eq!(actual_data.vertices.len(), 236);
+        assert!(actual_data.vertices.iter().all(|v| v.emissive == [0.; 3]));
+        let new_usage = renderer.resource_usage();
+        eprintln!("Actual V2 ordinary singleton {new_usage:?}");
+        assert_eq!(new_usage.mesh_bytes, 24_448_032);
+        assert_eq!(new_usage.skinned_meshes, 8);
+        assert_eq!(new_usage.meshes, 55);
+        assert_eq!(new_usage.texture_sets, 1);
+        assert_eq!(new_usage.texture_bytes, 16);
+        let invalid_map = TextureAssetChunk {
+            width: 1,
+            height: 1,
+            format: TexturePixelFormat::Rgba8UnormSrgb,
+            mips: vec![vec![255; 3]],
+        };
+        assert!(
+            super::world_builder::upload_ordinary_forest_material(
+                &mut renderer,
+                &actual_data,
+                &invalid_map
+            )
+            .is_err()
+        );
+        assert_eq!(renderer.resource_usage(), new_usage);
+        let mut invalid_mesh = actual_data.clone();
+        invalid_mesh.indices[0] = u32::MAX;
+        assert!(
+            super::world_builder::upload_ordinary_forest_material(
+                &mut renderer,
+                &invalid_mesh,
+                &invalid_map
+            )
+            .is_err()
+        );
+        assert_eq!(renderer.resource_usage(), new_usage);
+        renderer.release_mesh(assets.ordinary_forest_mesh)?;
+        let released = renderer.resource_usage();
+        eprintln!(
+            "Actual V2 mesh released {released:?}, mesh delta={}",
+            new_usage.mesh_bytes - released.mesh_bytes
+        );
+        assert_eq!(new_usage.mesh_bytes - released.mesh_bytes, 19392);
+        // Independently reconstruct the original ordinary palette on the
+        // unchanged spectral geometry for the isolated material comparison.
+        let mut isolated_data = build_spectral_tree_proxy_mesh(
+            14.,
+            [0.15, 0.105, 0.065, 1.],
+            [0.; 3],
+            TreeProxyDetail::Medium,
+        );
+        for v in &mut isolated_data.vertices {
+            v.color = if v.uv_rough_metal[2].to_bits() == 0.62_f32.to_bits() {
+                [0.19, 0.29, 0.10, 1.]
+            } else {
+                [0.15, 0.105, 0.065, 1.]
+            };
+            v.emissive = [0.; 3];
+        }
+        let old_mesh = renderer.upload_mesh(&isolated_data)?;
+        renderer.set_mesh_textures(old_mesh, Some(assets.ordinary_forest_textures))?;
+        assets.ordinary_forest_mesh = old_mesh;
+        let actual_data = isolated_data;
         assert_eq!(actual_data.indices, ordinary.indices);
         assert_eq!(actual_data.vertices, ordinary.vertices);
         let usage0 = renderer.resource_usage();
@@ -2574,8 +2749,17 @@ mod native_runner {
         );
         assert_eq!(renderer.resource_usage(), usage0);
         eprintln!(
-            "ordinary stand production singleton {usage0:?}, actual invalid texture after mesh rollback and invalid mesh no allocations exact"
+            "ordinary stand isolated old singleton {usage0:?}, actual invalid texture after mesh rollback and invalid mesh no allocations exact"
         );
+        let live_handle = renderer.upload_mesh(&build_ordinary_tree_proxy_mesh(
+            14.,
+            [0.15, 0.105, 0.065, 1.],
+            [0.19, 0.29, 0.10, 1.],
+            [0.19, 0.29, 0.10, 1.],
+            TreeProxyDetail::Medium,
+        ))?;
+        renderer.set_mesh_textures(live_handle, Some(assets.ordinary_forest_textures))?;
+        assets.ordinary_forest_mesh = live_handle;
         let texture_mesh = renderer.upload_mesh(&spectral)?;
         let palette_mesh = renderer.upload_mesh(&ordinary)?;
         let both_mesh = renderer.upload_mesh(&ordinary)?;
@@ -2595,7 +2779,7 @@ mod native_runner {
         renderer.set_mesh_textures(texture_mesh, Some(authored))?;
         renderer.set_mesh_textures(both_mesh, Some(authored))?;
         let usage1 = renderer.resource_usage();
-        assert_eq!(usage1.meshes, usage0.meshes + 3);
+        assert_eq!(usage1.meshes, usage0.meshes + 4);
         assert_eq!(usage1.texture_sets, usage0.texture_sets + 1);
         eprintln!(
             "ordinary stand diagnostic resources {usage0:?} -> {usage1:?}; semantic crown/bark vertices={semantic_counts:?}, indices={}",
@@ -2688,6 +2872,31 @@ mod native_runner {
             let old_off = render(&mut renderer, &off)?;
             let production = render(&mut renderer, &scene.draw_items)?;
             let production_receipt = renderer.static_frame_receipt();
+            let mut isolated_old = scene.draw_items.clone();
+            for row in &mut isolated_old[range.clone()] {
+                row.mesh = old_mesh;
+            }
+            let old_shape_pixels = render(&mut renderer, &isolated_old)?;
+            assert_eq!(renderer.static_frame_receipt(), production_receipt);
+            let delta = production
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(old_shape_pixels.as_chunks::<4>().0)
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(
+                delta,
+                match label {
+                    "A" => 76475,
+                    "C" => 16340,
+                    "B" => 0,
+                    _ => unreachable!(),
+                }
+            );
+            eprintln!(
+                "Ordinary stand {label} live V2 vs isolated old shape changed={delta}; exact scene receipt {production_receipt:?}"
+            );
             renderer.set_static_batching(true);
             renderer.set_static_preparation_optimized(true);
             assert_eq!(render(&mut renderer, &scene.draw_items)?, production);
@@ -2760,8 +2969,8 @@ mod native_runner {
                 images.push(image);
             }
             assert_eq!(
-                production, images[3],
-                "production must match the independent combined palette+texture reference"
+                old_shape_pixels, images[3],
+                "isolated old topology must match the independent combined palette+texture reference"
             );
             assert_eq!(render(&mut renderer, &off)?, old_off);
             let original_roots = state.forest_stand.roots().to_vec();
@@ -2819,9 +3028,10 @@ mod native_runner {
             renderer.release_mesh(mesh)?;
         }
         renderer.release_texture_set(authored)?;
+        renderer.release_mesh(live_handle)?;
         assert_eq!(renderer.resource_usage(), usage0);
         assert!(verified_actual_material);
-        renderer.release_mesh(assets.ordinary_forest_mesh)?;
+        renderer.release_mesh(old_mesh)?;
         renderer.release_texture_set(assets.ordinary_forest_textures)?;
         let final_usage = renderer.resource_usage();
         assert_eq!(final_usage.meshes, usage0.meshes - 1);
@@ -2830,7 +3040,7 @@ mod native_runner {
         assert_eq!(final_usage.texture_bytes, usage0.texture_bytes - 16);
         assert_eq!(final_usage.skinned_meshes, usage0.skinned_meshes);
         eprintln!(
-            "ordinary stand actual material release exact {usage0:?} -> {final_usage:?}; optimized repeat zero-write; opt-out retains singleton"
+            "ordinary stand isolated old material release exact {usage0:?} -> {final_usage:?}; optimized repeat zero-write; opt-out retains singleton"
         );
         Ok(())
     }
