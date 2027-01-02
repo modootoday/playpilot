@@ -80,4 +80,7 @@ pub use sky_model::{atmosphere_at_time, sun_direction_at};
 pub use textures::{
     MATERIAL_ATLAS_LAYERS, MaterialAtlasId, PbrTextureAtlasData, generate_pbr_texture_atlas,
 };
-pub use tree::{TreeProxyDetail, build_spectral_tree_mesh, build_spectral_tree_proxy_mesh};
+pub use tree::{
+    TreeProxyDetail, build_ordinary_tree_proxy_mesh, build_spectral_tree_mesh,
+    build_spectral_tree_proxy_mesh,
+};
